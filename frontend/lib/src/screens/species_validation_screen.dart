@@ -2061,6 +2061,14 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         .map((candidate) {
           final name = candidate['name']?.toString().trim() ?? '';
           if (name.isEmpty) return '';
+          if (candidate['source'] == 'local_learning' &&
+              candidate['assistive_match'] == true) {
+            final similarity = candidateMetric(candidate, 'similarity');
+            final count = candidate['support_count'];
+            final value = similarity == null ? '' : '，相似度 ${similarity.toStringAsFixed(2)}';
+            final support = count is int ? '，$count 条样本' : '';
+            return '本地候选 $name$value$support';
+          }
           final ridge = candidateMetric(candidate, 'ridge_score');
           if (ridge != null &&
               candidate['conf'] == null &&

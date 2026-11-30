@@ -12,6 +12,7 @@ from .display import model_display_name
 ARCHITECTURE = "dinov3_vitb16"
 HEAD_TYPE = "ridge_within"
 ENCODER_BACKENDS = ("pytorch", "litert")
+CANDIDATE_MEMORY_MODE = "candidate_memory_v1"
 
 
 def _validate_sha256(value, field):
@@ -50,6 +51,12 @@ def read_manifest(path):
         raise ValueError("Unsupported DINOv3 Ridge/Within manifest contract")
     if payload.get("head_type") != head_type(payload.get("inference_recipe", PRODUCTION_RECIPE)):
         raise ValueError("DINOv3 head type and inference recipe differ")
+    if payload.get("local_learning_mode") not in (None, CANDIDATE_MEMORY_MODE):
+        raise ValueError("Unsupported DINOv3 local learning mode")
+    if payload.get("local_learning_mode") == CANDIDATE_MEMORY_MODE and any(
+        key in payload for key in ("calibration", "calibration_sha256", "learning_family_id")
+    ):
+        raise ValueError("Local candidate releases require a stand-alone server inference manifest")
     encoder_backend = payload.get("encoder_backend", "pytorch")
     if not isinstance(encoder_backend, str) or encoder_backend not in ENCODER_BACKENDS:
         raise ValueError(f"Unsupported DINOv3 encoder_backend: {encoder_backend!r}")
@@ -163,7 +170,13 @@ def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shar
         encoder_factory=encoder_factory,
         **_kwargs,
     )
-    classifier = DinoV3Classifier(model, encoder=encoder)
+    local_sample_provider = None
+    if use_shared_learning and payload.get("local_learning_mode") == CANDIDATE_MEMORY_MODE:
+        from functools import partial
+        from system.backend.dinov3_learning import local_candidate_samples, register_candidate_manifest
+        register_candidate_manifest(path, payload)
+        local_sample_provider = partial(local_candidate_samples, payload)
+    classifier = DinoV3Classifier(model, encoder=encoder, local_sample_provider=local_sample_provider)
     classifier.display_name = model_display_name(payload)
     if payload.get("encoder_backend", "pytorch") == "litert":
         classifier.model_fingerprint = (

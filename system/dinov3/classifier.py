@@ -104,10 +104,11 @@ class DinoV3Prediction:
 class DinoV3Classifier:
     backend = "dinov3"
 
-    def __init__(self, model, *, encoder=None):
+    def __init__(self, model, *, encoder=None, local_sample_provider=None):
         self.model = model
         self.checkpoint = model
         self.encoder = encoder
+        self.local_sample_provider = local_sample_provider
         self.feedback = None
         self.registry = None
 
@@ -164,6 +165,10 @@ class DinoV3Classifier:
         whitened_norms = result.get("whitened_norms")
         resolved_tracks = result.get("resolved_tracks")
         frame_scores = result.get("classification_scores")
+        suggestions = {}
+        if self.local_sample_provider is not None and not np.all(result["accepted"]):
+            from .local_candidates import match_local_candidates
+            suggestions = match_local_candidates(raw, result["accepted"], self.local_sample_provider())
         output = []
         for i, species in enumerate(result["predictions"]):
             ranking = np.argsort(result["fused_scores"][i])[::-1]
@@ -176,6 +181,8 @@ class DinoV3Classifier:
                 )
                 for j in ranking[:5]
             )
+            if i in suggestions:
+                candidates = (suggestions[i], *candidates)
             winner = int(np.flatnonzero(classes == species)[0])
             frame_score = frame_margin = None
             if result.get("gate_mode") == "sequence" and frame_scores is not None:

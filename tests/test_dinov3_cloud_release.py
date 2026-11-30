@@ -51,13 +51,20 @@ class LoopbackOpener:
 
 
 @pytest.fixture
-def cloud(experiment, tmp_path):
+def cloud(experiment, tmp_path, request):
     manifest = prepare(experiment)
+    local = getattr(request, "param", None) == "candidate"
+    if local:
+        payload = read_manifest(manifest)
+        resolve_manifest_asset(manifest, payload["calibration"]).unlink()
+        payload["display_name"] = "Neri1.3preview"
+        manifest.write_text(json.dumps(payload), encoding="utf8")
     output = tmp_path/'preview.zip'
-    package(manifest, output)
+    receipt = package(manifest, output, local_candidates=local)
     with zipfile.ZipFile(output) as archive:
         archive.extractall(tmp_path/'published')
-    manifest = tmp_path/'published'/'Neri1.2preview'/'Neri1.2preview.neri.json'
+    name = receipt["name"]
+    manifest = tmp_path/'published'/name/(name+'.neri.json')
     old = FakeStore({
         '/Neri_Data/Model/tracker.yaml': {'data': b'tracker', 'modified': '1'},
         '/Neri_Data/Model/DINOv2/legacy.pt': {'data': b'old', 'modified': '2'},
@@ -70,6 +77,19 @@ def cloud(experiment, tmp_path):
         opener = LoopbackOpener(http)
         client = DinoV3DistributionClient('http://127.0.0.1/v1', opener=opener)
         yield manifest, http, client, opener
+
+
+@pytest.mark.parametrize("cloud", ["candidate"], indirect=True)
+def test_cloud_candidate_release_installs_without_calibration(cloud, tmp_path):
+    _, _, client, _ = cloud
+    catalog = client.fetch_manifest()
+    assert not any(row.relative_path.endswith(".npz") for row in catalog.files)
+    root = tmp_path/"installed"
+    status = install_dinov3_component(root=root, distribution_client=client)
+    assert status["healthy"] and status["display_name"] == "Neri1.3preview"
+    payload = read_manifest(root/status["manifest"])
+    assert payload["local_learning_mode"] == "candidate_memory_v1"
+    assert "calibration" not in payload and "calibration_sha256" not in payload
 
 
 def test_cloud_download_installs_full_experiment_and_keeps_legacy_routes(cloud, tmp_path):

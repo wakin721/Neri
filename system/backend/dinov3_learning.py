@@ -33,13 +33,150 @@ _REQUIRED = {"features", "labels", "cameras", "sequences"}
 _OPTIONAL = {"sites", "contents", "source_contents", "adapted_features", "datetimes"}
 
 
+def _candidate_mode(payload):
+    from system.dinov3.runtime import CANDIDATE_MEMORY_MODE
+    return isinstance(payload, dict) and payload.get("local_learning_mode") == CANDIDATE_MEMORY_MODE
+
+
+def _candidate_key(payload):
+    # Raw embeddings are independent of the classification head and its filename.
+    return "candidate:" + payload["encoder_sha256"] + ":" + str(payload.get("encoder_litert_sha256") or "pytorch")
+
+
+def _import_candidate_memory(conn, payload):
+    from system.dinov3.shared_learning import encoder_compatible
+    key = _candidate_key(payload)
+    if conn.execute("SELECT 1 FROM candidate_imports WHERE model=?", (key,)).fetchone():
+        return
+    # A migrated legacy alias can contain an obsolete copy of a corrected label.
+    # Prefer the current family row, including pending corrections or withdrawals.
+    rows = conn.execute("""
+        SELECT model,observation,data,operation,applied,feature FROM samples s
+        WHERE model NOT LIKE 'candidate:%'
+          AND NOT EXISTS (SELECT 1 FROM shared_learning_aliases a WHERE a.alias=s.model)
+        UNION ALL
+        SELECT model,observation,data,operation,1,feature FROM shared_learning_committed c
+        WHERE model NOT LIKE 'candidate:%'
+          AND NOT EXISTS (SELECT 1 FROM samples s WHERE s.model=c.model AND s.observation=c.observation)
+        ORDER BY observation,model
+    """)
+    selected = {}
+    conflicts = set()
+    for row in rows:
+        data = json.loads(row["data"])
+        if not encoder_compatible(data, payload):
+            continue
+        obs = row["observation"]
+        if obs in selected and json.loads(selected[obs]["data"])["species"] != data["species"]:
+            conflicts.add(obs)
+        elif obs not in selected or row["applied"] < selected[obs]["applied"]:
+            selected[obs] = row
+    for obs, row in selected.items():
+        if obs in conflicts:
+            continue
+        values = (key, obs, row["data"], row["operation"], row["feature"])
+        conn.execute("INSERT OR IGNORE INTO samples(model,observation,data,operation,feature,applied) VALUES(?,?,?,?,?,?)",
+                     (*values,row["applied"]))
+        if row["applied"]:
+            conn.execute("INSERT OR IGNORE INTO shared_learning_committed VALUES(?,?,?,?,?)", values)
+    conn.execute("INSERT INTO candidate_imports VALUES(?)", (key,))
+
+
+def local_candidate_samples(payload):
+    from system.dinov3.shared_learning import encoder_compatible
+    key = _candidate_key(payload)
+    with closing(_connect()) as conn:
+        if not conn.execute("SELECT 1 FROM candidate_imports WHERE model=?", (key,)).fetchone():
+            with _write_lock() as writer:
+                _import_candidate_memory(writer, payload)
+        rows = conn.execute("SELECT data,feature FROM samples WHERE model=? AND applied=1 AND feature IS NOT NULL",
+                            (key,)).fetchall()
+    unique = {}
+    conflicts = set()
+    for row in rows:
+        data = json.loads(row["data"])
+        label, sid = data.get("species"), data.get("sample_id")
+        if not label or not sid or not encoder_compatible(data, payload) or len(row["feature"]) != 768 * 4:
+            continue
+        vec = np.frombuffer(row["feature"], np.float32)
+        if not np.isfinite(vec).all() or not vec.any():
+            continue
+        if sid in unique and unique[sid][0] != label:
+            conflicts.add(sid)
+        unique[sid] = (label, sid, vec)
+    return [record for sid, record in unique.items() if sid not in conflicts]
+
+
+def register_candidate_manifest(manifest, payload):
+    # After an update, unfinished confirmations must resume from the newly
+    # installed manifest even when the old component directory was replaced.
+    prepare_shared_learning(manifest, payload)
+    with closing(_connect()) as conn:
+        pending = conn.execute("SELECT 1 FROM samples WHERE model=? AND applied=0 LIMIT 1",
+                               (_candidate_key(payload),)).fetchone()
+    if pending:
+        schedule_learning(manifest)
+
+
+def _update_candidate_memory(manifest, payload):
+    from system.dinov3.runtime import load_manifest_encoder
+    from system.dinov3.shared_learning import encoder_compatible
+    key = _candidate_key(payload)
+    with _write_lock() as conn:
+        _import_candidate_memory(conn, payload)
+        pending = conn.execute("SELECT * FROM samples WHERE model=? AND applied=0", (key,)).fetchall()
+    prepared = []
+    encoder = None
+    for row in pending:
+        data = json.loads(row["data"])
+        blob = row["feature"]
+        if data["species"] and (blob is None or not encoder_compatible(data, payload)):
+            if encoder is None:
+                encoder = load_manifest_encoder(manifest, payload)
+            crop, data["sample_id"], _ = _load_crop(data)
+            vector = np.asarray(encoder.encode([crop], array_color="rgb")[0], np.float32)
+            if vector.shape != (768,) or not np.isfinite(vector).all() or not vector.any():
+                raise ValueError("本地确认样本特征无效。")
+            blob = vector.tobytes()
+            data["encoder_sha256"] = payload["encoder_sha256"]
+            if payload.get("encoder_litert_sha256"):
+                data["encoder_litert_sha256"] = payload["encoder_litert_sha256"]
+            else:
+                data.pop("encoder_litert_sha256", None)
+        prepared.append((row, data, blob))
+    counts = Counter()
+    applied = 0
+    with _write_lock() as conn:
+        for row, data, blob in prepared:
+            serialized = json.dumps(data, ensure_ascii=False)
+            changed = conn.execute("UPDATE samples SET data=?,feature=?,applied=1 WHERE model=? AND observation=? "
+                                   "AND operation=? AND data=? AND applied=0",
+                                   (serialized,blob,key,row["observation"],row["operation"],row["data"])).rowcount
+            if changed:
+                conn.execute("INSERT OR REPLACE INTO shared_learning_committed VALUES(?,?,?,?,?)",
+                             (key,row["observation"],serialized,row["operation"],blob))
+                applied += 1
+                if data["species"]:
+                    counts[data["species"]] += 1
+        if prepared:
+            conn.execute("INSERT OR REPLACE INTO learning_runs VALUES(?,?,?,?,NULL)",
+                         (key,"ready","本地候选样本已更新。",datetime.now(timezone.utc).isoformat()))
+    return dict(updated_count=applied,species_counts=dict(counts),model_path=str(manifest),message="本地候选样本已同步。")
+
+
 class _Superseded(RuntimeError):
     pass
 
 
 def _key(path) -> str:
-    if isinstance(path,str) and path.startswith('family:'):
+    if isinstance(path,str) and path.startswith(('family:', 'candidate:')):
         return path
+    try:
+        payload = json.loads(Path(path).read_text("utf8"))
+    except (ValueError, OSError):
+        payload = {}
+    if _candidate_mode(payload):
+        return _candidate_key(payload)
     from system.dinov3.shared_learning import family_descriptor
     descriptor=family_descriptor(path)
     if descriptor:
@@ -77,6 +214,8 @@ def _connect():
         CREATE TABLE IF NOT EXISTS shared_learning_committed(
           model TEXT NOT NULL, observation TEXT NOT NULL, data TEXT NOT NULL,
           operation TEXT NOT NULL, feature BLOB, PRIMARY KEY(model,observation));
+        CREATE TABLE IF NOT EXISTS candidate_imports(model TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS candidate_manifests(model TEXT PRIMARY KEY, path TEXT NOT NULL);
     """)
     if "feature" not in {row[1] for row in conn.execute("PRAGMA table_info(samples)")}:
         conn.execute("ALTER TABLE samples ADD COLUMN feature BLOB")
@@ -169,6 +308,16 @@ def prepare_shared_learning(model_path,payload=None,*,connection=None):
     from system.dinov3 import shared_learning as shared
     from system.dinov3.runtime import read_manifest
     source=Path(model_path).expanduser().resolve()
+    if payload is None and source.is_file():
+        try:
+            payload = json.loads(source.read_text("utf8"))
+        except (OSError, ValueError):
+            pass
+    if _candidate_mode(payload):
+        with (nullcontext(connection) if connection is not None else _write_lock()) as conn:
+            _import_candidate_memory(conn, payload)
+            conn.execute("INSERT OR REPLACE INTO candidate_manifests VALUES(?,?)", (_candidate_key(payload),str(source)))
+        return source, payload
     descriptor=shared.family_descriptor(source,payload)
     if descriptor is None:
         return source,payload
@@ -189,7 +338,7 @@ def prepare_shared_learning(model_path,payload=None,*,connection=None):
                 'SELECT model FROM samples UNION SELECT model FROM operations UNION SELECT model FROM learning_runs')}
             known={_path_key(alias) for alias,_ in candidates}
             for legacy in sorted(legacy_paths):
-                if legacy.startswith('family:') or legacy in known:
+                if legacy.startswith(('family:', 'candidate:')) or legacy in known:
                     continue
                 candidate=Path(legacy)
                 if candidate.is_file() and shared.family_id(candidate)==descriptor['id']:
@@ -483,15 +632,19 @@ def learning_status(model_path, include_species=False):
                              inference_recipe=info.get('inference_recipe', 'production_dual'),
                              target_unknown_recall=calibration_info.get('target'), direction='higher_is_known')
     try:
-        if not payload.get("calibration"):
+        if _candidate_mode(payload):
+            learned = {sid: label for label, sid, _ in local_candidate_samples(payload)}
+            available, message = True, "人工确认的相似样本用于本地候选提示。"
+        elif not payload.get("calibration"):
             raise ValueError("当前模型缺少完整校准数据，请在设置中导入后自动继续学习。")
-        calibration = resolve_manifest_asset(manifest, payload.get("calibration"))
-        stat = calibration.stat()
-        stamp = (str(calibration), stat.st_mtime_ns, stat.st_size, payload.get("calibration_sha256"))
-        if stamp not in _CALIBRATION_CHECKS:
-            _calibration(manifest, payload)
-            _CALIBRATION_CHECKS.add(stamp)
-        available, message = True, "人工确认或修改物种后自动学习。"
+        else:
+            calibration = resolve_manifest_asset(manifest, payload.get("calibration"))
+            stat = calibration.stat()
+            stamp = (str(calibration), stat.st_mtime_ns, stat.st_size, payload.get("calibration_sha256"))
+            if stamp not in _CALIBRATION_CHECKS:
+                _calibration(manifest, payload)
+                _CALIBRATION_CHECKS.add(stamp)
+            available, message = True, "人工确认或修改物种后自动学习。"
     except (OSError, ValueError, KeyError) as exc:
         available, message = False, str(exc)
     state = run["state"] if run is not None else "idle"
@@ -517,7 +670,7 @@ def learning_status(model_path, include_species=False):
 def discard_pending(model_path):
     """Clear staged supports without changing ecological labels or learned data."""
     prepare_shared_learning(model_path)
-    if _key(model_path).startswith('family:'):
+    if _key(model_path).startswith(('family:', 'candidate:')):
         key=_key(model_path)
         with _write_lock() as conn:
             pending=conn.execute('SELECT * FROM samples WHERE model=? AND applied=0',(key,)).fetchall()
@@ -555,6 +708,8 @@ def import_calibration(model_path, calibration_path):
     from system.dinov3.deployment import publish_model
 
     manifest, payload, model = _load_model(model_path)
+    if _candidate_mode(payload):
+        raise ValueError("本地候选模式使用服务端模型内置门限。")
     data = _read_calibration(calibration_path, payload["encoder_sha256"])
     _recalibrate(model, data)
     with _write_lock():
@@ -604,6 +759,11 @@ def update_model(model_path):
 
     from system.dinov3.model import DinoV3RidgeWithinModel
     requested_model_path=str(Path(model_path).expanduser().resolve())
+    from system.dinov3.runtime import read_manifest
+    payload = read_manifest(model_path)
+    if _candidate_mode(payload):
+        with _UPDATE_LOCK:
+            return _update_candidate_memory(Path(model_path), payload)
 
     # Heavy encoding and calibration happen outside the annotation transaction.
     # Before publishing, compare the snapshot again so a correction can never
@@ -794,8 +954,14 @@ def resume_learning():
     with closing(_connect()) as conn:
         paths = [row[0] for row in conn.execute("SELECT DISTINCT model FROM samples WHERE applied=0")]
         migrated={row[0] for row in conn.execute('SELECT alias FROM shared_learning_aliases')}
+        candidates = dict(conn.execute("SELECT model,path FROM candidate_manifests"))
     for path in paths:
         if path in migrated:
+            continue
+        if path.startswith("candidate:"):
+            manifest = candidates.get(path)
+            if manifest and Path(manifest).is_file() and _key(manifest) == path:
+                schedule_learning(manifest)
             continue
         if path.startswith('family:'):
             import importlib.util

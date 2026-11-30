@@ -1145,6 +1145,13 @@ void main() {
                 'ridge_score': 0.256,
                 'raw_ridge_score': 0.241,
               },
+              {
+                'name': '人员',
+                'source': 'local_learning',
+                'assistive_match': true,
+                'similarity': 0.93,
+                'support_count': 2,
+              },
               {'name': '猪獾', 'ridge_score': 0.142},
             ],
           ),
@@ -1190,7 +1197,10 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(find.text('候选：岩松鼠 78.5% / 猪獾 Ridge 0.142'), findsOneWidget);
+      expect(
+        find.text('候选：岩松鼠 78.5% / 本地候选 人员，相似度 0.93，2 条样本 / 猪獾 Ridge 0.142'),
+        findsOneWidget,
+      );
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

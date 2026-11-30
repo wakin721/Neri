@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -55,18 +56,22 @@ def verify_members(archive, inventory, prefix=''):
             raise ValueError('Archive checksum differs: ' + name)
 
 
-def verify(model, bundle):
-    if digest(model) != MODEL_SHA256:
+def verify(model, bundle, *, expected_sha256=None):
+    if digest(model) != (expected_sha256 or MODEL_SHA256):
         raise ValueError('Unexpected model archive SHA-256')
     with zipfile.ZipFile(model) as archive:
-        inventory_name = NAME + '/package_inventory.json'
+        inventories = [name for name in archive.namelist() if re.fullmatch(r'Neri[0-9]+\.[0-9]+preview/package_inventory\.json',name)]
+        if len(inventories) != 1:
+            raise ValueError('Expected one preview package inventory')
+        inventory_name = inventories[0]
+        release_name = inventory_name.split('/')[0]
         receipt = json.loads(archive.read(inventory_name))
-        if receipt['name'] != NAME or receipt['inference_recipe'] != 'experiment_full':
+        if receipt['name'] != release_name or receipt['inference_recipe'] != 'experiment_full':
             raise ValueError('Unexpected model recipe')
         inventory = dict(receipt['files'])
         raw = archive.read(inventory_name)
         inventory['package_inventory.json'] = dict(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
-        verify_members(archive, inventory, NAME + '/')
+        verify_members(archive, inventory, release_name + '/')
     with zipfile.ZipFile(bundle) as archive:
         raw = archive.read('service_inventory.json')
         source = json.loads(raw)['files']
@@ -132,7 +137,7 @@ def smoke(origin, receipt):
     for name, entry in expected.items():
         if any(actual[name][key] != entry[key] for key in ('size', 'sha256')):
             raise ValueError('Published checksum differs: ' + name)
-    entry = actual[NAME + '.neri.json']
+    entry = actual[receipt['name'] + '.neri.json']
     request = urllib.request.Request(origin + '/v1/dinov3/direct', data=json.dumps({
         'manifest_id': value['manifest_id'], 'path': entry['path'], 'sha256': entry['sha256'],
     }).encode(), headers={'Content-Type': 'application/json'})
@@ -142,7 +147,7 @@ def smoke(origin, receipt):
         data = response.read()
     if hashlib.sha256(data).hexdigest() != entry['sha256']:
         raise ValueError('Published download failed')
-    if json.loads(data)['display_name'] != NAME:
+    if json.loads(data)['display_name'] != receipt['name']:
         raise ValueError('Published model name differs')
     return {'manifest_id': value['manifest_id'], 'files': len(actual),
             'total_bytes': sum(row['size'] for row in actual.values())}
@@ -155,12 +160,12 @@ def apply(model, bundle, receipt):
     snapshot(backup, DROPIN)
     snapshot(backup, ENV)
     code = Path('/opt/neri-models/releases') / ('preview-' + digest(bundle)[:16])
-    release = Path('/var/lib/neri-models/releases') / (NAME + '-' + MODEL_SHA256[:16])
+    release = Path('/var/lib/neri-models/releases') / (receipt['name'] + '-' + digest(model)[:16])
     # A new path for each attempt also tolerates an interrupted pre-activation copy.
     code = code.with_name(code.name + '-' + backup.name)
     release = release.with_name(release.name + '-' + backup.name)
     unpack(bundle, code)
-    unpack(model, release, NAME + '/')
+    unpack(model, release, receipt['name'] + '/')
     gid = grp.getgrnam('neri-models').gr_gid
     for root in (code, release):
         # Root owns published files; the service can only read them.
@@ -210,6 +215,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', type=Path)
     parser.add_argument('--bundle', type=Path)
+    parser.add_argument('--model-sha256', help='Trusted archive digest for a release other than the pinned legacy preview')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--check', action='store_true')
     mode.add_argument('--apply', action='store_true')
@@ -226,9 +232,9 @@ def main():
         return
     if args.model is None or args.bundle is None:
         parser.error('--model and --bundle are required')
-    receipt, sources = verify(args.model, args.bundle)
+    receipt, sources = verify(args.model, args.bundle, expected_sha256=args.model_sha256)
     if args.check:
-        print(json.dumps(dict(passed=True, model=NAME, known_species=receipt['known_species'],
+        print(json.dumps(dict(passed=True, model=receipt['name'], known_species=receipt['known_species'],
                               model_files=len(receipt['files']), service_files=len(sources),
                               bundle_sha256=digest(args.bundle)), indent=2))
     else:

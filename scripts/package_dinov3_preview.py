@@ -4,13 +4,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import sys
 import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from system.dinov3.runtime import read_manifest, resolve_manifest_asset
+from system.dinov3.runtime import CANDIDATE_MEMORY_MODE, read_manifest, resolve_manifest_asset
 from system.dinov3.experiment import EXPERIMENT_RECIPE, PREVIEW_DISPLAY_NAME
 
 
@@ -19,7 +20,7 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def package(manifest, output):
+def package(manifest, output, *, local_candidates=False):
     manifest, output = Path(manifest).resolve(), Path(output).resolve()
     payload = read_manifest(manifest)
     if payload.get("inference_recipe") != EXPERIMENT_RECIPE:
@@ -27,13 +28,23 @@ def package(manifest, output):
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    renamed = dict(payload, display_name=PREVIEW_DISPLAY_NAME)
+    local_candidates = local_candidates or payload.get("local_learning_mode") == CANDIDATE_MEMORY_MODE
+    release_name = payload.get("display_name") if local_candidates else PREVIEW_DISPLAY_NAME
+    if not isinstance(release_name, str) or not re.fullmatch(r"Neri[0-9]+\.[0-9]+preview", release_name):
+        raise ValueError("Invalid preview release name")
+    renamed = dict(payload, display_name=release_name)
+    if local_candidates:
+        renamed = {key: value for key, value in renamed.items()
+                   if key not in {"calibration","calibration_sha256","shared_learning"} and not key.startswith("learning_")}
+        renamed["local_learning_mode"] = CANDIDATE_MEMORY_MODE
     sources = {}
     for key, name, digest_field in (
         ("checkpoint", "model.neri-model", "checkpoint_sha256"),
         ("encoder_weights", "encoder.pth", "encoder_sha256"),
         ("calibration", "calibration.npz", "calibration_sha256"),
     ):
+        if local_candidates and key == "calibration":
+            continue
         source = resolve_manifest_asset(manifest, payload[key])
         if sha(source) != payload[digest_field]:
             raise ValueError(f"Invalid source digest: {key}")
@@ -54,16 +65,22 @@ def package(manifest, output):
     with zipfile.ZipFile(checkpoint) as archive:
         head = json.loads(archive.read("manifest.json"))
     assert head["inference_recipe"] == EXPERIMENT_RECIPE and head["is_calibrated"] is True
-    prefix = PREVIEW_DISPLAY_NAME + "/"
-    manifest_name = PREVIEW_DISPLAY_NAME + ".neri.json"
+    if local_candidates and any(head.get("metadata", {}).get(key) for key in
+                                ("human_learning_samples","human_learning_operations","human_learning_base")):
+        raise ValueError("Release requires a clean server checkpoint without personal feedback")
+    prefix = release_name + "/"
+    manifest_name = release_name + ".neri.json"
     manifest_bytes = (json.dumps(renamed, ensure_ascii=False, indent=2)+"\n").encode("utf-8")
     inventory = {name: dict(size=path.stat().st_size, sha256=sha(path)) for name, path in sources.items()}
     inventory[manifest_name] = dict(size=len(manifest_bytes), sha256=hashlib.sha256(manifest_bytes).hexdigest())
-    receipt = dict(name=PREVIEW_DISPLAY_NAME, inference_recipe=EXPERIMENT_RECIPE,
+    receipt = dict(name=release_name, inference_recipe=EXPERIMENT_RECIPE,
                    known_species=len(head["classes"]), files=inventory,
                    checkpoint_sha256=payload["checkpoint_sha256"],
-                   encoder_sha256=payload["encoder_sha256"],
-                   calibration_sha256=payload["calibration_sha256"])
+                   encoder_sha256=payload["encoder_sha256"])
+    if local_candidates:
+        receipt["local_learning_mode"] = CANDIDATE_MEMORY_MODE
+    else:
+        receipt["calibration_sha256"] = payload["calibration_sha256"]
     temporary = output.with_suffix(output.suffix+".partial")
     if temporary.exists():
         raise FileExistsError(temporary)
@@ -95,5 +112,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--local-candidates", action="store_true", help="Ship only server inference assets and retain feedback on each client")
     args = parser.parse_args()
-    package(args.manifest, args.output)
+    package(args.manifest, args.output, local_candidates=args.local_candidates)

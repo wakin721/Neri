@@ -34,6 +34,8 @@ def family_descriptor(path, payload=None):
     path=Path(path).expanduser().resolve()
     try:
         payload=payload if payload is not None else json.loads(path.read_text('utf8'))
+        if payload.get("local_learning_mode") == "candidate_memory_v1":
+            return None
         if (payload.get('backend')!='dinov3' or payload.get('inference_recipe')!='experiment_full'
                 or payload.get('architecture')!='dinov3_vitb16'
                 or payload.get('preprocessing')!='letterbox224_imagenet'

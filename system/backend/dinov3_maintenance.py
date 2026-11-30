@@ -159,14 +159,21 @@ def _capture_selected_classification_context() -> dict[str, Any] | None:
     if not candidate.is_absolute():
         candidate = _maintenance.project_root() / candidate
     previous_family: str | None = None
+    previous_preview_base = False
     if candidate.is_file() and candidate.name.casefold().endswith(".neri.json"):
-        from system.dinov3.shared_learning import family_id
+        from system.dinov3.shared_learning import PREVIEW_BASE, family_descriptor
 
-        previous_family = family_id(candidate)
+        previous = family_descriptor(candidate)
+        if previous:
+            previous_family = previous["id"]
+            previous_preview_base = previous["base_sha256"] == PREVIEW_BASE
     return {
         "settings_path": settings_path,
         "previous_family": previous_family,
         "legacy_preview": _is_legacy_preview_selection(raw_value),
+        "selected_component": candidate.resolve().parent == _component_root().resolve(),
+        "previous_preview_base": previous_preview_base,
+        "saved_value": saved,
     }
 
 
@@ -188,11 +195,15 @@ def _migrate_selected_classification_model(
         new_payload = json.loads(new_manifest.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return
-    descriptor = family_descriptor(new_manifest, new_payload)
-    if descriptor is None:
-        return
     should_migrate = False
-    if context["previous_family"] is not None:
+    from system.dinov3.runtime import CANDIDATE_MEMORY_MODE
+    descriptor = family_descriptor(new_manifest, new_payload)
+    if new_payload.get("local_learning_mode") == CANDIDATE_MEMORY_MODE:
+        should_migrate = (context.get("selected_component") or context.get("previous_preview_base")
+                          or context["legacy_preview"])
+    elif descriptor is None:
+        return
+    elif context["previous_family"] is not None:
         should_migrate = descriptor["id"] == context["previous_family"]
     elif context["legacy_preview"]:
         should_migrate = (
@@ -207,6 +218,8 @@ def _migrate_selected_classification_model(
     except (OSError, UnicodeError, json.JSONDecodeError):
         return
     if not isinstance(settings, dict):
+        return
+    if "saved_value" in context and settings.get("selected_classification_model", settings.get("selected_cls_model")) != context["saved_value"]:
         return
     target_value = str(new_manifest)
     if settings.get("selected_classification_model") == target_value:
