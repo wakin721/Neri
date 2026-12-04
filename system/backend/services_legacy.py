@@ -887,6 +887,8 @@ class ProcessingJobManager:
                     "detector_path": str(model_path),
                     "detector_stamp": file_stamp(model_path) if model_path.exists() else None,
                 }
+                if "partzoom" in joint_payload:
+                    signature["partzoom_inference_version"] = 2
                 if joint_media:
                     from system.dinov3.media_cache import DinoV3VideoCache
                     from system.dinov3.mixed_media import (
@@ -1153,6 +1155,9 @@ class ProcessingJobManager:
                     request.options.model_path,
                     request.options.classification_model_path,
                 )
+                classifier = getattr(detector, "dinov3_classifier", None)
+                if getattr(classifier, "uses_partzoom", False) is True:
+                    classifier.partzoom.set_precision(request.options.use_fp16)
                 if restored_collector is not None:
                     detector._dinov3_collector = restored_collector
                 logger.info(
@@ -3050,6 +3055,7 @@ def _detect_video_fast_batch(
                         frame_records = finalize_video_frames(
                             dino_classifier, paths[index], frame_records,
                             fps=info.get("fps") or 25, input_path=input_path,
+                            frame_size=(info.get("width"),info.get("height")),
                             check_cancelled=lambda: _raise_if_cancelled(cancelled),
                         )
                     except Exception as exc:

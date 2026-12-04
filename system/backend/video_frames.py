@@ -102,6 +102,18 @@ def _open_video(path: Path, decoder_threads: int):
     return cv2.VideoCapture(str(path))
 
 
+def fast_frame_points(total_frames: int, requested: int) -> list[int]:
+    """Sample both ends and the central frame, including for even budgets."""
+    count = min(total_frames, max(3, int(requested)))
+    if count <= 3:
+        return sorted({0, total_frames // 2, total_frames - 1}) if total_frames else []
+    mid, last = total_frames // 2, total_frames - 1
+    left = count // 2
+    right = count - 1 - left
+    return ([round(mid * i / left) for i in range(left)]
+            + [mid + round((last - mid) * i / right) for i in range(right + 1)])
+
+
 def sample_video_frames(
     path: Path,
     sample_count: int,
@@ -151,7 +163,6 @@ def sample_video_frames(
             if total_frames == 0:
                 total_frames = index
         else:
-            sample_count = max(1, int(sample_count))
             if total_frames == 0:
                 # Some playable containers do not expose a frame count. Count
                 # without retaining pixels, then reopen to sample the entire
@@ -168,10 +179,7 @@ def sample_video_frames(
                 capture = _open_video(path, decoder_threads)
                 if not capture.isOpened():
                     raise RuntimeError("无法重新打开视频文件")
-            points = sorted({
-                min(total_frames - 1, max(0, round(total_frames * (i + 1) / (sample_count + 1))))
-                for i in range(sample_count)
-            })
+            points = fast_frame_points(total_frames, sample_count)
             # Measure this video's decoder instead of assuming a fixed GOP.
             # A small sequential probe estimates per-frame cost; the first
             # sparse seek measures keyframe/preroll overhead. Dense samples
@@ -195,10 +203,10 @@ def sample_video_frames(
                     next_index += 1
                 return capture.retrieve()
 
-            if len(points) > 1 and points[0] >= 64:
-                grab_until(11)
             for point in points:
                 check_cancelled()
+                if not grab_times and point-next_index >= 64:
+                    grab_until(next_index+11)
                 gap = point - next_index
                 per_frame = statistics.median(grab_times) if grab_times else None
                 use_seek = seek_supported and gap >= 32 and (
@@ -229,8 +237,9 @@ def sample_video_frames(
                         ok, frame = grab_until(point)
                 else:
                     ok, frame = grab_until(point)
-                if ok:
-                    accept(frame, point)
+                if not ok:
+                    raise RuntimeError(f"无法读取快速采样帧 {point}/{total_frames}")
+                accept(frame, point)
         if not points_read:
             raise RuntimeError("无法从视频中提取有效帧")
         if source_stamp is not None:

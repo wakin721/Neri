@@ -283,6 +283,14 @@ class ImageProcessor:
                 use_fp16 and getattr(encoder, "device", None) == "cuda"
             )
         device_name, use_fp16 = self._determine_device(use_fp16)
+        pz = self.dino_classifier.partzoom if getattr(self.dino_classifier, "uses_partzoom", False) is True else None
+        if pz is not None:
+            pz.set_precision(use_fp16)
+        precision = {"half": use_fp16}
+        if self.model_path and str(self.model_path).lower().endswith(".pt"):
+            from ultralytics.cfg import DEFAULT_CFG_DICT
+            if "quantize" in DEFAULT_CFG_DICT:
+                precision = {"quantize": 16 if use_fp16 else None}
         self._sync_device(device_name)
         detect_started = time.perf_counter()
         det_results = self.model(
@@ -290,7 +298,7 @@ class ImageProcessor:
             augment=kwargs.get("augment", True),
             agnostic_nms=kwargs.get("agnostic_nms", True),
             imgsz=kwargs.get("imgsz", 1920),
-            half=use_fp16,
+            **precision,
             device=device_name,
             iou=kwargs.get("iou", 0.3),
             conf=kwargs.get("conf", 0.25),
@@ -307,11 +315,12 @@ class ImageProcessor:
             defer_sequence=bool(kwargs.get("defer_dinov3_sequence", False)),
         )
         logger.info(
-            "DINOv3 batch timing: images=%d detect=%.3fs classify=%.3fs fp16=%s",
+            "DINOv3 batch timing: images=%d detect=%.3fs classify=%.3fs detector_fp16=%s classifier_fp16=%s",
             len(processed_imgs),
             detect_elapsed,
             time.perf_counter() - classify_started,
-            getattr(encoder, "use_fp16", False),
+            use_fp16,
+            pz.head.use_fp16 if pz is not None else getattr(encoder, "use_fp16", False),
         )
 
         output: List[Dict[str, Any]] = []

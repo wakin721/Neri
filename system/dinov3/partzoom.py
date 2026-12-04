@@ -154,6 +154,7 @@ class PartZoomHead:
         self.a = arrays
         self.nets = nets
         self.device = device
+        self.use_fp16 = False
         self.indices = [np.flatnonzero(arrays['bank_y'] == c) for c in range(len(arrays['classes']))]
 
     def geometry_scores(self, x, vis):
@@ -196,8 +197,10 @@ class PartZoomHead:
         visible = torch.as_tensor(vis,device=self.device)
         learned, confidence = np.zeros_like(logits), np.zeros(len(x),np.float32)
         for net in self.nets:
-            _, embedding, _ = net.encode(tensor)
-            _, scores, _ = net.score(embedding, visible)
+            with torch.autocast(device_type=torch.device(self.device).type, dtype=torch.float16, enabled=self.use_fp16):
+                _, embedding, _ = net.encode(tensor)
+                _, scores, _ = net.score(embedding, visible)
+            scores = scores.float()
             learned += scores.cpu().numpy() / len(self.nets)
             confidence += (scores.max(1).values / net.scale.clamp(4,32)).cpu().numpy() / len(self.nets)
         return .5*row_zscore(logits)+.5*row_zscore(learned), self.geometry_scores(x,vis), confidence
@@ -226,8 +229,15 @@ class PartZoom:
             nets.append(net)
         self.head = PartZoomHead(arrays,nets,self.device)
 
+    def set_precision(self, use_fp16):
+        self.head.use_fp16 = bool(use_fp16 and torch.device(self.device).type == "cuda")
+
     @torch.inference_mode()
     def encode(self, crops):
+        with torch.autocast(device_type=torch.device(self.device).type, dtype=torch.float16, enabled=self.head.use_fp16):
+            return self._encode(crops)
+
+    def _encode(self, crops):
         views, visible, sharp = [], [], []
         for begin in range(0,len(crops),max(1,min(self.encoder.batch_size,16))):
             images = [im.convert('RGB') if isinstance(im,Image.Image) else Image.fromarray(np.asarray(im)).convert('RGB')
@@ -239,7 +249,7 @@ class PartZoom:
                 return self.encoder.model.forward_features(x)
             features = forward(images)
             full = F.normalize(features['x_norm_clstoken'].float()).cpu().numpy()
-            probs = self.localizer(F.normalize(features['x_norm_patchtokens'].float(),dim=-1),14).softmax(-1).cpu().numpy()
+            probs = self.localizer(F.normalize(features['x_norm_patchtokens'].float(),dim=-1),14).float().softmax(-1).cpu().numpy()
             zooms, visibility = [], []
             for im,prob in zip(images,probs):
                 gray = np.asarray(im.resize((80,80)).convert('L'),np.float32)
@@ -264,7 +274,7 @@ class PartZoom:
         return np.concatenate(views),np.array(visible,np.float32),np.array(sharp,np.float32)
 
 
-    def apply(self, result, views, cameras, sequences):
+    def apply(self, result, views, cameras, sequences, photo_links=None):
         x, vis, sharp = views
         if x.shape != (len(cameras),5,768) or vis.shape != x.shape[:2] or sharp.shape != (len(x),):
             raise ValueError("Part-Zoom feature rows do not match the crop sequence")
@@ -273,14 +283,25 @@ class PartZoom:
             groups.setdefault(key,[]).append(i)
         indices, pooled, visible, old, scores = [], [], [], [], []
         median = np.median(sharp) + 1e-6
-        for rows in groups.values():
+        for (_,track), rows in groups.items():
             indices.append(rows)
             take = np.asarray(rows)[np.linspace(0,len(rows)-1,min(3,len(rows))).round().astype(int)]
             pooled_x, pooled_v = pool_views(x[take],vis[take],sharp[take],median)
+            previous_logits = result["fused_scores"][rows].mean(0)
+            previous_score = result["known_score"][rows].mean()
+            link = (photo_links or {}).get(track)
+            if link:
+                # One burst and one video trajectory each contribute one pooled observation.
+                ix = link["indices"]
+                photo_x, photo_v = pool_views(x[ix], vis[ix], sharp[ix], median)
+                pooled_x, pooled_v = pool_views(np.stack((pooled_x,photo_x)), np.stack((pooled_v,photo_v)),
+                                                np.ones(2), 1.)
+                previous_logits = .5 * (previous_logits + result["fused_scores"][ix].mean(0))
+                previous_score = .5 * (previous_score + result["known_score"][ix].mean())
             pooled.append(pooled_x)
             visible.append(pooled_v)
-            old.append(result['fused_scores'][rows].mean(0))
-            scores.append(result['known_score'][rows].mean())
+            old.append(previous_logits)
+            scores.append(previous_score)
         logits = np.empty_like(result['fused_scores'])
         known = np.empty(len(x))
         threshold = float(self.head.a['threshold'])

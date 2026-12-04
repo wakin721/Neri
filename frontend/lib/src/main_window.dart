@@ -2775,7 +2775,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   int _videoStride() {
-    return _vidStride.clamp(1, 120).toInt();
+    return _vidStride.clamp(_effectiveVideoMode() == videoProcessingModeFast ? 3 : 1, 120).toInt();
   }
 
   String _effectiveVideoMode() {

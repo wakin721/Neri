@@ -48,3 +48,29 @@ def test_review_updates_only_included_tracks_and_retries(tmp_path):
         assert boxes[1]=={'物种':'家羊'}
     req.species_name='牦牛'
     with pytest.raises(ValueError): label_selection(req)
+
+
+def test_photo_support_is_causal_target_specific_and_unambiguous(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from system.dinov3.photo_video_match import photo_video_links
+
+    onset = datetime(2026, 2, 5, tzinfo=timezone.utc)
+    clip = str(tmp_path/'clip.mov')
+    def record(i, path, track, seconds):
+        return dict(path=str(path), track_id=track, crop_idx=i, content_hash=str(i),
+                    datetime=onset+timedelta(seconds=seconds), detector_category='animal',
+                    normalized_box=[100, 100, 200, 200], raw_embedding=np.array([1., 0.]))
+    burst = [record(i,tmp_path/f'{i}.jpg','photo',i-3) for i in range(3)]
+    first = record(3,clip+'-0','first',0)
+    later = record(4,clip+'-10','later',1)
+    reference=dict(source_path=clip, reference_source='video', onset_time=onset)
+    media={first['path']:dict(reference,frame_index=0),later['path']:dict(reference,frame_index=10)}
+    assert list(photo_video_links(burst+[first,later],media))==['first']
+    assert photo_video_links(burst+[first],media)['first']['indices']==[0,1,2]
+    assert not photo_video_links(burst[:1]+[first],media)
+    assert not photo_video_links([dict(r,datetime=onset+timedelta(seconds=1)) for r in burst]+[first],media)
+    assert not photo_video_links([dict(r,path=str(tmp_path/'other'/Path(r['path']).name)) for r in burst]+[first],media)
+    duplicate=[dict(r,track_id='second-photo',crop_idx=i+6) for i,r in enumerate(burst)]
+    assert not photo_video_links(burst+duplicate+[first],media)
+    assert not photo_video_links(burst+[first,dict(first,track_id='ambiguous',crop_idx=7)],media)
+    assert not photo_video_links(burst+[first],{first['path']:dict(reference,reference_source='none',frame_index=0)})

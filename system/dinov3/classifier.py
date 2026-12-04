@@ -137,7 +137,7 @@ class DinoV3Classifier:
 
     def classify_features(self, features, *, camera_ids=None, sequence_ids=None,
                           content_ids=None, site_ids=None, adapted_features=None,
-                          evidence_weights=None, part_views=None):
+                          evidence_weights=None, part_views=None, photo_links=None):
         raw = np.asarray(features, dtype=np.float32)
         if raw.ndim != 2 or raw.shape[1] != 768 or not len(raw) or not np.isfinite(raw).all():
             raise ValueError("DINOv3 features must be finite [N, 768]")
@@ -165,7 +165,7 @@ class DinoV3Classifier:
         if getattr(self, "partzoom", None) is not None:
             if part_views is None:
                 raise ValueError("Part-Zoom classification requires crop views")
-            result = self.partzoom.apply(result, part_views, cameras, sequences)
+            result = self.partzoom.apply(result, part_views, cameras, sequences, photo_links)
         classes = np.asarray(self.model.classes)
         box_scores = result.get("box_known_score", result["known_score"])
         box_thresh = float(result.get("box_threshold", result["threshold"]))

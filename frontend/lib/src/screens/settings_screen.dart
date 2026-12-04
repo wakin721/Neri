@@ -1550,7 +1550,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: const Text('使用 FP16 加速'),
                   subtitle: Text(
                     settings?.gpuAvailable == true
-                        ? '需要支持半精度推理的 GPU'
+                        ? 'GPU 检测及 Part-Zoom 神经网络使用半精度，拒识阈值保持原精度'
                         : '当前为 CPU 模式，已禁用 FP16',
                   ),
                 ),
@@ -1755,6 +1755,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     bool supportsVideoAll = true,
     bool supportsVideoFast = true,
   }) {
+    final minStride = videoMode == videoProcessingModeFast ? 3 : 1;
     final videoSubtitle = supportsVideoAll
         ? '选择完整识别、快速识别，或在任务中忽略视频'
         : (supportsVideoFast ? '当前模型仅支持快速识别或跳过视频' : '当前模型暂不支持视频识别，请跳过视频');
@@ -1790,15 +1791,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: '跳帧设置',
           subtitle: videoMode == videoProcessingModeAll
               ? '全部识别模式下表示帧间隔'
-              : '快速识别模式下表示抽取检测的帧数',
+              : '至少抽取首帧、中间帧和末帧；不足三帧时读取全部帧',
           icon: Icons.skip_next_rounded,
           child: _LabeledSlider(
             label: strideLabel,
-            value: _int('vid_stride').toDouble(),
-            min: 1,
+            value: _int('vid_stride').clamp(minStride,30).toDouble(),
+            min: minStride.toDouble(),
             max: 30,
-            divisions: 29,
-            valueLabel: _int('vid_stride').toString(),
+            divisions: 30-minStride,
+            valueLabel: _int('vid_stride').clamp(minStride,30).toString(),
             enabled: enabled,
             onChanged: (value) => _set('vid_stride', value.round()),
           ),

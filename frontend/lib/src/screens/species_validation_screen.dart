@@ -2128,6 +2128,10 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     final withinScore = rejectionInfo.withinScore;
     final ridgeScore = rejectionInfo.ridgeScore;
     final rawRidgeScore = rejectionInfo.rawRidgeScore;
+    final support = primaryDinoCandidate(box)?['photo_track_support'];
+    final sources = support is Map && support['files'] is List
+        ? (support['files'] as List).map((p) => p.toString().split(RegExp(r'[\\/]')).last).join('、')
+        : '';
     final candidateSummary = box.candidates
         .take(3)
         .map((candidate) {
@@ -2257,6 +2261,11 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                 ],
               ),
             ),
+            if (sources.isNotEmpty) ...[
+              Text('关联连拍：$sources'),
+              if (support['review_recommended'] == true)
+                Text('前序照片判为 ${(support['photo_species'] as List).join('、')}，与视频结果有分歧，请复核。'),
+            ],
             if (candidateSummary.isNotEmpty) ...[
               const SizedBox(height: 6),
               Text('候选：$candidateSummary'),

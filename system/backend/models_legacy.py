@@ -344,6 +344,8 @@ class ProcessingOptions(BaseModel):
 
     @model_validator(mode="after")
     def validate_detection_models(self) -> "ProcessingOptions":
+        if self.video_mode == "fast":
+            self.vid_stride = max(3, self.vid_stride)
         self.model_path = self.model_path.strip() if self.model_path else None
         self.classification_model_path = (
             self.classification_model_path.strip()

@@ -492,7 +492,7 @@ class _CreateJobCard extends StatelessWidget {
             title: const Text('使用 FP16 加速'),
             subtitle: Text(
               fp16Enabled
-                  ? '需要支持半精度推理的 NVIDIA GPU'
+                  ? '加速 GPU 检测及 Part-Zoom 神经网络'
                   : '未检测到可用的 NVIDIA GPU，已禁用 FP16',
             ),
           ),
@@ -795,17 +795,18 @@ class _VideoStrideSelector extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final selectedValue = vidStride.clamp(1, 30).toInt();
+    final minimum = videoMode == videoProcessingModeFast ? 3 : 1;
+    final selectedValue = vidStride.clamp(minimum, 30).toInt();
     return AppFormMenu<int>(
       value: selectedValue,
       enabled: enabled,
       label: '视频跳帧',
       helperText: videoProcessingEnabled(videoMode)
-          ? '全部识别为帧间隔，快速识别为抽帧数'
+          ? '快速识别包含首帧、中间帧和末帧；全部识别使用帧间隔'
           : '跳过视频时不可用',
       leadingIcon: const Icon(Icons.skip_next_rounded),
       options: [
-        for (var value = 1; value <= 30; value++)
+        for (var value = minimum; value <= 30; value++)
           DropdownMenuEntry<int>(value: value, label: value.toString()),
       ],
       onSelected: (value) {

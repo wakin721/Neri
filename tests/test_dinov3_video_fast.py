@@ -108,9 +108,9 @@ def test_sampled_video_encodes_once_and_finalizes_all_frames_without_jpegs(video
     assert sum(classifier.encoder.batch_sizes) == 3
     assert len(set(context["sequence_ids"])) == 1
     data = results[0].detection_data
-    assert data["sampled_frames"] == [25, 50, 75]
-    assert [box["frame_index"] for box in data["检测框"]] == [25, 50, 75]
-    assert [box["timestamp"] for box in data["检测框"]] == [1., 2., 3.]
+    assert data["sampled_frames"] == [0, 50, 99]
+    assert [box["frame_index"] for box in data["检测框"]] == [0, 50, 99]
+    assert [box["timestamp"] for box in data["检测框"]] == [0., 2., 3.96]
     assert results[0].species == (["fox"] if accepted else [])
     assert data["物种名称"] == ("fox" if accepted else "Unknown")
     assert [box["物种"] for box in data["检测框"]] == ["fox" if accepted else "Unknown"] * 3
@@ -215,7 +215,7 @@ def test_automatic_oom_retry_keeps_each_frame_once(video, monkeypatch):
     assert results[0].error is None, results[0].error
     assert max(attempts) > 1 and attempts[-1] == 1
     assert classifier.calls[0][0].shape == (3, 768)
-    assert [box["frame_index"] for box in results[0].detection_data["检测框"]] == [25, 50, 75]
+    assert [box["frame_index"] for box in results[0].detection_data["检测框"]] == [0, 50, 99]
     assert len(saved) == 1
     assert detector._dinov3_collector.get_all_crops() == [photo]
 
@@ -284,7 +284,7 @@ def test_joint_feature_callback_defers_video_head_and_retains_frame_digests(vide
     assert classifier.calls == [] and sum(classifier.encoder.batch_sizes) == 3
     assert len(captured) == 1 and len(saved) == 1
     frames, info = captured[0]
-    assert [frame[1] for frame in frames] == [25, 50, 75]
+    assert [frame[1] for frame in frames] == [0, 50, 99]
     assert len({frame[2]["_frame_digest"] for frame in frames}) == 3
     assert all(len(frame[2]["_frame_digest"]) == 64 for frame in frames)
     assert sum(len(frame[3]) for frame in frames) == 3

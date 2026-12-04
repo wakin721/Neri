@@ -18,6 +18,26 @@ def video_frame_key(path, frame_index):
     return f"{path}.neri-frame-{frame_index:012d}"
 
 
+def _new_video_target(previous, current):
+    """Sparse frames cannot establish identity across a discontinuous edge entry."""
+    a, b = previous.get("normalized_box"), current.get("normalized_box")
+    if a is None or b is None:
+        return False
+    if current.get("sample_order", 0) - previous.get("sample_order", 0) > 1:
+        return True
+    from .context import _bbox_metrics
+    overlap, distance, _, _ = _bbox_metrics(a,b)
+    at_new_edge = ((b[0] < 15 and a[0] > 100) or (b[2] > 985 and a[2] < 900)
+                   or (b[1] < 15 and a[1] > 100) or (b[3] > 985 and a[3] < 900))
+    return at_new_edge and overlap == 0 and distance > 1.4
+
+
+def normalized_box(box, width, height):
+    if not width or not height or width <= 0 or height <= 0:
+        return None
+    return [1000 * v / scale for v,scale in zip(box,(width,height,width,height))]
+
+
 def group_video_trajectories(records, path):
     """Associate targets using relative clip time, keeping real history time separate."""
     if not records:
@@ -31,11 +51,19 @@ def group_video_trajectories(records, path):
     grouped = group_job_events(relative, gap_seconds=max(1800, int(span) + 1))
     original = {record["crop_idx"]: record for record in records}
     tracks = {}
+    last_seen = {}
+    next_id = 0
     output = []
     from .context import parse_capture_time
     for group in grouped:
-        track = tracks.setdefault(group["track_id"], f"{event_id}:track_{len(tracks):02d}")
         record = original[group["crop_idx"]]
+        key = group["track_id"]
+        previous = last_seen.get(key)
+        if key not in tracks or (previous and _new_video_target(previous, record)):
+            tracks[key] = f"{event_id}:track_{next_id:02d}"
+            next_id += 1
+        track = tracks[key]
+        last_seen[key] = record
         output.append({**group, "camera_id": record["camera_id"],
                        "datetime": parse_capture_time(record.get("date_taken")),
                        "date_taken": record.get("date_taken"),
@@ -43,7 +71,7 @@ def group_video_trajectories(records, path):
     return output
 
 
-def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_cancelled):
+def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_cancelled, frame_size=(None,None)):
     """Return finalized (order, frame index, data) records for one whole clip.
 
     Frames carry crop embeddings captured immediately after each successful
@@ -68,7 +96,9 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
                 path=video_frame_key(path, frame_index), box_index=crop.box_index,
                 bbox=crop.bbox, raw_embedding=crop.raw_embedding,
                 detector_category=crop.detector_category,
-                date_taken=None, frame_seconds=frame_index / fps,
+                date_taken=None, frame_seconds=frame_index / fps, sample_order=order,
+                normalized_box=(normalized_box(crop.bbox,*frame_size)
+                                if getattr(classifier, "uses_partzoom", False) is True else None),
             ))
             crops.append(crop)
 

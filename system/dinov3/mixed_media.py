@@ -13,7 +13,7 @@ from system.config import SUPPORTED_IMAGE_EXTENSIONS
 from .processor import DinoV3CropCollector, DinoV3SequenceFinalizationError
 from .video import video_frame_key
 
-MEDIA_SEQUENCE_VERSION = 4
+MEDIA_SEQUENCE_VERSION = 5
 
 
 def video_result_signature(signature):
@@ -139,6 +139,10 @@ def finalize_mixed_media_job(
             metadata[key] = dict(source_path=source_path, frame_index=index,
                 timestamp=index / fps, observation_indices=indices,
                 reference_source=reference["source"],
+                onset_time=(capture_time_camera_clock(reference.get("group_end_time"))
+                            if reference["source"] == "burst_group" else captured),
+                burst_members=(frozenset(reference["group_members"]) if reference["source"] == "burst_group" else None),
+                width=info.get("width"), height=info.get("height"), sample_order=order,
                 content_digest=data.get("_frame_digest") or f"{source_path}:frame:{index}")
             offset += len(crops)
             frame_time = (captured + timedelta(seconds=index / fps)

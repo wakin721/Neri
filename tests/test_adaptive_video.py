@@ -11,7 +11,7 @@ from system.backend import services, video_frames
 from system.backend.models import CreateJobRequest, DetectionItem, JobState, JobSummary, ProcessingOptions
 
 
-@pytest.mark.parametrize("seek_cost,expected_seeks", [(0.005, 3), (0.5, 1)])
+@pytest.mark.parametrize("seek_cost,expected_seeks", [(0.005, 2), (0.5, 1)])
 def test_sampling_measures_seek_cost_without_changing_frames(seek_cost, expected_seeks, monkeypatch):
     clock, seeks, grabs = [0.0], [], []
 
@@ -57,11 +57,11 @@ def test_sampling_measures_seek_cost_without_changing_frames(seek_cost, expected
         Path("sample.mp4"), 3,
         lambda frame, index, order, fps: frames.append((index, int(frame[0, 0, 0]))),
     )
-    assert info["frame_points"] == [225, 450, 675]
-    assert frames == [(index, index % 256) for index in [225, 450, 675]]
+    assert info["frame_points"] == [0, 450, 899]
+    assert frames == [(index, index % 256) for index in [0, 450, 899]]
     assert len(seeks) == expected_seeks
     assert capture.released
-    assert len(grabs) < (50 if expected_seeks == 3 else 500)
+    assert len(grabs) < (50 if expected_seeks == 2 else 500)
 
 
 @pytest.mark.parametrize("seek_behavior", ["rejected", "keyframe"])
@@ -106,12 +106,12 @@ def test_inexact_seeks_fall_back_to_counting_frames(seek_behavior, monkeypatch):
     monkeypatch.setattr(video_frames, "_open_video", open_video)
     frames = []
     video_frames.sample_video_frames(Path("sample.mp4"), 3, lambda frame, index, *args: frames.append((index, int(frame[0, 0, 0]))))
-    assert frames == [(100, 100), (200, 200), (300, 44)]
+    assert frames == [(0, 0), (200, 200), (399, 143)]
     assert len(captures) == 2 and all(capture.released for capture in captures)
 
 
 @pytest.mark.parametrize("reported_count", [0, -1, float("nan"), float("inf")])
-@pytest.mark.parametrize("stride,expected", [(None, [25, 50, 75]), (20, [0, 20, 40, 60, 80])])
+@pytest.mark.parametrize("stride,expected", [(None, [0, 50, 99]), (20, [0, 20, 40, 60, 80])])
 def test_missing_frame_count_does_not_reduce_video_to_first_frame(reported_count, stride, expected, monkeypatch):
     captures = []
 

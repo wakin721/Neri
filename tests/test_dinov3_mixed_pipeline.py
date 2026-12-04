@@ -91,6 +91,6 @@ def test_real_avi_metadata_and_photo_exif_use_track_time_priority(monkeypatch, t
         result = job.results[-1]
         assert result.date_taken == ("2026-11-16T08:00:10" if scenario == "video" else None)
         assert result.detection_data["video_reference"]["source"] == scenario
-        assert [box["frame_index"] for box in result.detection_data["检测框"]] == [25, 50, 75]
+        assert [box["frame_index"] for box in result.detection_data["检测框"]] == [0, 50, 99]
     finally:
         manager._executor.shutdown()

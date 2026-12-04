@@ -27,6 +27,7 @@ from .context import (
 from .observation_support import make_dinov3_observation_id
 from .history_acceleration import adapt_history_for_job
 from .display import model_display_name
+from .video import normalized_box
 
 logger = logging.getLogger(__name__)
 
@@ -614,11 +615,19 @@ def finalize_photo_job(
                 )
             cam_id, date_taken = photo_context[path_str]
             content_hash = f"{image_digests[path_str]}:{crop.box_index}"
+            frame_meta = (media_metadata or {}).get(path_str, {})
+            width = frame_meta.get("width") or getattr(item, "width", None)
+            height = frame_meta.get("height") or getattr(item, "height", None)
+            # Compare positions across native still-photo and movie resolutions.
+            boundary_box = (normalized_box(crop.bbox,width,height)
+                            if getattr(classifier, "uses_partzoom", False) is True and media_metadata else None)
             event_input_records.append(
                 {
                     "crop_idx": crop_idx,
                     "box_index": int(crop.box_index),
                     "bbox": list(crop.bbox),
+                    "normalized_box": boundary_box,
+                    "sample_order": frame_meta.get("sample_order",0),
                     "raw_embedding": crop.raw_embedding,
                     "detector_category": crop.detector_category,
                     "path": path_str,
@@ -697,6 +706,15 @@ def finalize_photo_job(
             history[start:end] = history_index.build(range(start, end)).indices
             report("构建因果历史", end, len(history_records))
 
+        photo_links = {}
+        if media_metadata and getattr(classifier, "uses_partzoom", False) is True:
+            from .photo_video_match import photo_video_links
+            photo_links = photo_video_links(grouped_events, media_metadata)
+            for i, track in enumerate(track_sequence_ids):
+                if track in photo_links:
+                    # Direct support already includes this burst.
+                    history[i, np.isin(history[i], photo_links[track]["indices"])] = -1
+
         # Stack raw embeddings preserving source precision
         raw_features = np.stack([crop.raw_embedding for _, crop in crop_items], axis=0)
         report("整合历史特征", 0, len(raw_features))
@@ -725,6 +743,8 @@ def finalize_photo_job(
         if getattr(classifier, "uses_partzoom", False) is True:
             from .partzoom import restore_views
             extra["part_views"] = restore_views([crop for _,crop in crop_items])
+            if photo_links:
+                extra["photo_links"] = photo_links
         with t_ctx:
             predictions = classifier.classify_features(
                 raw_features, camera_ids=camera_ids, sequence_ids=sequence_ids,
@@ -994,6 +1014,14 @@ def finalize_photo_job(
                     box_dict["whitened_norm"] = whitened_norm
                 if track_id:
                     box_dict["track_id"] = track_id
+                    if track_id in photo_links:
+                        link = photo_links[track_id]
+                        support = {k: v for k, v in link.items() if k != "indices"}
+                        names = sorted({predictions[j].best_known_species for j in link["indices"] if predictions[j].accepted})
+                        support.update(photo_species=names, review_recommended=bool(names and
+                                       (not accepted or names != [box_name])))
+                        box_dict["photo_track_support"] = support
+                        candidate["photo_track_support"] = support
                 if event_id:
                     box_dict["event_id"] = event_id
                 if not accepted and obs_id in rejection_clusters:

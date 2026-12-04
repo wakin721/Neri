@@ -30,7 +30,7 @@ def video(tmp_path):
     return path
 
 
-@pytest.mark.parametrize("stride,expected", [(None, [25, 50, 75]), (20, [0, 20, 40, 60, 80])])
+@pytest.mark.parametrize("stride,expected", [(None, [0, 50, 99]), (20, [0, 20, 40, 60, 80])])
 def test_decoded_frames_keep_indices_colors_and_skip_jpeg_round_trip(video, monkeypatch, stride, expected):
     def forbidden(*args, **kwargs):
         pytest.fail("Video decoding must not write or read temporary JPEGs")
@@ -82,9 +82,9 @@ def test_single_video_uses_multiple_frames_per_inference_and_preserves_results(v
     assert batches == [3]
     assert len(saved) == 1 and saved[0][0] == video
     data = saved[0][1]
-    assert data["sampled_frames"] == [25, 50, 75]
-    assert [box["frame_index"] for box in data["检测框"]] == [25, 50, 75]
-    assert [box["timestamp"] for box in data["检测框"]] == [1.0, 2.0, 3.0]
+    assert data["sampled_frames"] == [0, 50, 99]
+    assert [box["frame_index"] for box in data["检测框"]] == [0, 50, 99]
+    assert [box["timestamp"] for box in data["检测框"]] == [0.0, 2.0, 3.96]
     assert data["物种名称"] == "fox" and data["物种数量"] == "1"
 
 
@@ -173,7 +173,7 @@ def test_decoder_falls_back_when_opencv_rejects_thread_option(video, monkeypatch
     monkeypatch.setattr(cv2, "CAP_PROP_N_THREADS", 70, raising=False)
     monkeypatch.setattr(cv2, "VideoCapture", open_video)
     info = video_frames.sample_video_frames(video, 1, lambda *args: None, decoder_threads=2)
-    assert info["frame_points"] == [50]
+    assert info["frame_points"] == [0, 50, 99]
     assert len(calls) == 2 and len(calls[1]) == 1 and released == [True]
 
 
@@ -339,3 +339,12 @@ def test_legacy_thread_choice_is_accepted_but_not_persisted_or_used(monkeypatch)
     assert effective.options.batch_size == 1 and not effective.options.use_fp16
     assert "thread_count" not in effective.model_dump()["options"]
     assert services._legacy._tracked_video_worker_count(10) == 1
+
+
+def test_fast_frame_budget_keeps_anchors_and_unique_indices():
+    for total in range(1,40):
+        for requested in range(1,42):
+            points=video_frames.fast_frame_points(total,requested)
+            assert len(points)==min(total,max(3,requested))
+            assert points==sorted(set(points))
+            assert {0,total//2,total-1}<=set(points)
