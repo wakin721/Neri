@@ -1450,16 +1450,44 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                     // 取消物种栏后面的数字
                     trailingBuilder: (bucket) {
                       if (bucket.key != _selectedBucketKey) return null;
-                      if (bucket.clusterId != null &&
-                          bucket.key.contains('hdbscan::') &&
-                          _reviewFrames(bucket).isNotEmpty) {
-                        return IconButton(
-                          tooltip: '按簇审核',
-                          icon: const Icon(Icons.fact_check_outlined),
-                          onPressed: _marking || _interactionBlocked
-                              ? null
-                              : () => _reviewPartZoom(bucket),
+                      if (bucket.clusterNumber != null &&
+                          bucket.key.contains('hdbscan::')) {
+                        final targets = _reviewTargets(bucket);
+                        final keys = targets.keys.toList()
+                          ..sort(
+                            (a, b) => a.$1 != b.$1
+                                ? a.$1.compareTo(b.$1)
+                                : a.$2.compareTo(b.$2),
+                          );
+                        final enabled = !_marking && !_interactionBlocked;
+                        void review((int, String) key) => _reviewPartZoom(
+                          key.$2,
+                          targets[key]!.values.toList(),
                         );
+                        if (keys.length > 1) {
+                          return PopupMenuButton<(int, String)>(
+                            tooltip: '按簇审核',
+                            icon: const Icon(Icons.fact_check_outlined),
+                            enabled: enabled,
+                            onSelected: review,
+                            itemBuilder: (_) => [
+                              for (final key in keys)
+                                PopupMenuItem(
+                                  value: key,
+                                  child: Text('审核簇${key.$1}'),
+                                ),
+                            ],
+                          );
+                        }
+                        if (keys.isNotEmpty) {
+                          return IconButton(
+                            tooltip: '按簇审核',
+                            icon: const Icon(Icons.fact_check_outlined),
+                            onPressed: enabled
+                                ? () => review(keys.single)
+                                : null,
+                          );
+                        }
                       }
                       if (bucket.clusterId != null &&
                           !bucket.key.contains('hdbscan::')) {
@@ -1764,8 +1792,10 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     );
   }
 
-  List<ClusterReviewFrame> _reviewFrames(_SpeciesBucket bucket) {
-    final frames = <String, ClusterReviewFrame>{};
+  Map<(int, String), Map<String, ClusterReviewFrame>> _reviewTargets(
+    _SpeciesBucket bucket,
+  ) {
+    final targets = <(int, String), Map<String, ClusterReviewFrame>>{};
     for (final item in bucket.items) {
       if (item.isSequencePending) continue;
       for (final box in _confidenceFilteredBoxes(item)) {
@@ -1773,11 +1803,16 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         final id = box.observationId;
         if (id == null ||
             cluster == null ||
-            cluster.id != bucket.clusterId ||
+            !cluster.isClustered ||
+            (bucket.clusterId != null && cluster.id != bucket.clusterId) ||
             cluster.reviewUnit.isEmpty ||
             !_isRejectedSpeciesName(box.species) ||
             box.feedbackStatus == 'confirmed')
           continue;
+        final frames = targets.putIfAbsent((
+          cluster.number,
+          cluster.id,
+        ), () => {});
         frames[id] = ClusterReviewFrame(
           id,
           item.filename,
@@ -1786,17 +1821,19 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         );
       }
     }
-    return frames.values.toList();
+    return targets;
   }
 
-  Future<void> _reviewPartZoom(_SpeciesBucket bucket) async {
+  Future<void> _reviewPartZoom(
+    String cluster,
+    List<ClusterReviewFrame> frames,
+  ) async {
     final model = widget.classificationModelPath?.trim() ?? '';
-    final cluster = bucket.clusterId;
-    if (model.isEmpty || cluster == null || _marking) return;
+    if (model.isEmpty || _marking) return;
     final choice = await showDialog<ClusterReviewSelection>(
       context: context,
       builder: (_) => PartZoomReviewDialog(
-        frames: _reviewFrames(bucket),
+        frames: frames,
         loadImage: (id) =>
             widget.apiClient.fetchDinoObservationExample(model, id),
       ),
@@ -2130,7 +2167,9 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     final rawRidgeScore = rejectionInfo.rawRidgeScore;
     final support = primaryDinoCandidate(box)?['photo_track_support'];
     final sources = support is Map && support['files'] is List
-        ? (support['files'] as List).map((p) => p.toString().split(RegExp(r'[\\/]')).last).join('、')
+        ? (support['files'] as List)
+              .map((p) => p.toString().split(RegExp(r'[\\/]')).last)
+              .join('、')
         : '';
     final candidateSummary = box.candidates
         .take(3)
@@ -2264,7 +2303,9 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
             if (sources.isNotEmpty) ...[
               Text('关联连拍：$sources'),
               if (support['review_recommended'] == true)
-                Text('前序照片判为 ${(support['photo_species'] as List).join('、')}，与视频结果有分歧，请复核。'),
+                Text(
+                  '前序照片判为 ${(support['photo_species'] as List).join('、')}，与视频结果有分歧，请复核。',
+                ),
             ],
             if (candidateSummary.isNotEmpty) ...[
               const SizedBox(height: 6),
@@ -3155,15 +3196,18 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
           }
         }
       }
-      final reviewable = group.items.any(
-        (item) => _confidenceFilteredBoxes(item).any(
-          (box) =>
-              _isRejectedSpeciesName(box.species) &&
-              (_persistedCluster(item, box)?.reviewUnit.isNotEmpty ?? false),
-        ),
-      );
-      if (reviewable) return labels.values.toList();
-      if (widget.autoGroup) {
+      // Without burst grouping, a Part-Zoom photo can still contain several targets.
+      final mixedPartZoomPhoto =
+          labels.length > 1 &&
+          group.items.any(
+            (item) => _confidenceFilteredBoxes(item).any(
+              (box) =>
+                  _isRejectedSpeciesName(box.species) &&
+                  (_persistedCluster(item, box)?.reviewUnit.isNotEmpty ??
+                      false),
+            ),
+          );
+      if (widget.autoGroup || mixedPartZoomPhoto) {
         if (labels.length > 1) {
           labels.removeWhere(
             (key, value) =>
