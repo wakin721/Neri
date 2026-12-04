@@ -50,6 +50,8 @@ class StartupBackend {
   bool advanceDuringDetail = false;
   int processed = 1;
   bool pytorchAvailable = false;
+  bool gpuAvailable = false;
+  Completer<void>? settingsWriteGate;
   List<Map<String, dynamic>> availableModels = const <Map<String, dynamic>>[];
   List<Map<String, dynamic>> availableClassificationModels =
       const <Map<String, dynamic>>[];
@@ -110,6 +112,7 @@ class StartupBackend {
           }
         }
         if (request.method == 'PUT') {
+          await settingsWriteGate?.future;
           savedSettings.addAll(
             (jsonDecode(request.body) as Map<String, dynamic>)['settings']
                 as Map<String, dynamic>,
@@ -118,6 +121,9 @@ class StartupBackend {
         return http.Response(
           jsonEncode({
             'settings': savedSettings,
+            'gpu_available':
+                gpuAvailable &&
+                request.url.queryParameters['probe_gpu'] != 'false',
             'pytorch_available': pytorchAvailable,
             'available_models': availableModels,
             'available_classification_models': availableClassificationModels,
@@ -365,6 +371,43 @@ void main() {
     );
     await cleanup(tester, backend);
   });
+
+  testWidgets(
+    'FP16 persists the last start-page choice and restores it after the GPU probe',
+    (tester) async {
+      final backend = StartupBackend()..gpuAvailable = true;
+      await mount(tester, backend);
+      StartScreen start() =>
+          tester.widget<StartScreen>(find.byType(StartScreen));
+      expect(start().useFp16, isFalse);
+      backend.settingsWriteGate = Completer<void>();
+      start().onUseFp16Changed(true);
+      start().onUseFp16Changed(false);
+      backend.settingsWriteGate!.complete();
+      await settleStartup(tester);
+      expect(backend.savedSettings['use_fp16'], false);
+      start().onUseFp16Changed(true);
+      await settleStartup(tester);
+      expect(backend.savedSettings['use_fp16'], true);
+      await cleanup(tester, backend);
+
+      final reopened = StartupBackend()
+        ..gpuSettingsResponse = Completer<http.Response>();
+      reopened.savedSettings.addAll(backend.savedSettings);
+      await mount(tester, reopened);
+      expect(start().useFp16, isFalse);
+      expect(start().settings!.settings['use_fp16'], true);
+      reopened.gpuSettingsResponse!.complete(
+        http.Response('{"gpu_available":true}', 200),
+      );
+      await settleStartup(tester);
+      expect(start().useFp16, isTrue);
+      start().onUseFp16Changed(false);
+      await settleStartup(tester);
+      expect(reopened.savedSettings['use_fp16'], false);
+      await cleanup(tester, reopened);
+    },
+  );
 
   testWidgets(
     'running detail advancing during request succeeds and retry recovers',

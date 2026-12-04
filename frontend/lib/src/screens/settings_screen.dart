@@ -223,6 +223,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _resetDraft();
         _loadModelClassesForSelection();
       } else {
+        if (oldWidget.settings?.settings['use_fp16'] !=
+                widget.settings?.settings['use_fp16'] &&
+            _draft['use_fp16'] ==
+                _boolSetting(
+                  oldWidget.settings?.settings ?? {},
+                  'use_fp16',
+                  false,
+                )) {
+          _draft['use_fp16'] = _boolSetting(
+            widget.settings?.settings ?? {},
+            'use_fp16',
+            false,
+          );
+        }
         _syncModelDraftFromSettings();
         _syncQuickMarkDraftFromSettings();
       }
@@ -248,7 +262,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'quick_mark_list',
       _defaultQuickMarks,
     );
-    final dependenciesReady = settings == null || settings.detectionReady;
     final gpuAvailable = settings?.gpuAvailable == true;
     final savedDinoRuntimeRaw = saved[_dinoRuntimeChoiceKey]?.toString().trim();
     final hasSavedDinoRuntime =
@@ -282,10 +295,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'iou': _doubleSetting(saved, 'iou', 0.30),
       'imgsz': _intSetting(saved, 'imgsz', 1920),
       'batch_size': gpuAvailable ? _intSetting(saved, 'batch_size', 0) : 0,
-      'use_fp16': !dependenciesReady
-          ? _boolSetting(saved, 'use_fp16', false)
-          : settings?.gpuAvailable == true &&
-                _boolSetting(saved, 'use_fp16', settings?.gpuAvailable == true),
+      'use_fp16': _boolSetting(saved, 'use_fp16', false),
       'use_augment': _boolSetting(saved, 'use_augment', true),
       'use_agnostic_nms': _boolSetting(saved, 'use_agnostic_nms', true),
       'confidence_priority':
@@ -3293,10 +3303,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     var saved = false;
     try {
       _draft['package'] = _packageController.text.trim();
-      if (_detectionDependenciesReady &&
-          widget.settings?.gpuAvailable != true) {
-        _draft['use_fp16'] = false;
-      }
       await widget.onSaveSettings(Map<String, dynamic>.from(_draft));
       saved = true;
     } catch (_) {

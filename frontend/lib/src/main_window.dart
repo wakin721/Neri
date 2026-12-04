@@ -145,7 +145,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Timer? _snackBarCloseTimer;
   Timer? _previewRefreshTimer;
   Timer? _inputDirectoryChangeTimer;
-  Timer? _modelSelectionSaveTimer;
+  Timer? _startSettingsSaveTimer;
   StreamSubscription<FileSystemEvent>? _inputDirectoryWatcher;
   int _inputDirectoryWatcherGeneration = 0;
   Process? _backendProcess;
@@ -158,7 +158,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Future<void>? _rootPreviewTask;
   final _scopedPreviewSnapshots = <String, List<DetectionItem>>{};
   int _previewContentVersion = 0;
-  int _modelSelectionRevision = 0;
+  int _startSettingsRevision = 0;
   int _backendStartupGeneration = 0;
   int _closeFlowId = 0;
   int _closeBehaviorRevision = 0;
@@ -170,7 +170,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   bool _previewLoading = false;
   bool _directorySwitching = false;
   bool _settingsSaving = false;
-  bool _modelSelectionSaveInProgress = false;
+  Future<void>? _startSettingsWrite;
   bool _validationBusy = false;
   int _validationBusyRequests = 0;
   final Map<String, int> _pendingStartJobBaselines = <String, int>{};
@@ -264,7 +264,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     _snackBarCloseTimer?.cancel();
     _previewRefreshTimer?.cancel();
     _inputDirectoryChangeTimer?.cancel();
-    _modelSelectionSaveTimer?.cancel();
+    _startSettingsSaveTimer?.cancel();
     _inputDirectoryWatcherGeneration++;
     final inputDirectoryWatcher = _inputDirectoryWatcher;
     if (inputDirectoryWatcher != null) {
@@ -939,9 +939,6 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         // Only merge capability information: settings may have been edited
         // while the optional GPU probe was running.
         _settings = _settings!.copyWith(gpuAvailable: probed.gpuAvailable);
-        _useFp16 =
-            probed.gpuAvailable &&
-            _boolSetting(_settings!, 'use_fp16', _useFp16);
       });
     } catch (_) {
       // Opening settings or starting inference can retry runtime detection.
@@ -1452,6 +1449,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   Future<void> _shutdownBackendNow() async {
+    if (_startSettingsSaveTimer?.isActive == true ||
+        _startSettingsWrite != null) {
+      await _persistStartSettings();
+    }
     final process = _backendProcess;
     _markBackendExitExpected(process);
     _backendReady = false;
@@ -2562,9 +2563,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
               'imgsz',
               _imageSize,
             ).clamp(320, 4096).toInt();
-            _useFp16 =
-                settings.gpuAvailable &&
-                _boolSetting(settings, 'use_fp16', _useFp16);
+            _useFp16 = _boolSetting(settings, 'use_fp16', false);
             _videoMode = normalizeVideoProcessingMode(
               _stringSetting(settings, 'video_mode', _videoMode),
             );
@@ -2659,6 +2658,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Future<void> _saveAdvancedSettings(Map<String, dynamic> settings) async {
     if (mounted) setState(() => _settingsSaving = true);
     try {
+      if (_startSettingsSaveTimer?.isActive == true ||
+          _startSettingsWrite != null) {
+        await _persistStartSettings();
+      }
       final saved = await widget.apiClient.saveSettings(settings);
       if (!mounted) return;
       await _applyPreviewCacheSettings(saved);
@@ -2686,8 +2689,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           'imgsz',
           _imageSize,
         ).clamp(320, 4096).toInt();
-        _useFp16 =
-            saved.gpuAvailable && _boolSetting(saved, 'use_fp16', _useFp16);
+        _useFp16 = _boolSetting(saved, 'use_fp16', _useFp16);
         _videoMode = normalizeVideoProcessingMode(
           _stringSetting(saved, 'video_mode', _videoMode),
         );
@@ -3848,63 +3850,80 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           selectedClassificationModel: _selectedClassificationModelPath ?? '',
         );
       }
-      _modelSelectionRevision += 1;
+      _startSettingsRevision += 1;
     });
-    _scheduleModelSelectionSave();
+    _scheduleStartSettingsSave();
   }
 
-  void _scheduleModelSelectionSave() {
-    _modelSelectionSaveTimer?.cancel();
-    _modelSelectionSaveTimer = Timer(
+  void _scheduleStartSettingsSave() {
+    _startSettingsSaveTimer?.cancel();
+    _startSettingsSaveTimer = Timer(
       const Duration(milliseconds: 300),
-      () => unawaited(_persistModelSelections()),
+      () => unawaited(_persistStartSettings()),
     );
   }
 
-  Future<void> _persistModelSelections() async {
-    _modelSelectionSaveTimer?.cancel();
-    _modelSelectionSaveTimer = null;
-    if (_modelSelectionSaveInProgress) return;
+  void _updateStartFp16(bool value) {
     final current = _settings;
-    if (current == null) return;
+    if (current == null || value == _useFp16) return;
+    setState(() {
+      _useFp16 = value;
+      _settings = current.copyWith(
+        settings: {...current.settings, 'use_fp16': value},
+      );
+      _startSettingsRevision++;
+    });
+    unawaited(_persistStartSettings());
+  }
 
-    final saveRevision = _modelSelectionRevision;
-    final detectionModel = _selectedModelPath ?? '';
-    final classificationModel = _selectedClassificationModelPath ?? '';
-    final nextSettings = Map<String, dynamic>.from(current.settings)
-      ..['selected_model'] = detectionModel
-      ..['selected_classification_model'] = classificationModel
-      ..['video_mode'] = _effectiveVideoMode();
-    _modelSelectionSaveInProgress = true;
-    try {
-      final saved = await widget.apiClient.saveSettings(nextSettings);
-      if (!mounted) return;
-      setState(() {
-        if (saveRevision == _modelSelectionRevision) {
-          _settings = saved;
-          return;
+  Future<void> _persistStartSettings() {
+    _startSettingsSaveTimer?.cancel();
+    _startSettingsSaveTimer = null;
+    return _startSettingsWrite ??= _writeStartSettings().whenComplete(
+      () => _startSettingsWrite = null,
+    );
+  }
+
+  Future<void> _writeStartSettings() async {
+    int saveRevision;
+    do {
+      final current = _settings;
+      if (current == null) return;
+
+      saveRevision = _startSettingsRevision;
+      final detectionModel = _selectedModelPath ?? '';
+      final classificationModel = _selectedClassificationModelPath ?? '';
+      final nextSettings = Map<String, dynamic>.from(current.settings)
+        ..['selected_model'] = detectionModel
+        ..['selected_classification_model'] = classificationModel
+        ..['video_mode'] = _effectiveVideoMode()
+        ..['use_fp16'] = _useFp16;
+      try {
+        final saved = await widget.apiClient.saveSettings(nextSettings);
+        if (!mounted) return;
+        setState(() {
+          if (saveRevision == _startSettingsRevision) {
+            _settings = saved;
+            return;
+          }
+          final latestSettings = Map<String, dynamic>.from(saved.settings)
+            ..['selected_model'] = _selectedModelPath ?? ''
+            ..['selected_classification_model'] =
+                _selectedClassificationModelPath ?? ''
+            ..['video_mode'] = _effectiveVideoMode()
+            ..['use_fp16'] = _useFp16;
+          _settings = saved.copyWith(
+            settings: latestSettings,
+            selectedModel: _selectedModelPath ?? '',
+            selectedClassificationModel: _selectedClassificationModelPath ?? '',
+          );
+        });
+      } catch (error) {
+        if (mounted && saveRevision == _startSettingsRevision) {
+          _showSnackBar('保存开始页设置失败：$error');
         }
-        final latestSettings = Map<String, dynamic>.from(saved.settings)
-          ..['selected_model'] = _selectedModelPath ?? ''
-          ..['selected_classification_model'] =
-              _selectedClassificationModelPath ?? ''
-          ..['video_mode'] = _effectiveVideoMode();
-        _settings = saved.copyWith(
-          settings: latestSettings,
-          selectedModel: _selectedModelPath ?? '',
-          selectedClassificationModel: _selectedClassificationModelPath ?? '',
-        );
-      });
-    } catch (error) {
-      if (mounted && saveRevision == _modelSelectionRevision) {
-        _showSnackBar('保存模型选择失败：$error');
       }
-    } finally {
-      _modelSelectionSaveInProgress = false;
-      if (mounted && saveRevision != _modelSelectionRevision) {
-        _scheduleModelSelectionSave();
-      }
-    }
+    } while (mounted && saveRevision != _startSettingsRevision);
   }
 
   Widget _buildStartScreen() {
@@ -3927,7 +3946,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       vidStride: _vidStride,
       onVidStrideChanged: (value) => setState(() => _vidStride = value),
       useFp16: _effectiveUseFp16(),
-      onUseFp16Changed: (value) => setState(() => _useFp16 = value),
+      onUseFp16Changed: _updateStartFp16,
       confidence: _confidence,
       onConfidenceChanged: (value) => setState(() => _confidence = value),
       iou: _iou,
