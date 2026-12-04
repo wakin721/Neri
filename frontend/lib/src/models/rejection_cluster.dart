@@ -11,6 +11,8 @@ class RejectionCluster {
     this.isNoiseFlag = false,
     this.status = '',
     this.runId = '',
+    this.reviewUnit = '',
+    this.representativeRank = 0,
   });
 
   factory RejectionCluster.fromJson(Map<String, dynamic> json) {
@@ -27,6 +29,8 @@ class RejectionCluster {
       isNoiseFlag: isNoiseFlag,
       status: status,
       runId: json['run_id']?.toString() ?? '',
+      reviewUnit: json['review_unit']?.toString() ?? '',
+      representativeRank: (json['representative_rank'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -39,6 +43,8 @@ class RejectionCluster {
   final bool isNoiseFlag;
   final String status;
   final String runId;
+  final String reviewUnit;
+  final int representativeRank;
 
   bool get isFailed => status == 'failed';
   bool get isClustered => !isFailed && !isNoise && number > 0 && id.isNotEmpty;

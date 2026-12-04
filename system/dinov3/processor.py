@@ -55,6 +55,7 @@ class DinoV3CropRecord:
     initial_prediction: Any = None
     initial_candidate: dict[str, Any] = field(default_factory=dict)
     detector_category: str | None = None
+    partzoom_data: str | None = None
 
 
 def _image_file_digest(path: str | Path) -> str:
@@ -720,10 +721,14 @@ def finalize_photo_job(
             t_ctx = nullcontext()
 
         report("全序列分类")
+        extra = {}
+        if getattr(classifier, "uses_partzoom", False) is True:
+            from .partzoom import restore_views
+            extra["part_views"] = restore_views([crop for _,crop in crop_items])
         with t_ctx:
             predictions = classifier.classify_features(
                 raw_features, camera_ids=camera_ids, sequence_ids=sequence_ids,
-                content_ids=content_ids, site_ids=camera_ids, adapted_features=adapted_features,
+                content_ids=content_ids, site_ids=camera_ids, adapted_features=adapted_features, **extra,
             )
 
         # Check cancellation immediately after classification before writing DB
@@ -765,6 +770,7 @@ def finalize_photo_job(
                      f"{tuple(float(v) for v in crop_items[i][1].bbox)}" for i in rejected],
                     model_fingerprint=fingerprint, scope_id=job_id or "",
                     is_cancelled=is_cancelled,
+                    **({"part_views":tuple(v[rejected] for v in extra["part_views"])} if extra else {}),
                 )
             except ClusteringCancelled:
                 return results

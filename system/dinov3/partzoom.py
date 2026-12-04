@@ -1,0 +1,320 @@
+"""Five-view DINOv3 crop encoding and calibrated Part-Zoom fusion."""
+import math
+
+import numpy as np
+from PIL import Image, ImageOps
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .experiment import row_zscore
+
+SIDE = 224
+
+
+def unit(x):
+    return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
+
+class SpatialPartLocalizer(nn.Module):
+    def __init__(self, in_dim: int = 768, hidden: int = 256, num_classes: int = 6):
+        super().__init__()
+        self.norm = nn.LayerNorm(in_dim)
+        self.in_proj = nn.Conv2d(in_dim, hidden, 1)
+        self.dw_conv = nn.Conv2d(hidden, hidden, 3, padding=1, groups=hidden)
+        self.pw_conv = nn.Conv2d(hidden, hidden, 1)
+        self.head = nn.Conv2d(hidden, num_classes, 1)
+
+    def forward(self, x: torch.Tensor, g: int) -> torch.Tensor:
+        b, _, d = x.shape
+        h = F.gelu(self.in_proj(self.norm(x).transpose(1, 2).reshape(b, d, g, g)))
+        h = h + F.gelu(self.pw_conv(F.gelu(self.dw_conv(h))))
+        return self.head(h).flatten(2).transpose(1, 2)
+
+def prob_box_to_orig(prob_2d: np.ndarray, valid_2d: np.ndarray, orig_w: int, orig_h: int, thresh: float, expand: float):
+    m = (prob_2d >= thresh) & valid_2d
+    if m.sum() < 1:
+        return None, 0.0
+    ys, xs = np.where(m)
+    conf = float(prob_2d[m].mean())
+    x0_p, x1_p = xs.min() * 16.0, (xs.max() + 1) * 16.0
+    y0_p, y1_p = ys.min() * 16.0, (ys.max() + 1) * 16.0
+    scale = min(float(SIDE) / orig_w, float(SIDE) / orig_h)
+    pad_x = (SIDE - orig_w * scale) / 2.0
+    pad_y = (SIDE - orig_h * scale) / 2.0
+    x0 = max(0.0, (x0_p - pad_x) / scale)
+    x1 = min(float(orig_w), (x1_p - pad_x) / scale)
+    y0 = max(0.0, (y0_p - pad_y) / scale)
+    y1 = min(float(orig_h), (y1_p - pad_y) / scale)
+    bw, bh = x1 - x0, y1 - y0
+    if bw < 6 or bh < 6:
+        return None, 0.0
+    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    side_b = max(bw, bh)
+    hw = max(bw * (0.5 + expand), side_b * 0.45)
+    hh = max(bh * (0.5 + expand), side_b * 0.45)
+    bx0, by0 = max(0, int(round(cx - hw))), max(0, int(round(cy - hh)))
+    bx1, by1 = min(orig_w, int(round(cx + hw))), min(orig_h, int(round(cy + hh)))
+    if bx1 - bx0 < 8 or by1 - by0 < 8:
+        return None, 0.0
+    area_frac = float(m.sum()) / max(float(valid_2d.sum()), 1.0)
+    vis = conf * min(1.0, (area_frac / 0.03) ** 0.5)
+    return (bx0, by0, bx1, by1), vis
+
+class PartZoom5ChimeraNet(nn.Module):
+    """5-stream [full, fg, head, body, append] anchored residual + Chimera consistency verifier."""
+
+    def __init__(self, n_classes: int, dim: int = 768, hidden: int = 256, out_dim: int = 256):
+        super().__init__()
+        self.n_classes = n_classes
+        mk = lambda: nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        self.adapts = nn.ModuleList([mk() for _ in range(5)])
+        for a in self.adapts:
+            nn.init.zeros_(a[-1].weight)
+            nn.init.zeros_(a[-1].bias)
+        self.projs = nn.ModuleList([nn.Linear(dim, out_dim) for _ in range(5)])
+        self.heads = nn.ParameterList([nn.Parameter(torch.randn(n_classes, out_dim) * 0.05) for _ in range(5)])
+        self.scale = nn.Parameter(torch.tensor(16.0))
+        self.stream_w = nn.Parameter(torch.tensor([1.0, 0.65, 0.75, 0.45, 0.40]))
+        self.verifier = nn.Sequential(
+            nn.Linear(22, 64), nn.LayerNorm(64), nn.GELU(), nn.Dropout(0.15),
+            nn.Linear(64, 24), nn.GELU(), nn.Linear(24, 1),
+        )
+
+    def encode(self, x5: torch.Tensor):
+        ad = torch.stack([F.normalize(x5[:, i] + 0.30 * self.adapts[i](x5[:, i]), dim=-1) for i in range(5)], dim=1)
+        anchor = (1.0 - (ad * x5).sum(dim=-1)).mean()
+        emb = torch.stack([F.normalize(self.projs[i](ad[:, i]), dim=-1) for i in range(5)], dim=1)
+        return ad, emb, anchor
+
+    def score(self, emb: torch.Tensor, vis5: torch.Tensor, drop_mask: torch.Tensor | None = None):
+        sc = self.scale.clamp(4.0, 32.0)
+        all_l = torch.stack([sc * (emb[:, i] @ F.normalize(self.heads[i], dim=-1).T) for i in range(5)], dim=1)
+        eff_v = vis5 * drop_mask if drop_mask is not None else vis5
+        sw = F.softplus(self.stream_w)[None, :] * eff_v
+        j_l = (all_l * (sw / sw.sum(dim=1, keepdim=True).clamp_min(1e-6))[:, :, None]).sum(dim=1)
+        b = emb.shape[0]
+        idx = torch.arange(b, device=emb.device)
+        pred_c = j_l.argmax(dim=1)
+        match_c = (all_l[idx, :, pred_c] / sc) * vis5
+        top2 = all_l.topk(2, dim=-1).values
+        margin = ((top2[:, :, 0] - top2[:, :, 1]) / sc) * vis5
+        pn = F.normalize(all_l.softmax(dim=-1), dim=-1)
+        agree_full = (pn[:, 1:] * pn[:, :1]).sum(dim=-1) * vis5[:, 1:]
+        hb_agree = (pn[:, 2] * pn[:, 3]).sum(dim=-1, keepdim=True) * (vis5[:, 2:3] * vis5[:, 3:4])
+        jp = j_l.softmax(dim=-1)
+        jent = -(jp * jp.clamp_min(1e-7).log()).sum(dim=-1, keepdim=True) / math.log(self.n_classes)
+        jmax = j_l.max(dim=-1, keepdim=True).values / sc
+        vf = torch.cat([vis5, match_c, margin, agree_full, hb_agree, jmax, jent], dim=-1)
+        return all_l, j_l, self.verifier(vf).squeeze(-1)
+
+def co_support(left, left_vis, right, right_vis):
+    shape = (len(left), len(right))
+    num = np.zeros(shape, np.float32)
+    den = np.zeros(shape, np.float32)
+    weights = (.28, .24, .24, .14, .10)
+    for view, weight in enumerate(weights):
+        similarity = left[:, view] @ right[:, view].T
+        if view:
+            weight = weight * np.sqrt(np.maximum(left_vis[:, view, None], .05)
+                                      * np.maximum(right_vis[None, :, view], .05))
+        num += similarity * weight
+        den += weight
+    return num / den
+
+
+def class_geometry(bank, vis, labels):
+    # Only rows of the current class are needed for its leave-one-out reference.
+    bases, centers, counts = [], [], []
+    for c in np.unique(labels):
+        x, v = bank[labels == c], vis[labels == c]
+        centers.append(unit(x.mean(axis=0)))
+        counts.append(len(x))
+        if len(x) == 1:
+            bases.append(.65)
+            continue
+        scores = co_support(x, v, x, v)
+        np.fill_diagonal(scores, -2)
+        k = min(2, len(x) - 1)
+        bases.append(np.median(np.partition(scores, -k, axis=1)[:, -k:].mean(1)))
+    frac = np.asarray(counts, np.float32) / (np.asarray(counts, np.float32) + 4)
+    return frac * bases + (1 - frac) * np.median(bases), np.stack(centers)
+
+
+def robust_scale(scores):
+    center = np.median(scores, axis=0)
+    return np.stack((center, np.maximum(1.4826 * np.median(np.abs(scores - center), axis=0), 1e-6)))
+
+
+def standard(scores, scale):
+    return (scores - scale[0]) / scale[1]
+
+
+class PartZoomHead:
+    def __init__(self, arrays, nets, device):
+        self.a = arrays
+        self.nets = nets
+        self.device = device
+        self.indices = [np.flatnonzero(arrays['bank_y'] == c) for c in range(len(arrays['classes']))]
+
+    def geometry_scores(self, x, vis):
+        a = self.a
+        bank = a['bank_x']
+        support = co_support(x, vis, bank, a['bank_v'])
+        near = np.partition(support, -3, axis=1)[:, -3:].mean(1)
+        local = []
+        for ix in self.indices:
+            k = min(2, len(ix))
+            local.append(np.partition(support[:, ix], -k, axis=1)[:, -k:].mean(1))
+        relative = -np.log(np.maximum(1 - np.stack(local, axis=1), 1e-4)
+                           / np.maximum(1 - a['bases'], 1e-4))
+        weights = np.maximum(vis, .05).copy()
+        weights[:, :2] = 1
+        weights *= np.array([.28, .24, .24, .14, .10])
+        centers = np.einsum('nvd,cvd,nv->nc', x, a['centers'], weights, optimize=True) / weights.sum(1)[:, None]
+        residual = np.zeros((len(x), 2), np.float32)
+        for i, c in enumerate(centers.argmax(1)):
+            ix = self.indices[c]
+            whole = bank[ix, 0] @ x[i, 0]
+            ref = np.sort(whole)[-3:].mean()
+            for col, m in enumerate((2, 4)):
+                mask = a['bank_v'][ix, m] > .35
+                if vis[i, m] > .45 and mask.any():
+                    scores = bank[ix[mask], m] @ x[i, m]
+                    residual[i, col] = (vis[i, m] - .45) / .55 * (np.sort(scores)[-3:].mean() - ref)
+        return np.column_stack((relative.max(1), near, centers.max(1), residual))
+
+    @torch.inference_mode()
+    def branches(self, x, vis):
+        x = unit(np.asarray(x, np.float32))
+        a = self.a
+        logits = np.zeros((len(x), len(self.indices)), np.float32)
+        for m,w in enumerate((.30,.25,.22,.13,.10)):
+            whitened = unit((x[:,m]-a['means'][m]) @ a['white'][m])
+            visibility = np.maximum(vis[:,m:m+1],.15) if m>=2 else 1.
+            logits += w * visibility * row_zscore(whitened @ a['coef'][m])
+        tensor = torch.as_tensor(x,device=self.device)
+        visible = torch.as_tensor(vis,device=self.device)
+        learned, confidence = np.zeros_like(logits), np.zeros(len(x),np.float32)
+        for net in self.nets:
+            _, embedding, _ = net.encode(tensor)
+            _, scores, _ = net.score(embedding, visible)
+            learned += scores.cpu().numpy() / len(self.nets)
+            confidence += (scores.max(1).values / net.scale.clamp(4,32)).cpu().numpy() / len(self.nets)
+        return .5*row_zscore(logits)+.5*row_zscore(learned), self.geometry_scores(x,vis), confidence
+
+    def fusion(self, x, vis, old_logits, old_score):
+        logits, features, conf = self.branches(x,vis)
+        scales = self.a['scales']
+        part = standard(features,self.a['geometry_scale']) @ np.array([.45,.30,.12,.09,.04])
+        hybrid = .65*standard(part,scales[0]) + .35*standard(conf,scales[1])
+        return (.5*row_zscore(old_logits)+.5*row_zscore(logits),
+                .5*standard(old_score,scales[2])+.5*standard(hybrid,scales[3]))
+
+
+class PartZoom:
+    def __init__(self, encoder, assets):
+        self.encoder = encoder
+        self.device = encoder.device
+        self.localizer = SpatialPartLocalizer().to(self.device).eval()
+        self.localizer.load_state_dict(torch.load(assets['localizer'],map_location=self.device,weights_only=True))
+        with np.load(assets['constants'],allow_pickle=False) as data:
+            arrays = dict(data)
+        nets = []
+        for key in ('network1','network2'):
+            net = PartZoom5ChimeraNet(len(arrays['classes'])).to(self.device).eval()
+            net.load_state_dict(torch.load(assets[key],map_location=self.device,weights_only=True))
+            nets.append(net)
+        self.head = PartZoomHead(arrays,nets,self.device)
+
+    @torch.inference_mode()
+    def encode(self, crops):
+        views, visible, sharp = [], [], []
+        for begin in range(0,len(crops),max(1,min(self.encoder.batch_size,16))):
+            images = [im.convert('RGB') if isinstance(im,Image.Image) else Image.fromarray(np.asarray(im)).convert('RGB')
+                      for im in crops[begin:begin+max(1,min(self.encoder.batch_size,16))]]
+            def forward(batch):
+                pads = np.stack([np.asarray(ImageOps.pad(im,(SIDE,SIDE),method=Image.Resampling.BICUBIC,color=(124,116,104))) for im in batch])
+                x = torch.from_numpy(pads).to(self.device).permute(0,3,1,2).float()/255
+                x = (x-x.new_tensor([.485,.456,.406])[None,:,None,None])/x.new_tensor([.229,.224,.225])[None,:,None,None]
+                return self.encoder.model.forward_features(x)
+            features = forward(images)
+            full = F.normalize(features['x_norm_clstoken'].float()).cpu().numpy()
+            probs = self.localizer(F.normalize(features['x_norm_patchtokens'].float(),dim=-1),14).softmax(-1).cpu().numpy()
+            zooms, visibility = [], []
+            for im,prob in zip(images,probs):
+                gray = np.asarray(im.resize((80,80)).convert('L'),np.float32)
+                sharp.append(float(np.abs(np.diff(gray,axis=0)).mean()+np.abs(np.diff(gray,axis=1)).mean()))
+                valid = np.asarray(ImageOps.pad(Image.new('L',im.size,255),(SIDE,SIDE),method=Image.Resampling.NEAREST,color=0))
+                valid = valid.reshape(14,16,14,16).mean((1,3))>=127.5
+                p = prob.reshape(14,14,6)
+                row = [1.]
+                fg = im
+                for m,(region,th,expand) in enumerate(((1-p[:,:,5],.4,.1),(p[:,:,4],.3,.35),
+                                                        (p[:,:,0],.35,.18),(p[:,:,2]+p[:,:,3],.28,.3))):
+                    box,v = prob_box_to_orig(region,valid,*im.size,th,expand)
+                    crop = im.crop(box) if box else fg
+                    if m==0: fg=crop
+                    zooms.append(crop)
+                    row.append(float(v) if box else 0.)
+                visibility.append(row)
+            zoom = np.concatenate([F.normalize(forward(zooms[i:i+16])['x_norm_clstoken'].float()).cpu().numpy()
+                                   for i in range(0,len(zooms),16)]).reshape(len(images),4,-1)
+            views.append(np.concatenate((full[:,None],zoom),axis=1))
+            visible.extend(visibility)
+        return np.concatenate(views),np.array(visible,np.float32),np.array(sharp,np.float32)
+
+
+    def apply(self, result, views, cameras, sequences):
+        x, vis, sharp = views
+        if x.shape != (len(cameras),5,768) or vis.shape != x.shape[:2] or sharp.shape != (len(x),):
+            raise ValueError("Part-Zoom feature rows do not match the crop sequence")
+        groups = {}
+        for i,key in enumerate(zip(cameras,sequences)):
+            groups.setdefault(key,[]).append(i)
+        indices, pooled, visible, old, scores = [], [], [], [], []
+        median = np.median(sharp) + 1e-6
+        for rows in groups.values():
+            indices.append(rows)
+            take = np.asarray(rows)[np.linspace(0,len(rows)-1,min(3,len(rows))).round().astype(int)]
+            pooled_x, pooled_v = pool_views(x[take],vis[take],sharp[take],median)
+            pooled.append(pooled_x)
+            visible.append(pooled_v)
+            old.append(result['fused_scores'][rows].mean(0))
+            scores.append(result['known_score'][rows].mean())
+        logits = np.empty_like(result['fused_scores'])
+        known = np.empty(len(x))
+        threshold = float(self.head.a['threshold'])
+        for i in range(0,len(indices),128):
+            sl = slice(i,i+128)
+            batch, gates = self.head.fusion(np.stack(pooled[sl]),np.stack(visible[sl]),np.stack(old[sl]),np.array(scores[sl]))
+            for rows,vector,gate in zip(indices[sl],batch,gates):
+                logits[rows] = vector
+                known[rows] = gate
+        return dict(result, predictions=self.head.a['classes'][logits.argmax(1)], fused_scores=logits,
+                    known_score=known, accepted=known>=threshold, threshold=threshold,
+                    sequence_known_score=known,sequence_threshold=threshold,sequence_accepted=known>=threshold,
+                    classification_scores=None,gate_mode='sequence')
+
+
+def pool_views(x, vis, sharp, median):
+    quality = .5 + .5 * np.clip(sharp / median,.25,2.5)
+    weights = vis ** 2
+    weights[:,:2] = np.maximum(vis[:,:2],.25)
+    weights *= quality[:,None]
+    weights[:,weights.sum(0)<1e-8] = quality[:,None]
+    return unit((weights[:,:,None]*x).sum(0)),vis.max(0)
+
+
+def pack_views(x, vis, sharp):
+    import base64
+    packed = np.concatenate((x[1:].ravel(),vis,[sharp])).astype('<f4')
+    return base64.b64encode(packed.tobytes()).decode('ascii')
+
+
+def restore_views(crops):
+    import base64
+    rows = np.stack([np.frombuffer(base64.b64decode(c.partzoom_data,validate=True),dtype='<f4') for c in crops])
+    if rows.shape[1]!=4*768+6 or not np.isfinite(rows).all():
+        raise ValueError("Invalid cached Part-Zoom features")
+    return (np.concatenate((np.stack([c.raw_embedding for c in crops])[:,None],rows[:,:-6].reshape(-1,4,768)),axis=1),
+            rows[:,-6:-1],rows[:,-1])

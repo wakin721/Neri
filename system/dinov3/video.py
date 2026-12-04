@@ -88,13 +88,17 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
             limits = threadpool_limits(limits=4)
         except ImportError:
             limits = nullcontext()
+        extra = {}
+        if getattr(classifier, "uses_partzoom", False) is True:
+            from .partzoom import restore_views
+            extra["part_views"] = restore_views(crops)
         with limits:
             # All samples belong to this event; there are no prior events to
             # adapt with. Do not use another clip merely because it decoded first.
             predictions = classifier.classify_features(
                 features, camera_ids=[camera] * len(crops), sequence_ids=sequences,
                 content_ids=content_ids, site_ids=[camera] * len(crops),
-                adapted_features=features,
+                adapted_features=features, **extra,
             )
         check_cancelled()
         if len(predictions) != len(crops):

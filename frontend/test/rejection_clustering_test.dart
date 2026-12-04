@@ -277,6 +277,51 @@ void main() {
   }
 
   testWidgets(
+    'Part-Zoom cluster opens independent target review in automatic grouping',
+    (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (request.url.path.endsWith('/example')) {
+            return http.Response.bytes(
+              base64Decode(
+                'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEklEQVR4nGNkaGCAAyYEEx8HABoEAIgBCl8RAAAAAElFTkSuQmCC',
+              ),
+              200,
+            );
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+      final a = await photo('sample', [
+        box('a', 1).withRejectionCluster({
+          ...cluster(1),
+          'review_unit': 'u1',
+          'representative_rank': 1,
+        }),
+        box('b', 2).withRejectionCluster({
+          ...cluster(2),
+          'review_unit': 'u2',
+          'representative_rank': 1,
+        }),
+      ]);
+      await show(tester, [a], autoGroup: true);
+      expect(find.text('拒识（簇1）'), findsWidgets);
+      expect(find.text('拒识（簇2）'), findsWidgets);
+      await tester.tap(find.text('拒识（簇1）').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byTooltip('按簇审核'), findsOneWidget);
+      await tester.tap(find.byTooltip('按簇审核'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('簇内物种'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'without automatic grouping each photo remains in its target cluster buckets',
     (tester) async {
       addTearDown(tester.view.resetPhysicalSize);

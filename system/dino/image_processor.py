@@ -57,16 +57,19 @@ class ImageProcessor:
         """Keep the calibrated 10% expansion and square padding without torch."""
         import cv2
         from system.host_memory import is_host_memory_error
-        result_index, box_index, box, image = args
+        result_index, box_index, box, image, *options = args
         try:
             height, width = image.shape[:2]
             x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-            pad_w, pad_h = int((x2-x1)*.1), int((y2-y1)*.1)
+            expansion = .05 if options else .1
+            pad_w, pad_h = int((x2-x1)*expansion), int((y2-y1)*expansion)
             left, top = max(0,x1-pad_w), max(0,y1-pad_h)
             right, bottom = min(width,x2+pad_w), min(height,y2+pad_h)
             if right <= left or bottom <= top:
                 return None
             crop = image[top:bottom,left:right]
+            if options:
+                return result_index, box_index, crop
             ch, cw = crop.shape[:2]
             size = max(ch,cw)
             pt, pl = (size-ch)//2, (size-cw)//2
@@ -127,6 +130,7 @@ class ImageProcessor:
     ):
         if self.dino_classifier is None:
             return [{} for _ in det_results], [{} for _ in det_results]
+        partzoom = self.dino_classifier.partzoom if getattr(self.dino_classifier, "uses_partzoom", False) is True else None
         crop_tasks = []
         for result_index, result in enumerate(det_results):
             boxes = getattr(result, "boxes", None)
@@ -134,7 +138,7 @@ class ImageProcessor:
                 continue
             original_rgb = original_imgs_rgb[result_index]
             for box_index, box in enumerate(boxes):
-                crop_tasks.append((result_index, box_index, box, original_rgb))
+                crop_tasks.append((result_index, box_index, box, original_rgb, True) if partzoom else (result_index, box_index, box, original_rgb))
 
         crops = []
         crop_map = []
@@ -152,7 +156,15 @@ class ImageProcessor:
         if not crops:
             return candidate_maps, selected_maps
 
-        if defer_sequence:
+        packed = [None] * len(crops)
+        if partzoom:
+            from system.dinov3.partzoom import pack_views
+            views = partzoom.encode(crops)
+            packed = [pack_views(x,v,s) for x,v,s in zip(*views)]
+            embeddings = views[0][:,0]
+            predictions = ([None] * len(crops) if defer_sequence else
+                           self.dino_classifier.classify_features(embeddings,part_views=views))
+        elif defer_sequence:
             # A video is classified once all sampled frames are available.
             # Both the PyTorch and LiteRT encoders implement this contract.
             embeddings = self.dino_classifier.encoder.encode(crops, array_color="rgb")
@@ -166,7 +178,7 @@ class ImageProcessor:
             )
         from system.dinov3.processor import DinoV3CropRecord
 
-        for prediction, embedding, (result_index, box_index) in zip(predictions, embeddings, crop_map):
+        for prediction, embedding, extra, (result_index, box_index) in zip(predictions, embeddings, packed, crop_map):
             box = det_results[result_index].boxes[box_index]
             from system.dinov3.detection_categories import category_for_box, detector_category_candidate
             detector_category = category_for_box(det_results[result_index], box)
@@ -209,6 +221,7 @@ class ImageProcessor:
                     bbox=bbox,
                     detection_confidence=detection_confidence,
                     raw_embedding=embedding.copy(),
+                    partzoom_data=extra,
                     initial_prediction=prediction,
                     initial_candidate=dict(candidate),
                     detector_category=detector_category,

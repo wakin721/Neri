@@ -45,6 +45,10 @@ class DinoClusterFeedbackRequest(BaseModel):
     feedback_operation_id: str = Field(..., min_length=1)
 
 
+class PartZoomClusterReviewRequest(DinoClusterFeedbackRequest):
+    confirmed_observation_ids: list[str] = Field(..., min_length=1, max_length=3)
+
+
 def dino_feedback_router() -> APIRouter:
     router = APIRouter(prefix="/api/dino", tags=["dino", "feedback"])
 
@@ -83,6 +87,11 @@ def dino_feedback_router() -> APIRouter:
     def learning_calibration(request: DinoV3CalibrationRequest):
         from .dinov3_learning import import_calibration
         return learning_call(import_calibration, request.classification_model_path, request.calibration_path)
+
+    @router.post("/feedback/partzoom-cluster")
+    def partzoom_cluster(request: PartZoomClusterReviewRequest):
+        from .partzoom_review import label_selection
+        return learning_call(label_selection,request)
 
     @router.post("/feedback/cluster")
     def cluster(_request: DinoClusterFeedbackRequest):

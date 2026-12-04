@@ -122,14 +122,22 @@ class DinoV3Classifier:
 
     @property
     def rejection_metadata(self):
+        if self.uses_partzoom:
+            return dict(mode="partzoom_hybrid_with_history", gate="partzoom_hybrid",
+                        gate_mode="sequence", sequence_aggregation="target_track",
+                        calibrated=True)
         return dict(mode="dinov3_ridge_within", gate="top75_radial08",
                     inference_recipe=getattr(self.model, "inference_recipe", "production_dual"),
                     gate_mode="sequence" if getattr(self.model, "inference_recipe", None) == "experiment_full" else "box_and_sequence",
                     sequence_aggregation="complete_sequence", calibrated=self.model.calibration is not None)
 
+    @property
+    def uses_partzoom(self):
+        return getattr(self, "partzoom", None) is not None
+
     def classify_features(self, features, *, camera_ids=None, sequence_ids=None,
                           content_ids=None, site_ids=None, adapted_features=None,
-                          evidence_weights=None):
+                          evidence_weights=None, part_views=None):
         raw = np.asarray(features, dtype=np.float32)
         if raw.ndim != 2 or raw.shape[1] != 768 or not len(raw) or not np.isfinite(raw).all():
             raise ValueError("DINOv3 features must be finite [N, 768]")
@@ -154,6 +162,10 @@ class DinoV3Classifier:
             result = self.model.predict(raw, cameras, sequences, contents=content_ids,
                                         sites=site_ids, adapted_features=adapted_features,
                                         evidence_weights=weights)
+        if getattr(self, "partzoom", None) is not None:
+            if part_views is None:
+                raise ValueError("Part-Zoom classification requires crop views")
+            result = self.partzoom.apply(result, part_views, cameras, sequences)
         classes = np.asarray(self.model.classes)
         box_scores = result.get("box_known_score", result["known_score"])
         box_thresh = float(result.get("box_threshold", result["threshold"]))
@@ -221,13 +233,19 @@ class DinoV3Classifier:
                 whitened_norm=float(whitened_norms[i]) if whitened_norms is not None else None,
                 track_id=str(resolved_tracks[i]) if resolved_tracks is not None else str(sequences[i]),
                 gate_mode=result.get("gate_mode", "box_and_sequence"),
-                inference_recipe=getattr(self.model, "inference_recipe", "production_dual"),
+                inference_recipe=("partzoom_hybrid_with_history" if self.uses_partzoom
+                                  else getattr(self.model, "inference_recipe", "production_dual")),
                 frame_classification_score=frame_score, frame_classification_margin=frame_margin))
         return output
 
     def classify_crops(self, crops, *, array_color="rgb", **kwargs):
         if self.encoder is None:
             raise RuntimeError("DINOv3 encoder is not loaded")
+        if getattr(self, "partzoom", None) is not None:
+            if array_color == "bgr":
+                crops = [np.asarray(c)[:,:,::-1] for c in crops]
+            views = self.partzoom.encode(crops)
+            return self.classify_features(views[0][:,0],part_views=views,**kwargs)
         return self.classify_features(self.encoder.encode(crops, array_color=array_color), **kwargs)
 
     def classify_event(self, crops, *, array_color="rgb"):

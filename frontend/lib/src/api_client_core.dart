@@ -85,6 +85,34 @@ class NeriApiClient {
     );
   }
 
+  Future<ClusterLearningResult> labelPartZoomCluster({
+    required String inputPath,
+    required String model,
+    required String clusterId,
+    required List<String> observations,
+    required List<String> confirmed,
+    required String species,
+    required String operationId,
+  }) async {
+    final response = await _httpClient.post(
+      _uri('/api/dino/feedback/partzoom-cluster'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode({
+        'input_path': inputPath,
+        'classification_model_path': model,
+        'cluster_id': clusterId,
+        'observation_ids': observations,
+        'confirmed_observation_ids': confirmed,
+        'species_name': species,
+        'feedback_operation_id': operationId,
+      }),
+    );
+    _ensureSuccess(response);
+    return ClusterLearningResult.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
   Future<Map<String, RejectionCluster>> fetchDinoRejectionClusters(
     String classificationModelPath,
     List<String> observationIds,

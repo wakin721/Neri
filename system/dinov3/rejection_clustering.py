@@ -33,7 +33,7 @@ def _unit(values):
 
 
 def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
-                       model_fingerprint, scope_id="", is_cancelled=None):
+                       model_fingerprint, scope_id="", is_cancelled=None, part_views=None):
     """Return JSON-ready metadata per rejected observation, across all folders.
 
     Inputs must contain rejected crops only. Track IDs must describe individual
@@ -98,6 +98,23 @@ def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
                   implementation_version=sklearn_version,
                   min_cluster_size=MIN_CLUSTER_SIZE, min_samples=MIN_SAMPLES,
                   pca_dimensions=PCA_DIMENSIONS, cluster_selection_method="eom")
+    pooled_views = None
+    distances = None
+    if part_views is not None:
+        from .partzoom import pool_views, co_support
+        x, vis, sharp = (np.asarray(v)[order] for v in part_views)
+        median = np.median(sharp) + 1e-6
+        pooled = []
+        for rows in members:
+            unique = {}
+            for i in rows:
+                unique.setdefault(contents[i] or ids[i], i)
+            idx = list(unique.values())
+            pooled.append(pool_views(x[idx], vis[idx], sharp[idx], median))
+        pooled_views, visibility = (np.stack(a) for a in zip(*pooled))
+        config.update(version=2, distance="partzoom_co_support", pca_dimensions=None)
+        digest.update(pooled_views.tobytes())
+        digest.update(visibility.tobytes())
     digest.update(json.dumps([scope_id, model_fingerprint, config],
                              ensure_ascii=False, sort_keys=True).encode("utf-8"))
     for rows in members:
@@ -118,12 +135,26 @@ def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
 
         projected = representatives
         with threadpool_limits(limits=4):
-            if min(projected.shape) > PCA_DIMENSIONS:
+            metric = "euclidean"
+            if pooled_views is not None:
+                # The precomputed HDBSCAN path also copies its square input.
+                from system.host_memory import host_memory
+                memory = host_memory()
+                if memory and 24 * len(members)**2 > min(memory.available, memory.commit_available or memory.available):
+                    raise MemoryError("Insufficient memory for the full Part-Zoom distance matrix")
+                distances = np.empty((len(members),len(members)), dtype=np.float64)
+                for begin in range(0,len(members),128):
+                    _check_cancelled(is_cancelled)
+                    sl = slice(begin,begin+128)
+                    distances[sl] = np.clip(1-co_support(pooled_views[sl],visibility[sl],pooled_views,visibility),0,2)
+                np.fill_diagonal(distances,0)
+                projected, metric = distances, "precomputed"
+            elif min(projected.shape) > PCA_DIMENSIONS:
                 projected = PCA(n_components=PCA_DIMENSIONS, svd_solver="randomized",
                                 random_state=0, whiten=False).fit_transform(projected)
             _check_cancelled(is_cancelled)
             fitted = HDBSCAN(min_cluster_size=MIN_CLUSTER_SIZE, min_samples=MIN_SAMPLES,
-                             metric="euclidean", cluster_selection_method="eom",
+                             metric=metric, cluster_selection_method="eom",
                              n_jobs=4, copy=True).fit(projected)
         labels, strengths = fitted.labels_, fitted.probabilities_
     _check_cancelled(is_cancelled)
@@ -135,6 +166,17 @@ def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
     clusters = sorted(grouped, key=lambda label: min(ids[i] for j in grouped[label] for i in members[j]))
     numbers = {label: index + 1 for index, label in enumerate(clusters)}
     sizes = {label: len(grouped[label]) for label in clusters}
+    review_ranks = {}
+    if distances is not None:
+        for label in clusters:
+            indices = np.asarray(grouped[label])
+            local = distances[np.ix_(indices,indices)]
+            selected = [int(local.sum(1).argmin())]
+            while len(selected) < min(3,len(indices)):
+                nearest = local[:,selected].min(axis=1)
+                nearest[selected] = -1
+                selected.append(int(nearest.argmax()))
+            review_ranks.update({int(indices[k]):rank for rank,k in enumerate(selected,1)})
     output = {}
     for j, rows in enumerate(members):
         label = int(labels[j])
@@ -149,6 +191,8 @@ def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
                 status="noise" if noise else "clustered", run_id=run_id,
                 membership_strength=float(strengths[j]), independent_target_count=len(members),
                 algorithm=config,
+                **({"review_unit": ids[rows[0]], "representative_rank": review_ranks.get(j,0)}
+                   if pooled_views is not None and not noise else {}),
             )
     return output
 

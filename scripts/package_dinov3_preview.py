@@ -30,7 +30,8 @@ def package(manifest, output, *, local_candidates=False):
     output.parent.mkdir(parents=True, exist_ok=True)
     local_candidates = local_candidates or payload.get("local_learning_mode") == CANDIDATE_MEMORY_MODE
     release_name = payload.get("display_name") if local_candidates else PREVIEW_DISPLAY_NAME
-    if not isinstance(release_name, str) or not re.fullmatch(r"Neri[0-9]+\.[0-9]+preview", release_name):
+    pattern = r"Neri-PartZoom-[0-9]+" if "partzoom" in payload else r"Neri[0-9]+\.[0-9]+preview"
+    if not isinstance(release_name, str) or not re.fullmatch(pattern, release_name):
         raise ValueError("Invalid preview release name")
     renamed = dict(payload, display_name=release_name)
     if local_candidates:
@@ -50,6 +51,15 @@ def package(manifest, output, *, local_candidates=False):
             raise ValueError(f"Invalid source digest: {key}")
         renamed[key] = f"assets/{name}"
         sources[renamed[key]] = source
+    if "partzoom" in payload:
+        renamed["partzoom"] = {}
+        for key, entry in payload["partzoom"].items():
+            source = resolve_manifest_asset(manifest, entry["path"])
+            if sha(source) != entry["sha256"]:
+                raise ValueError(f"Invalid Part-Zoom source digest: {key}")
+            name = f"assets/{key}{source.suffix}"
+            renamed["partzoom"][key] = dict(path=name,sha256=entry["sha256"])
+            sources[name] = source
     source_code = resolve_manifest_asset(manifest, payload["encoder_code"])
     renamed["encoder_code"] = "assets/encoder-code"
     for source in sorted(source_code.rglob("*")):

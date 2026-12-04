@@ -49,7 +49,9 @@ def read_manifest(path):
         or not isinstance(payload.get("supports_video_all"), bool)
     ):
         raise ValueError("Unsupported DINOv3 Ridge/Within manifest contract")
-    if payload.get("head_type") != head_type(payload.get("inference_recipe", PRODUCTION_RECIPE)):
+    expected_head = ("partzoom_hybrid_with_history" if "partzoom" in payload
+                     else head_type(payload.get("inference_recipe", PRODUCTION_RECIPE)))
+    if payload.get("head_type") != expected_head:
         raise ValueError("DINOv3 head type and inference recipe differ")
     if payload.get("local_learning_mode") not in (None, CANDIDATE_MEMORY_MODE):
         raise ValueError("Unsupported DINOv3 local learning mode")
@@ -84,6 +86,14 @@ def read_manifest(path):
             part in {"", ".", ".."} for part in raw.split("/")
         ) or PurePosixPath(raw).is_absolute():
             raise ValueError("Unsafe DINOv3 calibration path")
+    if "partzoom" in payload:
+        assets = payload["partzoom"]
+        if encoder_backend != "pytorch" or not isinstance(assets, dict) or set(assets) != {"constants","localizer","network1","network2"}:
+            raise ValueError("Unsupported Part-Zoom assets")
+        for key, entry in assets.items():
+            if not isinstance(entry, dict) or not resolve_manifest_asset(path, entry.get("path")).is_file():
+                raise ValueError(f"Missing Part-Zoom {key}")
+            _validate_sha256(entry.get("sha256"), key)
     return payload
 
 
@@ -185,4 +195,16 @@ def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shar
         )
     else:
         classifier.model_fingerprint = f"{payload['encoder_sha256']}:{payload['checkpoint_sha256']}"
+    if "partzoom" in payload:
+        from .partzoom import PartZoom
+        assets = {}
+        for key, entry in payload["partzoom"].items():
+            asset = resolve_manifest_asset(path,entry["path"])
+            if sha256(asset) != entry["sha256"]:
+                raise ValueError(f"Part-Zoom {key} checksum mismatch")
+            assets[key] = asset
+        classifier.partzoom = PartZoom(encoder,assets)
+        if list(classifier.partzoom.head.a["classes"]) != list(model.classes):
+            raise ValueError("Part-Zoom and history classes differ")
+        classifier.model_fingerprint += ":partzoom:" + ":".join(payload["partzoom"][k]["sha256"] for k in sorted(assets))
     return DinoV3Runtime(resource_path, model, classifier)

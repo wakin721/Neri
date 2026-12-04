@@ -18,6 +18,7 @@ import '../utils/validation_cache_delta.dart';
 import '../utils/startup_timing.dart';
 import '../utils/validation_selection_modifiers.dart';
 import '../widgets/app_menu_style.dart';
+import '../widgets/partzoom_review_dialog.dart';
 import '../widgets/detection_media_viewer.dart';
 import '../widgets/dino_feature_scatter.dart';
 import '../widgets/dino_rejection_scores.dart';
@@ -780,7 +781,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
             : _bucketSpeciesForItem(group.items.first);
         labels[group.signature] =
             widget.autoGroup && _usesDinoClusterGrouping(group)
-            ? _clusterBucketLabels(group, species).single.$2
+            ? _clusterBucketLabels(group, species).map((e) => e.$2).join('、')
             : species;
         groupIndices[group.signature] = i;
         final validated = _groupComplete(group);
@@ -1450,6 +1451,17 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                     trailingBuilder: (bucket) {
                       if (bucket.key != _selectedBucketKey) return null;
                       if (bucket.clusterId != null &&
+                          bucket.key.contains('hdbscan::') &&
+                          _reviewFrames(bucket).isNotEmpty) {
+                        return IconButton(
+                          tooltip: '按簇审核',
+                          icon: const Icon(Icons.fact_check_outlined),
+                          onPressed: _marking || _interactionBlocked
+                              ? null
+                              : () => _reviewPartZoom(bucket),
+                        );
+                      }
+                      if (bucket.clusterId != null &&
                           !bucket.key.contains('hdbscan::')) {
                         return IconButton(
                           tooltip: '确认簇物种并学习',
@@ -1750,6 +1762,66 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         },
       ),
     );
+  }
+
+  List<ClusterReviewFrame> _reviewFrames(_SpeciesBucket bucket) {
+    final frames = <String, ClusterReviewFrame>{};
+    for (final item in bucket.items) {
+      if (item.isSequencePending) continue;
+      for (final box in _confidenceFilteredBoxes(item)) {
+        final cluster = _persistedCluster(item, box);
+        final id = box.observationId;
+        if (id == null ||
+            cluster == null ||
+            cluster.id != bucket.clusterId ||
+            cluster.reviewUnit.isEmpty ||
+            !_isRejectedSpeciesName(box.species) ||
+            box.feedbackStatus == 'confirmed')
+          continue;
+        frames[id] = ClusterReviewFrame(
+          id,
+          item.filename,
+          cluster.reviewUnit,
+          cluster.representativeRank,
+        );
+      }
+    }
+    return frames.values.toList();
+  }
+
+  Future<void> _reviewPartZoom(_SpeciesBucket bucket) async {
+    final model = widget.classificationModelPath?.trim() ?? '';
+    final cluster = bucket.clusterId;
+    if (model.isEmpty || cluster == null || _marking) return;
+    final choice = await showDialog<ClusterReviewSelection>(
+      context: context,
+      builder: (_) => PartZoomReviewDialog(
+        frames: _reviewFrames(bucket),
+        loadImage: (id) =>
+            widget.apiClient.fetchDinoObservationExample(model, id),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    _setMarking(true);
+    try {
+      final result = await widget.apiClient.labelPartZoomCluster(
+        inputPath: widget.inputPath,
+        model: model,
+        clusterId: cluster,
+        observations: choice.ids,
+        confirmed: choice.confirmed,
+        species: choice.species,
+        operationId: _newFeedbackOperationId(),
+      );
+      if (!mounted) return;
+      setState(() => _mergeClusterFeedbackItems(result.items));
+      await widget.onRefresh();
+      if (mounted) _showSnackBar('已为 ${choice.ids.length} 个目标框赋标');
+    } catch (error) {
+      if (mounted) _showSnackBar('按簇赋标失败：$error');
+    } finally {
+      if (mounted) _setMarking(false);
+    }
   }
 
   Future<void> _confirmClusterSpecies(_SpeciesBucket bucket) async {
@@ -2065,7 +2137,9 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
               candidate['assistive_match'] == true) {
             final similarity = candidateMetric(candidate, 'similarity');
             final count = candidate['support_count'];
-            final value = similarity == null ? '' : '，相似度 ${similarity.toStringAsFixed(2)}';
+            final value = similarity == null
+                ? ''
+                : '，相似度 ${similarity.toStringAsFixed(2)}';
             final support = count is int ? '，$count 条样本' : '';
             return '本地候选 $name$value$support';
           }
@@ -3072,6 +3146,14 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
           }
         }
       }
+      final reviewable = group.items.any(
+        (item) => _confidenceFilteredBoxes(item).any(
+          (box) =>
+              _isRejectedSpeciesName(box.species) &&
+              (_persistedCluster(item, box)?.reviewUnit.isNotEmpty ?? false),
+        ),
+      );
+      if (reviewable) return labels.values.toList();
       if (widget.autoGroup) {
         if (labels.length > 1) {
           labels.removeWhere(
@@ -4230,7 +4312,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     return _groupSpeciesLabelCache.putIfAbsent(signature, () {
       final raw = _primarySpeciesForGroup(group);
       return widget.autoGroup && _usesDinoClusterGrouping(group)
-          ? _clusterBucketLabels(group, raw).single.$2
+          ? _clusterBucketLabels(group, raw).map((e) => e.$2).join('、')
           : raw;
     });
   }

@@ -259,6 +259,7 @@ def _encode_frame_row(
             "detection_confidence": float(crop.detection_confidence),
             "detector_category": crop.detector_category,
             "use_frame_key": _path_key(crop.image_path) == frame_key_norm,
+            "partzoom_data": crop.partzoom_data,
             **(
                 {"initial_candidate": dict(crop.initial_candidate)}
                 if crop.initial_candidate
@@ -559,7 +560,7 @@ class DinoV3VideoCache:
                                         detection_confidence=meta["detection_confidence"],
                                         raw_embedding=feat.copy(),
                                         initial_candidate=dict(meta.get("initial_candidate") or {}),
-                                        detector_category=meta.get("detector_category"),
+                                        detector_category=meta.get("detector_category"), partzoom_data=meta.get("partzoom_data"),
                                     )
                                 )
                             decoded_frames.append((frame_order, frame_index, data, crops))
