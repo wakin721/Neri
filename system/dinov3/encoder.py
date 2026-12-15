@@ -1,4 +1,4 @@
-"""Offline, float32 DINOv3 ViT-B/16 extraction using the official local source."""
+"""Offline DINOv3 ViT-B/16 extraction using the official local source."""
 from __future__ import annotations
 
 import hashlib
@@ -43,10 +43,10 @@ def _official_model(source):
 
 
 class DinoV3Encoder:
-    """Extract only x_norm_clstoken, with frozen weights and no autocast."""
+    """Extract x_norm_clstoken with frozen weights and unit float32 output."""
 
     def __init__(self, weights, source, encoder_sha256, *, device=None,
-                 batch_size=32, model_factory=None, **_kwargs):
+                 batch_size=32, model_factory=None, cuda_bfloat16=False, **_kwargs):
         self.weights = Path(weights).resolve()
         if sha256(self.weights) != encoder_sha256:
             raise ValueError("DINOv3 encoder weight SHA-256 does not match the model")
@@ -57,6 +57,10 @@ class DinoV3Encoder:
         import torch
         self.device = str(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.batch_size = batch_size
+        self.cuda_bfloat16 = False
+        if cuda_bfloat16 and torch.device(self.device).type == "cuda":
+            with torch.cuda.device(self.device):
+                self.cuda_bfloat16 = torch.cuda.is_bf16_supported(including_emulation=False)
         with _INFERENCE_LOCK:
             self.model = (model_factory or _official_model)(source)
             self.model.load_state_dict(torch.load(self.weights, map_location="cpu", weights_only=True), strict=True)
@@ -99,7 +103,9 @@ class DinoV3Encoder:
                     if batch.shape[1:] != (3, 224, 224) or batch.dtype != torch.float32 or not bool(torch.isfinite(batch).all()):
                         raise ValueError("Expected finite float32 preprocessed crops [N,3,224,224]")
                     batch = batch.to(self.device)
-                    with torch.autocast(device_type=torch.device(self.device).type, enabled=False):
+                    with torch.autocast(device_type=torch.device(self.device).type,
+                                        dtype=torch.bfloat16 if self.cuda_bfloat16 else None,
+                                        enabled=self.cuda_bfloat16):
                         values = self.model.forward_features(batch)["x_norm_clstoken"]
                     if values.shape != (len(batch), FEATURE_DIM) or not bool(torch.isfinite(values).all()):
                         raise ValueError("DINOv3 returned invalid CLS features")

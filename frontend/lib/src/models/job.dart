@@ -10,11 +10,15 @@ class DetectionBox {
     this.registryId,
     this.predictedSpecies,
     this.feedbackStatus,
+    this.photoBoxNumber,
     this.rejectionCluster = const <String, dynamic>{},
     this.candidates = const <Map<String, dynamic>>[],
   });
 
-  factory DetectionBox.fromJson(Map<String, dynamic> json) {
+  factory DetectionBox.fromJson(
+    Map<String, dynamic> json, {
+    int? photoBoxNumber,
+  }) {
     final rawBbox = json['bbox'] as List<dynamic>? ?? const <dynamic>[];
     return DetectionBox(
       species: json['species'] as String? ?? 'Unknown',
@@ -26,6 +30,9 @@ class DetectionBox {
       registryId: _intFromJson(json['registry_id']),
       predictedSpecies: _stringFromJson(json['predicted_species']),
       feedbackStatus: _stringFromJson(json['feedback_status']),
+      photoBoxNumber: json['frame_index'] == null && json['timestamp'] == null
+          ? photoBoxNumber
+          : null,
       rejectionCluster: json['rejection_cluster'] is Map
           ? Map<String, dynamic>.from(json['rejection_cluster'] as Map)
           : const <String, dynamic>{},
@@ -52,6 +59,10 @@ class DetectionBox {
   final int? registryId;
   final String? predictedSpecies;
   final String? feedbackStatus;
+  // Keep photo overlays aligned with the score list after hiding false positives.
+  final int? photoBoxNumber;
+  bool get hasHumanLabel =>
+      feedbackStatus == 'confirmed' || feedbackStatus == 'image_label';
   final Map<String, dynamic> rejectionCluster;
 
   DetectionBox withRejectionCluster(Map<String, dynamic> metadata) =>
@@ -66,6 +77,7 @@ class DetectionBox {
         registryId: registryId,
         predictedSpecies: predictedSpecies,
         feedbackStatus: feedbackStatus,
+        photoBoxNumber: photoBoxNumber,
         candidates: candidates,
         rejectionCluster: metadata,
       );
@@ -131,7 +143,13 @@ class DetectionItem {
       detectionBoxes:
           (json['detection_boxes'] as List<dynamic>? ?? const <dynamic>[])
               .whereType<Map<String, dynamic>>()
-              .map(DetectionBox.fromJson)
+              .indexed
+              .map(
+                (entry) => DetectionBox.fromJson(
+                  entry.$2,
+                  photoBoxNumber: entry.$1 + 1,
+                ),
+              )
               .toList(),
       detectionData:
           json['detection_data'] as Map<String, dynamic>? ??
@@ -167,6 +185,34 @@ class DetectionItem {
         timeTaken: detectionData['拍摄时间']?.toString(),
         modifiedAt: modifiedAt,
       );
+
+  /// Only accept the changes allowed by mergePreviewMetadata. In particular,
+  /// a validation response can also carry a frozen clock, but new annotations.
+  bool isPreviewDetailUpdateOf(DetectionItem previous) {
+    if (previewGroupingTime != previous.groupingTime ||
+        path != previous.path ||
+        filename != previous.filename ||
+        fileType != previous.fileType ||
+        error != previous.error ||
+        validated != previous.validated ||
+        confidence != previous.confidence ||
+        !identical(species, previous.species) ||
+        !identical(detectionBoxes, previous.detectionBoxes)) {
+      return false;
+    }
+    final before = previous.detectionData;
+    final after = detectionData;
+    if (identical(before, after)) return true;
+    for (final key in before.keys) {
+      if (key == 'capture_time') continue;
+      if (!after.containsKey(key) || !identical(before[key], after[key])) {
+        return false;
+      }
+    }
+    return after.keys.every(
+      (key) => key == 'capture_time' || before.containsKey(key),
+    );
+  }
 
   /// Hydrate descriptive metadata without replacing recognition/annotation
   /// state or the ordering used to build the currently displayed groups.
@@ -251,7 +297,8 @@ class DetectionItem {
       detectionData: update.detectionData,
       error: update.error,
       validated: update.validated,
-      previewGroupingTime: previewGroupingTime,
+      // Batch targets may not have had their preview loaded yet.
+      previewGroupingTime: groupingTime,
     );
   }
 }

@@ -39,7 +39,23 @@ def _original(box):
     return deepcopy(original if isinstance(original, dict) else box)
 
 
-def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: str):
+def restore_frozen_image_labels(data: dict, path: Path) -> dict:
+    """Project older summary-only TGEF/C1 labels without rewriting the source DB."""
+    if data.get("最低置信度") != "人工校验" or isinstance(data.get("image_annotation"), dict):
+        return data
+    from system.dinov3.dual_evidence import FROZEN_RECIPES
+
+    boxes = data.get("检测框")
+    if not isinstance(boxes, list) or not any(
+        isinstance(box, dict) and box.get("inference_recipe") in FROZEN_RECIPES for box in boxes
+    ):
+        return data
+    restored = dict(data)
+    prepare_image_feedback(restored, path, "update", "", allow_learning=False)
+    return restored
+
+
+def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: str, *, allow_learning=True):
     """Return (box, queue_action) pairs without replacing human image counts."""
     boxes = deepcopy(data.get("检测框") or [])
     targets = [(index, box) for index, box in enumerate(boxes)
@@ -84,7 +100,10 @@ def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: st
         }
     staged = []
     for index, box in targets:
-        if status in {"unverified", "multiple_species", "unknown_species"}:
+        if excluded(box):
+            box["learning_eligible"] = False
+            queue_action = "unverified"
+        elif status in {"unverified", "multiple_species", "unknown_species"}:
             original = _original(box)
             if status == "unverified":
                 original.pop("feedback_status", None)
@@ -95,22 +114,22 @@ def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: st
             box.setdefault("image_annotation_original", _original(box))
             box.update(物种="空", feedback_status="confirmed", label_source="image_annotation", learning_eligible=False)
             queue_action = "unverified"
-        elif excluded(box):
-            box["learning_eligible"] = False
-            queue_action = "unverified"
         else:
             box.setdefault("image_annotation_original", _original(box))
-            eligible = status == "eligible" and box.get("learning_excluded") is not True
+            eligible = allow_learning and status == "eligible" and box.get("learning_excluded") is not True
             box.update(物种=names[0], feedback_status="confirmed" if eligible else "image_label",
                        label_source="image_annotation", learning_eligible=eligible)
             queue_action = "update" if eligible else "unverified"
         box["observation_id"] = box.get("observation_id") or make_dinov3_observation_id(
             path, index, box.get("边界框") or box.get("bbox"))
         staged.append((box, queue_action))
+    data["检测框"] = boxes
+    if not allow_learning:
+        data.pop("learning_feedback", None)
+        return []
     learning_count = sum(queue_action == "update" for _, queue_action in staged)
     if status == "eligible" and learning_count == 0:
         status = "excluded"
-    data["检测框"] = boxes
     data["learning_feedback"] = {"status": status, "box_count": box_count, "manual_count": count, "learning_count": learning_count,
                                  "message": _REASONS[status]}
     return staged

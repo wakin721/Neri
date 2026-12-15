@@ -152,6 +152,7 @@ class ModelInfo {
     this.checkpointPath,
     this.encoderBackend,
     this.learningFamilyId,
+    this.inferenceRecipe,
   }) : rawName = name,
        source = source ?? 'user',
        hasExplicitSource = source != null;
@@ -172,6 +173,7 @@ class ModelInfo {
       checkpointPath: json['checkpoint_path'] as String?,
       encoderBackend: json['encoder_backend'] as String?,
       learningFamilyId: _normalizedOptionalString(json['learning_family_id']),
+      inferenceRecipe: _normalizedOptionalString(json['inference_recipe']),
     );
   }
 
@@ -190,11 +192,15 @@ class ModelInfo {
   final String? checkpointPath;
   final String? encoderBackend;
   final String? learningFamilyId;
+  final String? inferenceRecipe;
 
   bool get isDinoV3 => backend == 'dinov3';
   bool get isLiteRt => backend == 'litert' || encoderBackend == 'litert';
   bool get isDino => isDinoV3;
   bool get isDinoClassifier => isDino && kind == 'cls';
+  bool get usesFrozenClassifier =>
+      inferenceRecipe == 'dual_evidence_c1' || inferenceRecipe == 'tgef';
+  bool get supportsDinoLearning => isDinoV3 && !usesFrozenClassifier;
 
   String get sourceLabel => switch (source) {
     'bundled' => '内置模型',

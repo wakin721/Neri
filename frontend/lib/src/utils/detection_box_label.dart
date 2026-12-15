@@ -6,10 +6,7 @@ import 'dino_rejection.dart';
 
 /// The source record remains Unknown. Cluster names are only visual labels.
 RejectionCluster? detectionBoxDisplayCluster(DetectionBox box) {
-  if (box.feedbackStatus == 'confirmed' ||
-      box.feedbackStatus == 'image_label') {
-    return null;
-  }
+  if (box.hasHumanLabel) return null;
   final name = dinoFinalBox(box).species.trim().toLowerCase();
   if (name != 'unknown' && !name.contains('拒识')) return null;
   if (box.candidates.any(
@@ -99,8 +96,13 @@ Color detectionBoxColor(DetectionBox box) {
 
 String detectionBoxLabel(DetectionBox box, int index) {
   final track = box.trackId?.trim() ?? '';
-  final number = RegExp(r'^\d{1,6}$').hasMatch(track) ? track : '${index + 1}';
-  final confidence = box.confidence?.toStringAsFixed(2) ?? 'N/A';
+  final number = RegExp(r'^\d{1,6}$').hasMatch(track)
+      ? track
+      : '${box.photoBoxNumber ?? index + 1}';
+  if (box.hasHumanLabel) return '#$number ${box.species} · 人工标注';
+  final isTgef = isTgefCandidate(primaryDinoCandidate(box));
+  final score = isTgef ? dinoMetric(box, 'known_score') : box.confidence;
+  final confidence = score?.toStringAsFixed(2) ?? 'N/A';
   final kind = dinoConfidenceLabel(box);
   final prefix = kind == '分类证据'
       ? '分类'
@@ -108,6 +110,8 @@ String detectionBoxLabel(DetectionBox box, int index) {
       ? '探测'
       : kind == '事件接纳'
       ? '事件'
+      : kind == 'TGEF 分数'
+      ? 'TGEF '
       : '';
   return '#$number ${detectionBoxDisplayName(box)} $prefix$confidence';
 }

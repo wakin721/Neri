@@ -1,6 +1,8 @@
 """Exercise real annotation persistence, reload and CSV serialization together."""
 import csv
+from copy import deepcopy
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -199,3 +201,84 @@ def test_real_dinov3_box_feedback_keeps_raw_score_out_of_csv(
         assert float(row['最低置信度']) == pytest.approx(0.85)
     else:
         assert row['最低置信度'] == '人工校验'
+
+
+@pytest.mark.parametrize('recipe', ['tgef', 'dual_evidence_c1'])
+@pytest.mark.parametrize('summary_only', [True, False])
+def test_final_human_image_label_exports_final_boxes_statistics_and_evidence(
+    media, monkeypatch, recipe, summary_only,
+):
+    root, create = media
+    first_box = box(
+        '赤狐', 0.9, best_known_species='赤狐', accepted=True, known_score=-0.911,
+        threshold=-1.018, within_score=0.8, ridge_score=0.65,
+        inference_recipe=recipe,
+        候选项=[{'name': '赤狐', 'within_score': 0.8, 'ridge_score': 0.65}],
+    )
+    empty_box = box(
+        '空', 0.9, best_known_species='中亚兔', accepted=True, known_score=-0.5,
+        threshold=-1.018, within_score=0.8, ridge_score=0.65,
+        inference_recipe=recipe, feedback_status='confirmed',
+        label_source='box_annotation', learning_eligible=False,
+        候选项=[{'name': '中亚兔', 'within_score': 0.8, 'ridge_score': 0.65}],
+    )
+    payload = {
+        '物种名称': '中亚兔', '物种数量': '1', '最低置信度': '人工校验',
+        '检测框': [first_box, empty_box],
+    }
+    if not summary_only:
+        corrected = deepcopy(first_box)
+        corrected.update(
+            物种='中亚兔', feedback_status='image_label',
+            label_source='image_annotation', learning_eligible=False,
+            image_annotation_original=deepcopy(first_box),
+        )
+        payload = {
+            **payload,
+            '检测框': [corrected, deepcopy(empty_box)],
+            'image_annotation': {
+                'species': '中亚兔', 'count': '1', 'source': 'human',
+                'operation_id': 'bulk',
+            },
+        }
+    path = create('frozen.jpg', payload)
+    legacy._persist_validation_updates([(path, payload, True)], root)
+
+    captured = []
+    original_export = data_processor.DataProcessor.export_to_excel
+
+    def capture(rows, *args, **kwargs):
+        captured.append(deepcopy(rows))
+        return original_export(rows, *args, **kwargs)
+
+    monkeypatch.setattr(data_processor.DataProcessor, 'export_to_excel', capture)
+    row = export_rows(root)[0]
+
+    assert (row['物种名称'], str(row['物种数量']), row['最低置信度'],
+            row['检测状态'], row['独立探测首只']) == (
+        '中亚兔', '1', '人工校验', '人工校验', '1',
+    )
+    exported = captured[0][0]
+    corrected, excluded = exported['检测框']
+    assert (corrected['物种'], corrected['feedback_status'],
+            corrected['label_source'], corrected['learning_eligible']) == (
+        '中亚兔', 'image_label', 'image_annotation', False,
+    )
+    assert corrected['image_annotation_original']['物种'] == '赤狐'
+    assert corrected['候选项'][0]['name'] == '赤狐'
+    assert corrected['known_score'] == pytest.approx(-0.911)
+    assert (excluded['物种'], excluded['feedback_status'],
+            excluded['label_source'], excluded['learning_eligible']) == (
+        '空', 'confirmed', 'box_annotation', False,
+    )
+    annotation = exported['image_annotation']
+    assert (annotation['species'], annotation['count'], annotation['source']) == (
+        '中亚兔', '1', 'human',
+    )
+    assert annotation['operation_id'] == ('' if summary_only else 'bulk')
+    with closing(sqlite3.connect(root / 'detections.db')) as connection:
+        stored = json.loads(connection.execute(
+            'SELECT detection_json FROM detections WHERE image_filename=?',
+            (path.name,),
+        ).fetchone()[0])
+    assert stored == payload

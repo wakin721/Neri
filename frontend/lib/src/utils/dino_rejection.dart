@@ -7,6 +7,9 @@ const _scoreKeys = [
   'within_score',
   'ridge_score',
   'raw_ridge_score',
+  'trust_score',
+  'top3_cosine',
+  'discrimination_evidence',
 ];
 
 const _gateScoreKeys = ['box_known_score', 'sequence_known_score'];
@@ -16,7 +19,23 @@ const _legacyOrRidgeKeys = [
   'within_score',
   'ridge_score',
   'raw_ridge_score',
+  'trust_score',
+  'top3_cosine',
+  'discrimination_evidence',
 ];
+
+const tgefInferenceRecipe = 'tgef';
+
+bool isTgefCandidate(Map<dynamic, dynamic>? candidate) {
+  if (candidate == null) return false;
+  if (candidate['inference_recipe']?.toString().trim().toLowerCase() ==
+      tgefInferenceRecipe) {
+    return true;
+  }
+  final rejection = candidate['rejection'];
+  return rejection is Map &&
+      rejection['mode']?.toString().trim().toLowerCase() == tgefInferenceRecipe;
+}
 
 class DinoBoxRejectionInfo {
   const DinoBoxRejectionInfo({
@@ -28,6 +47,7 @@ class DinoBoxRejectionInfo {
     required this.isLegacySingleGate,
     required this.hasInconsistentRecord,
     this.isExperimentSingleGate = false,
+    this.isTgefSingleGate = false,
     this.classificationConfidence,
     this.boxScore,
     this.boxThreshold,
@@ -43,6 +63,12 @@ class DinoBoxRejectionInfo {
     this.ridgeScore,
     this.rawRidgeScore,
     this.rawDetConf,
+    this.tgefScore,
+    this.tgefThreshold,
+    this.tgefPassed,
+    this.trustScore,
+    this.top3Cosine,
+    this.discriminationEvidence,
   });
 
   final DetectionBox finalBox;
@@ -52,6 +78,7 @@ class DinoBoxRejectionInfo {
   final bool isImageLabeled;
   final bool isLegacySingleGate;
   final bool isExperimentSingleGate;
+  final bool isTgefSingleGate;
   final double? classificationConfidence;
   final bool hasInconsistentRecord;
   final double? boxScore;
@@ -68,6 +95,12 @@ class DinoBoxRejectionInfo {
   final double? ridgeScore;
   final double? rawRidgeScore;
   final double? rawDetConf;
+  final double? tgefScore;
+  final double? tgefThreshold;
+  final bool? tgefPassed;
+  final double? trustScore;
+  final double? top3Cosine;
+  final double? discriminationEvidence;
 
   bool get isDetectorCategory =>
       primaryDinoCandidate(finalBox)?['source'] == 'detector_category';
@@ -75,6 +108,9 @@ class DinoBoxRejectionInfo {
 
 Map<String, dynamic>? primaryDinoCandidate(DetectionBox box) {
   if (box.candidates.isEmpty) return null;
+  for (final candidate in box.candidates) {
+    if (isTgefCandidate(candidate)) return candidate;
+  }
   for (final candidate in box.candidates) {
     if (candidate['source'] == 'dinov3_ridge_within') {
       return candidate;
@@ -96,6 +132,7 @@ Map<String, dynamic>? primaryDinoCandidate(DetectionBox box) {
 String dinoConfidenceLabel(DetectionBox box) {
   final candidate = primaryDinoCandidate(box);
   if (candidate?['source'] == 'detector_category') return '探测证据';
+  if (isTgefCandidate(candidate)) return 'TGEF 分数';
   if (candidate?['confidence_kind'] == 'sigmoid_frame_class_margin') {
     return '分类证据';
   }
@@ -161,11 +198,14 @@ bool isDinoDecision(DetectionBox box) =>
     box.candidates.any(
       (c) =>
           c['source'] == 'dinov3_ridge_within' ||
+          isTgefCandidate(c) ||
           _scoreKeys.any((key) => c[key] != null),
     );
 
 bool isDinoItem(DetectionItem item) =>
     item.detectionBoxes.any(isDinoDecision) ||
+    item.detectionData['inference_recipe']?.toString().trim().toLowerCase() ==
+        tgefInferenceRecipe ||
     item.detectionData['sequence_completed'] == true ||
     item.detectionData['sequence_status'] != null;
 
@@ -204,9 +244,7 @@ double? dinoMetric(DetectionBox box, String key) =>
 
 /// The model has already applied its calibrated gates; display never gates again.
 DetectionBox dinoFinalBox(DetectionBox box) {
-  if (box.feedbackStatus == 'confirmed' ||
-      box.feedbackStatus == 'image_label' ||
-      box.candidates.isEmpty) {
+  if (box.hasHumanLabel || box.candidates.isEmpty) {
     return box;
   }
   final primary = primaryDinoCandidate(box);
@@ -228,6 +266,7 @@ DetectionBox dinoFinalBox(DetectionBox box) {
     registryId: box.registryId,
     predictedSpecies: box.predictedSpecies,
     feedbackStatus: box.feedbackStatus,
+    photoBoxNumber: box.photoBoxNumber,
     rejectionCluster: box.rejectionCluster,
     candidates: box.candidates,
   );
@@ -245,12 +284,21 @@ DinoBoxRejectionInfo dinoRejectionInfo(
         source?['gate_mode'] == 'sequence' ||
         source?['inference_recipe'] == 'experiment_full',
   );
+  final isTgefSingleGate = sources.any(isTgefCandidate);
 
   final boxScore = _firstFiniteMetric(sources, const ['box_known_score']);
   final sequenceScore = _firstFiniteMetric(sources, const [
     'sequence_known_score',
   ]);
-  final isLegacySingleGate = boxScore == null && sequenceScore == null;
+  final isLegacySingleGate =
+      !isTgefSingleGate && boxScore == null && sequenceScore == null;
+
+  final tgefScore = isTgefSingleGate
+      ? _firstFiniteMetric(sources, const ['known_score'])
+      : null;
+  final tgefThreshold = isTgefSingleGate
+      ? _firstFiniteMetric(sources, const ['threshold', 'score_threshold'])
+      : null;
 
   final legacyScore = isLegacySingleGate
       ? _firstFiniteMetric(sources, const ['known_score'])
@@ -278,6 +326,9 @@ DinoBoxRejectionInfo dinoRejectionInfo(
   final sequenceCompared = (sequenceScore != null && sequenceThreshold != null)
       ? sequenceScore >= sequenceThreshold
       : null;
+  final tgefCompared = (tgefScore != null && tgefThreshold != null)
+      ? tgefScore >= tgefThreshold
+      : null;
   final legacyCompared =
       (isLegacySingleGate && legacyScore != null && legacyThreshold != null)
       ? legacyScore >= legacyThreshold
@@ -285,6 +336,9 @@ DinoBoxRejectionInfo dinoRejectionInfo(
 
   final boxPassed = explicitBoxAccepted ?? boxCompared;
   final sequencePassed = explicitSeqAccepted ?? sequenceCompared;
+  final tgefPassed = isTgefSingleGate
+      ? (explicitAccepted ?? explicitSeqAccepted ?? tgefCompared)
+      : null;
   final legacyPassed = isLegacySingleGate
       ? (explicitAccepted ?? legacyCompared)
       : null;
@@ -300,13 +354,31 @@ DinoBoxRejectionInfo dinoRejectionInfo(
       explicitSeqAccepted != sequenceCompared) {
     hasInconsistentRecord = true;
   }
+  if (isTgefSingleGate &&
+      explicitAccepted != null &&
+      tgefCompared != null &&
+      explicitAccepted != tgefCompared) {
+    hasInconsistentRecord = true;
+  }
+  if (isTgefSingleGate &&
+      explicitSeqAccepted != null &&
+      tgefCompared != null &&
+      explicitSeqAccepted != tgefCompared) {
+    hasInconsistentRecord = true;
+  }
+  if (isTgefSingleGate &&
+      explicitAccepted != null &&
+      explicitSeqAccepted != null &&
+      explicitAccepted != explicitSeqAccepted) {
+    hasInconsistentRecord = true;
+  }
   if (isLegacySingleGate &&
       explicitAccepted != null &&
       legacyCompared != null &&
       explicitAccepted != legacyCompared) {
     hasInconsistentRecord = true;
   }
-  if (!isLegacySingleGate && explicitAccepted != null) {
+  if (!isLegacySingleGate && !isTgefSingleGate && explicitAccepted != null) {
     final comparedCombined = (boxCompared != null && sequenceCompared != null)
         ? (boxCompared && sequenceCompared)
         : null;
@@ -321,7 +393,9 @@ DinoBoxRejectionInfo dinoRejectionInfo(
   }
 
   bool? modelAccepted;
-  if (explicitAccepted == false ||
+  if (isTgefSingleGate) {
+    modelAccepted = tgefPassed;
+  } else if (explicitAccepted == false ||
       boxPassed == false ||
       sequencePassed == false ||
       legacyPassed == false) {
@@ -344,10 +418,11 @@ DinoBoxRejectionInfo dinoRejectionInfo(
           displaySpecies == '拒识/Unknown');
 
   final String finalLabel;
-  if (isHumanConfirmed) {
-    finalLabel = displaySpecies == '空'
-        ? '人工标为空'
-        : '人工已确认 · ${displaySpecies.isEmpty ? 'Unknown' : displaySpecies}';
+  if (box.hasHumanLabel && displaySpecies == '空') {
+    finalLabel = '人工标为空 · 导出已排除';
+  } else if (isHumanConfirmed) {
+    finalLabel =
+        '人工已确认 · ${displaySpecies.isEmpty ? 'Unknown' : displaySpecies}';
   } else if (isImageLabeled) {
     finalLabel =
         '整图标注 · ${displaySpecies.isEmpty ? 'Unknown' : displaySpecies}';
@@ -370,6 +445,7 @@ DinoBoxRejectionInfo dinoRejectionInfo(
     isImageLabeled: isImageLabeled,
     isLegacySingleGate: isLegacySingleGate,
     isExperimentSingleGate: isExperimentSingleGate,
+    isTgefSingleGate: isTgefSingleGate,
     classificationConfidence: _firstFiniteMetric(sources, const [
       'frame_classification_confidence',
     ]),
@@ -388,5 +464,13 @@ DinoBoxRejectionInfo dinoRejectionInfo(
     ridgeScore: _firstFiniteMetric(sources, const ['ridge_score']),
     rawRidgeScore: _firstFiniteMetric(sources, const ['raw_ridge_score']),
     rawDetConf: _firstFiniteMetric(sources, const ['raw_det_conf']),
+    tgefScore: tgefScore,
+    tgefThreshold: tgefThreshold,
+    tgefPassed: tgefPassed,
+    trustScore: _firstFiniteMetric(sources, const ['trust_score']),
+    top3Cosine: _firstFiniteMetric(sources, const ['top3_cosine']),
+    discriminationEvidence: _firstFiniteMetric(sources, const [
+      'discrimination_evidence',
+    ]),
   );
 }

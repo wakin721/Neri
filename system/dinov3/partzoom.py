@@ -8,6 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .experiment import row_zscore
+from ..dino.preprocess import letterbox_image
 
 SIDE = 224
 
@@ -185,14 +186,19 @@ class PartZoomHead:
         return np.column_stack((relative.max(1), near, centers.max(1), residual))
 
     @torch.inference_mode()
-    def branches(self, x, vis):
+    def branches(self, x, vis, is_dark=None):
         x = unit(np.asarray(x, np.float32))
         a = self.a
+        gv = int(a['gate_version']) if 'gate_version' in a else 1
         logits = np.zeros((len(x), len(self.indices)), np.float32)
-        for m,w in enumerate((.30,.25,.22,.13,.10)):
+        day_w = (.30, .25, .22, .13, .10)
+        dark_w = (.40, .30, .08, .14, .08)
+        dark_mask = None if (gv < 2 or is_dark is None) else np.asarray(is_dark, dtype=bool)
+        for m, w in enumerate(day_w):
             whitened = unit((x[:,m]-a['means'][m]) @ a['white'][m])
             visibility = np.maximum(vis[:,m:m+1],.15) if m>=2 else 1.
-            logits += w * visibility * row_zscore(whitened @ a['coef'][m])
+            wm = np.where(dark_mask, dark_w[m], w)[:, None] if dark_mask is not None else w
+            logits += wm * visibility * row_zscore(whitened @ a['coef'][m])
         tensor = torch.as_tensor(x,device=self.device)
         visible = torch.as_tensor(vis,device=self.device)
         learned, confidence = np.zeros_like(logits), np.zeros(len(x),np.float32)
@@ -205,13 +211,36 @@ class PartZoomHead:
             confidence += (scores.max(1).values / net.scale.clamp(4,32)).cpu().numpy() / len(self.nets)
         return .5*row_zscore(logits)+.5*row_zscore(learned), self.geometry_scores(x,vis), confidence
 
-    def fusion(self, x, vis, old_logits, old_score):
-        logits, features, conf = self.branches(x,vis)
-        scales = self.a['scales']
-        part = standard(features,self.a['geometry_scale']) @ np.array([.45,.30,.12,.09,.04])
-        hybrid = .65*standard(part,scales[0]) + .35*standard(conf,scales[1])
-        return (.5*row_zscore(old_logits)+.5*row_zscore(logits),
-                .5*standard(old_score,scales[2])+.5*standard(hybrid,scales[3]))
+    def fusion_detailed(self, x, vis, old_logits, old_score, is_dark=None):
+        a = self.a
+        gv = int(a['gate_version']) if 'gate_version' in a else 1
+        logits, features, conf = self.branches(x, vis, is_dark=is_dark)
+        scales = a['scales']
+        part = standard(features, a['geometry_scale']) @ np.array([.45, .30, .12, .09, .04])
+        if gv < 2:
+            hybrid = .65 * standard(part, scales[0]) + .35 * standard(conf, scales[1])
+            fused = .5 * row_zscore(old_logits) + .5 * row_zscore(logits)
+            s_unk = .5 * standard(old_score, scales[2]) + .5 * standard(hybrid, scales[3])
+            agreed = np.ones(len(x), dtype=bool)
+            return fused, s_unk, s_unk, agreed, logits
+        hyb_w = a['hybrid_weights'] if 'hybrid_weights' in a else np.array([.60, .40])
+        hybrid = float(hyb_w[0]) * standard(part, scales[0]) + float(hyb_w[1]) * standard(conf, scales[1])
+        fw = a['fusion_weights'] if 'fusion_weights' in a else np.array([.35, .22])
+        if is_dark is not None:
+            wp = np.where(np.asarray(is_dark, dtype=bool), float(fw[1]), float(fw[0]))[:, None]
+        else:
+            wp = float(fw[0])
+        fused = (1.0 - wp) * row_zscore(old_logits) + wp * row_zscore(logits)
+        s_unk = .5 * standard(old_score, scales[2]) + .5 * standard(hybrid, scales[3])
+        agreed = old_logits.argmax(1) == logits.argmax(1)
+        req_agree = bool(int(a['require_agreement'])) if 'require_agreement' in a else True
+        thr = float(a['threshold']) if 'threshold' in a else 0.0
+        gate = np.where(agreed, s_unk, np.minimum(s_unk, thr - 1e-3) - 1.0) if req_agree else s_unk
+        return fused, gate, s_unk, agreed, logits
+
+    def fusion(self, x, vis, old_logits, old_score, is_dark=None):
+        fused, gate, _, _, _ = self.fusion_detailed(x, vis, old_logits, old_score, is_dark=is_dark)
+        return fused, gate
 
 
 class PartZoom:
@@ -243,7 +272,11 @@ class PartZoom:
             images = [im.convert('RGB') if isinstance(im,Image.Image) else Image.fromarray(np.asarray(im)).convert('RGB')
                       for im in crops[begin:begin+max(1,min(self.encoder.batch_size,16))]]
             def forward(batch):
-                pads = np.stack([np.asarray(ImageOps.pad(im,(SIDE,SIDE),method=Image.Resampling.BICUBIC,color=(124,116,104))) for im in batch])
+                gv = int(self.head.a['gate_version']) if 'gate_version' in self.head.a else 1
+                if gv >= 2:
+                    pads = np.stack([np.asarray(letterbox_image(im, size=SIDE)) for im in batch])
+                else:
+                    pads = np.stack([np.asarray(ImageOps.pad(im,(SIDE,SIDE),method=Image.Resampling.BICUBIC,color=(124,116,104))) for im in batch])
                 x = torch.from_numpy(pads).to(self.device).permute(0,3,1,2).float()/255
                 x = (x-x.new_tensor([.485,.456,.406])[None,:,None,None])/x.new_tensor([.229,.224,.225])[None,:,None,None]
                 return self.encoder.model.forward_features(x)
@@ -251,9 +284,16 @@ class PartZoom:
             full = F.normalize(features['x_norm_clstoken'].float()).cpu().numpy()
             probs = self.localizer(F.normalize(features['x_norm_patchtokens'].float(),dim=-1),14).float().softmax(-1).cpu().numpy()
             zooms, visibility = [], []
+            gv = int(self.head.a['gate_version']) if 'gate_version' in self.head.a else 1
             for im,prob in zip(images,probs):
-                gray = np.asarray(im.resize((80,80)).convert('L'),np.float32)
-                sharp.append(float(np.abs(np.diff(gray,axis=0)).mean()+np.abs(np.diff(gray,axis=1)).mean()))
+                small_im = im.resize((80, 80))
+                gray = np.asarray(small_im.convert('L'), np.float32)
+                sh_val = float(np.abs(np.diff(gray, axis=0)).mean() + np.abs(np.diff(gray, axis=1)).mean())
+                if gv >= 2:
+                    rgb_arr = np.asarray(small_im, np.float32)
+                    is_dark = (rgb_arr.mean() < 55.0) or (np.ptp(rgb_arr, axis=2).mean() < 6.0)
+                    sh_val = -max(sh_val, 1e-4) if is_dark else max(sh_val, 1e-4)
+                sharp.append(sh_val)
                 valid = np.asarray(ImageOps.pad(Image.new('L',im.size,255),(SIDE,SIDE),method=Image.Resampling.NEAREST,color=0))
                 valid = valid.reshape(14,16,14,16).mean((1,3))>=127.5
                 p = prob.reshape(14,14,6)
@@ -281,12 +321,19 @@ class PartZoom:
         groups = {}
         for i,key in enumerate(zip(cameras,sequences)):
             groups.setdefault(key,[]).append(i)
-        indices, pooled, visible, old, scores = [], [], [], [], []
-        median = np.median(sharp) + 1e-6
+        indices, pooled, visible, old, scores, darks = [], [], [], [], [], []
+        if "bank_sharp_median" in self.head.a:
+            median = float(np.asarray(self.head.a["bank_sharp_median"]).reshape(-1)[0])
+            if not math.isfinite(median) or median <= 0.0:
+                raise ValueError("Invalid bank_sharp_median in Part-Zoom constants")
+        else:
+            sharp_abs = np.abs(sharp)
+            median = float(np.median(sharp_abs)) + 1e-6
         for (_,track), rows in groups.items():
             indices.append(rows)
             take = np.asarray(rows)[np.linspace(0,len(rows)-1,min(3,len(rows))).round().astype(int)]
             pooled_x, pooled_v = pool_views(x[take],vis[take],sharp[take],median)
+            is_dark_seq = bool(np.mean(sharp[take] < 0) >= 0.5)
             previous_logits = result["fused_scores"][rows].mean(0)
             previous_score = result["known_score"][rows].mean()
             link = (photo_links or {}).get(track)
@@ -296,18 +343,23 @@ class PartZoom:
                 photo_x, photo_v = pool_views(x[ix], vis[ix], sharp[ix], median)
                 pooled_x, pooled_v = pool_views(np.stack((pooled_x,photo_x)), np.stack((pooled_v,photo_v)),
                                                 np.ones(2), 1.)
+                is_dark_seq = is_dark_seq and bool(np.mean(sharp[ix] < 0) >= 0.5)
                 previous_logits = .5 * (previous_logits + result["fused_scores"][ix].mean(0))
                 previous_score = .5 * (previous_score + result["known_score"][ix].mean())
             pooled.append(pooled_x)
             visible.append(pooled_v)
             old.append(previous_logits)
             scores.append(previous_score)
+            darks.append(is_dark_seq)
         logits = np.empty_like(result['fused_scores'])
         known = np.empty(len(x))
         threshold = float(self.head.a['threshold'])
         for i in range(0,len(indices),128):
             sl = slice(i,i+128)
-            batch, gates = self.head.fusion(np.stack(pooled[sl]),np.stack(visible[sl]),np.stack(old[sl]),np.array(scores[sl]))
+            batch, gates = self.head.fusion(
+                np.stack(pooled[sl]), np.stack(visible[sl]), np.stack(old[sl]), np.array(scores[sl]),
+                is_dark=np.array(darks[sl], dtype=bool),
+            )
             for rows,vector,gate in zip(indices[sl],batch,gates):
                 logits[rows] = vector
                 known[rows] = gate
@@ -318,7 +370,7 @@ class PartZoom:
 
 
 def pool_views(x, vis, sharp, median):
-    quality = .5 + .5 * np.clip(sharp / median,.25,2.5)
+    quality = .5 + .5 * np.clip(np.abs(sharp) / median,.25,2.5)
     weights = vis ** 2
     weights[:,:2] = np.maximum(vis[:,:2],.25)
     weights *= quality[:,None]

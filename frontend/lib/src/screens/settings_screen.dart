@@ -1469,18 +1469,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
               selectedClassificationModel != null)
             _SettingsPanel(
               title: '当前模型学习状态',
-              subtitle: '查看学习进度、物种补样和新物种记录',
+              subtitle: selectedClassificationInfo?.usesFrozenClassifier == true
+                  ? '当前模型不支持自动学习'
+                  : '查看学习进度、物种补样和新物种记录',
               icon: Icons.psychology_rounded,
-              child: DinoLearningStatus(
-                key: ValueKey(selectedClassificationModel),
-                apiClient: widget.apiClient,
-                modelPath: selectedClassificationModel,
-                active: widget.isActive && widget.backendReady,
-                onLearned: () {
-                  _modelClassesPath = null;
-                  unawaited(_loadModelClassesForSelection());
-                },
-              ),
+              child: selectedClassificationInfo?.usesFrozenClassifier == true
+                  ? Text(
+                      '${selectedClassificationInfo?.inferenceRecipe == 'tgef' ? 'TGEF' : 'C1'} '
+                      '使用固定模型。人工校验会保存，不会自动更新模型。',
+                    )
+                  : DinoLearningStatus(
+                      key: ValueKey(selectedClassificationModel),
+                      apiClient: widget.apiClient,
+                      modelPath: selectedClassificationModel,
+                      active: widget.isActive && widget.backendReady,
+                      onLearned: () {
+                        _modelClassesPath = null;
+                        unawaited(_loadModelClassesForSelection());
+                      },
+                    ),
             ),
           _SettingsPanel(
             title: '识别物种设置',
@@ -1560,7 +1567,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: const Text('使用 FP16 加速'),
                   subtitle: Text(
                     settings?.gpuAvailable == true
-                        ? 'GPU 检测及 Part-Zoom 神经网络使用半精度，拒识阈值保持原精度'
+                        ? 'GPU 检测使用半精度，拒识阈值保持原精度'
                         : '当前为 CPU 模式，已禁用 FP16',
                   ),
                 ),
@@ -1621,7 +1628,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final selected = _stringList('selected_species_names');
     return SummaryDialogButton(
       summary: _speciesSelectionSummary(selected, speciesNames),
-      onPressed: enabled ? () => _showSpeciesSelectionDialog(speciesNames) : null,
+      onPressed: enabled
+          ? () => _showSpeciesSelectionDialog(speciesNames)
+          : null,
     );
   }
 
@@ -1805,11 +1814,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           icon: Icons.skip_next_rounded,
           child: _LabeledSlider(
             label: strideLabel,
-            value: _int('vid_stride').clamp(minStride,30).toDouble(),
+            value: _int('vid_stride').clamp(minStride, 30).toDouble(),
             min: minStride.toDouble(),
             max: 30,
-            divisions: 30-minStride,
-            valueLabel: _int('vid_stride').clamp(minStride,30).toString(),
+            divisions: 30 - minStride,
+            valueLabel: _int('vid_stride').clamp(minStride, 30).toString(),
             enabled: enabled,
             onChanged: (value) => _set('vid_stride', value.round()),
           ),
@@ -1996,10 +2005,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         value: runtimeChoice,
                         enabled: !_maintenanceBusy,
                         options: const [
-                          _SettingsOption<String>(
-                            value: 'auto',
-                            label: '自动检测',
-                          ),
+                          _SettingsOption<String>(value: 'auto', label: '自动检测'),
                           _SettingsOption<String>(
                             value: 'cpu',
                             label: 'CPU（LiteRT FP32）',
@@ -2017,9 +2023,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       if (canSwitchHealthyVersion) ...[
                         FilledButton(
                           key: const Key('dino-component-switch'),
-                          onPressed: _maintenanceBusy
-                              ? null
-                              : _installDinoV3,
+                          onPressed: _maintenanceBusy ? null : _installDinoV3,
                           child: const Text('安装/切换'),
                         ),
                         const SizedBox(width: 8),
@@ -2039,9 +2043,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         const SizedBox(width: 8),
                         OutlinedButton(
                           key: const Key('dino-component-remove'),
-                          onPressed: _maintenanceBusy
-                              ? null
-                              : _removeDinoV3,
+                          onPressed: _maintenanceBusy ? null : _removeDinoV3,
                           child: const Text('删除'),
                         ),
                       ],
@@ -2476,10 +2478,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       child: _DebugInfoPanel(
         settings: widget.settings,
         apiClient: widget.apiClient,
-        dinoRuntimeDetails: status == null ? null : [
-          if (installed != null) '当前已安装：$installed',
-          _dinoRuntimeChoiceHint(_dinoRuntimeChoice()),
-        ].join('\n'),
+        dinoRuntimeDetails: status == null
+            ? null
+            : [
+                if (installed != null) '当前已安装：$installed',
+                _dinoRuntimeChoiceHint(_dinoRuntimeChoice()),
+              ].join('\n'),
         debugModeSaving: _debugModeSaving,
         onDebugModeChanged: _setDebugMode,
         onShowMessage: widget.onShowMessage,
@@ -3737,7 +3741,6 @@ class _SettingsMenuButton<T> extends StatelessWidget {
     return null;
   }
 }
-
 
 class _SettingsPanel extends StatelessWidget {
   const _SettingsPanel({

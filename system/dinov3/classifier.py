@@ -41,6 +41,11 @@ class DinoV3Prediction:
     frame_classification_score: float | None = None
     frame_classification_margin: float | None = None
 
+    compatibility_evidence: float | None = None
+    discrimination_evidence: float | None = None
+    trust_score: float | None = None
+    top3_cosine: float | None = None
+
     @property
     def confidence_kind(self):
         return ("sigmoid_frame_class_margin" if self.gate_mode == "sequence"
@@ -79,7 +84,7 @@ class DinoV3Prediction:
         raw_ridge = self.raw_ridge_score if self.raw_ridge_score is not None else self.ridge_score
         if self.gate_mode == "sequence":
             box_score = box_thresh = box_acc = None
-        return dict(name=self.best_known_species, conf=self.confidence,
+        candidate = dict(name=self.best_known_species, conf=self.confidence,
                     raw_cls_conf=self.confidence, raw_det_conf=detection_confidence,
                     accepted=self.accepted, known_score=self.known_score,
                     threshold=self.threshold, score_threshold=self.threshold,
@@ -99,6 +104,13 @@ class DinoV3Prediction:
                     frame_classification_margin=self.frame_classification_margin,
                     frame_classification_confidence=self.confidence if self.confidence_kind == "sigmoid_frame_class_margin" else None,
                     registry_id=None, registration_status=None, assistive_match=False)
+        if self.trust_score is not None:
+            candidate.update(trust_score=self.trust_score, top3_cosine=self.top3_cosine,
+                             discrimination_evidence=self.discrimination_evidence)
+        elif self.compatibility_evidence is not None:
+            candidate.update(compatibility_evidence=self.compatibility_evidence,
+                             discrimination_evidence=self.discrimination_evidence)
+        return candidate
 
 
 class DinoV3Classifier:
@@ -122,6 +134,9 @@ class DinoV3Classifier:
 
     @property
     def rejection_metadata(self):
+        if self.uses_dual_evidence:
+            return dict(mode=self.model.inference_recipe, gate=self.model.gate, gate_mode="sequence",
+                        sequence_aggregation="target_track", calibrated=True)
         if self.uses_partzoom:
             return dict(mode="partzoom_hybrid_with_history", gate="partzoom_hybrid",
                         gate_mode="sequence", sequence_aggregation="target_track",
@@ -135,9 +150,17 @@ class DinoV3Classifier:
     def uses_partzoom(self):
         return getattr(self, "partzoom", None) is not None
 
+    @property
+    def uses_dual_evidence(self):
+        from .dual_evidence import FROZEN_RECIPES
+
+        return getattr(self.model, "inference_recipe", None) in FROZEN_RECIPES
+
     def classify_features(self, features, *, camera_ids=None, sequence_ids=None,
                           content_ids=None, site_ids=None, adapted_features=None,
-                          evidence_weights=None, part_views=None, photo_links=None):
+                          evidence_weights=None, part_views=None, photo_links=None,
+                          sharpness=None, capture_times=None, event_ids=None, frame_order=None,
+                          history_eligible=None):
         raw = np.asarray(features, dtype=np.float32)
         if raw.ndim != 2 or raw.shape[1] != 768 or not len(raw) or not np.isfinite(raw).all():
             raise ValueError("DINOv3 features must be finite [N, 768]")
@@ -155,7 +178,12 @@ class DinoV3Classifier:
             raise ValueError("Supply both camera_ids and sequence_ids")
         cameras = camera_ids if camera_ids is not None else ["single"] * len(raw)
         sequences = sequence_ids if sequence_ids is not None else [f"single:{i}" for i in range(len(raw))]
-        if weights is None:
+        if self.uses_dual_evidence:
+            result = self.model.predict(raw, cameras, sequences, contents=content_ids,
+                                        sharpness=sharpness, capture_times=capture_times,
+                                        event_ids=event_ids, frame_order=frame_order,
+                                        history_eligible=history_eligible)
+        elif weights is None:
             result = self.model.predict(raw, cameras, sequences, contents=content_ids,
                                         sites=site_ids, adapted_features=adapted_features)
         else:
@@ -177,6 +205,10 @@ class DinoV3Classifier:
         whitened_norms = result.get("whitened_norms")
         resolved_tracks = result.get("resolved_tracks")
         frame_scores = result.get("classification_scores")
+        compatibility = result.get("compatibility_evidence")
+        discrimination = result.get("discrimination_evidence")
+        trust = result.get("trust_score")
+        near = result.get("top3_cosine")
         suggestions = {}
         if self.local_sample_provider is not None and not np.all(result["accepted"]):
             from .local_candidates import match_local_candidates
@@ -235,7 +267,11 @@ class DinoV3Classifier:
                 gate_mode=result.get("gate_mode", "box_and_sequence"),
                 inference_recipe=("partzoom_hybrid_with_history" if self.uses_partzoom
                                   else getattr(self.model, "inference_recipe", "production_dual")),
-                frame_classification_score=frame_score, frame_classification_margin=frame_margin))
+                frame_classification_score=frame_score, frame_classification_margin=frame_margin,
+                compatibility_evidence=float(compatibility[i]) if compatibility is not None else None,
+                trust_score=float(trust[i]) if trust is not None else None,
+                top3_cosine=float(near[i]) if near is not None else None,
+                discrimination_evidence=float(discrimination[i]) if discrimination is not None else None))
         return output
 
     def classify_crops(self, crops, *, array_color="rgb", **kwargs):
@@ -246,6 +282,10 @@ class DinoV3Classifier:
                 crops = [np.asarray(c)[:,:,::-1] for c in crops]
             views = self.partzoom.encode(crops)
             return self.classify_features(views[0][:,0],part_views=views,**kwargs)
+        if self.uses_dual_evidence:
+            from .dual_evidence import crop_sharpness
+
+            kwargs["sharpness"] = [crop_sharpness(crop, array_color=array_color) for crop in crops]
         return self.classify_features(self.encoder.encode(crops, array_color=array_color), **kwargs)
 
     def classify_event(self, crops, *, array_color="rgb"):

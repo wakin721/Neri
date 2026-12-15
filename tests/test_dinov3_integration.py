@@ -135,6 +135,58 @@ def test_model_services_list_classes_without_loading_encoder(tmp_path, monkeypat
     assert [c.id for c in classes] == [0, 1, 2]
 
 
+def test_model_services_lists_c1_classes_from_the_verified_checkpoint(tmp_path):
+    manifest, checkpoint, _, payload = _make_fake_dinov3_assets(tmp_path)
+    checkpoint = checkpoint.with_suffix(".npz")
+    bank = np.eye(2, 768, dtype=np.float32)
+    np.savez(
+        checkpoint, encoder_sha256=payload["encoder_sha256"],
+        classes=["岩羊", "雪豹"], bank_x=bank, bank_y=[0, 1],
+        bases=[0.65, 0.65], centers=bank, coef=bank, intercept=[0, 0],
+        geom_scale=[[0, 0, 0], [1, 1, 1]], ml_scale=[0, 1], geo_scale=[0, 1],
+        threshold=0.4, bank_sharp_median=5,
+    )
+    payload.update(head_type="dual_evidence_c1", inference_recipe="dual_evidence_c1",
+                   checkpoint=checkpoint.name, checkpoint_sha256=sha256(checkpoint))
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+    classes = model_services.list_model_classes(str(manifest))
+    assert [(row.id, row.name, row.display_name) for row in classes] == [
+        (0, "岩羊", "岩羊"), (1, "雪豹", "雪豹"),
+    ]
+
+    with checkpoint.open("ab") as stream:
+        stream.write(b"corrupted")
+    with pytest.raises(ValueError, match="classifier SHA-256 mismatch"):
+        model_services.list_model_classes(str(manifest))
+
+
+def test_tgef_manifest_catalog_and_frozen_learning(tmp_path):
+    from system.backend.dinov3_learning import learning_status
+    from system.dinov3.runtime import load_dinov3_model
+
+    layout = get_model_layout(tmp_path)
+    manifest, checkpoint, _, payload = _make_fake_dinov3_assets(layout.cls_user)
+    checkpoint = checkpoint.with_suffix(".npz")
+    bank = np.eye(3, 768)
+    np.savez(checkpoint, encoder_sha256=payload["encoder_sha256"], classes=["甲", "乙"],
+             bank_x=bank, bank_y=[0, 1, 1], coef=bank[:2], intercept=[0, 0],
+             threshold=-1.25, bank_sharp_median=2.0, trust_keep=[True] * 3,
+             tgef_scales=[[0, 1]] * 3)
+    payload.update(head_type="tgef", inference_recipe="tgef", display_name="TGEF-test",
+                   checkpoint=checkpoint.name, checkpoint_sha256=sha256(checkpoint))
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    entry = next(m for m in discover_models(layout, "cls") if m.name == "TGEF-test")
+    assert model_services._to_model_info(entry).inference_recipe == "tgef"
+    status = learning_status(manifest, include_species=True)
+    assert status["state"] == "blocked" and status["current_species"] == ["甲", "乙"]
+    assert status["rejection"]["sequence_threshold"] == -1.25
+    assert "target_unknown_recall" not in status["rejection"]
+    runtime = load_dinov3_model(manifest, encoder_factory=MagicMock())
+    assert runtime.classifier.uses_dual_evidence
+    assert runtime.classifier.rejection_metadata["gate"] == "tgef"
+
+
 def test_model_services_rejects_old_dinov3_and_reports_invalid_joint(tmp_path):
     old_manifest = tmp_path / "old.neri.json"
     old_manifest.write_text(

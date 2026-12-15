@@ -70,8 +70,10 @@ def make_mark_validation_items(services_module: Any):
         model_path = request.classification_model_path
         if not model_path:
             return call_original(request)
-        joint_model = _is_joint_model(model_path)
-        if request.action == "unverified" and not joint_model:
+        from .dinov3_learning import _is_fixed_dual_evidence
+        frozen_model = str(model_path).endswith(".neri.json") and _is_fixed_dual_evidence(model_path)
+        joint_model = not frozen_model and _is_joint_model(model_path)
+        if request.action == "unverified" and not (joint_model or frozen_model):
             return call_original(request)
 
         started = time.perf_counter()
@@ -121,10 +123,11 @@ def make_mark_validation_items(services_module: Any):
                 path,
                 detection_data_for(path),
             )
-            if joint_model:
+            if joint_model or frozen_model:
                 from .dinov3_image_feedback import prepare_image_feedback
                 staged_boxes.extend((path, box, queue_action) for box, queue_action in
-                                    prepare_image_feedback(detection_data, path, request.action, operation_id))
+                                    prepare_image_feedback(detection_data, path, request.action, operation_id,
+                                                           allow_learning=joint_model))
             updates.append((path, detection_data, validated))
 
             item = services_module._build_fast_metadata_item(path)
@@ -188,7 +191,7 @@ def make_mark_validation_items(services_module: Any):
             ),
             len(paths),
             persisted_elapsed,
-            "dinov3" if joint_model else "other",
+            "dinov3" if joint_model or frozen_model else "other",
             time.perf_counter() - started,
             operation_id,
         )

@@ -1,4 +1,5 @@
 """Exercise publication, replay calibration, persistence and retry behavior."""
+from contextlib import closing
 import json
 from types import SimpleNamespace
 
@@ -142,6 +143,95 @@ def test_pending_label_change_and_undo(ready, tmp_path):
         assert learning.learning_status(manifest)["pending_count"] == 1
     learning.revert_staged_feedback(manifest, "initial")
     assert learning.learning_status(manifest)["pending_count"] == 0
+
+
+def test_geometry_updates_existing_learned_crop_and_restores_on_undo(ready, tmp_path):
+    manifest, *_ = ready
+    source = tmp_path / "geometry.jpg"
+    _write_image(source, 130)
+    old_bbox = [20, 20, 140, 100]
+    observation_id = make_dinov3_observation_id(source, 0, old_bbox)
+    old_box = {
+        "物种": "C",
+        "边界框": old_bbox,
+        "observation_id": observation_id,
+    }
+
+    learning.stage_feedback(manifest, tmp_path, source, old_box, "update", "confirmed")
+    learning.update_model(manifest)
+    with closing(learning._connect()) as conn:
+        applied = conn.execute(
+            "SELECT * FROM samples WHERE model=? AND observation=?",
+            (learning._key(manifest), observation_id),
+        ).fetchone()
+    assert applied["applied"] == 1
+    assert applied["feature"] is not None
+    assert json.loads(applied["data"])["bbox"] == old_bbox
+
+    new_bbox = [30, 25, 130, 95]
+    learning.stage_feedback(
+        manifest,
+        tmp_path,
+        source,
+        {**old_box, "边界框": new_bbox},
+        "geometry",
+        "geometry-op",
+    )
+    with closing(learning._connect()) as conn:
+        pending = conn.execute(
+            "SELECT * FROM samples WHERE model=? AND observation=?",
+            (learning._key(manifest), observation_id),
+        ).fetchone()
+        operation = conn.execute(
+            "SELECT previous FROM operations WHERE model=? AND observation=? AND operation=?",
+            (learning._key(manifest), observation_id, "geometry-op"),
+        ).fetchone()
+    pending_data = json.loads(pending["data"])
+    assert pending["applied"] == 0
+    assert pending["feature"] is None
+    assert pending_data["bbox"] == new_bbox
+    assert pending_data["species"] == "C"
+    assert "sample_id" not in pending_data
+    assert operation["previous"] is not None
+
+    learning.update_model(manifest)
+    with closing(learning._connect()) as conn:
+        relearned = conn.execute(
+            "SELECT * FROM samples WHERE model=? AND observation=?",
+            (learning._key(manifest), observation_id),
+        ).fetchone()
+    assert relearned["applied"] == 1
+    assert relearned["feature"] is not None
+    assert json.loads(relearned["data"])["bbox"] == new_bbox
+
+    learning.revert_staged_feedback(manifest, "geometry-op")
+    learning.update_model(manifest)
+    with closing(learning._connect()) as conn:
+        restored = conn.execute(
+            "SELECT * FROM samples WHERE model=? AND observation=?",
+            (learning._key(manifest), observation_id),
+        ).fetchone()
+    restored_data = json.loads(restored["data"])
+    assert restored["applied"] == 1
+    assert restored_data["bbox"] == old_bbox
+    assert restored_data["species"] == "C"
+
+    other = tmp_path / "unconfirmed.jpg"
+    _write_image(other, 40)
+    other_id = make_dinov3_observation_id(other, 0, old_bbox)
+    learning.stage_feedback(
+        manifest,
+        tmp_path,
+        other,
+        {"物种": "C", "边界框": new_bbox, "observation_id": other_id},
+        "geometry",
+        "geometry-other",
+    )
+    with closing(learning._connect()) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM samples WHERE model=? AND observation=?",
+            (learning._key(manifest), other_id),
+        ).fetchone() is None
 
 
 @pytest.mark.parametrize("failure", ["encoder", "calibration", "publication", "changed", "conflict", "calibration_hash"])

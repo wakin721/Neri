@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -12,6 +13,8 @@ import '../utils/detection_box_label.dart';
 import '../utils/preview_decode_size.dart';
 import '../utils/validation_video_session.dart';
 import '../utils/video_detection_index.dart';
+
+part 'detection_box_editor.dart';
 
 typedef ValidationVideoBackendFactory = ValidationVideoBackend Function();
 
@@ -38,6 +41,7 @@ class DetectionMediaViewer extends StatelessWidget {
     this.onToggleFavorite,
     this.selectedObservationId,
     this.onDetectionBoxSelected,
+    this.boxEditing,
     @visibleForTesting this.videoBackendFactory,
     @visibleForTesting this.videoLogger,
     super.key,
@@ -51,6 +55,7 @@ class DetectionMediaViewer extends StatelessWidget {
   final VoidCallback? onToggleFavorite;
   final String? selectedObservationId;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
+  final DetectionBoxEditing? boxEditing;
   final ValidationVideoBackendFactory? videoBackendFactory;
   final ValidationVideoLogger? videoLogger;
 
@@ -78,6 +83,7 @@ class DetectionMediaViewer extends StatelessWidget {
                 showDetections: showDetections,
                 onOpenExternal: onOpenExternal,
                 selectedObservationId: selectedObservationId,
+                boxEditing: boxEditing,
                 onDetectionBoxSelected: onDetectionBoxSelected,
                 videoBackendFactory: videoBackendFactory,
                 videoLogger: videoLogger,
@@ -132,6 +138,7 @@ class _MediaContent extends StatelessWidget {
     required this.onOpenExternal,
     this.selectedObservationId,
     this.onDetectionBoxSelected,
+    this.boxEditing,
     this.videoBackendFactory,
     this.videoLogger,
   });
@@ -142,6 +149,7 @@ class _MediaContent extends StatelessWidget {
   final VoidCallback onOpenExternal;
   final String? selectedObservationId;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
+  final DetectionBoxEditing? boxEditing;
   final ValidationVideoBackendFactory? videoBackendFactory;
   final ValidationVideoLogger? videoLogger;
 
@@ -159,6 +167,7 @@ class _MediaContent extends StatelessWidget {
         detectionData: item.detectionData,
         onOpenExternal: onOpenExternal,
         selectedObservationId: selectedObservationId,
+        boxEditing: boxEditing,
         onDetectionBoxSelected: onDetectionBoxSelected,
         backendFactory: videoBackendFactory,
         logger: videoLogger,
@@ -169,6 +178,7 @@ class _MediaContent extends StatelessWidget {
         visibleBoxes: visibleBoxes,
         showDetections: showDetections,
         selectedObservationId: selectedObservationId,
+        boxEditing: boxEditing,
         onDetectionBoxSelected: onDetectionBoxSelected,
       );
     }
@@ -182,6 +192,7 @@ class _ImageMediaViewer extends StatefulWidget {
     required this.showDetections,
     this.selectedObservationId,
     this.onDetectionBoxSelected,
+    this.boxEditing,
   });
 
   final String path;
@@ -189,6 +200,7 @@ class _ImageMediaViewer extends StatefulWidget {
   final bool showDetections;
   final String? selectedObservationId;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
+  final DetectionBoxEditing? boxEditing;
 
   @override
   State<_ImageMediaViewer> createState() => _ImageMediaViewerState();
@@ -271,42 +283,29 @@ class _ImageMediaViewerState extends State<_ImageMediaViewer> {
           ),
           policy: ResizeImagePolicy.fit,
         );
-        return GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onTapUp: widget.onDetectionBoxSelected == null || _imageSize == null
-              ? null
-              : (details) {
-                  final selected = widget.showDetections
-                      ? _hitTestDinoBox(
-                          details.localPosition,
-                          viewport,
-                          _imageSize!,
-                          widget.visibleBoxes,
-                        )
-                      : null;
-                  widget.onDetectionBoxSelected!(selected);
-                },
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              Image(
-                image: imageProvider,
-                key: ValueKey(widget.path),
-                fit: BoxFit.contain,
-                errorBuilder: (context, error, stackTrace) =>
-                    _MissingImagePlaceholder(path: widget.path),
-              ),
-              if (widget.showDetections)
-                RepaintBoundary(
-                  child: CustomPaint(
-                    painter: _DetectionOverlayPainter(
-                      boxes: widget.visibleBoxes,
-                      mediaSize: imageSize,
-                    ),
-                  ),
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Image(
+              image: imageProvider,
+              key: ValueKey(widget.path),
+              fit: BoxFit.contain,
+              errorBuilder: (context, error, stackTrace) =>
+                  _MissingImagePlaceholder(path: widget.path),
+            ),
+            if (widget.showDetections)
+              RepaintBoundary(
+                child: _DetectionOverlay(
+                  key: ValueKey(widget.path),
+                  boxes: widget.visibleBoxes,
+                  mediaSize: imageSize,
+                  viewport: viewport,
+                  selectedId: widget.selectedObservationId,
+                  onSelect: widget.onDetectionBoxSelected,
+                  editing: widget.boxEditing,
                 ),
-            ],
-          ),
+              ),
+          ],
         );
       },
     );
@@ -512,6 +511,7 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
     required this.detectionData,
     this.selectedObservationId,
     this.onDetectionBoxSelected,
+    this.boxEditing,
     this.onBackgroundTap,
     this.index,
     super.key,
@@ -524,6 +524,7 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
   final Map<String, dynamic> detectionData;
   final String? selectedObservationId;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
+  final DetectionBoxEditing? boxEditing;
   final VoidCallback? onBackgroundTap;
   final VideoDetectionIndex? index;
 
@@ -539,27 +540,14 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-        return GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onTapUp: onDetectionBoxSelected == null && onBackgroundTap == null
-              ? null
-              : (details) {
-                  final selected = _hitTestDinoBox(
-                    details.localPosition,
-                    viewport,
-                    mediaSize,
-                    currentBoxes,
-                  );
-                  onDetectionBoxSelected?.call(selected);
-                  if (selected == null) onBackgroundTap?.call();
-                },
-          child: CustomPaint(
-            painter: _DetectionOverlayPainter(
-              boxes: currentBoxes,
-              mediaSize: mediaSize,
-            ),
-            child: const SizedBox.expand(),
-          ),
+        return _DetectionOverlay(
+          boxes: currentBoxes,
+          viewport: viewport,
+          mediaSize: mediaSize,
+          selectedId: selectedObservationId,
+          onSelect: onDetectionBoxSelected,
+          editing: boxEditing,
+          onBackgroundTap: onBackgroundTap,
         );
       },
     );
@@ -666,6 +654,7 @@ class ValidationVideoPlayer extends StatefulWidget {
     required this.onOpenExternal,
     this.selectedObservationId,
     this.onDetectionBoxSelected,
+    this.boxEditing,
     @visibleForTesting this.backendFactory,
     @visibleForTesting this.logger,
     super.key,
@@ -684,6 +673,7 @@ class ValidationVideoPlayer extends StatefulWidget {
   final VoidCallback onOpenExternal;
   final String? selectedObservationId;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
+  final DetectionBoxEditing? boxEditing;
   final ValidationVideoBackendFactory? backendFactory;
   final ValidationVideoLogger? logger;
 
@@ -833,7 +823,15 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
                     detectionData: widget.detectionData,
                     index: _videoBoxIndex,
                     selectedObservationId: widget.selectedObservationId,
-                    onDetectionBoxSelected: widget.onDetectionBoxSelected,
+                    boxEditing: widget.boxEditing,
+                    onDetectionBoxSelected: (box) {
+                      if (box != null &&
+                          widget.boxEditing != null &&
+                          _session.isPlaying) {
+                        unawaited(_session.togglePlayPause());
+                      }
+                      widget.onDetectionBoxSelected?.call(box);
+                    },
                     onBackgroundTap: () =>
                         unawaited(_session.togglePlayPause()),
                   ),
@@ -996,6 +994,8 @@ Rect _fittedMediaRect(Size viewport, Size media) {
   );
 }
 
+bool _normalizedBox(DetectionBox box) => box.bbox[2] <= 1 && box.bbox[3] <= 1;
+
 Rect? _renderRectForBox(DetectionBox box, Size viewport, Size mediaSize) {
   if (box.bbox.length < 4 || viewport.isEmpty || mediaSize.isEmpty) {
     return null;
@@ -1007,7 +1007,7 @@ Rect? _renderRectForBox(DetectionBox box, Size viewport, Size mediaSize) {
   final ymin = box.bbox[1];
   final xmax = box.bbox[2];
   final ymax = box.bbox[3];
-  final isNormalized = xmax <= 1.5 && ymax <= 1.5;
+  final isNormalized = _normalizedBox(box);
   final scaleX = fitted.width / mediaSize.width;
   final scaleY = fitted.height / mediaSize.height;
 
@@ -1045,10 +1045,17 @@ class _TimedBoxMatch {
 }
 
 class _DetectionOverlayPainter extends CustomPainter {
-  _DetectionOverlayPainter({required this.boxes, required this.mediaSize});
+  _DetectionOverlayPainter({
+    required this.boxes,
+    required this.mediaSize,
+    this.selected,
+    this.draft,
+  });
 
   final List<DetectionBox> boxes;
   final Size mediaSize;
+  final DetectionBox? selected;
+  final Rect? draft;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1068,7 +1075,9 @@ class _DetectionOverlayPainter extends CustomPainter {
       final box = boxes[index];
       if (box.bbox.length < 4) continue;
 
-      final rect = _renderRectForBox(box, size, mediaSize);
+      final rect =
+          (identical(box, selected) ? draft : null) ??
+          _renderRectForBox(box, size, mediaSize);
       if (rect == null) continue;
       final fitted = _fittedMediaRect(size, mediaSize);
       final color = detectionBoxColor(box);
@@ -1108,10 +1117,25 @@ class _DetectionOverlayPainter extends CustomPainter {
       canvas.drawRect(bgRect, bgPaint);
       textPainter.paint(canvas, Offset(textX, textY));
     }
+    final active = selected;
+    if (active == null) return;
+    final rect = draft ?? _renderRectForBox(active, size, mediaSize);
+    if (rect == null || rect.isEmpty) return;
+    final edge = Paint()..color = detectionBoxColor(active);
+    final fill = Paint()..color = Colors.white;
+    canvas.drawRect(rect, Paint()..color = edge.color.withValues(alpha: 0.12));
+    for (final handle in _handles) {
+      final center = handle.withinRect(rect);
+      canvas.drawCircle(center, 5, edge);
+      canvas.drawCircle(center, 3.5, fill);
+    }
   }
 
   @override
   bool shouldRepaint(covariant _DetectionOverlayPainter oldDelegate) {
-    return oldDelegate.boxes != boxes || oldDelegate.mediaSize != mediaSize;
+    return oldDelegate.boxes != boxes ||
+        oldDelegate.mediaSize != mediaSize ||
+        oldDelegate.selected != selected ||
+        oldDelegate.draft != draft;
   }
 }

@@ -135,6 +135,10 @@ class DinoFeatureExplanation {
     this.classMargin,
     this.adjustedDistanceScore,
     this.scoreThreshold,
+    this.compatibilityEvidence,
+    this.discriminationEvidence,
+    this.trustScore,
+    this.top3Cosine,
     this.nearestExample,
   });
 
@@ -156,6 +160,12 @@ class DinoFeatureExplanation {
       classMargin: (json['class_margin'] as num?)?.toDouble(),
       adjustedDistanceScore: (json['adjusted_distance_score'] as num?)
           ?.toDouble(),
+      compatibilityEvidence: (json['compatibility_evidence'] as num?)
+          ?.toDouble(),
+      discriminationEvidence: (json['discrimination_evidence'] as num?)
+          ?.toDouble(),
+      trustScore: (json['trust_score'] as num?)?.toDouble(),
+      top3Cosine: (json['top3_cosine'] as num?)?.toDouble(),
       scoreThreshold: (json['score_threshold'] as num?)?.toDouble(),
       nearestSpecies:
           (json['nearest_species'] as List<dynamic>? ?? const <dynamic>[])
@@ -185,6 +195,10 @@ class DinoFeatureExplanation {
   final double? classMargin;
   final double? adjustedDistanceScore;
   final double? scoreThreshold;
+  final double? compatibilityEvidence;
+  final double? discriminationEvidence;
+  final double? trustScore;
+  final double? top3Cosine;
   final List<DinoNearestSpecies> nearestSpecies;
   final DinoFeatureProjection projection;
   final bool currentExampleAvailable;

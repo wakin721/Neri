@@ -11,6 +11,7 @@ import base64
 from contextlib import closing
 import json
 import logging
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -33,6 +34,7 @@ _BOX_METRIC_KEYS = (
     "box_known_score",
     "sequence_known_score",
 )
+_GEOMETRY_BOX_KEYS = ("边界框", "bbox", "box", "xyxy")
 
 _MODEL_CACHE: dict[tuple[str, int], tuple[Any, dict[str, np.ndarray]]] = {}
 _MODEL_CACHE_LOCK = threading.Lock()
@@ -78,6 +80,66 @@ def parse_dinov3_observation_id(observation_id: str) -> tuple[Path, int, list[fl
         return path, index, bbox
     except Exception as exc:  # noqa: BLE001 - invalid ids use KeyError.
         raise KeyError(observation_id) from exc
+
+
+def _canonical_observation_bbox(values: Sequence[Any]) -> tuple[float, ...] | None:
+    if len(values) != 4:
+        return None
+    canonical: list[float] = []
+    for value in values:
+        try:
+            number = round(float(value), 2)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number):
+            return None
+        canonical.append(0.0 if number == 0 else number)
+    return tuple(canonical)
+
+
+def _same_observation_bbox(left: Sequence[Any], right: Sequence[Any]) -> bool:
+    left_bbox = _canonical_observation_bbox(left)
+    right_bbox = _canonical_observation_bbox(right)
+    return left_bbox is not None and left_bbox == right_bbox
+
+
+def _same_dinov3_observation_id(left: str | None, right: str | None) -> bool:
+    left_text = str(left or "").strip()
+    right_text = str(right or "").strip()
+    if not left_text or not right_text:
+        return False
+    if left_text == right_text:
+        return True
+    if not (is_dinov3_observation_id(left_text) and is_dinov3_observation_id(right_text)):
+        return False
+    try:
+        left_path, left_index, left_bbox = parse_dinov3_observation_id(left_text)
+        right_path, right_index, right_bbox = parse_dinov3_observation_id(right_text)
+    except KeyError:
+        return False
+    from system.backend.dino_feedback_service import _path_identity
+
+    return (
+        _path_identity(left_path) == _path_identity(right_path)
+        and left_index == right_index
+        and _same_observation_bbox(left_bbox, right_bbox)
+    )
+
+
+def _box_observation_ids(raw_box: Mapping[str, Any]) -> list[str]:
+    identifiers: list[str] = []
+    own = str(raw_box.get("observation_id") or "").strip()
+    if own:
+        identifiers.append(own)
+    candidates = raw_box.get("候选项") or raw_box.get("candidates")
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if not isinstance(candidate, Mapping):
+                continue
+            candidate_id = str(candidate.get("observation_id") or "").strip()
+            if candidate_id:
+                identifiers.append(candidate_id)
+    return identifiers
 
 
 def is_dinov3_box_mapping(
@@ -166,6 +228,174 @@ def _box_bbox(raw_box: Mapping[str, Any]) -> list[float]:
         return []
 
 
+def _geometry_coordinates(value: Any, *, label: str) -> list[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise ValueError(f"{label} must contain [left, top, right, bottom]")
+    coordinates: list[float] = []
+    for item in value:
+        if isinstance(item, bool):
+            raise ValueError(f"{label} contains non-finite coordinates")
+        try:
+            number = float(item)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{label} contains non-finite coordinates") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"{label} contains non-finite coordinates")
+        coordinates.append(number)
+    if coordinates[2] <= coordinates[0] or coordinates[3] <= coordinates[1]:
+        raise ValueError(f"{label} is degenerate")
+    return coordinates
+
+
+def _is_normalized_geometry(coordinates: Sequence[float]) -> bool:
+    return all(0.0 <= value <= 1.0 for value in coordinates)
+
+
+def _positive_dimension(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _media_dimensions(
+    file_path: Path,
+    detection_data: Mapping[str, Any],
+) -> tuple[float, float] | None:
+    width = _positive_dimension(detection_data.get("width"))
+    height = _positive_dimension(detection_data.get("height"))
+    if width is not None and height is not None:
+        return width, height
+
+    from system.config import SUPPORTED_VIDEO_EXTENSIONS
+
+    if file_path.suffix.lower() not in SUPPORTED_VIDEO_EXTENSIONS:
+        try:
+            from system.backend import services
+
+            item = services._build_metadata_item(file_path)
+            width = _positive_dimension(item.width)
+            height = _positive_dimension(item.height)
+            if width is not None and height is not None:
+                return width, height
+        except Exception:  # noqa: BLE001 - dimension discovery is best effort.
+            pass
+
+    try:
+        import cv2
+
+        capture = cv2.VideoCapture(str(file_path))
+        try:
+            width = _positive_dimension(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = _positive_dimension(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        finally:
+            capture.release()
+        if width is not None and height is not None:
+            return width, height
+    except Exception:  # noqa: BLE001 - invalid media is reported by the caller.
+        pass
+    return None
+
+
+def _same_geometry(
+    left: Sequence[float],
+    right: Sequence[float],
+    *,
+    normalized: bool,
+    width: float | None,
+    height: float | None,
+) -> bool:
+    if normalized:
+        scales = (1.0, 1.0, 1.0, 1.0)
+    else:
+        scales = (width, height, width, height)
+    return all(
+        math.isclose(
+            first,
+            second,
+            rel_tol=0.0,
+            abs_tol=max(1e-6, float(scale) * 1e-6),
+        )
+        for first, second, scale in zip(left, right, scales)
+    )
+
+
+def _validate_geometry_feedback(
+    request: Any,
+    target_box: Mapping[str, Any],
+    file_path: Path,
+    detection_data: Mapping[str, Any],
+) -> tuple[list[float], list[str]]:
+    current_bbox = _geometry_coordinates(_box_bbox(target_box), label="current box")
+    raw_bbox = getattr(request, "bbox", None)
+    raw_previous = getattr(request, "previous_bbox", None)
+    if raw_bbox is None:
+        raise ValueError("bbox is required for geometry feedback")
+    if raw_previous is None:
+        raise ValueError("previous_bbox is required for geometry feedback")
+    bbox = _geometry_coordinates(raw_bbox, label="bbox")
+    previous_bbox = _geometry_coordinates(raw_previous, label="previous_bbox")
+
+    normalized = _is_normalized_geometry(current_bbox)
+    width: float | None = None
+    height: float | None = None
+    if normalized:
+        if not _is_normalized_geometry(previous_bbox):
+            raise ValueError("previous_bbox is outside the normalized bounds")
+        if not _is_normalized_geometry(bbox):
+            raise ValueError("bbox is outside the normalized bounds")
+    else:
+        dimensions = _media_dimensions(file_path, detection_data)
+        if dimensions is None:
+            raise ValueError("media dimensions are required for pixel geometry validation")
+        width, height = dimensions
+        if (
+            current_bbox[0] < 0
+            or current_bbox[1] < 0
+            or current_bbox[2] > width
+            or current_bbox[3] > height
+        ):
+            raise ValueError("current box is outside the media bounds")
+        for label, coordinates in (("bbox", bbox), ("previous_bbox", previous_bbox)):
+            if _is_normalized_geometry(coordinates):
+                raise ValueError(
+                    f"{label} must use the same pixel coordinate system as the original box"
+                )
+            if (
+                coordinates[0] < 0
+                or coordinates[1] < 0
+                or coordinates[2] > width
+                or coordinates[3] > height
+            ):
+                raise ValueError(f"{label} is outside the media bounds")
+
+    if not _same_geometry(
+        previous_bbox,
+        current_bbox,
+        normalized=normalized,
+        width=width,
+        height=height,
+    ):
+        raise ValueError("previous_bbox is stale and does not match the current box")
+
+    existing_id = str(target_box.get("observation_id") or "").strip()
+    if existing_id and not _same_dinov3_observation_id(request.observation_id, existing_id):
+        raise ValueError("observation_id does not match the current box")
+    candidates = target_box.get("候选项") or target_box.get("candidates")
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if not isinstance(candidate, Mapping):
+                continue
+            candidate_id = str(candidate.get("observation_id") or "").strip()
+            if candidate_id and not _same_dinov3_observation_id(request.observation_id, candidate_id):
+                raise ValueError("observation_id does not match the current box")
+    geometry_keys = [key for key in _GEOMETRY_BOX_KEYS if key in target_box]
+    return bbox, geometry_keys or ["边界框"]
+
+
 def _path_key(value: str | Path) -> str:
     try:
         return str(Path(str(value)).expanduser().resolve()).replace("\\", "/").casefold()
@@ -184,36 +414,22 @@ def _locate_raw_box(
     boxes: list[Any],
     observation_id: str,
     decoded: tuple[Path, int, list[float]] | None,
-) -> Mapping[str, Any]:
+) -> dict[str, Any]:
+    # A video can have thousands of boxes. Resolve paths only for a legacy
+    # ID at its encoded index, never once per frame during an exact lookup.
     for box in boxes:
-        if not isinstance(box, Mapping):
-            continue
-        if str(box.get("observation_id") or "") == observation_id:
+        if isinstance(box, dict) and observation_id in _box_observation_ids(box):
             return box
-        candidates = box.get("候选项") or box.get("candidates")
-        if isinstance(candidates, list):
-            for candidate in candidates:
-                if isinstance(candidate, Mapping) and str(candidate.get("observation_id") or "") == observation_id:
-                    return box
     if decoded is not None:
         _path, box_index, bbox = decoded
-        if 0 <= box_index < len(boxes) and isinstance(boxes[box_index], Mapping):
-            return boxes[box_index]
-        if bbox:
-            best: Mapping[str, Any] | None = None
-            best_distance: float | None = None
-            for box in boxes:
-                if not isinstance(box, Mapping):
-                    continue
-                other = _box_bbox(box)
-                if len(other) < 4:
-                    continue
-                distance = sum(abs(left - right) for left, right in zip(bbox[:4], other))
-                if best_distance is None or distance < best_distance:
-                    best = box
-                    best_distance = distance
-            if best is not None:
-                return best
+        if 0 <= box_index < len(boxes) and isinstance(boxes[box_index], dict):
+            candidate = boxes[box_index]
+            identifiers = _box_observation_ids(candidate)
+            if any(_same_dinov3_observation_id(observation_id, value) for value in identifiers):
+                return candidate
+            if not identifiers and bbox and _same_observation_bbox(bbox, _box_bbox(candidate)):
+                return candidate
+            raise ValueError("observation_id does not match the current box")
     raise KeyError(observation_id)
 
 
@@ -457,13 +673,11 @@ def explain_dinov3_observation(
 ) -> dict[str, Any]:
     """Explain a joint-model box without loading the DINOv3 ViT encoder."""
     from system.backend import services
-    from system.dinov3.runtime import read_manifest, resolve_manifest_asset
+    from .dual_evidence import FROZEN_RECIPES, TGEF_RECIPE
+    from .runtime import read_manifest, resolve_manifest_asset
 
     manifest_path = Path(classification_model_path).expanduser().resolve()
     payload = read_manifest(manifest_path)
-    checkpoint_path = resolve_manifest_asset(manifest_path, payload["checkpoint"])
-    model, centroids = _model_and_centroids(checkpoint_path)
-    classes = [str(value) for value in (model.classes if model.classes is not None else [])]
 
     source_path, box_index, bbox = parse_dinov3_observation_id(observation_id)
     detection_data = services._load_detection_data_for_path(source_path, [source_path.parent])
@@ -492,6 +706,24 @@ def explain_dinov3_observation(
         threshold_value = _first_present(primary, "threshold")
     threshold = float(threshold_value) if threshold_value is not None else 0.0
 
+    recipe = primary.get("inference_recipe") or raw_box.get("inference_recipe")
+    if recipe in FROZEN_RECIPES:
+        fields = ("trust_score", "top3_cosine") if recipe == TGEF_RECIPE else ("compatibility_evidence",)
+        return {
+            "species": species, "accepted": accepted, "best_known_species": best_known,
+            "known_score": known_score, "threshold": threshold, "score_threshold": threshold,
+            **{key: raw_box.get(key, primary.get(key)) for key in fields},
+            "discrimination_evidence": raw_box.get("discrimination_evidence", primary.get("discrimination_evidence")),
+            "rejection": {"mode": recipe, "gate_mode": "sequence", "inference_recipe": recipe},
+            "current_example_available": source_path.is_file(),
+            "nearest_example": _nearest_example(source_path, box_index, best_known) if best_known else None,
+        }
+    if payload.get("inference_recipe") in FROZEN_RECIPES:
+        raise ValueError("该记录由其他模型生成，请选择原分类模型或使用当前模型重新识别。")
+
+    checkpoint_path = resolve_manifest_asset(manifest_path, payload["checkpoint"])
+    model, centroids = _model_and_centroids(checkpoint_path)
+    classes = [str(value) for value in (model.classes if model.classes is not None else [])]
     entries = _candidate_entries(raw_box)
     first_species, second_species = _choose_species(best_known, entries, centroids, classes)
     first_vector = centroids.get(first_species)
@@ -639,43 +871,6 @@ def _journal_state(
         conn.commit()
 
 
-def _find_target_box(
-    boxes: list[Any],
-    observation_id: str,
-    decoded: tuple[Path, int, list[float]] | None,
-) -> dict[str, Any]:
-    for box in boxes:
-        if not isinstance(box, dict):
-            continue
-        if str(box.get("observation_id") or "") == observation_id:
-            return box
-        candidates = box.get("候选项") or box.get("candidates")
-        if isinstance(candidates, list):
-            for candidate in candidates:
-                if isinstance(candidate, dict) and str(candidate.get("observation_id") or "") == observation_id:
-                    return box
-    if decoded is not None:
-        _path, box_index, bbox = decoded
-        if 0 <= box_index < len(boxes) and isinstance(boxes[box_index], dict):
-            return boxes[box_index]
-        if bbox:
-            best: dict[str, Any] | None = None
-            best_distance: float | None = None
-            for box in boxes:
-                if not isinstance(box, dict):
-                    continue
-                other = _box_bbox(box)
-                if len(other) < 4:
-                    continue
-                distance = sum(abs(left - right) for left, right in zip(bbox[:4], other))
-                if best_distance is None or distance < best_distance:
-                    best = box
-                    best_distance = distance
-            if best is not None:
-                return best
-    raise KeyError(observation_id)
-
-
 def _set_candidate_name(target_box: dict[str, Any], name: str) -> None:
     candidates = target_box.get("候选项")
     if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
@@ -743,19 +938,34 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
     )
     if not detection_data:
         raise KeyError(request.observation_id)
+    from system.backend.dinov3_image_feedback import restore_frozen_image_labels
+    detection_data = restore_frozen_image_labels(detection_data, file_path)
     boxes = detection_data.get("检测框")
     if not isinstance(boxes, list):
         raise KeyError(request.observation_id)
-    target_box = _find_target_box(boxes, request.observation_id, decoded)
+    target_box = _locate_raw_box(boxes, request.observation_id, decoded)
     was_empty = _confirmed_empty_feedback(detection_data)
     db_paths = services._candidate_detection_dbs_for_roots(roots, recursive=False)
     validation_index = load_validation_index_for_filenames(db_paths, {file_path.name})
     current_validated = validation_index.get(file_path.name)
+    action = str(request.action)
+    geometry_update = (
+        _validate_geometry_feedback(request, target_box, file_path, detection_data)
+        if action == "geometry"
+        else None
+    )
 
     target_box["observation_id"] = request.observation_id
-    candidates = target_box.get("候选项")
-    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
-        candidates[0]["observation_id"] = request.observation_id
+    if geometry_update is None:
+        candidates = target_box.get("候选项")
+        if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+            candidates[0]["observation_id"] = request.observation_id
+    else:
+        candidates = target_box.get("候选项") or target_box.get("candidates")
+        if isinstance(candidates, list):
+            for candidate in candidates:
+                if isinstance(candidate, dict) and candidate.get("observation_id"):
+                    candidate["observation_id"] = request.observation_id
 
     _journal_state(
         operation_id=request.feedback_operation_id,
@@ -766,39 +976,50 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
         validated=current_validated,
     )
 
-    action = str(request.action)
-    species_name = str(request.species_name).strip() if request.species_name is not None else None
-    if action == "update":
-        if not species_name:
-            raise ValueError("species_name is required for update feedback")
-        target_box["物种"] = species_name
-        target_box["feedback_status"] = "confirmed"
-        _set_candidate_name(target_box, species_name)
-    elif action == "empty":
-        target_box["物种"] = "空"
-        target_box["feedback_status"] = "confirmed"
-        _set_candidate_name(target_box, "空")
-    elif action == "correct":
-        current = str(target_box.get("物种") or "").strip()
-        if current in _UNKNOWN_SPECIES:
-            best = str(target_box.get("best_known_species") or "").strip()
-            if best:
-                target_box["物种"] = best
-                _set_candidate_name(target_box, best)
-        target_box["feedback_status"] = "confirmed"
-    elif action == "unverified":
-        target_box.pop("feedback_status", None)
+    if geometry_update is not None:
+        bbox, geometry_keys = geometry_update
+        for key in geometry_keys:
+            target_box[key] = list(bbox)
+        original_box = target_box.get("image_annotation_original")
+        if isinstance(original_box, dict):
+            original_keys = [
+                key for key in _GEOMETRY_BOX_KEYS if key in original_box
+            ] or ["边界框"]
+            for key in original_keys:
+                original_box[key] = list(bbox)
     else:
-        raise ValueError(f"Unsupported DINOv3 feedback action: {action}")
+        species_name = str(request.species_name).strip() if request.species_name is not None else None
+        if action == "update":
+            if not species_name:
+                raise ValueError("species_name is required for update feedback")
+            target_box["物种"] = species_name
+            target_box["feedback_status"] = "confirmed"
+            _set_candidate_name(target_box, species_name)
+        elif action == "empty":
+            target_box["物种"] = "空"
+            target_box["feedback_status"] = "confirmed"
+            _set_candidate_name(target_box, "空")
+        elif action == "correct":
+            current = str(target_box.get("物种") or "").strip()
+            if current in _UNKNOWN_SPECIES:
+                best = str(target_box.get("best_known_species") or "").strip()
+                if best:
+                    target_box["物种"] = best
+                    _set_candidate_name(target_box, best)
+            target_box["feedback_status"] = "confirmed"
+        elif action == "unverified":
+            target_box.pop("feedback_status", None)
+        else:
+            raise ValueError(f"Unsupported DINOv3 feedback action: {action}")
 
-    target_box["label_source"] = "box_annotation"
-    target_box["learning_eligible"] = action in {"correct", "update"}
-    target_box["learning_excluded"] = action == "unverified"
-    annotation = detection_data.get("image_annotation")
-    if action == "unverified" and isinstance(annotation, dict) and annotation.get("species") == target_box.get("物种"):
-        target_box["feedback_status"] = "image_label"
+        target_box["label_source"] = "box_annotation"
+        target_box["learning_eligible"] = action in {"correct", "update"}
+        target_box["learning_excluded"] = action == "unverified"
+        annotation = detection_data.get("image_annotation")
+        if action == "unverified" and isinstance(annotation, dict) and annotation.get("species") == target_box.get("物种"):
+            target_box["feedback_status"] = "image_label"
 
-    _recompute_detection_summary(detection_data)
+        _recompute_detection_summary(detection_data)
     from system.backend.dinov3_learning import stage_feedback, _write_lock
 
     with _write_lock() as conn:
@@ -810,7 +1031,8 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
             detection_data,
             current_validated,
         )
-    _sync_empty_training_contribution(file_path, detection_data, was_empty=was_empty)
+    if geometry_update is None:
+        _sync_empty_training_contribution(file_path, detection_data, was_empty=was_empty)
     from system.backend.dinov3_learning import schedule_learning
     schedule_learning(request.classification_model_path)
     item = services._reload_validation_item(file_path, input_path)
@@ -831,6 +1053,7 @@ def revert_dinov3_feedback_operation(request: Any) -> dict[str, Any]:
         from system.backend.dinov3_learning import revert_staged_feedback
         revert_staged_feedback(model_path, request.feedback_operation_id)
 
+    restored: list[tuple[Path, Path]] = []
     with closing(_open_journal()) as conn:
         rows = conn.execute(
             "SELECT * FROM feedback_ecological_operations WHERE operation_id=? ORDER BY observation_id",
@@ -853,6 +1076,7 @@ def revert_dinov3_feedback_operation(request: Any) -> dict[str, Any]:
                 detection_data,
                 None if validated is None else bool(validated),
             )
+            restored.append((file_path, input_path))
             _sync_empty_training_contribution(file_path, detection_data, was_empty=was_empty)
         conn.execute(
             "DELETE FROM feedback_ecological_operations WHERE operation_id=?",
@@ -862,4 +1086,10 @@ def revert_dinov3_feedback_operation(request: Any) -> dict[str, Any]:
     if model_path:
         from system.backend.dinov3_learning import schedule_learning
         schedule_learning(model_path)
-    return {"operation_id": request.feedback_operation_id, "affected_species": []}
+    result: dict[str, Any] = {
+        "operation_id": request.feedback_operation_id,
+        "affected_species": [],
+    }
+    if len(rows) == 1 and len(restored) == 1:
+        result["item"] = services._reload_validation_item(*restored[0])
+    return result

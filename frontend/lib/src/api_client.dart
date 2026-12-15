@@ -125,6 +125,8 @@ class NeriApiClient extends core.NeriApiClient {
     required String observationId,
     required String action,
     String? speciesName,
+    List<double>? bbox,
+    List<double>? previousBbox,
     required String feedbackOperationId,
   }) async {
     final response = await _http.post(
@@ -136,6 +138,8 @@ class NeriApiClient extends core.NeriApiClient {
         'classification_model_path': classificationModelPath,
         'observation_id': observationId,
         'action': action,
+        if (bbox != null) 'bbox': bbox,
+        if (previousBbox != null) 'previous_bbox': previousBbox,
         if (speciesName != null && speciesName.trim().isNotEmpty)
           'species_name': speciesName.trim(),
         'feedback_operation_id': feedbackOperationId,

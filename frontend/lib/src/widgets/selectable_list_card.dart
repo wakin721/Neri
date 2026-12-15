@@ -185,14 +185,19 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
             padding: const EdgeInsets.only(bottom: _rowGap),
             child: menuBuilder == null
                 ? buildTile()
-                : _LazyMenuAnchor<T>(
-                    item: item,
-                    index: index,
+                : LazyContextMenu(
+                    anchorId: index,
                     menuStyle: widget.menuStyle,
-                    menuChildrenBuilder: menuBuilder,
-                    onMenuOpening: widget.onMenuOpening,
-                    tileBuilder: (context, openMenu) {
-                      return buildTile(onMenuTapDown: openMenu);
+                    builder: (context, openMenu) {
+                      return buildTile(
+                        onMenuTapDown: (details) {
+                          widget.onMenuOpening?.call(index, item);
+                          openMenu(
+                            details.globalPosition,
+                            menuBuilder(context, index, item),
+                          );
+                        },
+                      );
                     },
                   ),
           );
@@ -202,62 +207,51 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
   }
 }
 
-class _LazyMenuAnchor<T> extends StatefulWidget {
-  const _LazyMenuAnchor({
-    required this.item,
-    required this.index,
-    required this.menuChildrenBuilder,
-    required this.tileBuilder,
+/// Builds the menu only when requested, at the pointer in screen coordinates.
+class LazyContextMenu extends StatefulWidget {
+  const LazyContextMenu({
+    super.key,
+    required this.anchorId,
+    required this.builder,
     this.menuStyle,
-    this.onMenuOpening,
   });
 
-  final T item;
-  final int index;
+  final Object anchorId;
   final MenuStyle? menuStyle;
-  final List<Widget> Function(BuildContext context, int index, T item)
-  menuChildrenBuilder;
-  final void Function(int index, T item)? onMenuOpening;
   final Widget Function(
     BuildContext context,
-    void Function(TapDownDetails details) openMenu,
+    void Function(Offset globalPosition, List<Widget> children) openMenu,
   )
-  tileBuilder;
+  builder;
 
   @override
-  State<_LazyMenuAnchor<T>> createState() => _LazyMenuAnchorState<T>();
+  State<LazyContextMenu> createState() => _LazyContextMenuState();
 }
 
-class _LazyMenuAnchorState<T> extends State<_LazyMenuAnchor<T>> {
-  List<Widget> _menuChildren = const <Widget>[];
+class _LazyContextMenuState extends State<LazyContextMenu> {
+  List<Widget> _menuChildren = const [];
 
   @override
-  void didUpdateWidget(covariant _LazyMenuAnchor<T> oldWidget) {
+  void didUpdateWidget(covariant LazyContextMenu oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.index != widget.index) {
-      _menuChildren = const <Widget>[];
-    }
+    if (oldWidget.anchorId != widget.anchorId) _menuChildren = const [];
   }
 
   void _openMenu(
     BuildContext context,
     MenuController controller,
-    TapDownDetails details,
+    Offset globalPosition,
+    List<Widget> children,
   ) {
-    widget.onMenuOpening?.call(widget.index, widget.item);
-    setState(() {
-      _menuChildren = widget.menuChildrenBuilder(
-        context,
-        widget.index,
-        widget.item,
-      );
-    });
+    final anchor = context.findRenderObject()! as RenderBox;
+    final position = anchor.globalToLocal(globalPosition);
+    setState(() => _menuChildren = children);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || !identical(_menuChildren, children)) return;
       if (controller.isOpen) {
         controller.close();
       }
-      controller.open(position: details.localPosition);
+      controller.open(position: position);
     });
   }
 
@@ -268,9 +262,10 @@ class _LazyMenuAnchorState<T> extends State<_LazyMenuAnchor<T>> {
       clipBehavior: Clip.antiAlias,
       menuChildren: _menuChildren,
       builder: (context, controller, child) {
-        return widget.tileBuilder(
+        return widget.builder(
           context,
-          (details) => _openMenu(context, controller, details),
+          (position, children) =>
+              _openMenu(context, controller, position, children),
         );
       },
     );

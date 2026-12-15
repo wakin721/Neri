@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 from .encoder import FEATURE_DIM, PREPROCESSING, sha256
 from .experiment import PRODUCTION_RECIPE, head_type
 from .display import model_display_name
+from .dual_evidence import FROZEN_RECIPES, TGEF_RECIPE
 
 ARCHITECTURE = "dinov3_vitb16"
 HEAD_TYPE = "ridge_within"
@@ -49,8 +50,18 @@ def read_manifest(path):
         or not isinstance(payload.get("supports_video_all"), bool)
     ):
         raise ValueError("Unsupported DINOv3 Ridge/Within manifest contract")
-    expected_head = ("partzoom_hybrid_with_history" if "partzoom" in payload
-                     else head_type(payload.get("inference_recipe", PRODUCTION_RECIPE)))
+    recipe = payload.get("inference_recipe", PRODUCTION_RECIPE)
+    if recipe in FROZEN_RECIPES:
+        expected_head = recipe
+        if any(key in payload for key in ("partzoom", "calibration", "calibration_sha256",
+                                          "local_learning_mode", "learning_family_id")):
+            raise ValueError("Frozen models require a stand-alone calibrated checkpoint")
+    else:
+        expected_head = "partzoom_hybrid_with_history" if "partzoom" in payload else head_type(recipe)
+    if "encoder_precision" in payload and (
+        recipe not in FROZEN_RECIPES or payload["encoder_precision"] not in {"cuda_bfloat16", "float32"}
+    ):
+        raise ValueError("Unsupported DINOv3 encoder precision")
     if payload.get("head_type") != expected_head:
         raise ValueError("DINOv3 head type and inference recipe differ")
     if payload.get("local_learning_mode") not in (None, CANDIDATE_MEMORY_MODE):
@@ -68,6 +79,8 @@ def read_manifest(path):
     if not checkpoint.is_file():
         raise ValueError("DINOv3 checkpoint must be a file")
     weights = resolve_manifest_asset(path, payload.get("encoder_weights"))
+    if recipe in FROZEN_RECIPES and encoder_backend != "pytorch":
+        raise ValueError("Frozen models require the calibrated PyTorch encoder")
     if encoder_backend == "litert":
         _validate_sha256(payload.get("encoder_litert_sha256"), "encoder_litert_sha256")
         if not weights.is_file() or weights.suffix.lower() not in {".tflite", ".litert"}:
@@ -129,6 +142,8 @@ def load_manifest_encoder(manifest_path, payload, device=None, *, encoder_factor
         factory = _encoder.DinoV3Encoder
     else:
         factory = encoder_factory
+    if payload.get("encoder_precision") == "cuda_bfloat16":
+        kwargs["cuda_bfloat16"] = True
     return factory(weights, code, payload["encoder_sha256"], device=device, **kwargs)
 
 
@@ -148,8 +163,26 @@ class DinoV3Runtime:
         self.classifier.encoder = None
 
 
-def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shared_learning=True, **_kwargs):
+def load_manifest_checkpoint(manifest_path, payload):
+    """Verify and load the classifier head without constructing its encoder."""
+    checkpoint = resolve_manifest_asset(manifest_path, payload["checkpoint"])
+    if sha256(checkpoint) != payload["checkpoint_sha256"]:
+        raise ValueError("DINOv3 classifier SHA-256 mismatch")
+    if payload.get("inference_recipe") == TGEF_RECIPE:
+        from .tgef import TGEFModel
+
+        return TGEFModel.load(checkpoint, payload["encoder_sha256"])
+    if payload.get("inference_recipe") in FROZEN_RECIPES:
+        from .dual_evidence import DualEvidenceModel
+
+        return DualEvidenceModel.load(checkpoint, payload["encoder_sha256"])
+
     from .model import DinoV3RidgeWithinModel
+
+    return DinoV3RidgeWithinModel.load(checkpoint)
+
+
+def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shared_learning=True, **_kwargs):
     from .classifier import DinoV3Classifier
 
     path = Path(model_path).expanduser().resolve()
@@ -159,20 +192,18 @@ def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shar
     if use_shared_learning and family_descriptor(path,payload) is not None:
         from system.backend.dinov3_learning import resolve_learning_snapshot
         path,payload=resolve_learning_snapshot(path,payload)
-    checkpoint = resolve_manifest_asset(path, payload["checkpoint"])
-    if sha256(checkpoint) != payload["checkpoint_sha256"]:
-        raise ValueError("DINOv3 classifier SHA-256 mismatch")
-    model = DinoV3RidgeWithinModel.load(checkpoint)
-    if model.inference_recipe != payload.get("inference_recipe", PRODUCTION_RECIPE):
-        raise ValueError("DINOv3 checkpoint and manifest inference recipes differ")
-    if model.dimension != FEATURE_DIM:
-        raise ValueError("DINOv3 model must use 768-dimensional CLS features")
-    if model.provenance.get("encoder_sha256") != payload["encoder_sha256"]:
-        raise ValueError("DINOv3 model and encoder provenance differ")
-    if model.provenance.get("preprocessing") != PREPROCESSING:
-        raise ValueError("DINOv3 preprocessing provenance differs")
-    if model.calibration is None:
-        raise ValueError("DINOv3 model requires calibration before deployment")
+    model = load_manifest_checkpoint(path, payload)
+    if payload.get("inference_recipe") not in FROZEN_RECIPES:
+        if model.inference_recipe != payload.get("inference_recipe", PRODUCTION_RECIPE):
+            raise ValueError("DINOv3 checkpoint and manifest inference recipes differ")
+        if model.dimension != FEATURE_DIM:
+            raise ValueError("DINOv3 model must use 768-dimensional CLS features")
+        if model.provenance.get("encoder_sha256") != payload["encoder_sha256"]:
+            raise ValueError("DINOv3 model and encoder provenance differ")
+        if model.provenance.get("preprocessing") != PREPROCESSING:
+            raise ValueError("DINOv3 preprocessing provenance differs")
+        if model.calibration is None:
+            raise ValueError("DINOv3 model requires calibration before deployment")
     encoder = load_manifest_encoder(
         path,
         payload,

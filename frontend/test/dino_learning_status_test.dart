@@ -118,6 +118,85 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  test('C1 and TGEF classifier metadata disables automatic learning', () {
+    ModelInfo model(String recipe) => ModelInfo.fromJson({
+      'name': 'frozen',
+      'path': 'frozen.neri.json',
+      'backend': 'dinov3',
+      'kind': 'cls',
+      'inference_recipe': recipe,
+    });
+
+    expect(model('dual_evidence_c1').usesFrozenClassifier, isTrue);
+    expect(model('dual_evidence_c1').supportsDinoLearning, isFalse);
+    expect(model('tgef').usesFrozenClassifier, isTrue);
+    expect(model('tgef').supportsDinoLearning, isFalse);
+    expect(model('production_dual').supportsDinoLearning, isTrue);
+  });
+
+  testWidgets('settings replace TGEF learning controls with a frozen notice', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1400, 1100));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var learningRequests = 0;
+    final api = NeriApiClient(
+      httpClient: MockClient((request) async {
+        if (request.url.path == '/api/dino/learning/status') {
+          learningRequests++;
+        }
+        if (request.url.path.endsWith('/classes')) {
+          return http.Response('[]', 200);
+        }
+        return response({});
+      }),
+    );
+    addTearDown(api.close);
+    final theme = ValueNotifier(const ThemeSettings());
+    addTearDown(theme.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsScreen(
+            settings: NeriSettings.fromJson({
+              'selected_classification_model': 'tgef.neri.json',
+              'available_classification_models': [
+                {
+                  'name': 'TGEF',
+                  'path': 'tgef.neri.json',
+                  'backend': 'dinov3',
+                  'kind': 'cls',
+                  'inference_recipe': 'tgef',
+                },
+              ],
+            }),
+            autoGroupInferredBurstSize: null,
+            apiClient: api,
+            themeNotifier: theme,
+            onUpdateTheme: (_) {},
+            closeBehavior: 'ask',
+            onCloseBehaviorChanged: (_) {},
+            onSaveSettings: (_) async {},
+            onCheckForUpdates:
+                ({required channel, required downloadSource}) async {},
+            onShowMessage: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(learningRequests, 0);
+    expect(find.byType(DinoLearningStatus), findsNothing);
+    expect(
+      find.text('TGEF 使用固定模型。人工校验会保存，不会自动更新模型。'),
+      findsOneWidget,
+    );
+    expect(find.text('当前模型不支持自动学习'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'automatically refreshes running to completed and stops when inactive',
     (tester) async {

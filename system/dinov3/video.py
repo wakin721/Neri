@@ -82,7 +82,8 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
     ordered = sorted(frames, key=lambda frame: frame[0])
     crops = []
     records = []
-    camera = camera_id_for_path(path, root=input_path)
+    dual_evidence = getattr(classifier, "uses_dual_evidence", False) is True
+    camera = camera_id_for_path(path, root=None if dual_evidence else input_path)
     for order, frame_index, data, frame_crops in ordered:
         check_cancelled()
         expected = data.get("detection_box_indices")
@@ -98,7 +99,7 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
                 detector_category=crop.detector_category,
                 date_taken=None, frame_seconds=frame_index / fps, sample_order=order,
                 normalized_box=(normalized_box(crop.bbox,*frame_size)
-                                if getattr(classifier, "uses_partzoom", False) is True else None),
+                                if dual_evidence or getattr(classifier, "uses_partzoom", False) is True else None),
             ))
             crops.append(crop)
 
@@ -119,7 +120,10 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
         except ImportError:
             limits = nullcontext()
         extra = {}
-        if getattr(classifier, "uses_partzoom", False) is True:
+        if dual_evidence:
+            extra.update(sharpness=[crop.sharpness for crop in crops],
+                         frame_order=[record["sample_order"] for record in records])
+        elif getattr(classifier, "uses_partzoom", False) is True:
             from .partzoom import restore_views
             extra["part_views"] = restore_views(crops)
         with limits:

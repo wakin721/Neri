@@ -58,7 +58,7 @@ class DinoRejectionScores extends StatelessWidget {
             children: [
               const Tooltip(
                 message:
-                    'DINO 拒识判定分数（只读）\n以下为该图本次识别时记录的原始分数与当时门限，自动学习后不会覆盖历史判定。\n分数越低越易拒识；双门控模型要求单框和序列均通过，实验模型按事件门控接纳。\n数字右侧为门限，悬停可查看完整比较；内容较多时可横向拖动。',
+                    'DINO 拒识判定分数（只读）\n以下为该图本次识别时记录的原始分数与当时门限，自动学习后不会覆盖历史判定。\n分数越低越易拒识；双门控模型要求单框和序列均通过，实验模型按事件门控接纳，TGEF 以分数 ≥ 阈值放行。\n数字右侧为门限，悬停可查看完整比较；内容较多时可横向拖动。',
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -157,6 +157,14 @@ class DinoRejectionScores extends StatelessWidget {
                 '探测证据 ${info.rawDetConf?.toStringAsFixed(3) ?? '—'}',
                 style: theme.textTheme.bodySmall,
               ),
+            )
+          else if (info.isTgefSingleGate)
+            _gate(
+              context,
+              'TGEF',
+              info.tgefScore,
+              info.tgefThreshold,
+              info.tgefPassed,
             )
           else if (info.isExperimentSingleGate)
             _gate(

@@ -1,6 +1,7 @@
 """Neri1.1 box explanations, crop examples, and local feedback persistence."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -36,6 +37,9 @@ def contribution_queue(tmp_path, monkeypatch):
         privacy_blurrer=lambda image: (image, 0),
     )
     monkeypatch.setattr("system.training.get_queue", lambda: queue)
+    # Background model updates have their own integration tests. Do not let
+    # them outlive the temporary feedback database in this suite.
+    monkeypatch.setattr("system.backend.dinov3_learning.schedule_learning", lambda *_: None)
     yield queue
     queue.stop()
 
@@ -412,6 +416,8 @@ def _feedback_request(
     action: str,
     *,
     species_name: str | None = None,
+    bbox: list[float] | None = None,
+    previous_bbox: list[float] | None = None,
     operation_id: str = "op-1",
 ):
     return SimpleNamespace(
@@ -421,6 +427,8 @@ def _feedback_request(
         observation_id=observation_id,
         action=action,
         species_name=species_name,
+        bbox=bbox,
+        previous_bbox=previous_bbox,
         feedback_operation_id=operation_id,
     )
 
@@ -473,7 +481,10 @@ def test_dinov3_box_feedback_journals_and_reverts(
     revert = revert_dinov3_feedback_operation(
         SimpleNamespace(feedback_operation_id="op-update")
     )
-    assert revert == {"operation_id": "op-update", "affected_species": []}
+    assert revert["operation_id"] == "op-update"
+    assert revert["affected_species"] == []
+    assert isinstance(revert["item"], DetectionItem)
+    assert revert["item"].detection_data["检测框"][0]["边界框"] == [10, 10, 80, 80]
     restored = get_detection(str(db_path), source.stem)
     assert restored["检测框"][0]["物种"] == "A"
     assert "feedback_status" not in restored["检测框"][0]
@@ -481,6 +492,611 @@ def test_dinov3_box_feedback_journals_and_reverts(
         assert conn.execute(
             "SELECT COUNT(*) FROM feedback_ecological_operations"
         ).fetchone()[0] == 0
+
+
+def test_dinov3_box_geometry_save_reload_undo_preserves_identity_evidence_and_count(
+    deployed,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "a.jpg"
+    _write_image(source)
+    raw_box = _box(
+        "A",
+        bbox=(10, 20, 80, 90),
+        candidates=[
+            _candidate("A", 0.8, best_known_species="A"),
+            _candidate("B", 0.6, best_known_species="B"),
+        ],
+    )
+    original_candidates = deepcopy(raw_box["候选项"])
+    other_box = _box("B", bbox=(90, 20, 150, 90), best="B")
+    annotation = {
+        "source": "human",
+        "species": "A,B",
+        "count": "1,1",
+        "operation_id": "human-count",
+    }
+    db_path = _write_detection_db(
+        media,
+        [
+            (
+                source,
+                {
+                    "检测框": [raw_box, other_box],
+                    "物种名称": "A,B",
+                    "物种数量": "1,1",
+                    "最低置信度": "人工校验",
+                    "image_annotation": deepcopy(annotation),
+                    "sequence_completed": True,
+                },
+            )
+        ],
+    )
+    observation_id = make_dinov3_observation_id(source, 0, raw_box["边界框"])
+
+    result = apply_dinov3_box_feedback(
+        _feedback_request(
+            deployed,
+            source,
+            observation_id,
+            "geometry",
+            bbox=[15, 18, 95, 105],
+            previous_bbox=[10, 20, 80, 90],
+            operation_id="op-geometry",
+        )
+    )
+    box = result["item"].detection_data["检测框"][0]
+    assert box["边界框"] == [15.0, 18.0, 95.0, 105.0]
+    assert box["observation_id"] == observation_id
+    assert box["物种"] == "A"
+    assert box["置信度"] == 0.9
+    assert box["候选项"] == original_candidates
+    assert "feedback_status" not in box
+    assert "learning_eligible" not in box
+    assert "label_source" not in box
+    assert result["item"].detection_boxes[0]["bbox"] == [15.0, 18.0, 95.0, 105.0]
+    assert result["item"].detection_boxes[0]["observation_id"] == observation_id
+    assert result["item"].detection_boxes[1]["bbox"] == [90.0, 20.0, 150.0, 90.0]
+    assert result["item"].detection_data["物种名称"] == "A,B"
+    assert result["item"].detection_data["物种数量"] == "1,1"
+    assert result["item"].detection_data["image_annotation"] == annotation
+    assert get_detection(str(db_path), source.stem)["检测框"][0]["边界框"] == [
+        15.0,
+        18.0,
+        95.0,
+        105.0,
+    ]
+
+    with pytest.raises(ValueError, match="stale"):
+        apply_dinov3_box_feedback(
+            _feedback_request(
+                deployed,
+                source,
+                observation_id,
+                "geometry",
+                bbox=[16, 18, 95, 105],
+                previous_bbox=[10, 20, 80, 90],
+                operation_id="op-stale",
+            )
+        )
+    assert get_detection(str(db_path), source.stem)["检测框"][0]["边界框"] == [
+        15.0,
+        18.0,
+        95.0,
+        105.0,
+    ]
+
+    reverted = revert_dinov3_feedback_operation(
+        SimpleNamespace(
+            classification_model_path=str(deployed),
+            feedback_operation_id="op-geometry",
+        )
+    )
+    assert reverted["operation_id"] == "op-geometry"
+    assert reverted["affected_species"] == []
+    restored_box = reverted["item"].detection_data["检测框"][0]
+    assert restored_box["边界框"] == [10, 20, 80, 90]
+    assert restored_box["observation_id"] == observation_id
+    assert restored_box["物种"] == "A"
+    assert restored_box["候选项"] == original_candidates
+    assert reverted["item"].detection_data["image_annotation"] == annotation
+    assert reverted["item"].detection_data["物种数量"] == "1,1"
+
+
+def test_dinov3_box_geometry_supports_normalized_coordinates(
+    deployed,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "normalized.jpg"
+    _write_image(source)
+    raw_box = _box("A", bbox=(0.1, 0.2, 0.6, 0.7), candidates=[])
+    _write_detection_db(
+        media,
+        [(source, {"检测框": [raw_box], "sequence_completed": True})],
+    )
+    observation_id = make_dinov3_observation_id(source, 0, raw_box["边界框"])
+
+    result = apply_dinov3_box_feedback(
+        _feedback_request(
+            deployed,
+            source,
+            observation_id,
+            "geometry",
+            bbox=[0.15, 0.25, 0.75, 0.85],
+            previous_bbox=[0.1, 0.2, 0.6, 0.7],
+            operation_id="normalized-geometry",
+        )
+    )
+    assert result["item"].detection_data["检测框"][0]["边界框"] == [
+        0.15,
+        0.25,
+        0.75,
+        0.85,
+    ]
+    assert result["item"].detection_boxes[0]["bbox"] == [0.15, 0.25, 0.75, 0.85]
+    assert result["item"].detection_boxes[0]["observation_id"] == observation_id
+
+    with pytest.raises(ValueError, match="bounds"):
+        apply_dinov3_box_feedback(
+            _feedback_request(
+                deployed,
+                source,
+                observation_id,
+                "geometry",
+                bbox=[0.15, 0.25, 1.2, 0.85],
+                previous_bbox=[0.15, 0.25, 0.75, 0.85],
+                operation_id="normalized-oob",
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("bbox", "previous_bbox", "match"),
+    [
+        (None, [10, 20, 80, 90], "bbox"),
+        ([15, 18, 95, 105], None, "previous_bbox"),
+        ([15, 18, 95], [10, 20, 80, 90], "bbox"),
+        ([15, float("nan"), 95, 105], [10, 20, 80, 90], "non-finite"),
+        ([15, 18, float("inf"), 105], [10, 20, 80, 90], "non-finite"),
+        ([10, 18, 10, 105], [10, 20, 80, 90], "degenerate"),
+        ([15, 18, 95, 105], [10, 20, 10, 90], "previous_bbox.*degenerate"),
+        ([15, 18, 95, 105], [10, float("nan"), 80, 90], "previous_bbox.*non-finite"),
+        ([15, 18, 161, 105], [10, 20, 80, 90], "bounds"),
+        ([-1, 18, 95, 105], [10, 20, 80, 90], "bounds"),
+        ([0.1, 0.1, 0.5, 0.5], [10, 20, 80, 90], "same pixel coordinate"),
+        ([15, 18, 95, 105], [11, 20, 80, 90], "stale"),
+        ([15, 18, 95, 105], [0.1, 0.2, 0.6, 0.7], "same pixel coordinate"),
+    ],
+)
+def test_dinov3_box_geometry_rejects_invalid_or_stale_requests(
+    deployed,
+    tmp_path,
+    monkeypatch,
+    bbox,
+    previous_bbox,
+    match,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "a.jpg"
+    _write_image(source)
+    raw_box = _box("A", bbox=(10, 20, 80, 90))
+    db_path = _write_detection_db(
+        media,
+        [(source, {"检测框": [raw_box], "sequence_completed": True})],
+    )
+    observation_id = make_dinov3_observation_id(source, 0, raw_box["边界框"])
+
+    with pytest.raises(ValueError, match=match):
+        apply_dinov3_box_feedback(
+            _feedback_request(
+                deployed,
+                source,
+                observation_id,
+                "geometry",
+                bbox=bbox,
+                previous_bbox=previous_bbox,
+                operation_id="invalid-geometry",
+            )
+        )
+    assert get_detection(str(db_path), source.stem)["检测框"][0]["边界框"] == [
+        10,
+        20,
+        80,
+        90,
+    ]
+    journal = tmp_path / "state" / "dinov3_feedback_journal.sqlite3"
+    if journal.exists():
+        with sqlite3.connect(str(journal)) as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM feedback_ecological_operations"
+            ).fetchone()[0] == 0
+
+
+def test_dinov3_box_geometry_rejects_mismatched_observation_id(
+    deployed,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "a.jpg"
+    _write_image(source)
+    raw_box = _box("A", bbox=(10, 20, 80, 90))
+    second_box = _box("B", bbox=(90, 20, 150, 90), best="B")
+    _write_detection_db(
+        media,
+        [(source, {"检测框": [raw_box, second_box], "sequence_completed": True})],
+    )
+    observation_id = make_dinov3_observation_id(source, 0, raw_box["边界框"])
+    different_id = make_dinov3_observation_id(source, 0, second_box["边界框"])
+    with pytest.raises(ValueError, match="observation_id"):
+        apply_dinov3_box_feedback(
+            _feedback_request(
+                deployed,
+                source,
+                different_id,
+                "geometry",
+                bbox=[15, 18, 95, 105],
+                previous_bbox=[10, 20, 80, 90],
+                operation_id="wrong-observation",
+            )
+        )
+    assert observation_id != different_id
+
+
+def test_dinov3_observation_id_equivalence_checks_path_index_and_bbox(tmp_path):
+    from system.dinov3.observation_support import _same_dinov3_observation_id
+
+    media = tmp_path / "openai.codex"
+    media.mkdir()
+    source = media / "photo.jpg"
+    variant = tmp_path / "OpenAI.Codex" / "photo.jpg"
+    original = make_dinov3_observation_id(source, 1, [10, 20, 80, 90])
+    equivalent = make_dinov3_observation_id(variant, 1, [10.0, 20.0, 80.0, 90.0])
+    assert original != equivalent
+    assert _same_dinov3_observation_id(original, equivalent)
+    assert not _same_dinov3_observation_id(
+        original,
+        make_dinov3_observation_id(variant, 2, [10, 20, 80, 90]),
+    )
+    assert not _same_dinov3_observation_id(
+        original,
+        make_dinov3_observation_id(variant, 1, [11, 20, 80, 90]),
+    )
+    other = tmp_path / "other" / "photo.jpg"
+    assert not _same_dinov3_observation_id(
+        original,
+        make_dinov3_observation_id(other, 1, [10, 20, 80, 90]),
+    )
+
+
+def test_dinov3_box_geometry_matches_equivalent_path_case_for_legacy_tgef(
+    tmp_path,
+    monkeypatch,
+):
+    from system.backend.dino_feedback_api import (
+        DinoV3BoxFeedbackRequest,
+        dino_feedback_router,
+    )
+    from system.backend.models import ValidationMarkRequest
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "openai.codex"
+    media.mkdir()
+    source = media / "photo.jpg"
+    _write_image(source)
+    _write_detection_db(
+        media,
+        [
+            (
+                source,
+                {
+                    "物种名称": "中亚兔",
+                    "物种数量": "1",
+                    "最低置信度": "人工校验",
+                    "sequence_completed": True,
+                    "检测框": [
+                        _box("赤狐", best="赤狐", inference_recipe="tgef"),
+                        _box(
+                            "空",
+                            best="中亚兔",
+                            bbox=(90, 10, 120, 80),
+                            inference_recipe="tgef",
+                            feedback_status="confirmed",
+                            label_source="box_annotation",
+                        ),
+                    ],
+                },
+            )
+        ],
+    )
+    manifest = tmp_path / "fixed.neri.json"
+    manifest.write_text(
+        json.dumps(
+            dict(backend="dinov3", head_type="tgef", inference_recipe="tgef")
+        ),
+        encoding="utf-8",
+    )
+    resolved = source.resolve()
+    variant = resolved.parent.parent / resolved.parent.name.swapcase() / resolved.name
+    request_id = make_dinov3_observation_id(variant, 0, [10, 10, 80, 80])
+    resolved_id = make_dinov3_observation_id(resolved, 0, [10, 10, 80, 80])
+    assert request_id != resolved_id
+
+    routes = {route.path: route.endpoint for route in dino_feedback_router().routes}
+    moved = routes["/api/dino/feedback/box"](
+        DinoV3BoxFeedbackRequest(
+            input_path=str(media),
+            file_path=str(source),
+            classification_model_path=str(manifest),
+            observation_id=request_id,
+            action="geometry",
+            bbox=[15, 18, 95, 105],
+            previous_bbox=[10, 10, 80, 80],
+            feedback_operation_id="legacy-tgef-geometry",
+        )
+    )
+    box = moved["item"].detection_data["检测框"][0]
+    assert box["边界框"] == [15.0, 18.0, 95.0, 105.0]
+    assert box["物种"] == "中亚兔"
+    assert box["候选项"][0]["name"] == "赤狐"
+    assert box["observation_id"] == request_id
+    assert box["image_annotation_original"]["边界框"] == [15.0, 18.0, 95.0, 105.0]
+    assert moved["item"].detection_data["image_annotation"]["count"] == "1"
+
+    unverified = services.mark_validation_item(
+        ValidationMarkRequest(
+            input_path=str(media),
+            file_path=str(source),
+            classification_model_path=str(manifest),
+            action="unverified",
+            feedback_operation_id="legacy-tgef-unverify",
+        )
+    )
+    restored_box = unverified.detection_data["检测框"][0]
+    assert restored_box["边界框"] == [15.0, 18.0, 95.0, 105.0]
+    assert restored_box["物种"] == "赤狐"
+    assert "image_annotation" not in unverified.detection_data
+
+
+def test_dinov3_box_geometry_position_survives_whole_image_unverified(
+    deployed,
+    tmp_path,
+    monkeypatch,
+):
+    from system.backend.models import ValidationMarkRequest
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "a.jpg"
+    _write_image(source)
+    raw_box = _box("A", bbox=(10, 20, 80, 90))
+    _write_detection_db(
+        media,
+        [
+            (
+                source,
+                {
+                    "检测框": [raw_box],
+                    "物种名称": "A",
+                    "物种数量": "1",
+                    "sequence_completed": True,
+                },
+            )
+        ],
+    )
+    marked = services.mark_validation_item(
+        ValidationMarkRequest(
+            input_path=str(media),
+            file_path=str(source),
+            classification_model_path=str(deployed),
+            action="update",
+            species_name="B",
+            species_count="1",
+            feedback_operation_id="whole-image-label",
+        )
+    )
+    box = marked.detection_data["检测框"][0]
+    assert box["image_annotation_original"]["边界框"] == [10, 20, 80, 90]
+
+    moved = apply_dinov3_box_feedback(
+        _feedback_request(
+            deployed,
+            source,
+            marked.detection_boxes[0]["observation_id"],
+            "geometry",
+            bbox=[15, 18, 95, 105],
+            previous_bbox=[10, 20, 80, 90],
+            operation_id="move-whole-image-box",
+        )
+    )
+    moved_box = moved["item"].detection_data["检测框"][0]
+    assert moved_box["边界框"] == [15.0, 18.0, 95.0, 105.0]
+    assert moved_box["image_annotation_original"]["边界框"] == [
+        15.0,
+        18.0,
+        95.0,
+        105.0,
+    ]
+
+    unverified = services.mark_validation_item(
+        ValidationMarkRequest(
+            input_path=str(media),
+            file_path=str(source),
+            classification_model_path=str(deployed),
+            action="unverified",
+            feedback_operation_id="whole-image-unverified",
+        )
+    )
+    restored_box = unverified.detection_data["检测框"][0]
+    assert restored_box["边界框"] == [15.0, 18.0, 95.0, 105.0]
+    assert restored_box["物种"] == "A"
+    assert "image_annotation" not in unverified.detection_data
+
+
+def test_dinov3_box_geometry_updates_only_matching_video_frame(
+    deployed,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "clip.mp4"
+    source.write_bytes(b"not-a-real-video")
+    boxes = [
+        _box("A", bbox=(10, 20, 100, 90), frame_index=0, timestamp=0.0),
+        _box("A", bbox=(50, 30, 140, 100), frame_index=12, timestamp=0.48),
+    ]
+    db_path = _write_detection_db(
+        media,
+        [
+            (
+                source,
+                {
+                    "width": 1920,
+                    "height": 1080,
+                    "检测框": boxes,
+                    "物种名称": "A",
+                    "物种数量": "1",
+                    "sequence_completed": True,
+                },
+            )
+        ],
+    )
+    observation_id = make_dinov3_observation_id(source, 1, boxes[1]["边界框"])
+
+    result = apply_dinov3_box_feedback(
+        _feedback_request(
+            deployed,
+            source,
+            observation_id,
+            "geometry",
+            bbox=[60, 40, 200, 220],
+            previous_bbox=[50, 30, 140, 100],
+            operation_id="video-geometry",
+        )
+    )
+    item = result["item"]
+    assert item.detection_data["检测框"][0]["边界框"] == [10, 20, 100, 90]
+    moved = item.detection_data["检测框"][1]
+    assert moved["边界框"] == [60.0, 40.0, 200.0, 220.0]
+    assert moved["frame_index"] == 12
+    assert moved["timestamp"] == 0.48
+    assert item.detection_boxes[1]["frame_index"] == 12
+    assert item.detection_boxes[1]["bbox"] == [60.0, 40.0, 200.0, 220.0]
+    assert get_detection(str(db_path), source.stem)["检测框"][0]["边界框"] == [
+        10,
+        20,
+        100,
+        90,
+    ]
+
+    with pytest.raises(ValueError, match="bounds"):
+        apply_dinov3_box_feedback(
+            _feedback_request(
+                deployed,
+                source,
+                observation_id,
+                "geometry",
+                bbox=[60, 40, 1921, 220],
+                previous_bbox=[60, 40, 200, 220],
+                operation_id="video-oob",
+            )
+        )
+
+    reverted = revert_dinov3_feedback_operation(
+        SimpleNamespace(
+            classification_model_path=str(deployed),
+            feedback_operation_id="video-geometry",
+        )
+    )
+    assert reverted["item"].detection_data["检测框"][0]["边界框"] == [10, 20, 100, 90]
+    assert reverted["item"].detection_data["检测框"][1]["边界框"] == [50, 30, 140, 100]
+    assert reverted["item"].detection_data["检测框"][1]["frame_index"] == 12
+
+
+def test_dinov3_box_geometry_http_endpoints_pass_through(
+    deployed,
+    tmp_path,
+    monkeypatch,
+):
+    from fastapi import HTTPException
+
+    from system.backend.dino_feedback_api import (
+        DinoV3BoxFeedbackRequest,
+        DinoV3FeedbackRevertRequest,
+        dino_feedback_router,
+    )
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "a.jpg"
+    _write_image(source)
+    raw_box = _box("A", bbox=(10, 20, 80, 90))
+    _write_detection_db(
+        media,
+        [(source, {"检测框": [raw_box], "sequence_completed": True})],
+    )
+    observation_id = make_dinov3_observation_id(source, 0, raw_box["边界框"])
+    routes = {route.path: route.endpoint for route in dino_feedback_router().routes}
+
+    result = routes["/api/dino/feedback/box"](
+        DinoV3BoxFeedbackRequest(
+            input_path=str(media),
+            file_path=str(source),
+            classification_model_path=str(deployed),
+            observation_id=observation_id,
+            action="geometry",
+            bbox=[15, 18, 95, 105],
+            previous_bbox=[10, 20, 80, 90],
+            feedback_operation_id="http-geometry",
+        )
+    )
+    assert result["item"].detection_data["检测框"][0]["边界框"] == [
+        15.0,
+        18.0,
+        95.0,
+        105.0,
+    ]
+
+    with pytest.raises(HTTPException) as error:
+        routes["/api/dino/feedback/box"](
+            DinoV3BoxFeedbackRequest(
+                input_path=str(media),
+                file_path=str(source),
+                classification_model_path=str(deployed),
+                observation_id=observation_id,
+                action="geometry",
+                bbox=[15, 18, 15, 105],
+                previous_bbox=[15, 18, 95, 105],
+                feedback_operation_id="http-invalid",
+            )
+        )
+    assert error.value.status_code == 400
+
+    reverted = routes["/api/dino/feedback/revert"](
+        DinoV3FeedbackRevertRequest(
+            classification_model_path=str(deployed),
+            feedback_operation_id="http-geometry",
+        )
+    )
+    assert reverted["operation_id"] == "http-geometry"
+    assert reverted["affected_species"] == []
+    assert reverted["item"].detection_data["检测框"][0]["边界框"] == [10, 20, 80, 90]
 
 
 def test_dinov3_box_feedback_empty_correct_and_unverified(
@@ -705,4 +1321,7 @@ def test_dino_feedback_entrypoints_delegate_for_joint_models(
             feedback_operation_id="op-delegate",
         )
     )
-    assert reverted == {"operation_id": "op-delegate", "affected_species": []}
+    assert reverted["operation_id"] == "op-delegate"
+    assert reverted["affected_species"] == []
+    assert isinstance(reverted["item"], DetectionItem)
+    assert reverted["item"].detection_data["检测框"][0]["物种"] == "A"

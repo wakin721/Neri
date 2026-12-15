@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import 'package:neri_flutter/src/models/job.dart';
 import 'package:neri_flutter/src/screens/species_validation_screen.dart';
 import 'package:neri_flutter/src/widgets/dino_feature_scatter.dart';
 import 'package:neri_flutter/src/widgets/detection_media_viewer.dart';
+import 'package:neri_flutter/src/widgets/selectable_list_card.dart';
 
 import 'support/fake_validation_video_backend.dart';
 
@@ -163,6 +165,207 @@ void main() {
     );
     await settleFrames(tester);
   }
+
+  testWidgets(
+    'species click hydrates details without replacing the bucket list',
+    (tester) async {
+      configureView(tester);
+      final boar = createPhoto(
+        'boar.jpg',
+        species: '野猪',
+        dateTaken: '2026-11-10T14:00:00Z',
+      );
+      final items = [
+        for (var i = 0; i < 23309; i++) createPhoto('cat-$i.jpg'),
+        boar,
+      ];
+      await tester.pumpWidget(
+        _RegressionHarness(
+          apiClient: apiClient,
+          initialInputPath: tempDir.path,
+          initialItems: items,
+          burstSize: 3,
+          hydrateMetadata: true,
+          onLoadMetadataAsync: (item, update) async {
+            if (item.path != boar.path) return;
+            update(
+              DetectionItem(
+                filename: item.filename,
+                path: item.path,
+                fileType: item.fileType,
+                dateTaken: '2025-01-01T01:00:00Z',
+                width: 1920,
+                detectionData: const {
+                  'capture_time': {'source': 'exif'},
+                },
+              ),
+            );
+          },
+        ),
+      );
+      await waitUntilPrepared(tester);
+      await settleFrames(tester);
+      List<Object?> buckets() => tester
+          .widget<SelectableListCard>(
+            find.byKey(const ValueKey('validation-species-list')),
+          )
+          .items;
+      final before = buckets();
+      await tapBucket(tester, '野猪');
+      expect(buckets(), same(before));
+      final viewer = tester.widget<DetectionMediaViewer>(
+        find.byType(DetectionMediaViewer),
+      );
+      expect(viewer.item.width, 1920);
+      expect(viewer.item.groupingTime, boar.groupingTime);
+      expect(selectedBucketTitle(tester), '野猪');
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'details during preparation and after failed lookup never restart clustering',
+    (tester) async {
+      configureView(tester);
+      final pending = Completer<http.Response>();
+      var requests = 0;
+      final api = NeriApiClient(
+        httpClient: MockClient((_) async {
+          requests++;
+          return pending.future;
+        }),
+      );
+      addTearDown(api.close);
+      final key = GlobalKey<_RegressionHarnessState>();
+      final cat = createPhoto('cat.jpg');
+      final unknown = createPhoto(
+        'unknown.jpg',
+        species: '拒识/Unknown',
+        boxes: const [
+          DetectionBox(
+            species: '拒识/Unknown',
+            confidence: 0.9,
+            bbox: [0.1, 0.1, 0.5, 0.5],
+            observationId: 'legacy-observation',
+          ),
+        ],
+      );
+      await tester.pumpWidget(
+        _RegressionHarness(
+          key: key,
+          apiClient: api,
+          initialInputPath: tempDir.path,
+          initialItems: [cat, unknown],
+          classificationModelPath: 'model.neri.json',
+          burstSize: 1,
+          hydrateMetadata: true,
+          onLoadMetadataAsync: (item, update) async {
+            if (item.path == unknown.path) update(unknown);
+          },
+        ),
+      );
+      for (var i = 0; i < 20 && requests == 0; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(requests, 1);
+      final details = cat.mergePreviewMetadata(
+        DetectionItem(
+          filename: cat.filename,
+          path: cat.path,
+          fileType: cat.fileType,
+          width: 800,
+        ),
+      );
+      key.currentState!.updateItems([details, unknown]);
+      await settleFrames(tester);
+      pending.complete(http.Response('{}', 503));
+      await waitUntilPrepared(tester);
+      await settleFrames(tester);
+      expect(requests, 1);
+      expect(
+        tester
+            .widget<DetectionMediaViewer>(find.byType(DetectionMediaViewer))
+            .item
+            .width,
+        800,
+      );
+      await tapBucket(tester, '拒识（簇信息未加载）');
+      await waitUntilPrepared(tester);
+      expect(requests, 1);
+      expect(activeViewerPath(tester), unknown.path);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'reselecting a species keeps the expanded member and pending mark',
+    (tester) async {
+      configureView(tester);
+      final first = createPhoto('cat-0.jpg');
+      final second = createPhoto('cat-1.jpg');
+      await tester.pumpWidget(
+        _RegressionHarness(
+          apiClient: apiClient,
+          initialInputPath: tempDir.path,
+          initialItems: [first, second],
+          quickMarkSpecies: const ['赤麻鸭'],
+        ),
+      );
+      await settleFrames(tester);
+      await tester.tap(find.byTooltip('展开分组'));
+      await settleFrames(tester);
+      await tester.tap(find.text(second.filename).first);
+      await settleFrames(tester);
+      await tester.tap(find.text('赤麻鸭').first);
+      await tapBucket(tester, '豹猫');
+      expect(activeViewerPath(tester), second.path);
+      expect(find.byTooltip('折叠分组'), findsOneWidget);
+      await tester.tap(find.text('1').last);
+      await settleFrames(tester);
+      expect(find.textContaining('已标记 ${second.filename}'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'unrelated DINO cluster does not move an unfinished ordinary burst',
+    (tester) async {
+      configureView(tester);
+      final first = createPhoto('cat-0.jpg');
+      final second = createPhoto('cat-1.jpg');
+      final rejected = createPhoto(
+        'unknown.jpg',
+        dateTaken: '2026-11-10T14:00:00Z',
+        species: '拒识/Unknown',
+        boxes: [clusterBox('other', 2)],
+      );
+      await tester.pumpWidget(
+        _RegressionHarness(
+          apiClient: apiClient,
+          initialInputPath: tempDir.path,
+          initialItems: [first, second, rejected],
+          quickMarkSpecies: const ['赤麻鸭'],
+        ),
+      );
+      await settleFrames(tester);
+      await tapBucket(tester, '豹猫');
+      await tester.tap(find.byTooltip('展开分组'));
+      await settleFrames(tester);
+      Future<void> mark() async {
+        await tester.tap(find.text('赤麻鸭').first);
+        await settleFrames(tester);
+        await tester.tap(find.text('1').last);
+        await settleFrames(tester);
+      }
+
+      await mark();
+      expect(selectedBucketTitle(tester), '豹猫');
+      expect(activeViewerPath(tester), second.path);
+      await mark();
+      expect(selectedBucketTitle(tester), '赤麻鸭');
+      expect(isSelectedBucketValidated(tester), isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'clicking video hydrates UTC details without splitting burst or changing species bucket',
@@ -635,7 +838,12 @@ void main() {
       final viewer = tester.widget<DetectionMediaViewer>(
         find.byType(DetectionMediaViewer),
       );
-      viewer.onDetectionBoxSelected?.call(human.detectionBoxes.first);
+      viewer.boxEditing!.showMenu(
+        human.detectionBoxes.first,
+        const Offset(300, 300),
+      );
+      await settleFrames(tester);
+      await tester.tap(find.text('详细信息'));
       await settleFrames(tester);
 
       final dialog = find.byKey(const ValueKey('dino-detection-box-dialog'));

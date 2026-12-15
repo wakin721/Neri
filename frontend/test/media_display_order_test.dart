@@ -18,6 +18,15 @@ DetectionItem photo(
 );
 
 void main() {
+  test('a mark before preview hydration keeps the original burst clock', () {
+    final source = photo('2.jpg', modified: '2026-01-01T10:00:00');
+    final marked = source.mergeValidationUpdate(
+      photo('2.jpg', date: '2026-01-01T18:00:00'),
+    );
+    expect(marked.dateTaken, '2026-01-01T18:00:00');
+    expect(mediaSortTimestamp(marked), mediaSortTimestamp(source));
+  });
+
   test('lazy video metadata keeps scan ordering and current recognition', () {
     final source = DetectionItem(
       filename: 'IMAG1136.MOV',

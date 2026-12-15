@@ -17,6 +17,7 @@ class DetectionMediaViewer extends StatelessWidget {
     this.onToggleFavorite,
     this.selectedObservationId,
     this.onDetectionBoxSelected,
+    this.boxEditing,
     super.key,
   });
 
@@ -28,6 +29,7 @@ class DetectionMediaViewer extends StatelessWidget {
   final VoidCallback? onToggleFavorite;
   final String? selectedObservationId;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
+  final impl.DetectionBoxEditing? boxEditing;
 
   @override
   Widget build(BuildContext context) {
@@ -40,6 +42,7 @@ class DetectionMediaViewer extends StatelessWidget {
       isFavorite: isFavorite,
       onToggleFavorite: onToggleFavorite,
       selectedObservationId: selectedObservationId,
+      boxEditing: boxEditing,
       onDetectionBoxSelected: selectionCallback == null
           ? null
           : (box) {

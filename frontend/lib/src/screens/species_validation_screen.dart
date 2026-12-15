@@ -216,21 +216,16 @@ String dinoFeedbackPanelTitle(
     }
     return identical(candidate, box);
   });
-  final boxNumber = boxIndex >= 0 ? boxIndex + 1 : 1;
-  final predictedSpecies = box.predictedSpecies?.trim() ?? '';
-  final detectedSpecies = box.species.trim();
-  final preferHumanSpecies =
-      (box.feedbackStatus == 'confirmed' ||
-          box.feedbackStatus == 'image_label') &&
-      detectedSpecies.isNotEmpty;
-  final species = preferHumanSpecies
-      ? detectedSpecies
-      : predictedSpecies.isNotEmpty
-      ? predictedSpecies
-      : detectedSpecies.isNotEmpty
-      ? detectedSpecies
-      : 'Unknown';
-  return '#$boxNumber $species · 检测框校验';
+  final boxNumber = box.photoBoxNumber ?? (boxIndex >= 0 ? boxIndex + 1 : 1);
+  final species = _feedbackSpecies(box);
+  return '#$boxNumber ${species.isEmpty ? 'Unknown' : species} · 检测框校验';
+}
+
+String _feedbackSpecies(DetectionBox box) {
+  final current = box.species.trim();
+  if (box.hasHumanLabel && current.isNotEmpty) return current;
+  final predicted = box.predictedSpecies?.trim() ?? '';
+  return predicted.isNotEmpty ? predicted : current;
 }
 
 bool _sameDetectionBoxSelection(DetectionBox left, DetectionBox right) {
@@ -321,6 +316,7 @@ DetectionBox _withSynthesizedDinoV3ObservationId(
         ? box.predictedSpecies
         : predictedSpecies,
     feedbackStatus: box.feedbackStatus,
+    photoBoxNumber: box.photoBoxNumber,
     rejectionCluster: box.rejectionCluster,
   );
 }
@@ -448,11 +444,17 @@ class SpeciesValidationScreen extends StatefulWidget {
 
 enum _ValidationListFocus { species, photos }
 
+const _validationMenuDivider = Padding(
+  padding: EdgeInsets.symmetric(vertical: 4),
+  child: Divider(height: 1, indent: 12, endIndent: 12),
+);
+
 class _MarkHistoryEntry {
   _MarkHistoryEntry(
     Iterable<DetectionItem> items, {
     this.feedbackOperationId,
     this.clusterFeedback = false,
+    this.boxFeedback = false,
     Iterable<String>? quickMarkSpecies,
   }) : items = items.toList(),
        quickMarkSpecies = List<String>.from(
@@ -463,6 +465,7 @@ class _MarkHistoryEntry {
   final List<String> quickMarkSpecies;
   final String? feedbackOperationId;
   final bool clusterFeedback;
+  final bool boxFeedback;
 }
 
 class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
@@ -606,11 +609,11 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     }
   }
 
-  void _startPreparation() {
+  void _startPreparation([String reason = 'retry']) {
     final generation = ++_preparationGeneration;
     _preparing = true;
     _preparationError = null;
-    _preparationFuture = _prepareBuckets(generation);
+    _preparationFuture = _prepareBuckets(generation, reason);
   }
 
   bool get _requiresPreparation {
@@ -681,10 +684,10 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     }
   }
 
-  Future<void> _prepareBuckets(int generation) async {
+  Future<void> _prepareBuckets(int generation, String reason) async {
     final items = widget.items;
     final timing = StartupTiming(logFileName: 'validation_timing.log');
-    timing.mark('prepare_start items=${items.length}');
+    timing.mark('prepare_start items=${items.length} reason=$reason');
     final budget = _ValidationWorkBudget(
       () => !mounted || generation != _preparationGeneration,
     );
@@ -878,6 +881,14 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       _bucketCacheItemIndexByPath = itemIndices;
       _bucketCacheGroupByPath = groupByPath;
       _bucketCacheGroupBySignature = groupBySignature;
+      // Only detail-only changes can arrive without superseding this generation.
+      if (!identical(items, widget.items)) {
+        _publishPreviewDetails({
+          for (var i = 0; i < items.length; i++)
+            if (!identical(items[i], widget.items[i]))
+              items[i].path: widget.items[i],
+        });
+      }
       _groupSpeciesLabelCache
         ..clear()
         ..addAll(labels);
@@ -926,7 +937,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       _savedSelectedPath = null;
       _savedSelectedBucketKey = null;
     }
-    if (_requiresPreparation) _startPreparation();
+    if (_requiresPreparation) _startPreparation('initial');
   }
 
   @override
@@ -994,8 +1005,19 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         oldWidget.minFrameRatio != widget.minFrameRatio;
     final preparationChanged =
         groupingSettingsChanged || !identical(oldWidget.items, widget.items);
-    // Loading one photo's metadata replaces the list, but usually does not
-    // change any groups. Adopt that delta before the large-list loading gate.
+    if (preparationChanged &&
+        !groupingSettingsChanged &&
+        _preparationError == null &&
+        oldWidget.collapseGroups == widget.collapseGroups &&
+        (_preparing ||
+            (identical(oldWidget.items, _bucketCacheItemsIdentity) &&
+                _bucketCacheConfidenceSignature ==
+                    _confidenceSettingsSignature)) &&
+        _tryAdoptPreviewDetails(oldWidget.items)) {
+      return;
+    }
+    // Recognition and validation deltas may change membership, but rarely
+    // change burst boundaries. Try those before rebuilding a large list.
     final adoptedItemUpdates =
         preparationChanged &&
         !groupingSettingsChanged &&
@@ -1009,7 +1031,17 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         !adoptedItemUpdates &&
         _requiresPreparation &&
         (_preparing || _pendingValidationEchoPaths.isEmpty)) {
-      _startPreparation();
+      _startPreparation(
+        oldWidget.inputPath != widget.inputPath
+            ? 'directory'
+            : oldWidget.refreshVersion != widget.refreshVersion
+            ? 'refresh'
+            : groupingSettingsChanged
+            ? 'settings'
+            : _preparing
+            ? 'snapshot_during_preparation'
+            : 'snapshot_changed',
+      );
     } else if (preparationChanged && _preparing) {
       _preparationGeneration++;
       _preparing = false;
@@ -1124,7 +1156,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         !_preparing &&
         _preparationError == null &&
         _bucketCacheConfidenceSignature != _confidenceSettingsSignature) {
-      _startPreparation();
+      _startPreparation('confidence');
     }
     final initialLoading =
         !_hasReadyMedia &&
@@ -1506,6 +1538,12 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                       );
                     },
                     onSelected: (index, bucket) {
+                      if (_selectedBucketKey == bucket.key) {
+                        setState(
+                          () => _activeList = _ValidationListFocus.species,
+                        );
+                        return;
+                      }
                       setState(() {
                         _activeList = _ValidationListFocus.species;
                         _selectedBucketKey = bucket.key;
@@ -1674,26 +1712,78 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     return Card.filled(
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
-      child: DetectionMediaViewer(
-        item: item,
-        visibleBoxes: visibleBoxes,
-        showDetections: _showDetections,
-        onOpenExternal: () => widget.onOpenExternal(item.path),
-        selectedObservationId: _clusterObservationForItem(item, visibleBoxes),
-        onDetectionBoxSelected: (box) {
-          setState(() {
-            _selectedObservationId = box?.observationId;
-          });
-          if (box != null) {
-            unawaited(_showDinoBoxDialog(item, box, visibleBoxes));
-          }
-        },
-        isFavorite: _isFavoritePhoto(item),
-        onToggleFavorite: _isImage(item) || _isVideo(item)
-            ? () => unawaited(_toggleFavoritePhoto(item))
-            : null,
+      child: LazyContextMenu(
+        anchorId: item.path,
+        builder: (context, openMenu) => DetectionMediaViewer(
+          item: item,
+          visibleBoxes: visibleBoxes,
+          showDetections: _showDetections,
+          onOpenExternal: () => widget.onOpenExternal(item.path),
+          selectedObservationId: _clusterObservationForItem(item, visibleBoxes),
+          onDetectionBoxSelected: (box) {
+            setState(() {
+              _selectedObservationId = box?.observationId;
+            });
+          },
+          boxEditing: DetectionBoxEditing(
+            canEdit: _canEditBox,
+            showMenu: (box, position) {
+              if (_marking || _interactionBlocked || _selectedPath != item.path) {
+                return;
+              }
+              openMenu(
+                position,
+                _buildBoxMenuChildren(item, box, visibleBoxes),
+              );
+            },
+            save: (box, bbox) async {
+              if (_selectedPath != item.path) return;
+              await _submitDinoBoxFeedback(box, 'geometry', bbox: bbox);
+            },
+          ),
+          isFavorite: _isFavoritePhoto(item),
+          onToggleFavorite: _isImage(item) || _isVideo(item)
+              ? () => unawaited(_toggleFavoritePhoto(item))
+              : null,
+        ),
       ),
     );
+  }
+
+  bool _canEditBox(DetectionBox box) =>
+      !_marking &&
+      !_interactionBlocked &&
+      (box.observationId?.trim().isNotEmpty ?? false) &&
+      (widget.classificationModelPath?.trim().isNotEmpty ?? false);
+
+  List<Widget> _buildBoxMenuChildren(
+    DetectionItem item,
+    DetectionBox box,
+    List<DetectionBox> visibleBoxes,
+  ) {
+    final editable = _canEditBox(box);
+    return [
+      MenuItemButton(
+        leadingIcon: const Icon(Icons.hide_image_rounded),
+        onPressed: editable
+            ? () => unawaited(_submitDinoBoxFeedback(box, 'empty'))
+            : null,
+        child: const Text('空'),
+      ),
+      MenuItemButton(
+        leadingIcon: const Icon(Icons.edit_note_rounded),
+        onPressed: editable
+            ? () => unawaited(_showDinoBoxSpeciesDialog(box))
+            : null,
+        child: const Text('修改物种'),
+      ),
+      _validationMenuDivider,
+      MenuItemButton(
+        leadingIcon: const Icon(Icons.info_rounded),
+        onPressed: () => unawaited(_showDinoBoxDialog(item, box, visibleBoxes)),
+        child: const Text('详细信息'),
+      ),
+    ];
   }
 
   Future<void> _showDinoBoxDialog(
@@ -2051,6 +2141,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     DetectionBox box,
     String action, {
     String? speciesName,
+    List<double>? bbox,
   }) async {
     if (_marking || _interactionBlocked || widget.items.isEmpty) return;
     final observationId = box.observationId?.trim() ?? '';
@@ -2072,6 +2163,8 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         observationId: observationId,
         action: action,
         speciesName: speciesName,
+        bbox: bbox,
+        previousBbox: bbox == null ? null : box.bbox,
         feedbackOperationId: operationId,
       );
       if (!mounted) return;
@@ -2080,16 +2173,17 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       final recordedOperationId = result.operationId.trim().isEmpty
           ? operationId
           : result.operationId.trim();
-      _recordMarkHistory(<DetectionItem>[
-        merged,
-      ], feedbackOperationId: recordedOperationId);
-      if (widget.onItemUpdated != null) {
-        _pendingValidationEchoPaths.add(merged.path);
-        widget.onItemUpdated!(merged);
-      } else {
-        unawaited(widget.onRefresh().catchError((_) {}));
+      _recordMarkHistory(
+        <DetectionItem>[merged],
+        feedbackOperationId: recordedOperationId,
+        boxFeedback: true,
+      );
+      _publishBoxChange(merged);
+      if (action != 'geometry') {
+        _showSnackBar(
+          action == 'empty' ? '已标为空，导出时将排除此框。整图人工数量保持不变。' : '已记录检测框反馈',
+        );
       }
-      _showSnackBar('已记录检测框反馈');
     } catch (error) {
       if (!mounted) return;
       _showSnackBar('检测框反馈失败：$error');
@@ -2098,16 +2192,23 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     }
   }
 
+  void _publishBoxChange(DetectionItem item) {
+    if (widget.onItemUpdated != null) {
+      _pendingValidationEchoPaths.add(item.path);
+      widget.onItemUpdated!(item);
+    } else {
+      unawaited(widget.onRefresh().catchError((_) {}));
+    }
+  }
+
   Future<void> _showDinoBoxSpeciesDialog(DetectionBox box) async {
     if (_marking) return;
-    final predictedSpecies = box.predictedSpecies?.trim() ?? '';
-    final initialSpecies = predictedSpecies.isNotEmpty
-        ? predictedSpecies
-        : box.species.trim();
+    final initialSpecies = _feedbackSpecies(box);
     final draft = await showDialog<_OtherSpeciesDraft>(
       context: context,
       builder: (context) {
         return _OtherSpeciesDialog(
+          boxOnly: true,
           initialSpecies: initialSpecies,
           initialCount: '1',
           initialType: widget.speciesTypes[initialSpecies] ?? '',
@@ -2165,7 +2266,19 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     final withinScore = rejectionInfo.withinScore;
     final ridgeScore = rejectionInfo.ridgeScore;
     final rawRidgeScore = rejectionInfo.rawRidgeScore;
-    final support = primaryDinoCandidate(box)?['photo_track_support'];
+    final primary = primaryDinoCandidate(box);
+    final isC1 = primary?['inference_recipe'] == 'dual_evidence_c1';
+    final isTgef = rejectionInfo.isTgefSingleGate;
+    final compatibility = isTgef
+        ? null
+        : candidateMetric(primary ?? const {}, 'compatibility_evidence');
+    final discrimination =
+        rejectionInfo.discriminationEvidence ??
+        candidateMetric(primary ?? const {}, 'discrimination_evidence');
+    final gateLabel = isC1
+        ? 'C1 门控 p×q'
+        : (rejectionInfo.isExperimentSingleGate ? '实验事件门控' : '序列门控');
+    final support = primary?['photo_track_support'];
     final sources = support is Map && support['files'] is List
         ? (support['files'] as List)
               .map((p) => p.toString().split(RegExp(r'[\\/]')).last)
@@ -2176,6 +2289,15 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         .map((candidate) {
           final name = candidate['name']?.toString().trim() ?? '';
           if (name.isEmpty) return '';
+          if (isTgefCandidate(candidate)) {
+            String value(String key) =>
+                candidateMetric(candidate, key)?.toStringAsFixed(3) ?? '—';
+            return '$name TGEF ${value('known_score')} '
+                '(阈值 ${value('threshold')}) · '
+                'T ${value('trust_score')} · '
+                '近邻 ${value('top3_cosine')} · '
+                'q ${value('discrimination_evidence')}';
+          }
           if (candidate['source'] == 'local_learning' &&
               candidate['assistive_match'] == true) {
             final similarity = candidateMetric(candidate, 'similarity');
@@ -2191,7 +2313,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
               candidate['conf'] == null &&
               candidate['confidence'] == null &&
               candidate['score'] == null) {
-            return '$name Ridge ${ridge.toStringAsFixed(3)}';
+            return '$name ${isC1 || isTgef ? 'logit' : 'Ridge'} ${ridge.toStringAsFixed(3)}';
           }
           final confidence = candidateConfidence(candidate);
           return '$name ${(confidence * 100).toStringAsFixed(1)}%';
@@ -2245,24 +2367,43 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                   Text(
                     '物种：${box.species.trim().isEmpty ? 'Unknown' : box.species.trim()}',
                   ),
-                  if (box.confidence != null)
+                  if (box.confidence != null && !isTgef)
                     Text(
                       '${dinoConfidenceLabel(box)}：${box.confidence!.toStringAsFixed(3)}',
                     ),
                   if (rawDetConf != null)
                     Text('检测置信度：${rawDetConf.toStringAsFixed(3)}'),
-                  if (boxKnownScore != null &&
+                  if (isTgef && rejectionInfo.tgefScore != null)
+                    Text(
+                      rejectionInfo.tgefThreshold != null
+                          ? 'TGEF 分数：${rejectionInfo.tgefScore!.toStringAsFixed(3)} (阈值 ${rejectionInfo.tgefThreshold!.toStringAsFixed(3)}${rejectionInfo.tgefPassed == null ? '' : ' · ${rejectionInfo.tgefPassed! ? '通过' : '未通过'}'})'
+                          : 'TGEF 分数：${rejectionInfo.tgefScore!.toStringAsFixed(3)}',
+                    ),
+                  if (isTgef && rejectionInfo.trustScore != null)
+                    Text(
+                      '类别距离比 T：${rejectionInfo.trustScore!.toStringAsFixed(3)}',
+                    ),
+                  if (isTgef && rejectionInfo.top3Cosine != null)
+                    Text(
+                      '前三近邻平均余弦：${rejectionInfo.top3Cosine!.toStringAsFixed(3)}',
+                    ),
+                  if (isTgef && rejectionInfo.discriminationEvidence != null)
+                    Text(
+                      '最大分类概率 q：${rejectionInfo.discriminationEvidence!.toStringAsFixed(3)}',
+                    ),
+                  if (!isTgef &&
+                      boxKnownScore != null &&
                       !rejectionInfo.isExperimentSingleGate)
                     Text(
                       boxThreshold != null
                           ? '单框门控：${boxKnownScore.toStringAsFixed(3)} (阈值 ${boxThreshold.toStringAsFixed(3)})'
                           : '单框门控：${boxKnownScore.toStringAsFixed(3)}',
                     ),
-                  if (seqKnownScore != null)
+                  if (!isTgef && seqKnownScore != null)
                     Text(
                       seqThreshold != null
-                          ? '${rejectionInfo.isExperimentSingleGate ? '实验事件门控' : '序列门控'}：${seqKnownScore.toStringAsFixed(3)} (阈值 ${seqThreshold.toStringAsFixed(3)})'
-                          : '${rejectionInfo.isExperimentSingleGate ? '实验事件门控' : '序列门控'}：${seqKnownScore.toStringAsFixed(3)}',
+                          ? '$gateLabel：${seqKnownScore.toStringAsFixed(3)} (阈值 ${seqThreshold.toStringAsFixed(3)})'
+                          : '$gateLabel：${seqKnownScore.toStringAsFixed(3)}',
                     ),
                   if (rejectionInfo.isLegacySingleGate &&
                       rejectionInfo.legacyScore != null)
@@ -2278,9 +2419,13 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                         color: Theme.of(context).colorScheme.error,
                       ),
                     ),
-                  if (withinScore != null)
+                  if (!isTgef && compatibility != null)
+                    Text('已知库相容性 p：${compatibility.toStringAsFixed(3)}'),
+                  if (!isTgef && discrimination != null)
+                    Text('分类证据 q：${discrimination.toStringAsFixed(3)}'),
+                  if (!isC1 && !isTgef && withinScore != null)
                     Text('Within分数：${withinScore.toStringAsFixed(3)}'),
-                  if (ridgeScore != null)
+                  if (!isC1 && !isTgef && ridgeScore != null)
                     Text(
                       rejectionInfo.isExperimentSingleGate
                           ? '融合分类分数：${ridgeScore.toStringAsFixed(3)}'
@@ -2797,10 +2942,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
           onPressed: () => _toggleGroupExpansion(groupToggleContext!),
           child: Text(groupToggleContext.expanded ? '折叠分组' : '展开分组'),
         ),
-        const Padding(
-          padding: EdgeInsets.symmetric(vertical: 4.0),
-          child: Divider(height: 1, indent: 12, endIndent: 12),
-        ),
+        _validationMenuDivider,
       ],
       MenuItemButton(
         leadingIcon: const Icon(Icons.check_circle_rounded),
@@ -2823,10 +2965,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
             : () => unawaited(_markBatch(selectedItems, 'empty')),
         child: _BatchMenuItem(label: '批量标记为空', count: count),
       ),
-      const Padding(
-        padding: EdgeInsets.symmetric(vertical: 4.0),
-        child: Divider(height: 1, indent: 12, endIndent: 12),
-      ),
+      _validationMenuDivider,
       MenuItemButton(
         leadingIcon: const Icon(Icons.auto_fix_high_rounded),
         onPressed: _marking
@@ -3376,6 +3515,18 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       }
     }
 
+    final reason = _bucketCacheItemsIdentity == null
+        ? 'initial'
+        : !hasSameGroupingSettings
+        ? 'settings_or_refresh'
+        : _bucketCachePathSignature != pathSignature
+        ? 'paths_or_order'
+        : _hasCompletedDeferredGroup()
+        ? 'deferred_group'
+        : 'grouping_changed';
+    StartupTiming(logFileName: 'validation_timing.log').mark(
+      'rebuild_sync items=${widget.items.length} reason=$reason',
+    );
     return _rebuildBucketCache(pathSignature, groupingSignature);
   }
 
@@ -3918,6 +4069,49 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         (after == null || preservesEdge(previous, after));
   }
 
+  /// A preview request must not reassign buckets, retry failed cluster lookups,
+  /// or cancel an in-flight scan. Validate the entire delta before publishing.
+  bool _tryAdoptPreviewDetails(List<DetectionItem> previous) {
+    if (previous.length != widget.items.length) return false;
+    final changes = <String, DetectionItem>{};
+    for (var i = 0; i < previous.length; i++) {
+      final old = previous[i];
+      final next = widget.items[i];
+      if (identical(old, next)) continue;
+      if (!next.isPreviewDetailUpdateOf(old)) return false;
+      // A local box correction can be newer than the parent's detail request.
+      final cached = _preparing ? null : _bucketCacheItemByPath[next.path];
+      changes[next.path] = cached == null || identical(cached, old)
+          ? next
+          : cached.mergePreviewMetadata(next);
+    }
+    if (!_preparing) _publishPreviewDetails(changes);
+    return true;
+  }
+
+  void _publishPreviewDetails(Map<String, DetectionItem> changes) {
+    _bucketCacheItemsIdentity = widget.items;
+    if (changes.isEmpty) return;
+    _bucketCacheItemByPath.addAll(changes);
+    // A group can appear in several rejection buckets. Keep both the shared
+    // group and each flattened item list current without sorting either.
+    for (final path in changes.keys) {
+      final members = _bucketCacheGroupByPath[path]?.group.items;
+      if (members == null) continue;
+      final index = members.indexWhere((item) => item.path == path);
+      if (index >= 0) members[index] = changes[path]!;
+    }
+    for (final bucket in _bucketCache) {
+      for (var i = 0; i < bucket.items.length; i++) {
+        final replacement = changes[bucket.items[i].path];
+        if (replacement != null) bucket.items[i] = replacement;
+      }
+    }
+    StartupTiming(logFileName: 'validation_timing.log').mark(
+      'preview_details items=${widget.items.length} changed=${changes.length}',
+    );
+  }
+
   bool _tryAdoptValidationEchoWithoutGlobalSignatures({
     bool includeMetadataUpdates = false,
   }) {
@@ -4025,7 +4219,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       }
       final species = widget.autoGroup
           ? _primarySpeciesForGroup(nextGroup)
-          : _primarySpeciesAfterConfidenceFilter(nextGroup.items.first);
+          : _bucketSpeciesForItem(nextGroup.items.first);
       memberships[entry.key] = _clusterBucketLabels(nextGroup, species);
       completed[entry.key] = isComplete;
     }
@@ -4161,13 +4355,15 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
 
   void _deferRegroupForItems(Iterable<DetectionItem> items) {
     if (!widget.autoGroup) return;
-    if (_bucketCache.any((bucket) => bucket.key.contains('hdbscan::'))) return;
     final targetPaths = items.map((item) => item.path).toSet();
     if (targetPaths.isEmpty) return;
     _currentBuckets();
     for (final path in targetPaths) {
       final entry = _bucketCacheGroupByPath[path];
-      if (entry != null) {
+      if (entry != null &&
+          !_deferredRegroupGroupSignatures.contains(entry.signature) &&
+          !_groupComplete(entry.group) &&
+          !_usesDinoClusterGrouping(entry.group)) {
         _deferredRegroupGroupSignatures.add(entry.signature);
       }
     }
@@ -4594,6 +4790,8 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   }
 
   List<DetectionBox> _confidenceFilteredBoxes(DetectionItem item) {
+    // Empty frames cannot contribute a detection or a rejection cluster.
+    if (item.detectionBoxes.isEmpty) return const [];
     final dino = isDinoItem(item);
     final trackFrameCounts = _trackFrameCountsForFilter(item);
     final filtered = <DetectionBox>[];
@@ -5374,6 +5572,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     String? quickMarkSpeciesName,
     String? feedbackOperationId,
     bool clusterFeedback = false,
+    bool boxFeedback = false,
   }) {
     final itemsByPath = <String, DetectionItem>{};
     for (final item in items) {
@@ -5381,12 +5580,15 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     }
     if (itemsByPath.isEmpty) return;
 
-    if (!clusterFeedback) _discardMarkHistoryForPaths(itemsByPath.keys.toSet());
+    if (!clusterFeedback && !boxFeedback) {
+      _discardMarkHistoryForPaths(itemsByPath.keys.toSet());
+    }
     _markHistory.add(
       _MarkHistoryEntry(
         itemsByPath.values,
         feedbackOperationId: feedbackOperationId,
         clusterFeedback: clusterFeedback,
+        boxFeedback: boxFeedback,
         quickMarkSpecies: quickMarkSpeciesName == null
             ? const <String>[]
             : _splitSpeciesNames(quickMarkSpeciesName),
@@ -5452,6 +5654,36 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       _markHistory.last.quickMarkSpecies,
     );
     final feedbackOperationId = _markHistory.last.feedbackOperationId?.trim();
+
+    if (_markHistory.last.boxFeedback && feedbackOperationId != null) {
+      _setMarking(true);
+      try {
+        final model = widget.classificationModelPath?.trim() ?? '';
+        if (model.isEmpty) throw StateError('缺少联合分类模型路径');
+        final result = await widget.apiClient.revertDinoFeedback(
+          classificationModelPath: model,
+          feedbackOperationId: feedbackOperationId,
+        );
+        if (!mounted) return;
+        final restored = result.item;
+        DetectionItem? merged;
+        setState(() {
+          _markHistory.removeLast();
+          if (restored != null) merged = _mergeDinoFeedbackItem(restored);
+        });
+        if (merged != null) {
+          _publishBoxChange(merged!);
+        } else {
+          await widget.onRefresh();
+        }
+        if (mounted) _showSnackBar('已撤销检测框修改');
+      } catch (error) {
+        if (mounted) _showSnackBar('撤销检测框修改失败：$error');
+      } finally {
+        _setMarking(false);
+      }
+      return;
+    }
 
     if (_markHistory.last.clusterFeedback && feedbackOperationId != null) {
       _setMarking(true);
@@ -6823,6 +7055,7 @@ class _EmptyPhotoDeleteChoice {
 
 class _OtherSpeciesDialog extends StatefulWidget {
   const _OtherSpeciesDialog({
+    this.boxOnly = false,
     required this.initialSpecies,
     required this.initialCount,
     required this.initialType,
@@ -6832,6 +7065,7 @@ class _OtherSpeciesDialog extends StatefulWidget {
   });
 
   final String initialSpecies;
+  final bool boxOnly;
   final String initialCount;
   final String initialType;
   final String initialRemark;
@@ -7034,7 +7268,7 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
 
     parts[parts.length - 1] = species;
 
-    final newText = '${parts.join(', ')}, ';
+    final newText = widget.boxOnly ? species : '${parts.join(', ')}, ';
     speciesController.value = TextEditingValue(
       text: newText,
       selection: TextSelection.collapsed(offset: newText.length),
@@ -7110,7 +7344,7 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
     return Focus(
       onKeyEvent: _handleKeyEvent,
       child: AlertDialog(
-        title: const Text('其他标注'),
+        title: Text(widget.boxOnly ? '修改物种' : '其他标注'),
         content: SizedBox(
           width: 380,
           child: Column(
@@ -7121,10 +7355,13 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
                 controller: speciesController,
                 focusNode: _speciesFocusNode,
                 autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: '物种名称 (拼音首字母，逗号分隔)',
-                  hintText: '如: cmy(赤麻鸭), bl(白鹭)',
-                  border: OutlineInputBorder(),
+                inputFormatters: widget.boxOnly
+                    ? [FilteringTextInputFormatter.deny(RegExp(r'[,，、;；]'))]
+                    : null,
+                decoration: InputDecoration(
+                  labelText: widget.boxOnly ? '物种名称' : '物种名称 (拼音首字母，逗号分隔)',
+                  hintText: widget.boxOnly ? '可输入拼音首字母' : '如: cmy(赤麻鸭), bl(白鹭)',
+                  border: const OutlineInputBorder(),
                 ),
               ),
 
@@ -7150,33 +7387,34 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
                         ),
                       ),
               ),
-              const SizedBox(height: 12),
-
-              TextField(
-                controller: countController,
-                decoration: const InputDecoration(
-                  labelText: '物种数量',
-                  border: OutlineInputBorder(),
+              if (!widget.boxOnly) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  controller: countController,
+                  decoration: const InputDecoration(
+                    labelText: '物种数量',
+                    border: OutlineInputBorder(),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: typeController,
-                decoration: const InputDecoration(
-                  labelText: '物种类型',
-                  border: OutlineInputBorder(),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: typeController,
+                  decoration: const InputDecoration(
+                    labelText: '物种类型',
+                    border: OutlineInputBorder(),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: remarkController,
-                minLines: 2,
-                maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: '备注',
-                  border: OutlineInputBorder(),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: remarkController,
+                  minLines: 2,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: '备注',
+                    border: OutlineInputBorder(),
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),

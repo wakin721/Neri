@@ -27,10 +27,14 @@ class DinoFeedbackRevertResult {
   const DinoFeedbackRevertResult({
     required this.operationId,
     required this.affectedSpecies,
+    this.item,
   });
 
   factory DinoFeedbackRevertResult.fromJson(Map<String, dynamic> json) {
     return DinoFeedbackRevertResult(
+      item: json['item'] is Map<String, dynamic>
+          ? DetectionItem.fromJson(json['item'] as Map<String, dynamic>)
+          : null,
       operationId: json['operation_id'] as String? ?? '',
       affectedSpecies:
           (json['affected_species'] as List<dynamic>? ?? const <dynamic>[])
@@ -41,4 +45,5 @@ class DinoFeedbackRevertResult {
 
   final String operationId;
   final List<String> affectedSpecies;
+  final DetectionItem? item;
 }

@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -572,6 +573,334 @@ void main() {
     ],
   );
 
+  testWidgets(
+    'select, move, resize and undo one box without changing the photo label',
+    (tester) async {
+      _setSize(tester, 1280);
+      final requests = <Map<String, dynamic>>[];
+      final history = <List<double>>[];
+      var coords = [0.2, 0.2, 0.8, 0.8];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          requests.add(body);
+          if (request.url.path.endsWith('/revert')) {
+            coords = history.removeLast();
+          } else {
+            history.add(coords);
+            coords = List<double>.from(body['bbox'] as List);
+          }
+          return _jsonResponse({
+            'operation_id': body['feedback_operation_id'],
+            'item': {
+              'filename': 'bird.png',
+              'path': imagePath,
+              'file_type': 'png',
+              'species': ['中亚兔'],
+              'detection_boxes': [
+                {
+                  'species': '中亚兔',
+                  'observation_id': 'bird-1',
+                  'bbox': coords,
+                  'confidence': 0.752,
+                },
+              ],
+            },
+          });
+        }),
+      );
+      addTearDown(api.close);
+      await tester.pumpWidget(
+        _screen(
+          api,
+          directory.path,
+          item(),
+          onMarkItems:
+              (
+                items,
+                action, {
+                speciesName,
+                speciesCount,
+                speciesType,
+                remark,
+              }) async {
+                fail('box undo must not unverify the photo');
+              },
+        ),
+      );
+      await _waitForImage(tester);
+      final image = find.byType(Image);
+      final center = tester.getCenter(image);
+      final side = tester.getSize(image).shortestSide;
+      DetectionMediaViewer viewer() => tester.widget<DetectionMediaViewer>(
+        find.byType(DetectionMediaViewer),
+      );
+      await tester.tapAt(center, kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expect(viewer().selectedObservationId, 'bird-1');
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(requests, isEmpty);
+      final mouse = await tester.startGesture(
+        center,
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.moveBy(Offset(side * .1, 0));
+      await tester.pump();
+      expect(requests, isEmpty);
+      await mouse.up();
+      await tester.pumpAndSettle();
+      expect(requests.single['action'], 'geometry');
+      expect(requests.single['observation_id'], 'bird-1');
+      expect(requests.single['previous_bbox'], [.2, .2, .8, .8]);
+      expect(coords[0], closeTo(.3, .001));
+      expect(coords[2], closeTo(.9, .001));
+      expect(viewer().visibleBoxes.single.bbox, coords);
+      final moved = coords;
+      await tester.dragFrom(
+        center + Offset(side * .4, side * .3),
+        Offset(side, side),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(requests.length, 2);
+      expect(requests.last['previous_bbox'], moved);
+      expect(coords[0], closeTo(.3, .001));
+      expect(coords[2], 1);
+      expect(coords[3], 1);
+      for (final expected in [
+        moved,
+        [.2, .2, .8, .8],
+      ]) {
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        expect(viewer().visibleBoxes.single.bbox, expected);
+      }
+      expect(requests.length, 4);
+      expect(
+        requests[2]['feedback_operation_id'],
+        requests[1]['feedback_operation_id'],
+      );
+      expect(
+        requests[3]['feedback_operation_id'],
+        requests[0]['feedback_operation_id'],
+      );
+    },
+  );
+
+  testWidgets('a failed drag keeps the saved box and creates no undo entry', (
+    tester,
+  ) async {
+    _setSize(tester, 1280);
+    var writes = 0;
+    final api = NeriApiClient(
+      httpClient: MockClient((request) async {
+        writes++;
+        return http.Response('{"detail":"stale box"}', 400);
+      }),
+    );
+    addTearDown(api.close);
+    await tester.pumpWidget(_screen(api, directory.path, item()));
+    await _waitForImage(tester);
+    final center = tester.getCenter(find.byType(Image));
+    await tester.tapAt(center);
+    await tester.pumpAndSettle();
+    await tester.dragFrom(center, const Offset(25, 30));
+    await tester.pumpAndSettle();
+    expect(writes, 1);
+    final viewer = tester.widget<DetectionMediaViewer>(
+      find.byType(DetectionMediaViewer),
+    );
+    expect(viewer.visibleBoxes.single.bbox, [.2, .2, .8, .8]);
+    expect(find.textContaining('检测框反馈失败'), findsOneWidget);
+    final undo = tester.widget<IconButton>(
+      find.widgetWithIcon(IconButton, Icons.undo_rounded),
+    );
+    expect(undo.onPressed, isNull);
+  });
+
+  testWidgets(
+    'file and box menus share row height, rounded icons and dividers',
+    (tester) async {
+      _setSize(tester, 1280);
+      final api = NeriApiClient(
+        httpClient: MockClient((_) async => _jsonResponse({})),
+      );
+      addTearDown(api.close);
+      await tester.pumpWidget(_screen(api, directory.path, item()));
+      await _waitForImage(tester);
+      await _openBoxMenu(tester, tester.getCenter(find.text('bird.png').first));
+      final fileAction = find.widgetWithText(MenuItemButton, '批量标记为空');
+      expect(fileAction, findsOneWidget);
+      final height = tester.getSize(fileAction).height;
+      final center = tester.getCenter(find.byType(Image));
+      await tester.tapAt(center);
+      await tester.pumpAndSettle();
+      await _openBoxMenu(tester, center);
+      for (final entry in const {
+        '空': Icons.hide_image_rounded,
+        '修改物种': Icons.edit_note_rounded,
+        '详细信息': Icons.info_rounded,
+      }.entries) {
+        final action = find.widgetWithText(MenuItemButton, entry.key);
+        expect(tester.getSize(action).height, height);
+        expect(
+          find.descendant(of: action, matching: find.byIcon(entry.value)),
+          findsOneWidget,
+        );
+      }
+      final menu = find
+          .ancestor(
+            of: find.text('详细信息'),
+            matching: find.byType(SingleChildScrollView),
+          )
+          .first;
+      expect(
+        find.descendant(of: menu, matching: find.byType(Divider)),
+        findsOneWidget,
+      );
+    },
+  );
+
+  for (final quickAction in ['修改物种', '空']) {
+    testWidgets('box menu $quickAction bypasses feature explanation', (
+      tester,
+    ) async {
+      _setSize(tester, 1280);
+      final requests = <http.Request>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          requests.add(request);
+          final body = jsonDecode(request.body) as Map;
+          final species = body['species_name'] ?? '空';
+          return _jsonResponse({
+            'operation_id': body['feedback_operation_id'],
+            'item': {
+              'path': imagePath,
+              'filename': 'bird.png',
+              'file_type': 'png',
+              'species': [species],
+              'detection_boxes': [
+                {
+                  'observation_id': 'bird-1',
+                  'species': species,
+                  'feedback_status': 'confirmed',
+                  'bbox': [.2, .2, .8, .8],
+                },
+              ],
+            },
+          });
+        }),
+      );
+      addTearDown(api.close);
+      await tester.pumpWidget(_screen(api, directory.path, item()));
+      await _waitForImage(tester);
+      await _openBoxMenu(
+        tester,
+        tester.getTopLeft(find.byType(Image)) + const Offset(5, 5),
+      );
+      expect(find.text('详细信息'), findsNothing);
+      await _openBoxMenu(tester);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(requests, isEmpty);
+      Finder menuLabel(String label) => find.descendant(
+        of: find.byType(MenuItemButton),
+        matching: find.text(label),
+      );
+      for (final label in ['空', '修改物种', '详细信息']) {
+        expect(menuLabel(label), findsOneWidget);
+      }
+      await tester.tap(menuLabel(quickAction));
+      await tester.pumpAndSettle();
+      if (quickAction == '修改物种') {
+        final field = find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        );
+        expect(field, findsOneWidget);
+        await tester.enterText(field, '赤狐');
+        await tester.tap(find.text('确定'));
+        await tester.pumpAndSettle();
+      }
+      expect(requests.single.url.path, endsWith('/feedback/box'));
+      final body = jsonDecode(requests.single.body) as Map;
+      expect(body['action'], quickAction == '空' ? 'empty' : 'update');
+      expect(body['observation_id'], 'bird-1');
+      expect(body['species_name'], quickAction == '空' ? null : '赤狐');
+      expect(body.containsKey('bbox'), isFalse);
+      expect(find.byType(DinoFeatureExplanationPanel), findsNothing);
+    });
+  }
+
+  testWidgets(
+    'video uses the current frame and pixel units; cancelling a drag discards it',
+    (tester) async {
+      const active = DetectionBox(
+        species: '兔',
+        observationId: 'frame-0',
+        frameIndex: 0,
+        bbox: [100, 50, 300, 150],
+      );
+      const later = DetectionBox(
+        species: '兔',
+        observationId: 'frame-50',
+        frameIndex: 50,
+        bbox: [100, 50, 300, 150],
+      );
+      final saved = <List<double>>[];
+      DetectionBox? menuBox;
+      var backgroundTaps = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Center(
+            child: SizedBox(
+              width: 400,
+              height: 400,
+              child: DinoVideoDetectionOverlay(
+                boxes: const [active, later],
+                mediaSize: const Size(800, 400),
+                position: Duration.zero,
+                duration: const Duration(seconds: 10),
+                detectionData: const {'total_frames_processed': 100},
+                selectedObservationId: 'frame-0',
+                onBackgroundTap: () => backgroundTaps++,
+                boxEditing: DetectionBoxEditing(
+                  canEdit: (_) => true,
+                  showMenu: (box, _) => menuBox = box,
+                  save: (box, coords) async {
+                    expect(box.observationId, 'frame-0');
+                    saved.add(coords);
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final origin = tester.getTopLeft(find.byType(DinoVideoDetectionOverlay));
+      final corner = origin + const Offset(50, 125);
+      await _openBoxMenu(tester, origin + const Offset(100, 150));
+      expect(menuBox?.observationId, 'frame-0');
+      expect(backgroundTaps, 0);
+      final mouse = await tester.startGesture(
+        corner,
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.moveBy(const Offset(24, 12));
+      await mouse.cancel();
+      await tester.pump();
+      expect(saved, isEmpty);
+      await tester.dragFrom(
+        corner,
+        const Offset(-80, -60),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(saved.single, [0, 0, 300, 150]);
+      await tester.tapAt(origin + const Offset(5, 5));
+      expect(backgroundTaps, 1);
+    },
+  );
+
   Future<void> tapExport(WidgetTester tester, {String label = '导出'}) async {
     final button = find.widgetWithText(FilledButton, label);
     await tester.ensureVisible(button);
@@ -891,7 +1220,7 @@ void main() {
         ),
       );
       await _waitForImage(tester);
-      await tester.tapAt(tester.getCenter(find.byType(Image)));
+      await _openBoxDetails(tester);
       await tester.pumpAndSettle();
       final dialog = find.byKey(const ValueKey('dino-detection-box-dialog'));
       await tester.tap(
@@ -927,7 +1256,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tapAt(tester.getCenter(find.byType(Image)));
+      await _openBoxDetails(tester);
       await tester.pumpAndSettle();
       expect(
         find.text('物种：已确认物种'),
@@ -942,7 +1271,7 @@ void main() {
 
   for (final width in [1280.0, 600.0]) {
     testWidgets(
-      'box click opens details and feature explanation at width $width',
+      'box menu opens details and feature explanation at width $width',
       (tester) async {
         _setSize(tester, width);
         final requests = <http.Request>[];
@@ -979,7 +1308,7 @@ void main() {
         await tester.pump();
         expect(find.byType(AlertDialog), findsNothing);
 
-        await tester.tapAt(center);
+        await _openBoxDetails(tester, center);
         await tester.pumpAndSettle();
         final dialog = find.byKey(const ValueKey('dino-detection-box-dialog'));
         expect(dialog, findsOneWidget);
@@ -1085,7 +1414,7 @@ void main() {
         _screen(api, directory.path, item(observationId: null)),
       );
       await _waitForImage(tester);
-      await tester.tapAt(tester.getCenter(find.byType(Image)));
+      await _openBoxDetails(tester);
       await tester.pumpAndSettle();
       final dialog = find.byKey(const ValueKey('dino-detection-box-dialog'));
       expect(dialog, findsOneWidget);
@@ -1159,7 +1488,7 @@ void main() {
       );
       await tester.pumpWidget(_screen(api, directory.path, dinov3Item));
       await _waitForImage(tester);
-      await tester.tapAt(tester.getCenter(find.byType(Image)));
+      await _openBoxDetails(tester);
       await tester.pumpAndSettle();
 
       final details = find.byKey(const ValueKey('detection-box-details'));
@@ -1201,6 +1530,148 @@ void main() {
         find.text('候选：岩松鼠 78.5% / 本地候选 人员，相似度 0.93，2 条样本 / 猪獾 Ridge 0.142'),
         findsOneWidget,
       );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'TGEF box details and explanation show score threshold and raw components',
+    (tester) async {
+      _setSize(tester, 1280);
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (request.method == 'GET' &&
+              request.url.path.endsWith('/explain')) {
+            return _jsonResponse({
+              'species': '岩羊',
+              'accepted': true,
+              'best_known_species': '岩羊',
+              'known_score': -0.125,
+              'threshold': -0.250,
+              'trust_score': 1.100,
+              'top3_cosine': 0.340,
+              'discrimination_evidence': 0.800,
+              'rejection': {'mode': 'tgef'},
+              'nearest_species': [
+                {
+                  'name': '岩羊',
+                  'squared_distance': 0.1,
+                  'cosine_score': 0.9,
+                  'source': 'base',
+                },
+              ],
+              'projection': {
+                'method': 'none',
+                'species': ['岩羊'],
+                'points': [
+                  {'kind': 'current', 'species': '岩羊', 'x': 0, 'y': 0},
+                ],
+              },
+              'current_example_available': false,
+            });
+          }
+          return _jsonResponse({});
+        }),
+      );
+      addTearDown(api.close);
+      final tgefItem = DetectionItem(
+        filename: 'bird.png',
+        path: imagePath,
+        fileType: 'png',
+        width: 10,
+        height: 10,
+        species: const ['岩羊'],
+        confidence: 0.880,
+        detectionBoxes: const [
+          DetectionBox(
+            species: '岩羊',
+            predictedSpecies: '岩羊',
+            confidence: 0.880,
+            bbox: [0.2, 0.2, 0.8, 0.8],
+            observationId: 'bird-1',
+            candidates: [
+              {
+                'name': '岩羊',
+                'inference_recipe': 'tgef',
+                'accepted': true,
+                'known_score': -0.125,
+                'threshold': -0.250,
+                'trust_score': 1.100,
+                'top3_cosine': 0.340,
+                'discrimination_evidence': 0.800,
+              },
+            ],
+          ),
+        ],
+      );
+      await tester.pumpWidget(_screen(api, directory.path, tgefItem));
+      await _waitForImage(tester);
+      await _openBoxDetails(tester);
+      await tester.pumpAndSettle();
+
+      final dialog = find.byKey(const ValueKey('dino-detection-box-dialog'));
+      final details = find.byKey(const ValueKey('detection-box-details'));
+      expect(dialog, findsOneWidget);
+      expect(details, findsOneWidget);
+      expect(
+        find.descendant(
+          of: details,
+          matching: find.text('TGEF 分数：-0.125 (阈值 -0.250 · 通过)'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: details, matching: find.text('类别距离比 T：1.100')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: details, matching: find.text('前三近邻平均余弦：0.340')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: details, matching: find.text('最大分类概率 q：0.800')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: dialog,
+          matching: find.text(
+            '候选：岩羊 TGEF -0.125 (阈值 -0.250) · T 1.100 · 近邻 0.340 · q 0.800',
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: dialog, matching: find.text('TGEF 分数 -0.1250')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: dialog, matching: find.text('阈值 -0.2500')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: dialog, matching: find.text('类别距离比 T 1.1000')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: dialog, matching: find.text('前三近邻平均余弦 0.3400')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: dialog, matching: find.text('分类证据 q 0.8000')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: dialog,
+          matching: find.textContaining('TGEF 综合类别距离比'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byType(DinoFeatureScatter), findsNothing);
+      expect(find.textContaining('p×q'), findsNothing);
+      expect(find.textContaining('Ridge'), findsNothing);
+      expect(find.textContaining('TGEF 概率'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -1298,7 +1769,7 @@ void main() {
       addTearDown(api.close);
       await tester.pumpWidget(_screen(api, directory.path, dinov3Item));
       await _waitForImage(tester);
-      await tester.tapAt(tester.getCenter(find.byType(Image)));
+      await _openBoxDetails(tester);
       await tester.pumpAndSettle();
 
       final dialog = find.byKey(const ValueKey('dino-detection-box-dialog'));
@@ -1410,6 +1881,21 @@ Widget _preview(
     ),
   ),
 );
+
+Future<void> _openBoxMenu(WidgetTester tester, [Offset? position]) async {
+  await tester.tapAt(
+    position ?? tester.getCenter(find.byType(Image)),
+    kind: PointerDeviceKind.mouse,
+    buttons: kSecondaryMouseButton,
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> _openBoxDetails(WidgetTester tester, [Offset? position]) async {
+  await _openBoxMenu(tester, position);
+  await tester.tap(find.text('详细信息'));
+  await tester.pumpAndSettle();
+}
 
 void _setSize(WidgetTester tester, double width) {
   tester.view.physicalSize = Size(width, 900);

@@ -41,6 +41,7 @@ class ModelInfo(BaseModel):
     checkpoint_path: str | None = None
     encoder_backend: Literal["pytorch", "litert"] | None = None
     learning_family_id: str | None = None
+    inference_recipe: str | None = None
 
 
 class ModelClassInfo(BaseModel):
@@ -125,8 +126,10 @@ class DinoV3BoxFeedbackRequest(BaseModel):
     file_path: str = Field(..., min_length=1)
     classification_model_path: str = Field(..., min_length=1)
     observation_id: str = Field(..., min_length=1)
-    action: Literal["correct", "update", "empty", "unverified"]
+    action: Literal["correct", "update", "empty", "unverified", "geometry"]
     species_name: str | None = None
+    bbox: list[float] | None = None
+    previous_bbox: list[float] | None = None
     feedback_operation_id: str = Field(..., min_length=1)
 
 

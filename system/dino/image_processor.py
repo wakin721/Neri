@@ -131,6 +131,9 @@ class ImageProcessor:
         if self.dino_classifier is None:
             return [{} for _ in det_results], [{} for _ in det_results]
         partzoom = self.dino_classifier.partzoom if getattr(self.dino_classifier, "uses_partzoom", False) is True else None
+        dual_evidence = getattr(self.dino_classifier, "uses_dual_evidence", False) is True
+        if partzoom is not None and dual_evidence:
+            raise ValueError("DINOv3 classifier cannot enable Part-Zoom and dual evidence together")
         crop_tasks = []
         for result_index, result in enumerate(det_results):
             boxes = getattr(result, "boxes", None)
@@ -138,7 +141,11 @@ class ImageProcessor:
                 continue
             original_rgb = original_imgs_rgb[result_index]
             for box_index, box in enumerate(boxes):
-                crop_tasks.append((result_index, box_index, box, original_rgb, True) if partzoom else (result_index, box_index, box, original_rgb))
+                crop_tasks.append(
+                    (result_index, box_index, box, original_rgb, True)
+                    if partzoom is not None or dual_evidence
+                    else (result_index, box_index, box, original_rgb)
+                )
 
         crops = []
         crop_map = []
@@ -157,28 +164,57 @@ class ImageProcessor:
             return candidate_maps, selected_maps
 
         packed = [None] * len(crops)
-        if partzoom:
+        if partzoom is not None:
             from system.dinov3.partzoom import pack_views
             views = partzoom.encode(crops)
             packed = [pack_views(x,v,s) for x,v,s in zip(*views)]
             embeddings = views[0][:,0]
             predictions = ([None] * len(crops) if defer_sequence else
                            self.dino_classifier.classify_features(embeddings,part_views=views))
+        elif dual_evidence:
+            import numpy as np
+
+            from system.dinov3.dual_evidence import crop_sharpness
+
+            encoder = getattr(self.dino_classifier, "encoder", None)
+            if encoder is None:
+                raise RuntimeError("DINOv3 encoder is not loaded")
+            embeddings = encoder.encode(crops, array_color="rgb")
+            sharpness = np.asarray(
+                [crop_sharpness(crop, array_color="rgb") for crop in crops],
+                dtype=np.float32,
+            )
+            if sharpness.shape != (len(crops),) or not np.isfinite(sharpness).all():
+                raise RuntimeError("DINOv3 crop sharpness did not match the encoded crops")
+            predictions = (
+                [None] * len(crops)
+                if defer_sequence
+                else self.dino_classifier.classify_features(
+                    embeddings,
+                    sharpness=sharpness,
+                )
+            )
         elif defer_sequence:
             # A video is classified once all sampled frames are available.
             # Both the PyTorch and LiteRT encoders implement this contract.
             embeddings = self.dino_classifier.encoder.encode(crops, array_color="rgb")
             predictions = [None] * len(embeddings)
+            sharpness = None
         else:
             predictions = self.dino_classifier.classify_crops(crops, array_color="rgb")
             embeddings = [prediction.embedding for prediction in predictions]
+            sharpness = None
+        if partzoom is not None:
+            sharpness = None
         if len(predictions) != len(crop_map):
             raise RuntimeError(
                 "DINOv3 classifier returned a different number of predictions than crops"
             )
         from system.dinov3.processor import DinoV3CropRecord
 
-        for prediction, embedding, extra, (result_index, box_index) in zip(predictions, embeddings, packed, crop_map):
+        for crop_index, (prediction, embedding, extra, (result_index, box_index)) in enumerate(
+            zip(predictions, embeddings, packed, crop_map)
+        ):
             box = det_results[result_index].boxes[box_index]
             from system.dinov3.detection_categories import category_for_box, detector_category_candidate
             detector_category = category_for_box(det_results[result_index], box)
@@ -225,6 +261,11 @@ class ImageProcessor:
                     initial_prediction=prediction,
                     initial_candidate=dict(candidate),
                     detector_category=detector_category,
+                    sharpness=(
+                        float(sharpness[crop_index])
+                        if sharpness is not None
+                        else None
+                    ),
                 )
             )
         return candidate_maps, selected_maps

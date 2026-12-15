@@ -33,6 +33,7 @@ def _to_model_info(item) -> ModelInfo:
         checkpoint_path=item.checkpoint_path,
         encoder_backend=item.encoder_backend,
         learning_family_id=item.learning_family_id,
+        inference_recipe=item.inference_recipe,
     )
 
 
@@ -71,19 +72,13 @@ def _load_dinov3_model_classes(
     manifest_path: Path,
     manifest: dict[str, object],
 ) -> list[ModelClassInfo]:
-    from system.dinov3.runtime import resolve_manifest_asset
-    from system.dinov3.model import DinoV3RidgeWithinModel
-    from system.dinov3.encoder import sha256
-
+    from system.dinov3.runtime import load_manifest_checkpoint
     from system.dinov3.shared_learning import family_descriptor
     if family_descriptor(manifest_path,manifest) is not None:
         from .dinov3_learning import resolve_learning_snapshot
         manifest_path,manifest=resolve_learning_snapshot(manifest_path,manifest)
 
-    checkpoint = resolve_manifest_asset(manifest_path, manifest["checkpoint"])
-    if sha256(checkpoint) != manifest["checkpoint_sha256"]:
-        raise ValueError("DINOv3 classifier SHA-256 mismatch")
-    model = DinoV3RidgeWithinModel.load(checkpoint)
+    model = load_manifest_checkpoint(manifest_path, manifest)
     return [
         ModelClassInfo(id=index, name=str(name), display_name=str(name))
         for index, name in enumerate(model.classes)

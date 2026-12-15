@@ -57,6 +57,7 @@ class DinoV3CropRecord:
     initial_candidate: dict[str, Any] = field(default_factory=dict)
     detector_category: str | None = None
     partzoom_data: str | None = None
+    sharpness: float | None = None
 
 
 def _image_file_digest(path: str | Path) -> str:
@@ -600,6 +601,7 @@ def finalize_photo_job(
                 image_digests[p] = context.get("content_digest") or collector.image_digest(p) or _image_file_digest(p)
                 report("计算照片指纹", len(image_digests), digest_total)
 
+        dual_evidence = getattr(classifier, "uses_dual_evidence", False) is True
         # Prepare metadata for event grouping
         event_input_records: list[dict[str, Any]] = []
         photo_context: dict[str, tuple[str, Any]] = {}
@@ -610,7 +612,7 @@ def finalize_photo_job(
                 # can still resolve into different camera directories.
                 source_path = (media_metadata or {}).get(path_str, {}).get("source_path", path_str)
                 photo_context[path_str] = (
-                    camera_id_for_path(source_path, root=input_path),
+                    camera_id_for_path(source_path, root=None if dual_evidence else input_path),
                     parse_capture_time(getattr(item, "date_taken", None)),
                 )
             cam_id, date_taken = photo_context[path_str]
@@ -620,7 +622,7 @@ def finalize_photo_job(
             height = frame_meta.get("height") or getattr(item, "height", None)
             # Compare positions across native still-photo and movie resolutions.
             boundary_box = (normalized_box(crop.bbox,width,height)
-                            if getattr(classifier, "uses_partzoom", False) is True and media_metadata else None)
+                            if media_metadata and (dual_evidence or getattr(classifier, "uses_partzoom", False) is True) else None)
             event_input_records.append(
                 {
                     "crop_idx": crop_idx,
@@ -687,43 +689,45 @@ def finalize_photo_job(
         if complete_sequence and is_cancelled is not None and is_cancelled():
             return results
 
-        # Build causal history index
-        config = HistoryConfig(days=7.0, max_history=64, short_term=0, seed=20261105)
-        report("构建因果历史", 0, len(history_records))
-        eligible_history = [i for i, (item, _) in enumerate(crop_items)
-                            if (media_metadata or {}).get(str(item.path), {}).get("reference_source") != "burst_group"]
-        history_partition = [{**record, "camera_id": (
-            f"{record['camera_id']}#detector:{crop_items[i][1].detector_category}"
-            if crop_items[i][1].detector_category is not None else record["camera_id"]
-        )} for i, record in enumerate(history_records)]
-        history_index = FastCausalHistoryIndex(
-            history_partition, config=config,
-            **({"candidate_indices": eligible_history} if media_metadata else {}),
-        )
-        history = np.full((len(history_records), config.max_history), -1, dtype=np.int64)
-        for start in range(0, len(history_records), 256):
-            end = min(start + 256, len(history_records))
-            history[start:end] = history_index.build(range(start, end)).indices
-            report("构建因果历史", end, len(history_records))
-
-        photo_links = {}
-        if media_metadata and getattr(classifier, "uses_partzoom", False) is True:
-            from .photo_video_match import photo_video_links
-            photo_links = photo_video_links(grouped_events, media_metadata)
-            for i, track in enumerate(track_sequence_ids):
-                if track in photo_links:
-                    # Direct support already includes this burst.
-                    history[i, np.isin(history[i], photo_links[track]["indices"])] = -1
-
         # Stack raw embeddings preserving source precision
         raw_features = np.stack([crop.raw_embedding for _, crop in crop_items], axis=0)
-        report("整合历史特征", 0, len(raw_features))
-        encoder_device = getattr(getattr(classifier, "encoder", None), "device", None)
-        adapted_features = adapt_history_for_job(
-            raw_features, history, temperature=0.1, alpha=0.1,
-            device=encoder_device if isinstance(encoder_device, str) else None,
-            progress_fn=lambda done, total: report("整合历史特征", done, total),
-        )
+        adapted_features = None
+        photo_links = {}
+        if not dual_evidence:
+            # Build causal history index
+            config = HistoryConfig(days=7.0, max_history=64, short_term=0, seed=20261105)
+            report("构建因果历史", 0, len(history_records))
+            eligible_history = [i for i, (item, _) in enumerate(crop_items)
+                                if (media_metadata or {}).get(str(item.path), {}).get("reference_source") != "burst_group"]
+            history_partition = [{**record, "camera_id": (
+                f"{record['camera_id']}#detector:{crop_items[i][1].detector_category}"
+                if crop_items[i][1].detector_category is not None else record["camera_id"]
+            )} for i, record in enumerate(history_records)]
+            history_index = FastCausalHistoryIndex(
+                history_partition, config=config,
+                **({"candidate_indices": eligible_history} if media_metadata else {}),
+            )
+            history = np.full((len(history_records), config.max_history), -1, dtype=np.int64)
+            for start in range(0, len(history_records), 256):
+                end = min(start + 256, len(history_records))
+                history[start:end] = history_index.build(range(start, end)).indices
+                report("构建因果历史", end, len(history_records))
+
+            if media_metadata and getattr(classifier, "uses_partzoom", False) is True:
+                from .photo_video_match import photo_video_links
+                photo_links = photo_video_links(grouped_events, media_metadata)
+                for i, track in enumerate(track_sequence_ids):
+                    if track in photo_links:
+                        # Direct support already includes this burst.
+                        history[i, np.isin(history[i], photo_links[track]["indices"])] = -1
+
+            report("整合历史特征", 0, len(raw_features))
+            encoder_device = getattr(getattr(classifier, "encoder", None), "device", None)
+            adapted_features = adapt_history_for_job(
+                raw_features, history, temperature=0.1, alpha=0.1,
+                device=encoder_device if isinstance(encoder_device, str) else None,
+                progress_fn=lambda done, total: report("整合历史特征", done, total),
+            )
 
         camera_ids = [r["camera_id"] for r in history_records]
         sequence_ids = track_sequence_ids
@@ -740,7 +744,21 @@ def finalize_photo_job(
 
         report("全序列分类")
         extra = {}
-        if getattr(classifier, "uses_partzoom", False) is True:
+        if dual_evidence:
+            extra.update(
+                sharpness=[crop.sharpness for _, crop in crop_items],
+                capture_times=[record["datetime"] for record in history_records],
+                event_ids=[record["seq_id"] for record in history_records],
+                frame_order=[(by_crop_idx[i].get("sample_order", 0),
+                              str(item.path), crop.box_index)
+                             for i, (item, crop) in enumerate(crop_items)],
+                history_eligible=[
+                    crop.detector_category not in {"person", "vehicle"}
+                    and (media_metadata or {}).get(str(item.path), {}).get("reference_source") != "burst_group"
+                    for item, crop in crop_items
+                ],
+            )
+        elif getattr(classifier, "uses_partzoom", False) is True:
             from .partzoom import restore_views
             extra["part_views"] = restore_views([crop for _,crop in crop_items])
             if photo_links:
@@ -790,7 +808,7 @@ def finalize_photo_job(
                      f"{tuple(float(v) for v in crop_items[i][1].bbox)}" for i in rejected],
                     model_fingerprint=fingerprint, scope_id=job_id or "",
                     is_cancelled=is_cancelled,
-                    **({"part_views":tuple(v[rejected] for v in extra["part_views"])} if extra else {}),
+                    **({"part_views":tuple(v[rejected] for v in extra["part_views"])} if "part_views" in extra else {}),
                 )
             except ClusteringCancelled:
                 return results
@@ -1008,6 +1026,9 @@ def finalize_photo_job(
                         SEQUENCE_STATUS_COMPLETE if complete_sequence else partial_status
                     ),
                 }
+                for key in ("compatibility_evidence", "discrimination_evidence", "trust_score", "top3_cosine"):
+                    if key in candidate:
+                        box_dict[key] = candidate[key]
                 if within_margin is not None:
                     box_dict["within_margin"] = within_margin
                 if whitened_norm is not None:

@@ -510,6 +510,19 @@ class DataProcessor:
             columns = columns_to_export if columns_to_export is not None and len(
                 columns_to_export) > 0 else default_columns
 
+            # A custom box column should agree with the exported counts. Keep
+            # the original records intact for review, undo and diagnostics.
+            if '检测框' in columns and '检测框' in df:
+                def exported_boxes(boxes):
+                    if not isinstance(boxes, list):
+                        return boxes
+                    return [box for box in boxes if not (
+                        isinstance(box, dict) and _human_box(box)
+                        and str(box.get('物种') or box.get('species') or '').strip() == '空'
+                    )]
+
+                df['检测框'] = df['检测框'].map(exported_boxes)
+
             # 确保所有需要的列都存在于DataFrame中，不存在则填充为空字符串
             for col in columns:
                 if col not in df.columns:

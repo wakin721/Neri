@@ -40,6 +40,7 @@ class DiscoveredModel:
     checkpoint_path: str | None = None
     encoder_backend: str | None = None
     learning_family_id: str | None = None
+    inference_recipe: str | None = None
 
 
 def _size(path: Path) -> int | None:
@@ -113,6 +114,7 @@ def _manifest_model(path: Path, source: ModelSource):
             str(checkpoint),
             str(valid_payload.get("encoder_backend", "pytorch")),
             identifier,
+            valid_payload.get("inference_recipe"),
         )
         return model, checkpoint
     return None

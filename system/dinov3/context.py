@@ -177,6 +177,7 @@ class FastCausalHistoryIndex:
         records: Sequence[Mapping[str, Any]],
         config: HistoryConfig | None = None,
         candidate_indices: Sequence[int] | None = None,
+        completion_key: str | None = None,
     ):
         self.config = config or HistoryConfig()
         self.cameras: list[str] = []
@@ -194,6 +195,11 @@ class FastCausalHistoryIndex:
             raw_time = _first(r, ("datetime", "date_taken", "captured_at", "timestamp"))
             dt = parse_capture_time(raw_time)
             self.times.append(dt.timestamp() if dt is not None else None)
+
+        history_times = self.times
+        if completion_key is not None:
+            completions = [parse_capture_time(r.get(completion_key)) for r in records]
+            history_times = [t.timestamp() if t is not None else None for t in completions]
 
         self.identities: list[frozenset[tuple[str, str]]] = []
         for i, record in enumerate(records):
@@ -215,15 +221,16 @@ class FastCausalHistoryIndex:
             if not 0 <= idx < len(records):
                 raise IndexError(idx)
             # Missing timestamps are NOT eligible as historical candidates
-            if self.times[idx] is None:
+            if history_times[idx] is None:
                 continue
             self._by_camera.setdefault(self.cameras[idx], []).append(idx)
 
         self._camera_times: dict[str, list[float]] = {}
         for camera, indices in self._by_camera.items():
-            indices[:] = sorted(set(indices), key=lambda i: (self.times[i], i))
-            self._camera_times[camera] = [self.times[i] for i in indices]
+            indices[:] = sorted(set(indices), key=lambda i: (history_times[i], i))
+            self._camera_times[camera] = [history_times[i] for i in indices]
 
+        self.history_times = history_times
         self._ranks: list[bytes] = [
             self._rank(self.cameras[i], self.sequences[i], sorted(self.identities[i]))
             for i in range(len(records))
@@ -239,7 +246,7 @@ class FastCausalHistoryIndex:
                 if key not in self._sequence_ranks:
                     self._sequence_ranks[key] = self._rank(*key)
             self._camera_sequences[camera] = {
-                seq: _HistorySequence(rows, self.times, self._ranks, self.identities)
+                seq: _HistorySequence(rows, history_times, self._ranks, self.identities)
                 for seq, rows in rows_by_sequence.items()
             }
 
@@ -291,7 +298,7 @@ class FastCausalHistoryIndex:
                 first += 1
             if first < stop:
                 row = sequence.rows[first]
-                ordered.append((self._sequence_ranks[camera, seq], self.times[row], row, seq, start, stop))
+                ordered.append((self._sequence_ranks[camera, seq], self.history_times[row], row, seq, start, stop))
         heapify(ordered)
         while ordered and len(selected) < config.max_history:
             _, _, _, seq, start, stop = heappop(ordered)

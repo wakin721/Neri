@@ -1,4 +1,5 @@
 """Whole-image human counts and crop learning must remain distinct."""
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -7,7 +8,7 @@ import pytest
 from system.backend import services
 from system.backend.dinov3_image_feedback import prepare_image_feedback
 from system.backend import dinov3_learning as learning
-from system.backend.models import ValidationMarkRequest
+from system.backend.models import ValidationExportRequest, ValidationMarkRequest
 from system.dinov3.observation_support import (
     apply_dinov3_box_feedback, make_dinov3_observation_id, _confirmed_empty_feedback,
 )
@@ -121,6 +122,95 @@ def _mark(manifest, source, species, count, operation="bulk", action="update"):
     return services.mark_validation_item(ValidationMarkRequest(input_path=str(source.parent), file_path=str(source),
         classification_model_path=str(manifest), species_name=species, species_count=count,
         feedback_operation_id=operation, action=action))
+
+
+def _frozen_photo(tmp_path, recipe, *, legacy=False):
+    source = tmp_path / "photo.jpg"
+    _write_image(source)
+    result = data("中亚兔", "1")
+    if not legacy:
+        result.pop("最低置信度")
+        result.update(物种名称="赤狐", 物种数量="1")
+    result["检测框"] = [
+        _box("赤狐", best="赤狐", inference_recipe=recipe),
+        _box("空", best="中亚兔", bbox=(90, 10, 120, 80), inference_recipe=recipe,
+             feedback_status="confirmed", label_source="box_annotation"),
+    ]
+    _write_detection_db(tmp_path, [(source, result)])
+    return source
+
+
+@pytest.mark.parametrize("recipe", ["tgef", "dual_evidence_c1"])
+def test_frozen_image_label_excludes_empty_and_keeps_prediction(tmp_path, monkeypatch, recipe):
+    manifest = tmp_path / "fixed.neri.json"
+    manifest.write_text(json.dumps(dict(backend="dinov3", head_type=recipe, inference_recipe=recipe)))
+    source = _frozen_photo(tmp_path, recipe)
+    def reject_learning(*args, **kwargs):
+        pytest.fail("frozen model cannot learn")
+
+    monkeypatch.setattr(learning, "stage_feedback", reject_learning)
+    monkeypatch.setattr(learning, "reconcile_image_samples", reject_learning)
+    marked = _mark(manifest, source, "中亚兔", "1")
+    for item in (marked, services._reload_validation_item(source, tmp_path)):
+        first, excluded = item.detection_data["检测框"]
+        assert (first["物种"], first["feedback_status"], first["learning_eligible"]) == ("中亚兔", "image_label", False)
+        assert first["候选项"][0]["name"] == "赤狐"
+        assert (excluded["物种"], excluded["label_source"]) == ("空", "box_annotation")
+        assert item.detection_data["image_annotation"]["count"] == "1"
+        assert "learning_feedback" not in item.detection_data
+    undone = _mark(manifest, source, None, None, action="unverified")
+    assert "image_annotation" not in undone.detection_data
+    assert undone.detection_data["检测框"][0]["物种"] == "赤狐"
+    assert undone.detection_data["检测框"][1]["feedback_status"] == "confirmed"
+
+
+def test_tgef_mark_then_exclude_exports_only_reviewed_rabbit(tmp_path, monkeypatch):
+    from ast import literal_eval
+
+    import pandas as pd
+    from PIL import Image
+    from system import data_processor
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(data_processor, "resource_path", lambda _: str(tmp_path / "missing.db"))
+    manifest = tmp_path / "fixed.neri.json"
+    manifest.write_text(json.dumps(dict(backend="dinov3", head_type="tgef", inference_recipe="tgef")))
+    source = tmp_path / "photo.jpg"
+    exif = Image.Exif()
+    exif[36867] = "2026:12:08 19:39:37"
+    with Image.new("RGB", (160, 120)) as image:
+        image.save(source, exif=exif)
+    _write_detection_db(tmp_path, [(source, {
+        "sequence_completed": True, "物种名称": "赤狐,中亚兔", "物种数量": "1,1",
+        "检测框": [_box("赤狐", best="赤狐", inference_recipe="tgef"),
+                   _box("中亚兔", best="中亚兔", bbox=(90, 10, 120, 80), inference_recipe="tgef")],
+    })])
+    marked = _mark(manifest, source, "中亚兔", "1")
+    item = apply_dinov3_box_feedback(SimpleNamespace(
+        input_path=str(tmp_path), file_path=str(source), classification_model_path=str(manifest),
+        observation_id=marked.detection_boxes[1]["observation_id"], action="empty",
+        species_name=None, feedback_operation_id="exclude",
+    ))["item"]
+    assert [box["species"] for box in item.detection_boxes] == ["中亚兔", "空"]
+    assert data_processor.select_image_detections(item.detection_data, {"global": 1})[0] == {"中亚兔": 1}
+    for fmt, suffix, read in [("csv", "csv", pd.read_csv), ("excel", "xlsx", pd.read_excel)]:
+        result = services.export_validation_data(ValidationExportRequest(
+            input_path=str(tmp_path), output_path=str(tmp_path / f"result.{suffix}"), file_format=fmt,
+            columns_to_export=["物种名称", "物种数量", "独立探测首只", "检测框"],
+        ))
+        rows = read(result.output_path, dtype=str, keep_default_na=False)
+        boxes = literal_eval(rows.pop("检测框").iloc[0])
+        assert [(b["物种"], b["边界框"]) for b in boxes] == [("中亚兔", [10, 10, 80, 80])]
+        assert rows.to_dict("records") == [{"物种名称": "中亚兔", "物种数量": "1", "独立探测首只": "1"}]
+
+
+def test_legacy_tgef_image_label_is_visible_on_reload(tmp_path):
+    source = _frozen_photo(tmp_path, "tgef", legacy=True)
+    item = services._reload_validation_item(source, tmp_path)
+    assert [(b["species"], b.get("feedback_status")) for b in item.detection_boxes] == [
+        ("中亚兔", "image_label"), ("空", "confirmed"),
+    ]
+    assert item.detection_boxes[0]["predicted_species"] == "赤狐"
 
 
 def test_image_count_survives_per_box_feedback(box_deployed, tmp_path, monkeypatch):

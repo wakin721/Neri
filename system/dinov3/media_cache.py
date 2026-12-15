@@ -193,6 +193,10 @@ def _validate_frame_detection(
             return None
         if crop.detector_category not in {None, "animal", "person", "vehicle"}:
             return None
+        if crop.sharpness is not None:
+            sharpness = _finite_float(crop.sharpness)
+            if sharpness is None or sharpness < 0.0:
+                return None
         emb = crop.raw_embedding
         if (
             not isinstance(emb, np.ndarray)
@@ -260,6 +264,11 @@ def _encode_frame_row(
             "detector_category": crop.detector_category,
             "use_frame_key": _path_key(crop.image_path) == frame_key_norm,
             "partzoom_data": crop.partzoom_data,
+            "sharpness": (
+                float(crop.sharpness)
+                if crop.sharpness is not None
+                else None
+            ),
             **(
                 {"initial_candidate": dict(crop.initial_candidate)}
                 if crop.initial_candidate
@@ -307,7 +316,7 @@ def _is_corruption_or_schema_error(exc: sqlite3.Error) -> bool:
 class DinoV3VideoCache:
     """SQLite-backed transactional cache for decoded video DINOv3 crop features."""
 
-    VERSION = 2
+    VERSION = 3
 
     @staticmethod
     def path_for(state_path: Path, job_id: str) -> Path:
@@ -561,6 +570,7 @@ class DinoV3VideoCache:
                                         raw_embedding=feat.copy(),
                                         initial_candidate=dict(meta.get("initial_candidate") or {}),
                                         detector_category=meta.get("detector_category"), partzoom_data=meta.get("partzoom_data"),
+                                        sharpness=meta.get("sharpness"),
                                     )
                                 )
                             decoded_frames.append((frame_order, frame_index, data, crops))

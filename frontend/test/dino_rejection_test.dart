@@ -97,6 +97,188 @@ void main() {
     expect(find.textContaining('单框 —'), findsNothing);
     expect(find.textContaining('旧版门控'), findsNothing);
   });
+
+  test(
+    'hiding the first false positive keeps the next photo box numbered 2',
+    () {
+      final item = DetectionItem.fromJson({
+        'detection_boxes': [
+          {'species': '空', 'feedback_status': 'confirmed'},
+          {
+            'species': '中亚兔',
+            'feedback_status': 'image_label',
+            'predicted_species': '赤狐',
+          },
+        ],
+      });
+      final remaining = item.detectionBoxes.last;
+      expect(detectionBoxLabel(remaining, 0), '#2 中亚兔 · 人工标注');
+      expect(dinoFeedbackPanelTitle(remaining, [remaining]), '#2 中亚兔 · 检测框校验');
+    },
+  );
+
+  testWidgets(
+    'TGEF keeps human labels separate from scores and flags excluded boxes',
+    (tester) async {
+      const corrected = DetectionBox(
+        species: '中亚兔',
+        predictedSpecies: '赤狐',
+        feedbackStatus: 'image_label',
+        bbox: [80, 20, 95, 40],
+        candidates: [
+          {
+            'name': '赤狐',
+            'inference_recipe': 'tgef',
+            'accepted': true,
+            'known_score': -0.911,
+            'threshold': -1.018,
+          },
+        ],
+      );
+      const excluded = DetectionBox(
+        species: '空',
+        predictedSpecies: '中亚兔',
+        feedbackStatus: 'confirmed',
+        bbox: [10, 20, 25, 40],
+      );
+      expect(detectionBoxLabel(corrected, 0), '#1 中亚兔 · 人工标注');
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: DinoRejectionScores(boxes: [corrected, excluded]),
+          ),
+        ),
+      );
+      expect(find.text('#1 整图标注 · 中亚兔'), findsOneWidget);
+      expect(find.text('#2 人工标为空 · 导出已排除'), findsOneWidget);
+      expect(find.text('TGEF -0.911 ≥ -1.018'), findsOneWidget);
+      expect(find.textContaining('最终接纳 · 赤狐'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'TGEF uses the known score threshold and keeps raw evidence components',
+    (tester) async {
+      const box = DetectionBox(
+        species: '岩羊',
+        confidence: 0.88,
+        bbox: [0, 0, 1, 1],
+        candidates: [
+          {
+            'name': '岩羊',
+            'inference_recipe': 'tgef',
+            'accepted': true,
+            'known_score': -0.200,
+            'threshold': -0.300,
+            'trust_score': 1.180,
+            'top3_cosine': 0.420,
+            'discrimination_evidence': 0.850,
+          },
+        ],
+      );
+
+      final info = dinoRejectionInfo(box);
+      expect(info.isTgefSingleGate, isTrue);
+      expect(info.isLegacySingleGate, isFalse);
+      expect(info.tgefScore, -0.200);
+      expect(info.tgefThreshold, -0.300);
+      expect(info.tgefPassed, isTrue);
+      expect(info.trustScore, 1.180);
+      expect(info.top3Cosine, 0.420);
+      expect(info.discriminationEvidence, 0.850);
+      expect(info.finalRejected, isFalse);
+      expect(dinoConfidenceLabel(box), 'TGEF 分数');
+      expect(detectionBoxLabel(box, 0), '#1 岩羊 TGEF -0.20');
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: DinoRejectionScores(boxes: [box])),
+        ),
+      );
+      expect(find.text('TGEF -0.200 ≥ -0.300'), findsOneWidget);
+      expect(find.byTooltip('TGEF -0.200 ≥ 门限 -0.300（通过）'), findsOneWidget);
+      expect(find.textContaining('旧版门控'), findsNothing);
+
+      const conflictingSavedFlag = DetectionBox(
+        species: '岩羊',
+        bbox: [0, 0, 1, 1],
+        candidates: [
+          {
+            'name': '岩羊',
+            'inference_recipe': 'tgef',
+            'accepted': false,
+            'known_score': -0.200,
+            'threshold': -0.300,
+          },
+        ],
+      );
+      final conflictInfo = dinoRejectionInfo(conflictingSavedFlag);
+      expect(conflictInfo.tgefPassed, isFalse);
+      expect(conflictInfo.finalRejected, isTrue);
+      expect(conflictInfo.hasInconsistentRecord, isTrue);
+
+      const scoreOnlyPass = DetectionBox(
+        species: '岩羊',
+        bbox: [0, 0, 1, 1],
+        candidates: [
+          {
+            'name': '岩羊',
+            'inference_recipe': 'tgef',
+            'known_score': -0.200,
+            'threshold': -0.300,
+          },
+        ],
+      );
+      final scoreOnlyInfo = dinoRejectionInfo(scoreOnlyPass);
+      expect(scoreOnlyInfo.tgefPassed, isTrue);
+      expect(scoreOnlyInfo.finalRejected, isFalse);
+      expect(scoreOnlyInfo.hasInconsistentRecord, isFalse);
+
+      const explicitSequenceDecision = DetectionBox(
+        species: '岩羊',
+        bbox: [0, 0, 1, 1],
+        candidates: [
+          {
+            'name': '岩羊',
+            'inference_recipe': 'tgef',
+            'sequence_accepted': true,
+            'known_score': -0.400,
+            'threshold': -0.300,
+          },
+        ],
+      );
+      final explicitInfo = dinoRejectionInfo(explicitSequenceDecision);
+      expect(explicitInfo.tgefPassed, isTrue);
+      expect(explicitInfo.finalRejected, isFalse);
+      expect(explicitInfo.hasInconsistentRecord, isTrue);
+    },
+  );
+
+  test('TGEF explanations parse raw scores without compatibility evidence', () {
+    final explanation = DinoFeatureExplanation.fromJson({
+      'species': '岩羊',
+      'accepted': true,
+      'best_known_species': '岩羊',
+      'known_score': -0.200,
+      'threshold': -0.300,
+      'trust_score': 1.180,
+      'top3_cosine': 0.420,
+      'discrimination_evidence': 0.850,
+      'rejection': {'mode': 'tgef'},
+      'nearest_species': const [],
+      'projection': const {'method': 'none', 'species': [], 'points': []},
+      'current_example_available': false,
+    });
+
+    expect(explanation.rejectionMode, 'tgef');
+    expect(explanation.knownScore, -0.200);
+    expect(explanation.threshold, -0.300);
+    expect(explanation.trustScore, 1.180);
+    expect(explanation.top3Cosine, 0.420);
+    expect(explanation.discriminationEvidence, 0.850);
+    expect(explanation.compatibilityEvidence, isNull);
+  });
+
   late Directory directory;
   late String imagePath;
 

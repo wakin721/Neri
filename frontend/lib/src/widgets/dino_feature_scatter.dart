@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../api_client.dart';
+import '../utils/dino_rejection.dart';
 
 class DinoFeatureScatter extends StatelessWidget {
   const DinoFeatureScatter({required this.explanation, super.key});
@@ -226,7 +227,11 @@ class _DinoFeatureExplanationPanelState
       'memory_within_seq',
       'ridge_within',
     }.contains(explanation.rejectionMode);
-    final closestName = nearest.isEmpty ? '暂无' : nearest.first.name;
+    final isC1 = explanation.rejectionMode == 'dual_evidence_c1';
+    final isTgef = explanation.rejectionMode == tgefInferenceRecipe;
+    final closestName = isC1 || isTgef
+        ? explanation.bestKnownSpecies
+        : (nearest.isEmpty ? '暂无' : nearest.first.name);
     final nearestExampleLabel = explanation.nearestExample == null
         ? '暂无本地代表例图'
         : '代表例图不可用';
@@ -259,21 +264,36 @@ class _DinoFeatureExplanationPanelState
           },
         ),
         const SizedBox(height: 10),
-        SizedBox(
-          height: 210,
-          child: DinoFeatureScatter(explanation: explanation),
-        ),
+        if (!isC1 && !isTgef)
+          SizedBox(
+            height: 210,
+            child: DinoFeatureScatter(explanation: explanation),
+          ),
         const SizedBox(height: 10),
         Wrap(
           spacing: 16,
           runSpacing: 4,
           children: [
             Text('判定：${explanation.species}'),
-            Text('最近类：$closestName'),
+            Text('${isC1 || isTgef ? '候选类别' : '最近类'}：$closestName'),
             Text(
-              '${isRidgeWithin ? '序列门控' : (isWithinSeq ? 'Within-Seq 分数' : (isMemory ? 'Memory 分数' : 'cosine'))} ${explanation.knownScore.toStringAsFixed(4)}',
+              '${isTgef
+                  ? 'TGEF 分数'
+                  : isC1
+                  ? 'C1 门控 p×q'
+                  : isRidgeWithin
+                  ? '序列门控'
+                  : (isWithinSeq ? 'Within-Seq 分数' : (isMemory ? 'Memory 分数' : 'cosine'))} ${explanation.knownScore.toStringAsFixed(4)}',
             ),
             Text('阈值 ${explanation.threshold.toStringAsFixed(4)}'),
+            if (explanation.compatibilityEvidence case final p? when !isTgef)
+              Text('已知库相容性 p ${p.toStringAsFixed(4)}'),
+            if (explanation.discriminationEvidence case final q?)
+              Text('分类证据 q ${q.toStringAsFixed(4)}'),
+            if (explanation.trustScore case final trust?)
+              Text('类别距离比 T ${trust.toStringAsFixed(4)}'),
+            if (explanation.top3Cosine case final top3Cosine?)
+              Text('前三近邻平均余弦 ${top3Cosine.toStringAsFixed(4)}'),
             if (explanation.squaredDistance != null)
               Text('距离² ${explanation.squaredDistance!.toStringAsFixed(4)}'),
           ],
@@ -289,19 +309,28 @@ class _DinoFeatureExplanationPanelState
             ),
         ],
         const SizedBox(height: 8),
-        Text(
-          isRidgeWithin
-              ? '二维图用于展示白化特征空间近邻；实际判定结合因果历史适配、Within 近邻与 Ridge 序列门控。'
-              : isWithinSeq
-              ? '二维图用于展示分类近邻；拒识使用冻结白化、自适应近邻和序列分数。'
-              : isMemory
-              ? '二维图仅用于展示；实际分类使用 768 维特征、按相机聚合的近邻分数和类别间隔。'
-              : '二维图为当前样本附近 768 维特征空间的解释性投影；实际分类仍使用完整高维特征与真实距离。',
-          style: TextStyle(
-            fontSize: 12,
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
+        if (isTgef)
+          Text(
+            'TGEF 综合类别距离比、近邻相似度和分类证据。分数达到阈值时放行，低于阈值时送审。',
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          )
+        else if (!isC1)
+          Text(
+            isRidgeWithin
+                ? '二维图用于展示白化特征空间近邻；实际判定结合因果历史适配、Within 近邻与 Ridge 序列门控。'
+                : isWithinSeq
+                ? '二维图用于展示分类近邻；拒识使用冻结白化、自适应近邻和序列分数。'
+                : isMemory
+                ? '二维图仅用于展示；实际分类使用 768 维特征、按相机聚合的近邻分数和类别间隔。'
+                : '二维图为当前样本附近 768 维特征空间的解释性投影；实际分类仍使用完整高维特征与真实距离。',
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
           ),
-        ),
       ],
     );
   }

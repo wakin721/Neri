@@ -393,12 +393,22 @@ def _write_lock():
             raise
 
 
+def _is_fixed_dual_evidence(model_path):
+    from system.dinov3.dual_evidence import FROZEN_RECIPES
+
+    try:
+        payload = json.loads(Path(model_path).read_text("utf-8"))
+        return isinstance(payload, dict) and payload.get("inference_recipe") in FROZEN_RECIPES
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def stage_feedback(model_path, input_path, file_path, box, action, operation_id, *, connection=None):
     """Stage only an explicit per-box confirmation; repeated marks replace a row."""
     from system.dinov3.observation_support import _box_bbox, make_dinov3_observation_id
     from system.dinov3.context import camera_id_for_path
 
-    if not model_path:
+    if not model_path or _is_fixed_dual_evidence(model_path):
         return
     prepare_shared_learning(model_path,connection=connection)
     file_path = Path(file_path).resolve()
@@ -412,6 +422,9 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
     if eligible and (len(bbox) != 4 or not np.isfinite(bbox).all() or
                      bbox[2] <= bbox[0] or bbox[3] <= bbox[1]):
         raise ValueError("补图需要有效的目标检测框。")
+    if action == "geometry" and (len(bbox) != 4 or not np.isfinite(bbox).all() or
+                                 bbox[2] <= bbox[0] or bbox[3] <= bbox[1]):
+        raise ValueError("几何更新需要有效的目标检测框。")
     if eligible and box.get("frame_index") is not None:
         raise ValueError("联合模型补图暂只支持照片。")
     stat = file_path.stat()
@@ -426,6 +439,39 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
     with (nullcontext(connection) if connection is not None else _write_lock()) as conn:
         old = conn.execute("SELECT * FROM samples WHERE model=? AND observation=?",
                            (model, observation)).fetchone()
+        if action == "geometry":
+            if old is None:
+                return
+            old_data = json.loads(old["data"])
+            if not str(old_data.get("species") or "").strip():
+                return
+            if old["applied"] and old["feature"] is None:
+                raise ValueError("该检测框属于旧版学习记录，缺少可撤回特征，请重新导出模型后修改训练标签。")
+            feature = old["feature"]
+            data = dict(old_data)
+            data.update(
+                file_path=str(file_path),
+                bbox=bbox,
+                camera=camera,
+                sequence=sequence,
+                size=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+            )
+            if (old_data.get("bbox") != bbox
+                    or old_data.get("mtime_ns") != stat.st_mtime_ns
+                    or old_data.get("size") != stat.st_size
+                    or old_data.get("file_path") != str(file_path)):
+                feature = None
+                for key in ("sample_id", "encoder_sha256", "encoder_litert_sha256"):
+                    data.pop(key, None)
+            snapshot = dict(old)
+            snapshot["feature"] = bytes(snapshot["feature"]).hex() if snapshot["feature"] is not None else None
+            previous = json.dumps(snapshot, ensure_ascii=False)
+            conn.execute("INSERT OR IGNORE INTO operations VALUES(?,?,?,?)",
+                         (model, observation, operation_id, previous))
+            conn.execute("INSERT OR REPLACE INTO samples(model,observation,data,operation,applied,feature) VALUES(?,?,?,?,0,?)",
+                         (model, observation, json.dumps(data, ensure_ascii=False), operation_id, feature))
+            return
         feature = old["feature"] if old is not None else None
         if old is not None and old["applied"]:
             old_data = json.loads(old["data"])
@@ -513,6 +559,8 @@ def _load_model(path):
 
     manifest = Path(path).expanduser().resolve()
     payload = read_manifest(manifest)
+    if _is_fixed_dual_evidence(manifest):
+        raise ValueError("冻结模型新增物种需离线建库、重新拟合并校准。")
     manifest,payload=prepare_shared_learning(manifest,payload)
     checkpoint = resolve_manifest_asset(manifest, payload["checkpoint"])
     if sha256(checkpoint) != payload["checkpoint_sha256"]:
@@ -606,10 +654,24 @@ def _original_classes(manifest, payload, info):
 
 
 def learning_status(model_path, include_species=False):
-    from system.dinov3.runtime import read_manifest
+    from system.dinov3.dual_evidence import FROZEN_RECIPES, RECIPE
+    from system.dinov3.runtime import load_manifest_checkpoint, read_manifest, resolve_manifest_asset
 
     manifest = Path(model_path).expanduser().resolve()
     payload = read_manifest(manifest)
+    if payload.get("inference_recipe") in FROZEN_RECIPES:
+        model = load_manifest_checkpoint(manifest, payload)
+        label = "C1" if model.inference_recipe == RECIPE else "TGEF"
+        classes = model.classes.tolist()
+        details = dict(original_species=classes, current_species=classes) if include_species else {}
+        rejection = dict(box_threshold=None, sequence_threshold=model.threshold, gate_mode="sequence",
+                         inference_recipe=model.inference_recipe, direction="higher_is_known")
+        if model.inference_recipe == RECIPE:
+            rejection["target_unknown_recall"] = 0.90
+        return dict(pending_count=0, species_counts={}, calibration_available=False, state="blocked",
+                    message=f"{label} 使用冻结模型。新增物种由建库、重新拟合和校准后发布。",
+                    learned_count=0, learned_species_counts={}, class_count=len(classes), last_update=None,
+                    last_error=None, rejection=rejection, **details)
     manifest,payload=prepare_shared_learning(manifest,payload)
     with closing(_connect()) as conn:
         rows = conn.execute("SELECT data FROM samples WHERE model=? AND applied=0", (_key(manifest),)).fetchall()
@@ -618,7 +680,6 @@ def learning_status(model_path, include_species=False):
     learned = {}
     classes = []
     rejection = {}
-    from system.dinov3.runtime import resolve_manifest_asset
     with zipfile.ZipFile(resolve_manifest_asset(manifest, payload["checkpoint"])) as archive:
         info = json.loads(archive.read("manifest.json"))
         learned = info.get("metadata", {}).get("human_learning_samples", {})
@@ -930,7 +991,7 @@ def _learning_worker(model, root, control):
 
 def schedule_learning(model_path):
     """Notify one background worker after annotation persistence has committed."""
-    if not model_path:
+    if not model_path or _is_fixed_dual_evidence(model_path):
         return
     model = str(Path(model_path).expanduser().resolve())
     root = _state_root()

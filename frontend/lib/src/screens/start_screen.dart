@@ -492,7 +492,7 @@ class _CreateJobCard extends StatelessWidget {
             title: const Text('使用 FP16 加速'),
             subtitle: Text(
               fp16Enabled
-                  ? '加速 GPU 检测及 Part-Zoom 神经网络'
+                  ? '加速 GPU 检测'
                   : '未检测到可用的 NVIDIA GPU，已禁用 FP16',
             ),
           ),

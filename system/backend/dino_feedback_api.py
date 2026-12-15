@@ -14,6 +14,8 @@ class DinoV3BoxFeedbackRequest(BaseModel):
     observation_id: str = Field(..., min_length=1)
     action: str
     species_name: str | None = None
+    bbox: list[float] | None = None
+    previous_bbox: list[float] | None = None
     feedback_operation_id: str = Field(..., min_length=1)
 
 

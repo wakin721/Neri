@@ -30,7 +30,7 @@ def file_stamp(path):
 
 
 class DinoV3JobCache:
-    VERSION = 2
+    VERSION = 3
 
     @staticmethod
     def path_for(state_path: Path, job_id: str) -> Path:
@@ -76,6 +76,15 @@ class DinoV3JobCache:
             and c.raw_embedding.ndim == 1 and c.raw_embedding.size > 0
             and c.raw_embedding.dtype.kind == "f" and np.isfinite(c.raw_embedding).all()
             and c.detector_category in {None, "animal", "person", "vehicle"}
+            and (
+                c.sharpness is None
+                or (
+                    isinstance(c.sharpness, (int, float, np.number))
+                    and not isinstance(c.sharpness, (bool, np.bool_))
+                    and np.isfinite(c.sharpness)
+                    and float(c.sharpness) >= 0.0
+                )
+            )
             for c in crops
         )
 
@@ -99,7 +108,13 @@ class DinoV3JobCache:
                 np.save(buffer, features, allow_pickle=False)
                 metadata = [dict(box_index=c.box_index, bbox=list(c.bbox),
                                  detection_confidence=c.detection_confidence,
-                                 detector_category=c.detector_category, partzoom_data=c.partzoom_data) for c in crops]
+                                 detector_category=c.detector_category,
+                                 partzoom_data=c.partzoom_data,
+                                 sharpness=(
+                                     float(c.sharpness)
+                                     if c.sharpness is not None
+                                     else None
+                                 )) for c in crops]
                 rows.append((key, json.dumps(stamp), item.model_dump_json(),
                              json.dumps(metadata), buffer.getvalue(), collector.image_digest(item.path, stamp)))
             except (OSError, ValueError, TypeError):
@@ -136,6 +151,7 @@ class DinoV3JobCache:
                         image_path=str(path), box_index=m["box_index"], bbox=tuple(m["bbox"]),
                         detection_confidence=m["detection_confidence"], raw_embedding=f.copy(),
                         detector_category=m.get("detector_category"), partzoom_data=m.get("partzoom_data"),
+                        sharpness=m.get("sharpness"),
                     ) for m, f in zip(metadata, features)]
                     if _path_key(item.path) != key or not self._validate(item, crops):
                         raise ValueError("Incomplete cached detection")

@@ -888,7 +888,11 @@ class ProcessingJobManager:
                     "detector_stamp": file_stamp(model_path) if model_path.exists() else None,
                 }
                 if "partzoom" in joint_payload:
-                    signature["partzoom_inference_version"] = 2
+                    signature["partzoom_inference_version"] = 3
+                if joint_payload.get("inference_recipe") == "dual_evidence_c1":
+                    signature["dual_evidence_inference_version"] = 1
+                if joint_payload.get("inference_recipe") == "tgef":
+                    signature["tgef_inference_version"] = 1
                 if joint_media:
                     from system.dinov3.media_cache import DinoV3VideoCache
                     from system.dinov3.mixed_media import (
@@ -2602,7 +2606,9 @@ def _boxes_from_tracks(raw_tracks: Any) -> list[dict[str, Any]]:
 
 
 def _apply_detection_data(item: DetectionItem, detection_data: dict[str, Any]) -> DetectionItem:
+    from .dinov3_image_feedback import restore_frozen_image_labels
     from system.dinov3.detection_categories import normalize_detector_categories
+    detection_data = restore_frozen_image_labels(detection_data, Path(item.path))
     detection_data = normalize_detector_categories(detection_data, human_confirmed=item.validated is True)
     boxes = _normalize_detection_boxes(detection_data, file_path=item.path)
     species = _extract_species_list(detection_data, boxes)
@@ -3651,11 +3657,13 @@ def export_validation_data(request: ValidationExportRequest) -> ValidationExport
     )
     rows_by_directory: dict[Path, list[dict[str, Any]]] = {}
     relative_root = input_path if input_path.is_dir() else input_path.parent
+    from .dinov3_image_feedback import restore_frozen_image_labels
 
     for path in files:
         metadata = _build_export_metadata(path)
         detection_data = detection_index.get(str(path))
         if detection_data:
+            detection_data = restore_frozen_image_labels(detection_data, path)
             from system.dinov3.detection_categories import normalize_detector_categories
             detection_data = normalize_detector_categories(
                 detection_data, human_confirmed=export_validation_index.get(str(path)) is True)
