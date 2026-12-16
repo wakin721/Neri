@@ -267,6 +267,7 @@ DetectionBox dinoFinalBox(DetectionBox box) {
     predictedSpecies: box.predictedSpecies,
     feedbackStatus: box.feedbackStatus,
     photoBoxNumber: box.photoBoxNumber,
+    falsePositive: box.falsePositive,
     rejectionCluster: box.rejectionCluster,
     candidates: box.candidates,
   );
@@ -418,7 +419,9 @@ DinoBoxRejectionInfo dinoRejectionInfo(
           displaySpecies == '拒识/Unknown');
 
   final String finalLabel;
-  if (box.hasHumanLabel && displaySpecies == '空') {
+  if (box.isSuspect) {
+    finalLabel = box.reviewLabel;
+  } else if (box.hasHumanLabel && displaySpecies == '空') {
     finalLabel = '人工标为空 · 导出已排除';
   } else if (isHumanConfirmed) {
     finalLabel =

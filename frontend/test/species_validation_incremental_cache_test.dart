@@ -388,6 +388,49 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
+  testWidgets('more than 128 local false-positive markers stay incremental', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final key = GlobalKey<_IncrementalHarnessState>();
+    await tester.pumpWidget(
+      _IncrementalHarness(
+        key: key,
+        apiClient: apiClient,
+        tempDir: tempDir,
+        itemCount: 23310,
+      ),
+    );
+    for (var attempt = 0; attempt < 500; attempt++) {
+      if (_blockedValidation().evaluate().isEmpty) break;
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(_blockedValidation(), findsNothing);
+
+    key.currentState!.resetReadCount();
+    key.currentState!.applyFalsePositiveMarkers(140);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+
+    expect(_blockedValidation(), findsNothing);
+    expect(
+      key.currentState!.detectionDataReads,
+      lessThan(5000),
+      reason:
+          'Large local marker deltas must update affected groups without '
+          'rebuilding all 23310 items.',
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'dinov3 rejected boxes adopt validation updates incrementally without preparation',
     (tester) async {
@@ -620,6 +663,46 @@ class _IncrementalHarnessState extends State<_IncrementalHarness> {
     readsBeforeParentEcho = 0;
   }
 
+  void applyFalsePositiveMarkers(int count) {
+    setState(() {
+      _items = [
+        for (var index = 0; index < _items.length; index++)
+          if (index < count)
+            DetectionItem(
+              filename: _items[index].filename,
+              path: _items[index].path,
+              fileType: _items[index].fileType,
+              dateTaken: _items[index].dateTaken,
+              modifiedAt: _items[index].modifiedAt,
+              width: _items[index].width,
+              height: _items[index].height,
+              sizeBytes: _items[index].sizeBytes,
+              species: _items[index].species,
+              confidence: _items[index].confidence,
+              detectionBoxes: const [
+                DetectionBox(
+                  species: '豹猫',
+                  confidence: 0.95,
+                  bbox: [0.1, 0.1, 0.9, 0.9],
+                  falsePositive: {
+                    'number': 1,
+                    'level': 'high',
+                    'exclude': true,
+                    'rule_id': 'rule-1',
+                  },
+                ),
+              ],
+              detectionData: _items[index].detectionData,
+              error: _items[index].error,
+              validated: _items[index].validated,
+              previewGroupingTime: _items[index].previewGroupingTime,
+            )
+          else
+            _items[index],
+      ];
+    });
+  }
+
   void _beginParentEchoMeasurement() {
     readsBeforeParentEcho = detectionDataReads;
     detectionDataReads = 0;
@@ -708,7 +791,9 @@ class _IncrementalHarnessState extends State<_IncrementalHarness> {
           exportFormatMode: 'ask',
           items: _items,
           classificationModelPath:
-              widget.rejected || widget.multiClusterFile || widget.dinov3Rejected
+              widget.rejected ||
+                  widget.multiClusterFile ||
+                  widget.dinov3Rejected
               ? 'model.neri.json'
               : null,
           loading: false,

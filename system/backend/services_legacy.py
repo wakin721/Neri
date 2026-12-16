@@ -794,6 +794,7 @@ class ProcessingJobManager:
         video_signature = None
         burst_settings = None
         restored_collector = None
+        review_prebuilder = None
         checkpoint_dinov3_cancellation = None
 
         def mark_cancelled_results(current_results):
@@ -1163,6 +1164,10 @@ class ProcessingJobManager:
                 if getattr(classifier, "uses_partzoom", False) is True:
                     classifier.partzoom.set_precision(request.options.use_fp16)
                 if restored_collector is not None:
+                    from .false_positive_prebuild import ReviewPrebuilder
+
+                    review_prebuilder = ReviewPrebuilder(lambda: self._is_cancelled(job_id))
+                    restored_collector.review_prebuilder = review_prebuilder
                     detector._dinov3_collector = restored_collector
                 logger.info(
                     "Batch detector ready: detection_model=%s classification_model=%s",
@@ -1279,6 +1284,8 @@ class ProcessingJobManager:
                                 dinov3_cache.save_batch(
                                     detected_items, detector._dinov3_collector, source_stamps,
                                 )
+                            if review_prebuilder is not None:
+                                review_prebuilder.photos(detected_items, restored_collector)
                         finally:
                             preloaded_data = None
                             preload_future = None
@@ -1438,6 +1445,8 @@ class ProcessingJobManager:
                         info = {**info, "source_stamp": stamp}
                         if not video_feature_cache.save(pending, frames, info, stamp):
                             raise RuntimeError("视频采样特征不完整或源文件已变化，无法加入联合序列")
+                        if review_prebuilder is not None:
+                            review_prebuilder.video(Path(item.path), data, stamp)
                         video_sequences[str(item.path)] = (pending, frames, info)
                         return pending
 
@@ -1647,6 +1656,21 @@ class ProcessingJobManager:
                 mark_cancelled_results(results)
                 return
             successful_results = [item for item in results if not item.error]
+            if review_prebuilder is not None and successful_results:
+                self._mutate_job(job_id, persist=False, message="正在准备相似框特征和空间索引")
+                last_review_update = time.monotonic()
+
+                def review_progress(phase, done, total, _fraction):
+                    nonlocal last_review_update
+                    now = time.monotonic()
+                    if now - last_review_update >= 0.3:
+                        self._mutate_job(job_id, persist=False, message=f"{phase} {done}/{total}")
+                        last_review_update = now
+
+                review_prebuilder.finish((Path(item.path) for item in successful_results), review_progress)
+                if self._is_cancelled(job_id):
+                    self._mark_cancelled(job_id, results)
+                    return
             failed_count = len(results) - len(successful_results)
             exported_path = (
                 _export_results(request.output_dir, successful_results)
@@ -1705,6 +1729,9 @@ class ProcessingJobManager:
                     results=results, processed=len(results),
                 )
         finally:
+            if review_prebuilder is not None:
+                restored_collector.review_prebuilder = None
+                review_prebuilder.close()
             if detector is not None:
                 runtime = getattr(detector, "dino_runtime", None)
                 if runtime is not None:
@@ -2560,6 +2587,9 @@ def _normalize_detection_boxes(
         rejection_cluster = raw_box.get("rejection_cluster")
         if isinstance(rejection_cluster, dict):
             box_data["rejection_cluster"] = dict(rejection_cluster)
+        false_positive = raw_box.get("false_positive")
+        if isinstance(false_positive, dict):
+            box_data["false_positive"] = dict(false_positive)
         boxes.append(box_data)
     return boxes
 
@@ -2606,10 +2636,14 @@ def _boxes_from_tracks(raw_tracks: Any) -> list[dict[str, Any]]:
 
 
 def _apply_detection_data(item: DetectionItem, detection_data: dict[str, Any]) -> DetectionItem:
+    from .annotation_review import with_annotation_review
     from .dinov3_image_feedback import restore_frozen_image_labels
     from system.dinov3.detection_categories import normalize_detector_categories
     detection_data = restore_frozen_image_labels(detection_data, Path(item.path))
     detection_data = normalize_detector_categories(detection_data, human_confirmed=item.validated is True)
+    detection_data = with_annotation_review(Path(item.path), detection_data, item.validated is True)
+    if "fp_features" in detection_data:
+        detection_data = {k: v for k, v in detection_data.items() if k != "fp_features"}
     boxes = _normalize_detection_boxes(detection_data, file_path=item.path)
     species = _extract_species_list(detection_data, boxes)
     confidence = _coerce_float(_value_from_keys(detection_data, ("最低置信度", "confidence", "max_confidence")))
@@ -3201,6 +3235,9 @@ def _detect_video_fast_batch(
                                 物种="Unknown", 边界框=list(crop.bbox), raw_det_conf=crop.detection_confidence,
                                 sequence_pending=True, sequence_status="pending",
                             ) for crop in frame_crops]
+                            review = getattr(dino_collector, "review_prebuilder", None)
+                            if frame_crops and review is not None:
+                                review.remember_frame(paths[frame.video_index], frame.frame_index, frame.bgr)
                             record += (frame_crops,)
                         detections_by_video[frame.video_index].append(record)
                     if dino_collector is not None:
@@ -3652,22 +3689,52 @@ def export_validation_data(request: ValidationExportRequest) -> ValidationExport
     if not files:
         raise ValueError(f"输入路径中没有支持的媒体文件: {input_path}")
 
+    # Export always uses a fresh, full projection. A background preview (or a
+    # late client list of empty photos) is never authoritative for deletion.
+    from .false_positive_index import database_stamp
+    camera_dirs = sorted({path.parent for path in files})
+
+    def annotation_versions():
+        return {db: database_stamp(db) for db in
+                _candidate_detection_dbs_for_roots(camera_dirs, recursive=False)}
+
+    export_versions = annotation_versions()
+
+    def check_export_versions():
+        if annotation_versions() != export_versions:
+            raise RuntimeError("导出期间标注发生变化，请重新导出。")
+
     detection_index, export_validation_index = load_media_indexes(
         files, _candidate_detection_dbs_for_roots, include_validation=True,
     )
     rows_by_directory: dict[Path, list[dict[str, Any]]] = {}
     relative_root = input_path if input_path.is_dir() else input_path.parent
     from .dinov3_image_feedback import restore_frozen_image_labels
+    from system.dinov3.detection_categories import normalize_detector_categories
 
+    records: dict[Path, dict[str, Any]] = {}
+    validated: set[Path] = set()
+    metadata_by_path: dict[Path, dict[str, Any]] = {}
     for path in files:
-        metadata = _build_export_metadata(path)
+        metadata_by_path[path] = _build_export_metadata(path)
         detection_data = detection_index.get(str(path))
         if detection_data:
             detection_data = restore_frozen_image_labels(detection_data, path)
-            from system.dinov3.detection_categories import normalize_detector_categories
+            human_confirmed = export_validation_index.get(str(path)) is True
             detection_data = normalize_detector_categories(
-                detection_data, human_confirmed=export_validation_index.get(str(path)) is True)
-            metadata.update(detection_data)
+                detection_data, human_confirmed=human_confirmed)
+            records[path] = detection_data
+        if export_validation_index.get(str(path)) is True:
+            validated.add(path)
+
+    from .false_positive import annotate_records
+    annotated_records = annotate_records(records, validated, for_export=True)
+
+    for path in files:
+        metadata = metadata_by_path[path]
+        detection_data = annotated_records.get(path, records.get(path))
+        if detection_data:
+            metadata.update({key: value for key, value in detection_data.items() if key != "fp_features"})
         metadata["文件名"] = path.name
         metadata["格式"] = path.suffix.lstrip(".").upper()
         metadata["相对路径"] = path.relative_to(relative_root).as_posix()
@@ -3678,9 +3745,26 @@ def export_validation_data(request: ValidationExportRequest) -> ValidationExport
         metadata["_source_path"] = str(path)
         rows_by_directory.setdefault(path.parent, []).append(metadata)
 
-    from system.data_processor import DataProcessor
+    from system.data_processor import DataProcessor, summarize_auto_exclusions
 
     confidence_settings = dict(request.confidence_settings or {"global": 0.25})
+    excluded_box_count = 0
+    excluded_file_count = 0
+    protected_empty_keys: set[str] = set()
+    for path in files:
+        detection_data = annotated_records.get(path)
+        if not detection_data:
+            continue
+        file_excluded_count, auto_emptied = summarize_auto_exclusions(
+            detection_data, confidence_settings,
+        )
+        # Never delete an automatic empty or a mixed photo on a stale empty-list request.
+        if auto_emptied or file_excluded_count or detection_data.get("annotation_review"):
+            protected_empty_keys.add(_path_key(path))
+        if file_excluded_count:
+            excluded_box_count += file_excluded_count
+            excluded_file_count += 1
+
     processed_data: list[dict[str, Any]] = []
     processed_by_directory: dict[Path, list[dict[str, Any]]] = {}
     # Camera folders have independent event timelines and deployment dates.
@@ -3703,6 +3787,7 @@ def export_validation_data(request: ValidationExportRequest) -> ValidationExport
 
     processed_data.sort(key=_export_filename_sort_key)
 
+    check_export_versions()
     columns = request.columns_to_export or DEFAULT_EXPORT_COLUMNS
     output_paths: list[Path] = []
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -3751,12 +3836,19 @@ def export_validation_data(request: ValidationExportRequest) -> ValidationExport
                 favorite_exported_count += count
 
         if request.delete_empty_photos:
+            check_export_versions()
+            species_now = _export_species_by_path(processed_data)
+            for path in records:
+                key = _path_key(path)
+                if species_now.get(key) != "空":
+                    protected_empty_keys.add(key)
             (
                 deleted_empty_photo_count,
                 empty_photo_delete_failed_count,
             ) = _delete_empty_photos(
                 files,
                 request.empty_photo_paths,
+                protected_keys=protected_empty_keys,
             )
     except Exception as exc:
         completed = "、".join(str(path) for path in output_paths)
@@ -3771,6 +3863,8 @@ def export_validation_data(request: ValidationExportRequest) -> ValidationExport
         favorite_exported_count=favorite_exported_count,
         deleted_empty_photo_count=deleted_empty_photo_count,
         empty_photo_delete_failed_count=empty_photo_delete_failed_count,
+        excluded_box_count=excluded_box_count,
+        excluded_file_count=excluded_file_count,
     )
 
 
@@ -3792,10 +3886,9 @@ def _reload_validation_item(path: Path, input_path: Path) -> DetectionItem:
     roots = [path.parent]
     item = _build_metadata_item(path)
     detection_data = _load_detection_data_for_path(path, roots)
-    if detection_data:
-        item = _apply_detection_data(item, detection_data)
     validation_index = _load_validation_index(roots, recursive=False)
-    return _apply_validation_state(item, path.name, validation_index)
+    item = _apply_validation_state(item, path.name, validation_index)
+    return _apply_detection_data(item, detection_data) if detection_data else item
 
 
 def _persist_validation_update(
@@ -3937,6 +4030,8 @@ def _export_favorite_photos(
 def _delete_empty_photos(
     files: Iterable[Path],
     empty_photo_paths: Iterable[str],
+    *,
+    protected_keys: set[str] | None = None,
 ) -> tuple[int, int]:
     requested_keys: list[str] = []
     seen_keys: set[str] = set()
@@ -3954,10 +4049,11 @@ def _delete_empty_photos(
         for path in files
         if path.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
     }
+    protected = protected_keys or set()
     selected_files = [
         available_images[key]
         for key in requested_keys
-        if key in available_images
+        if key in available_images and key not in protected
     ]
 
     deleted = 0

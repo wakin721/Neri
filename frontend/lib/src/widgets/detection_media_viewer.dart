@@ -16,6 +16,8 @@ class DetectionMediaViewer extends StatelessWidget {
     this.isFavorite = false,
     this.onToggleFavorite,
     this.selectedObservationId,
+    this.scoreFocus,
+    this.onDismissFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
     super.key,
@@ -28,27 +30,39 @@ class DetectionMediaViewer extends StatelessWidget {
   final bool isFavorite;
   final VoidCallback? onToggleFavorite;
   final String? selectedObservationId;
+  final impl.DetectionBoxFocus? scoreFocus;
+  final VoidCallback? onDismissFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final impl.DetectionBoxEditing? boxEditing;
 
   @override
   Widget build(BuildContext context) {
     final selectionCallback = onDetectionBoxSelected;
-    return impl.DetectionMediaViewer(
-      item: item,
-      visibleBoxes: detectionBoxesWithDisplayMetadata(item, visibleBoxes),
-      showDetections: showDetections,
-      onOpenExternal: onOpenExternal,
-      isFavorite: isFavorite,
-      onToggleFavorite: onToggleFavorite,
-      selectedObservationId: selectedObservationId,
-      boxEditing: boxEditing,
-      onDetectionBoxSelected: selectionCallback == null
-          ? null
-          : (box) {
-              recordDinoValidationBoxSelection(item, box);
-              selectionCallback(box);
-            },
+    final shown =
+        visibleBoxes.any((b) => b.isSuspect && b.falsePositive['show'] == false)
+        ? visibleBoxes
+              .where((b) => !b.isSuspect || b.falsePositive['show'] != false)
+              .toList()
+        : visibleBoxes;
+    return Listener(
+      onPointerDown: scoreFocus == null ? null : (_) => onDismissFocus?.call(),
+      child: impl.DetectionMediaViewer(
+        scoreFocus: scoreFocus,
+        item: item,
+        visibleBoxes: detectionBoxesWithDisplayMetadata(item, shown),
+        showDetections: showDetections,
+        onOpenExternal: onOpenExternal,
+        isFavorite: isFavorite,
+        onToggleFavorite: onToggleFavorite,
+        selectedObservationId: selectedObservationId,
+        boxEditing: boxEditing,
+        onDetectionBoxSelected: selectionCallback == null
+            ? null
+            : (box) {
+                recordDinoValidationBoxSelection(item, box);
+                selectionCallback(box);
+              },
+      ),
     );
   }
 }

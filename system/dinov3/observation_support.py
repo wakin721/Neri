@@ -323,6 +323,23 @@ def _same_geometry(
     )
 
 
+def _validate_box_feedback_identity(
+    observation_id: str,
+    target_box: Mapping[str, Any],
+) -> None:
+    existing_id = str(target_box.get("observation_id") or "").strip()
+    if existing_id and not _same_dinov3_observation_id(observation_id, existing_id):
+        raise ValueError("observation_id does not match the current box")
+    candidates = target_box.get("候选项") or target_box.get("candidates")
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if not isinstance(candidate, Mapping):
+                continue
+            candidate_id = str(candidate.get("observation_id") or "").strip()
+            if candidate_id and not _same_dinov3_observation_id(observation_id, candidate_id):
+                raise ValueError("observation_id does not match the current box")
+
+
 def _validate_geometry_feedback(
     request: Any,
     target_box: Mapping[str, Any],
@@ -381,19 +398,62 @@ def _validate_geometry_feedback(
     ):
         raise ValueError("previous_bbox is stale and does not match the current box")
 
-    existing_id = str(target_box.get("observation_id") or "").strip()
-    if existing_id and not _same_dinov3_observation_id(request.observation_id, existing_id):
-        raise ValueError("observation_id does not match the current box")
-    candidates = target_box.get("候选项") or target_box.get("candidates")
-    if isinstance(candidates, list):
-        for candidate in candidates:
-            if not isinstance(candidate, Mapping):
-                continue
-            candidate_id = str(candidate.get("observation_id") or "").strip()
-            if candidate_id and not _same_dinov3_observation_id(request.observation_id, candidate_id):
-                raise ValueError("observation_id does not match the current box")
+    _validate_box_feedback_identity(request.observation_id, target_box)
     geometry_keys = [key for key in _GEOMETRY_BOX_KEYS if key in target_box]
     return bbox, geometry_keys or ["边界框"]
+
+
+def _validate_restore_geometry(
+    request: Any,
+    target_box: Mapping[str, Any],
+    file_path: Path,
+    detection_data: Mapping[str, Any],
+) -> list[float]:
+    current_bbox = _geometry_coordinates(_box_bbox(target_box), label="current box")
+    raw_previous = getattr(request, "previous_bbox", None)
+    if raw_previous is None:
+        raise ValueError("previous_bbox is required for restore feedback")
+    previous_bbox = _geometry_coordinates(raw_previous, label="previous_bbox")
+
+    normalized = _is_normalized_geometry(current_bbox)
+    width: float | None = None
+    height: float | None = None
+    if normalized:
+        if not _is_normalized_geometry(previous_bbox):
+            raise ValueError("previous_bbox is outside the normalized bounds")
+    else:
+        dimensions = _media_dimensions(file_path, detection_data)
+        if dimensions is None:
+            raise ValueError("media dimensions are required for pixel geometry validation")
+        width, height = dimensions
+        if (
+            current_bbox[0] < 0
+            or current_bbox[1] < 0
+            or current_bbox[2] > width
+            or current_bbox[3] > height
+        ):
+            raise ValueError("current box is outside the media bounds")
+        if _is_normalized_geometry(previous_bbox):
+            raise ValueError(
+                "previous_bbox must use the same pixel coordinate system as the original box"
+            )
+        if (
+            previous_bbox[0] < 0
+            or previous_bbox[1] < 0
+            or previous_bbox[2] > width
+            or previous_bbox[3] > height
+        ):
+            raise ValueError("previous_bbox is outside the media bounds")
+
+    if not _same_geometry(
+        previous_bbox,
+        current_bbox,
+        normalized=normalized,
+        width=width,
+        height=height,
+    ):
+        raise ValueError("previous_bbox is stale and does not match the current box")
+    return previous_bbox
 
 
 def _path_key(value: str | Path) -> str:
@@ -954,27 +1014,53 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
         if action == "geometry"
         else None
     )
+    restore_resolution = None
+    if action == "restore":
+        from system.backend import box_restore
 
-    target_box["observation_id"] = request.observation_id
-    if geometry_update is None:
-        candidates = target_box.get("候选项")
-        if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
-            candidates[0]["observation_id"] = request.observation_id
+        _validate_box_feedback_identity(request.observation_id, target_box)
+        _validate_restore_geometry(request, target_box, file_path, detection_data)
+        restore_data = box_restore.manual_summary(detection_data, current_validated is True)
+        box_restore.validate_restore_target(target_box, restore_data)
+        restore_resolution = box_restore.resolve_restore_label(
+            detection_data=restore_data,
+            file_path=file_path,
+            observation_id=request.observation_id,
+            target_box=target_box,
+            species_name=getattr(request, "species_name", None),
+        )
+
+    if action == "restore":
+        _journal_state(
+            operation_id=request.feedback_operation_id,
+            observation_id=request.observation_id,
+            input_path=input_path,
+            file_path=file_path,
+            detection_data=detection_data,
+            validated=current_validated,
+        )
+        target_box["observation_id"] = request.observation_id
     else:
-        candidates = target_box.get("候选项") or target_box.get("candidates")
-        if isinstance(candidates, list):
-            for candidate in candidates:
-                if isinstance(candidate, dict) and candidate.get("observation_id"):
-                    candidate["observation_id"] = request.observation_id
+        target_box["observation_id"] = request.observation_id
+        if geometry_update is None:
+            candidates = target_box.get("候选项")
+            if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+                candidates[0]["observation_id"] = request.observation_id
+        else:
+            candidates = target_box.get("候选项") or target_box.get("candidates")
+            if isinstance(candidates, list):
+                for candidate in candidates:
+                    if isinstance(candidate, dict) and candidate.get("observation_id"):
+                        candidate["observation_id"] = request.observation_id
 
-    _journal_state(
-        operation_id=request.feedback_operation_id,
-        observation_id=request.observation_id,
-        input_path=input_path,
-        file_path=file_path,
-        detection_data=detection_data,
-        validated=current_validated,
-    )
+        _journal_state(
+            operation_id=request.feedback_operation_id,
+            observation_id=request.observation_id,
+            input_path=input_path,
+            file_path=file_path,
+            detection_data=detection_data,
+            validated=current_validated,
+        )
 
     if geometry_update is not None:
         bbox, geometry_keys = geometry_update
@@ -987,8 +1073,29 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
             ] or ["边界框"]
             for key in original_keys:
                 original_box[key] = list(bbox)
+    elif action == "restore":
+        from system.backend import box_restore
+
+        box_restore.apply_restore_box(target_box, restore_data, restore_resolution)
+    elif action == "keep":
+        # Suppress future automatic exclusion without approving the model's species.
+        target_box["false_positive_protected"] = True
     else:
         species_name = str(request.species_name).strip() if request.species_name is not None else None
+        from system.backend import box_restore
+
+        if action == "empty":
+            box_restore.save_empty_original_snapshot(
+                target_box,
+                operation_id=request.feedback_operation_id,
+                observation_id=request.observation_id,
+            )
+            target_box[box_restore.EMPTY_REVIEW_VERSION_KEY] = box_restore.EMPTY_REVIEW_VERSION
+        else:
+            target_box.pop(box_restore.EMPTY_ORIGINAL_KEY, None)
+            target_box.pop(box_restore.EMPTY_REVIEW_VERSION_KEY, None)
+        target_box.pop("false_positive_protected", None)
+        target_box.pop("empty_burst_id", None)
         if action == "update":
             if not species_name:
                 raise ValueError("species_name is required for update feedback")
@@ -998,7 +1105,6 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
         elif action == "empty":
             target_box["物种"] = "空"
             target_box["feedback_status"] = "confirmed"
-            _set_candidate_name(target_box, "空")
         elif action == "correct":
             current = str(target_box.get("物种") or "").strip()
             if current in _UNKNOWN_SPECIES:
@@ -1023,8 +1129,9 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
     from system.backend.dinov3_learning import stage_feedback, _write_lock
 
     with _write_lock() as conn:
-        stage_feedback(request.classification_model_path, input_path, file_path,
-                       target_box, action, request.feedback_operation_id, connection=conn)
+        if action not in {"keep", "restore"}:
+            stage_feedback(request.classification_model_path, input_path, file_path,
+                           target_box, action, request.feedback_operation_id, connection=conn)
         services._persist_validation_update(
             file_path,
             input_path,
@@ -1033,8 +1140,9 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
         )
     if geometry_update is None:
         _sync_empty_training_contribution(file_path, detection_data, was_empty=was_empty)
-    from system.backend.dinov3_learning import schedule_learning
-    schedule_learning(request.classification_model_path)
+    if action != "restore":
+        from system.backend.dinov3_learning import schedule_learning
+        schedule_learning(request.classification_model_path)
     item = services._reload_validation_item(file_path, input_path)
     return {
         "item": item,
@@ -1047,6 +1155,10 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
 def revert_dinov3_feedback_operation(request: Any) -> dict[str, Any]:
     """Restore every journaled detection payload for one operation."""
     from system.backend import services
+
+    if request.feedback_operation_id.startswith("fp:"):
+        from system.backend.false_positive_review import revert_review
+        return revert_review(request.feedback_operation_id)
 
     model_path = getattr(request, "classification_model_path", None)
     if model_path:

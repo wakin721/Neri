@@ -35,6 +35,9 @@ class StartupBackend {
   final previewPaths = <String>[];
   final savedSettings = <String, dynamic>{};
   final backgroundPreviewPaths = <String>[];
+  final previewChangesBodies = <Map<String, dynamic>>[];
+  Future<http.Response> Function(Map<String, dynamic> body)?
+  previewChangesHandler;
   List<String>? directories;
   final details = <String>[];
   Map<String, Object?>? previewMetadata;
@@ -49,6 +52,7 @@ class StartupBackend {
   bool failDetails = false;
   bool advanceDuringDetail = false;
   int processed = 1;
+  List<Map<String, dynamic>> jobResults = const [];
   bool pytorchAvailable = false;
   bool gpuAvailable = false;
   Completer<void>? settingsWriteGate;
@@ -143,7 +147,11 @@ class StartupBackend {
         details.add(id);
         if (failDetails) return http.Response('{}', 500);
         if (advanceDuringDetail) processed++;
-        return http.Response(jsonEncode(job(id)), 200);
+        return http.Response(
+          jsonEncode({...job(id), if (id == 'running') 'results': jobResults}),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
       }
       if (path == '/api/preview') {
         previewRequests++;
@@ -162,6 +170,19 @@ class StartupBackend {
       if (path == '/api/preview/item' && previewMetadata != null) {
         return http.Response(
           jsonEncode(previewMetadata),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      if (path == '/api/preview/changes' && request.method == 'POST') {
+        final body =
+            jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, dynamic>;
+        previewChangesBodies.add(body);
+        if (previewChangesHandler != null) {
+          return previewChangesHandler!(body);
+        }
+        return http.Response(
+          jsonEncode({'items': <dynamic>[]}),
           200,
           headers: const {'content-type': 'application/json; charset=utf-8'},
         );

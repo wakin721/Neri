@@ -86,6 +86,7 @@ List<DetectionBox> detectionBoxesWithDisplayMetadata(
 }
 
 Color detectionBoxColor(DetectionBox box) {
+  if (box.isSuspect) return const Color(0xFFE87512);
   final cluster = detectionBoxDisplayCluster(box);
   // Golden-angle spacing gives adjacent cluster numbers contrasting hues.
   final hue = cluster == null
@@ -100,6 +101,7 @@ String detectionBoxLabel(DetectionBox box, int index) {
       ? track
       : '${box.photoBoxNumber ?? index + 1}';
   if (box.hasHumanLabel) return '#$number ${box.species} · 人工标注';
+  if (box.isSuspect) return '#$number ${box.reviewLabel}';
   final isTgef = isTgefCandidate(primaryDinoCandidate(box));
   final score = isTgef ? dinoMetric(box, 'known_score') : box.confidence;
   final confidence = score?.toStringAsFixed(2) ?? 'N/A';

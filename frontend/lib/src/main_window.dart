@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'widgets/notification_card.dart';
+import 'widgets/false_positive_dialogs.dart';
 import 'api_client.dart';
 import 'app_updater.dart';
 import 'crash_reporter.dart';
@@ -36,8 +37,10 @@ import 'utils/local_detection_items.dart';
 import 'utils/media_display_order.dart';
 import 'utils/directory_browsing_scope.dart';
 import 'utils/preview_snapshot_cache.dart';
+import 'utils/preview_change_refresh.dart';
 import 'widgets/retained_tab.dart';
 import 'widgets/app_menu_style.dart';
+import 'widgets/validation_group_menu.dart';
 
 const _lastInputPathKey = 'last_input_path';
 const _lastBrowseDirectoryKey = 'last_browse_directory';
@@ -130,7 +133,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   List<DetectionItem> _previewItems = const <DetectionItem>[];
   final _validationItemsCache = ValidationItemsCache();
   final _validationScreenKey = GlobalKey<SpeciesValidationScreenState>();
+  final _availableGroupTargets = ValueNotifier<ValidationTargets?>(null);
   final _directoryScope = DirectoryBrowsingScope();
+  ValidationGroupView _validationGroupView = defaultValidationGroupView;
   final _directoryRequests = <String>{};
   late final _previewCache = widget.previewCache ?? PreviewSnapshotCache();
   String? _directoryChoicesLoadedRoot;
@@ -156,6 +161,14 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   int _scopedPreviewVersion = 0;
   String? _rootPreviewLoadingPath;
   Future<void>? _rootPreviewTask;
+  // A directory read can finish after a later annotation has already saved.
+  // Track only edits made during each in-flight scan, never across scans.
+  final _editsDuringScans = <Map<String, DetectionItem>>{};
+  final _previewChangeVersions = PreviewChangeVersionTracker();
+  final Map<String, Set<String>> _pendingPreviewChangesByRoot = {};
+  bool _previewChangesDraining = false;
+  Completer<void>? _previewChangesCompleter;
+  int _previewChangesContextVersion = 0;
   final _scopedPreviewSnapshots = <String, List<DetectionItem>>{};
   int _previewContentVersion = 0;
   int _startSettingsRevision = 0;
@@ -257,6 +270,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   @override
   void dispose() {
     windowManager.removeListener(this);
+    _availableGroupTargets.dispose();
     if (Platform.isWindows) {
       _windowsShellChannel.setMethodCallHandler(null);
     }
@@ -1750,6 +1764,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       _rootPreviewLoadingPath = null;
       _rootPreviewTask = null;
       _scopedPreviewSnapshots.clear();
+      _previewChangeVersions.reset();
+      _previewChangesContextVersion++;
+      _pendingPreviewChangesByRoot.clear();
       if (!mounted) return;
       setState(() {
         _previewItems = const <DetectionItem>[];
@@ -1960,12 +1977,18 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     final startupGeneration = _backendStartupGeneration;
     final requestId = ++_previewRefreshRequestId;
     if (!mounted) return;
+    final clearPreviewItems = shouldClearPreviewItemsBeforeRefresh(
+      loadedPath: _previewLoadedPath,
+      inputPath: inputPath,
+    );
+    if (clearPreviewItems) {
+      _previewChangeVersions.reset();
+      _previewChangesContextVersion++;
+      _pendingPreviewChangesByRoot.clear();
+    }
     setState(() {
       _previewLoading = true;
-      if (shouldClearPreviewItemsBeforeRefresh(
-        loadedPath: _previewLoadedPath,
-        inputPath: inputPath,
-      )) {
+      if (clearPreviewItems) {
         _previewItems = const <DetectionItem>[];
         _previewMetadataCache.clear();
         _previewMetadataLoading.clear();
@@ -2001,6 +2024,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         ),
       );
     }
+    final edits = <String, DetectionItem>{};
+    _editsDuringScans.add(edits);
     try {
       final fetchedItems = await widget.apiClient.fetchPreviewItems(
         inputPath: scanPath,
@@ -2044,12 +2069,15 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         // Fast directory snapshots omit full metadata; invalidate the previous
         // generation so selected files can load their metadata again.
         _previewMetadataCache.clear();
-        _previewItems = sortedItems;
+        _previewItems = _withSavedEdits(sortedItems, edits);
         _previewLoadedPath = inputPath;
         if (_previewLoadedScopePath != inputPath) {
           _previewLoadedScopePath = scanPath;
         }
-        _scopedPreviewSnapshots[scanPath] = fetchedItems;
+        _scopedPreviewSnapshots[scanPath] = _withSavedEdits(
+          fetchedItems,
+          edits,
+        );
         _scopedPreviewVersion++;
         _previewLoading = false;
         _previewContentVersion++;
@@ -2062,7 +2090,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         );
         _selectedPreviewIndex = selected < 0 ? 0 : selected;
       });
-      unawaited(_previewCache.write(scanPath, fetchedItems));
+      unawaited(
+        _previewCache.write(scanPath, _scopedPreviewSnapshots[scanPath]!),
+      );
       if (_previewLoadedScopePath == inputPath) {
         unawaited(
           _previewCache.write(
@@ -2093,6 +2123,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           _loading = false;
         }
       });
+    } finally {
+      _editsDuringScans.remove(edits);
     }
   }
 
@@ -2120,6 +2152,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         ),
       );
     }
+    final edits = <String, DetectionItem>{};
+    _editsDuringScans.add(edits);
     try {
       final fetched = await widget.apiClient.fetchPreviewItems(
         inputPath: root,
@@ -2146,7 +2180,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
                   .items[_safePreviewIndex(_directoryScope.items)]
                   .path;
         setState(() {
-          _previewItems = sorted;
+          _previewItems = _withSavedEdits(sorted, edits);
           _previewLoadedPath = root;
           _previewLoadedScopePath = root;
           if (_directoryScope.selected == null) _previewLoading = false;
@@ -2181,6 +2215,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         setState(() => _previewLoading = false);
       }
     } finally {
+      _editsDuringScans.remove(edits);
       if (requestId == _rootPreviewRequestId) {
         _rootPreviewLoadingPath = null;
         _rootPreviewTask = null;
@@ -2294,20 +2329,268 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
     final updateByPath = <String, DetectionItem>{
       for (final item in updates)
-        if (item.path.isNotEmpty) item.path: item,
+        if (item.path.isNotEmpty) previewPathKey(item.path): item,
     };
-    final seen = currentItems.map((item) => item.path).toSet();
     return _sortMediaItemsForDisplay(<DetectionItem>[
-      for (final item in currentItems) updateByPath[item.path] ?? item,
-      for (final item in updates)
-        if (!seen.contains(item.path)) item,
+      for (final item in currentItems)
+        updateByPath.remove(previewPathKey(item.path)) ?? item,
+      ...updateByPath.values,
     ]);
   }
+
+  List<DetectionItem> _withSavedEdits(
+    List<DetectionItem> snapshot,
+    Map<String, DetectionItem> edits,
+  ) => edits.isEmpty
+      ? snapshot
+      : [for (final item in snapshot) edits[item.path] ?? item];
 
   List<DetectionItem> _replacePreviewItems(
     List<DetectionItem> currentItems,
     Iterable<DetectionItem> updates,
-  ) => replaceSortedMediaItems(currentItems, updates);
+  ) {
+    for (final edits in _editsDuringScans) {
+      for (final item in updates) {
+        edits[item.path] = item;
+      }
+    }
+    return replaceSortedMediaItems(currentItems, updates);
+  }
+
+  List<DetectionItem> _replacePreviewItemsLocally(
+    List<DetectionItem> currentItems,
+    List<DetectionItem> updates, {
+    Map<String, int>? indexesByKey,
+  }) {
+    // A direct save has one exact path. A camera response already has a
+    // path index from the merge, so neither case needs another global map.
+    List<DetectionItem>? nextItems;
+    for (final item in updates) {
+      final index = indexesByKey == null
+          ? currentItems.indexWhere((old) => old.path == item.path)
+          : indexesByKey[previewPathKey(item.path)] ?? -1;
+      if (index < 0) return _replacePreviewItems(currentItems, updates);
+      if (identical(item, currentItems[index])) continue;
+      nextItems ??= List<DetectionItem>.from(currentItems);
+      nextItems[index] = item;
+    }
+    if (nextItems == null) return currentItems;
+    for (final edits in _editsDuringScans) {
+      for (final item in updates) {
+        edits[item.path] = item;
+      }
+    }
+    return nextItems;
+  }
+
+  Future<void> _refreshValidationChangedPaths(Iterable<String> paths) {
+    final changed = uniquePreviewChangedPaths(paths);
+    final root = _inputController.text.trim();
+    if (changed.isEmpty ||
+        root.isEmpty ||
+        !_backendReady ||
+        _closeFlowBlocksBackendStartup) {
+      return Future<void>.value();
+    }
+    _pendingPreviewChangesByRoot.removeWhere((key, _) => key != root);
+    _previewChangeVersions.recordChangedPaths(changed);
+    _pendingPreviewChangesByRoot
+        .putIfAbsent(root, () => <String>{})
+        .addAll(changed);
+    if (_previewChangesDraining) {
+      return _previewChangesCompleter?.future ?? Future<void>.value();
+    }
+    final completer = Completer<void>();
+    _previewChangesCompleter = completer;
+    _previewChangesDraining = true;
+    unawaited(Future<void>.microtask(_drainPreviewChanges));
+    return completer.future;
+  }
+
+  bool _previewChangeContextMatches({
+    required String root,
+    required int startupGeneration,
+    required int contextVersion,
+  }) {
+    return mounted &&
+        !_closeFlowBlocksBackendStartup &&
+        _inputController.text.trim() == root &&
+        _backendStartupGeneration == startupGeneration &&
+        _previewChangesContextVersion == contextVersion;
+  }
+
+  Future<void> _drainPreviewChanges() async {
+    Object? firstError;
+    StackTrace? firstStackTrace;
+    try {
+      while (true) {
+        if (!mounted || _closeFlowBlocksBackendStartup) break;
+        final root = _inputController.text.trim();
+        if (root.isEmpty || !_backendReady) {
+          _pendingPreviewChangesByRoot.clear();
+          break;
+        }
+        final pending = _pendingPreviewChangesByRoot[root];
+        if (pending == null || pending.isEmpty) {
+          _pendingPreviewChangesByRoot.remove(root);
+          break;
+        }
+        final paths = uniquePreviewChangedPaths(pending);
+        pending.clear();
+        if (paths.isEmpty) continue;
+        final startupGeneration = _backendStartupGeneration;
+        final contextVersion = _previewChangesContextVersion;
+        final snapshot = _previewChangeVersions.snapshotForChangedPaths(paths);
+        final markedPaths = previewMarkedPathsForChangedFiles(
+          _previewItems,
+          paths,
+        );
+        try {
+          final items = await widget.apiClient.fetchPreviewChanges(
+            inputPath: root,
+            paths: paths,
+            markedPaths: markedPaths,
+          );
+          if (!_previewChangeContextMatches(
+            root: root,
+            startupGeneration: startupGeneration,
+            contextVersion: contextVersion,
+          )) {
+            continue;
+          }
+          final supersededPaths = _previewChangeVersions.supersededChangedPaths(
+            snapshot,
+            paths,
+          );
+          if (supersededPaths.isNotEmpty) {
+            _pendingPreviewChangesByRoot
+                .putIfAbsent(root, () => <String>{})
+                .addAll(supersededPaths);
+          }
+          _applyPreviewChangeItems(items, snapshot, root);
+        } catch (error, stackTrace) {
+          firstError ??= error;
+          firstStackTrace ??= stackTrace;
+        }
+      }
+    } finally {
+      _previewChangesDraining = false;
+      final completer = _previewChangesCompleter;
+      _previewChangesCompleter = null;
+      if (completer != null && !completer.isCompleted) {
+        if (firstError != null) {
+          completer.completeError(firstError, firstStackTrace);
+        } else {
+          completer.complete();
+        }
+      }
+    }
+  }
+
+  void _applyPreviewChangeItems(
+    List<DetectionItem> fetched,
+    PreviewChangeSnapshot snapshot,
+    String root,
+  ) {
+    if (!mounted || fetched.isEmpty) return;
+    final indexesByKey = <String, int>{
+      for (var index = 0; index < _previewItems.length; index++)
+        if (_previewItems[index].path.trim().isNotEmpty)
+          previewPathKey(_previewItems[index].path): index,
+    };
+    final replacements = <String, DetectionItem>{};
+    for (final raw in fetched) {
+      if (raw.path.trim().isEmpty ||
+          !_previewChangeVersions.canApply(snapshot, raw)) {
+        continue;
+      }
+      final key = previewPathKey(raw.path);
+      final index = indexesByKey[key];
+      if (index == null) {
+        replacements[key] = raw;
+        continue;
+      }
+      final current = _previewItems[index];
+      final merged = mergePreviewChangeItem(current, raw);
+      if (!sameDetectionItemContent(current, merged)) {
+        replacements[key] = merged;
+      }
+    }
+    if (replacements.isEmpty) return;
+
+    final updates = replacements.values.toList(growable: false);
+    final selectedPath = _directoryScope.items.isEmpty
+        ? null
+        : _directoryScope.items[_safePreviewIndex(_directoryScope.items)].path;
+    final nextItems = _replacePreviewItemsLocally(
+      _previewItems,
+      updates,
+      indexesByKey: indexesByKey,
+    );
+    setState(() {
+      for (final item in updates) {
+        _previewMetadataCache[item.path] = item;
+      }
+      _previewItems = nextItems;
+      _updateScopedPreviewSnapshots(updates);
+      _patchPreviewCache(updates);
+      _directoryScope.update(_previewItems, root);
+      if (selectedPath != null) {
+        final selected = _directoryScope.items.indexWhere(
+          (item) => item.path == selectedPath,
+        );
+        if (selected >= 0) _selectedPreviewIndex = selected;
+      }
+    });
+  }
+
+  void _updateScopedPreviewSnapshots(Iterable<DetectionItem> updates) {
+    if (_scopedPreviewSnapshots.isEmpty) return;
+    final updatesByKey = <String, DetectionItem>{
+      for (final item in updates) previewPathKey(item.path): item,
+    };
+    for (final entry in _scopedPreviewSnapshots.entries.toList()) {
+      final snapshot = entry.value;
+      List<DetectionItem>? next;
+      for (var index = 0; index < snapshot.length; index++) {
+        final replacement = updatesByKey[previewPathKey(snapshot[index].path)];
+        if (replacement == null) continue;
+        next ??= List<DetectionItem>.from(snapshot);
+        next[index] = replacement;
+      }
+      if (next != null) _scopedPreviewSnapshots[entry.key] = next;
+    }
+  }
+
+  void _patchPreviewCache(List<DetectionItem> updates) {
+    if (updates.isEmpty) return;
+    // Invalidate in-flight disk reads, without triggering a fresh scan.
+    _previewContentVersion++;
+    final root = _inputController.text.trim();
+    if (root.isEmpty || _previewCache.maxBytes == 0) return;
+    final rootKey = previewPathKey(root);
+    final scopes = <String, List<DetectionItem>>{};
+    for (final item in updates) {
+      var dir = File(item.path).absolute.parent;
+      while (true) {
+        final key = previewPathKey(dir.path);
+        if (key != rootKey && !key.startsWith('$rootKey/')) break;
+        scopes.putIfAbsent(dir.path, () => []).add(item);
+        if (key == rootKey || dir.parent.path == dir.path) break;
+        dir = dir.parent;
+      }
+    }
+    for (final entry in scopes.entries) {
+      unawaited(
+        _previewCache
+            .patch(entry.key, entry.value)
+            .catchError(
+              (Object error) =>
+                  debugPrint('Preview cache update failed: $error'),
+            ),
+      );
+    }
+  }
 
   DetectionItem _mergeValidationUpdate(
     DetectionItem fallback,
@@ -2575,6 +2858,21 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           }
           _jobs = jobs;
           if (previewJobUpdates.isNotEmpty) {
+            // Filter at publication time: a save may have finished while
+            // the historical task and media existence checks were in flight.
+            final protected = {
+              for (final current in _previewItems)
+                if (hasPreviewReview(current)) previewPathKey(current.path),
+            };
+            previewJobUpdates = previewJobUpdates
+                .where(
+                  (item) =>
+                      !protected.contains(previewPathKey(item.path)) &&
+                      !_previewChangeVersions.wasEdited(item.path),
+                )
+                .toList();
+          }
+          if (previewJobUpdates.isNotEmpty) {
             final selectedPath = _directoryScope.items.isEmpty
                 ? null
                 : _directoryScope
@@ -2777,7 +3075,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   int _videoStride() {
-    return _vidStride.clamp(_effectiveVideoMode() == videoProcessingModeFast ? 3 : 1, 120).toInt();
+    return _vidStride
+        .clamp(_effectiveVideoMode() == videoProcessingModeFast ? 3 : 1, 120)
+        .toInt();
   }
 
   String _effectiveVideoMode() {
@@ -3323,10 +3623,13 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       final merged = _mergeValidationUpdate(item, updated);
 
       if (!mounted) return merged;
+      _previewChangeVersions.recordItemUpdate(merged);
       setState(() {
         _cacheMarkedSpeciesTypes(speciesName, speciesType);
         _previewMetadataCache[merged.path] = merged;
         _previewItems = _replacePreviewItems(_previewItems, [merged]);
+        _updateScopedPreviewSnapshots([merged]);
+        _patchPreviewCache([merged]);
         _directoryScope.update(_previewItems, _inputController.text.trim());
       });
       return merged;
@@ -3379,24 +3682,56 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       ];
 
       if (!mounted) return updatedItems;
+      for (final item in updatedItems) {
+        _previewChangeVersions.recordItemUpdate(item);
+      }
       setState(() {
         _cacheMarkedSpeciesTypes(speciesName, speciesType);
         for (final item in updatedItems) {
           _previewMetadataCache[item.path] = item;
         }
         _previewItems = _replacePreviewItems(_previewItems, updatedItems);
+        _updateScopedPreviewSnapshots(updatedItems);
+        _patchPreviewCache(updatedItems);
         _directoryScope.update(_previewItems, _inputController.text.trim());
       });
       return updatedItems;
     });
   }
 
-  void _handleValidationItemUpdated(DetectionItem updated) {
-    if (!mounted) return;
-    final merged = _mergeValidationUpdate(updated, updated);
+  void _handleValidationItemUpdated(DetectionItem updated) =>
+      _handleValidationItemsUpdated([updated]);
+
+  void _handleValidationItemsUpdated(List<DetectionItem> updates) {
+    if (!mounted || updates.isEmpty) return;
+    final indexes = updates.length == 1
+        ? null
+        : {
+            for (var i = 0; i < _previewItems.length; i++)
+              previewPathKey(_previewItems[i].path): i,
+          };
+    final merged = <DetectionItem>[];
+    for (final update in updates) {
+      final index = indexes?[previewPathKey(update.path)];
+      if (indexes != null && index == null) continue;
+      final item = index == null
+          ? _mergeValidationUpdate(update, update)
+          : _previewItems[index].mergeValidationUpdate(update);
+      _previewChangeVersions.recordItemUpdate(item);
+      merged.add(item);
+    }
+    if (merged.isEmpty) return;
     setState(() {
-      _previewMetadataCache[merged.path] = merged;
-      _previewItems = _replacePreviewItems(_previewItems, [merged]);
+      for (final item in merged) {
+        _previewMetadataCache[item.path] = item;
+      }
+      _previewItems = _replacePreviewItemsLocally(
+        _previewItems,
+        merged,
+        indexesByKey: indexes,
+      );
+      _updateScopedPreviewSnapshots(merged);
+      _patchPreviewCache(merged);
       _directoryScope.update(_previewItems, _inputController.text.trim());
     });
   }
@@ -3586,7 +3921,27 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
                     if ((_selectedIndex == 1 || _selectedIndex == 2) &&
                         _directoryScope.directories.isNotEmpty) ...[
                       const SizedBox(width: 16),
-                      Flexible(child: _buildDirectorySelector()),
+                      Flexible(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) =>
+                              _buildDirectorySelector(
+                                compact: constraints.maxWidth < 140,
+                              ),
+                        ),
+                      ),
+                    ],
+                    if (_selectedIndex == 2) ...[
+                      const SizedBox(width: 8),
+                      ValidationGroupMenu(
+                        view: _validationGroupView,
+                        availableTargets: _availableGroupTargets,
+                        onChanged:
+                            _validationBusy ||
+                                _previewDetecting ||
+                                _directorySwitching
+                            ? null
+                            : _changeValidationGroupView,
+                      ),
                     ],
                   ],
                 ),
@@ -3967,6 +4322,71 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     );
   }
 
+  Future<void> _manageCameraMemory() async {
+    final directories =
+        _previewItems
+            .map((item) => File(item.path).parent.path)
+            .toSet()
+            .toList()
+          ..sort();
+    if (directories.isEmpty) {
+      _showSnackBar('请先在开始页选择并加载媒体目录');
+      return;
+    }
+    final camera = directories.length == 1
+        ? directories.first
+        : await showDialog<String>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: const Text('选择机位目录'),
+              content: SizedBox(
+                width: 500,
+                height: 340,
+                child: ListView.builder(
+                  itemCount: directories.length,
+                  itemBuilder: (context, index) => ListTile(
+                    leading: const Icon(Icons.folder_outlined),
+                    title: Text(directories[index]),
+                    onTap: () => Navigator.pop(context, directories[index]),
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          );
+    if (camera == null || !mounted) return;
+    try {
+      final data = await widget.apiClient.falsePositiveRequest('settings', {
+        'camera_path': camera,
+      });
+      if (!mounted) return;
+      final next = await showFalsePositiveSettings(
+        context,
+        settings: data['settings'] as Map<String, dynamic>,
+        rules: (data['rules'] as List).cast<Map<String, dynamic>>(),
+        cameraPath: camera,
+      );
+      if (next == null || !mounted) return;
+      final settings = Map<String, dynamic>.of(next);
+      final forget = settings.remove('forget_rule_ids');
+      await widget.apiClient.falsePositiveRequest('settings', {
+        'camera_path': camera,
+        'settings': settings,
+        'forget_rule_ids': forget ?? [],
+      });
+      if (!mounted) return;
+      _showSnackBar('已更新机位误检记忆');
+      await _refreshPreviewItems(force: true);
+    } catch (error) {
+      if (mounted) _showSnackBar('机位误检记忆设置失败：$error');
+    }
+  }
+
   Widget _buildSettingsScreen() {
     return SettingsScreen(
       isActive: _selectedIndex == 3,
@@ -3990,6 +4410,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
               ),
       onShowMessage: _showSnackBar,
       onOpenDinoCandidateValidation: _openDinoCandidateValidation,
+      onManageCameraMemory: _manageCameraMemory,
     );
   }
 
@@ -4128,7 +4549,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
   }
 
-  Widget _buildDirectorySelector() {
+  Widget _buildDirectorySelector({required bool compact}) {
     final label = _directoryScope.selected == null
         ? '全部目录'
         : _directoryScope.label(_directoryScope.selected!);
@@ -4148,6 +4569,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       for (final path in _directoryScope.directories)
         AppMenuOption(value: path, label: _directoryScope.label(path)),
     ];
+    void toggle(MenuController controller) =>
+        controller.isOpen ? controller.close() : controller.open();
+    const key = ValueKey('directory-scope-selector');
     return MenuAnchor(
       alignmentOffset: const Offset(0, 8),
       style: appDropdownMenuStyle(context).copyWith(
@@ -4180,32 +4604,32 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           ),
       ],
       builder: (context, controller, child) => Tooltip(
-        message: '切换浏览目录（包含子目录）',
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 300),
-          child: FilledButton.tonal(
-            key: const ValueKey('directory-scope-selector'),
-            onPressed: enabled
-                ? () {
-                    if (controller.isOpen) {
-                      controller.close();
-                    } else {
-                      controller.open();
-                    }
-                  }
-                : null,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.folder_outlined, size: 20),
-                const SizedBox(width: 8),
-                Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
-                const SizedBox(width: 4),
-                const Icon(Icons.arrow_drop_down_rounded),
-              ],
-            ),
-          ),
-        ),
+        message: compact ? '切换浏览目录 · $label' : '切换浏览目录（包含子目录）',
+        child: compact
+            ? IconButton.filledTonal(
+                key: key,
+                onPressed: enabled ? () => toggle(controller) : null,
+                icon: const Icon(Icons.folder_outlined, size: 20),
+              )
+            : ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 300),
+                child: FilledButton.tonal(
+                  key: key,
+                  onPressed: enabled ? () => toggle(controller) : null,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.folder_outlined, size: 20),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(label, overflow: TextOverflow.ellipsis),
+                      ),
+                      const SizedBox(width: 4),
+                      const Icon(Icons.arrow_drop_down_rounded),
+                    ],
+                  ),
+                ),
+              ),
       ),
     );
   }
@@ -4250,6 +4674,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     );
   }
 
+  void _changeValidationGroupView(ValidationGroupView view) {
+    if (_validationGroupView != view) {
+      setState(() => _validationGroupView = view);
+    }
+  }
+
   Widget _buildValidationPage() {
     final inputPath = _directoryScope.inputPath;
     final hasDinoFilter = _dinoValidationPaths.isNotEmpty;
@@ -4268,6 +4698,13 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
     final validationScreen = SpeciesValidationScreen(
       key: _validationScreenKey,
+      groupView: _validationGroupView,
+      onTargetsChanged: (targets) => _availableGroupTargets.value = targets,
+      onShowAllGroups: () => _changeValidationGroupView((
+        status: GroupValidationStatus.all,
+        order: _validationGroupView.order,
+        targets: const ValidationTargets(),
+      )),
       interactionBlocked: _directorySwitching,
       apiClient: widget.apiClient,
       inputPath: inputPath,
@@ -4336,6 +4773,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       onMarkItem: _markValidationItem,
       onMarkItems: _markValidationItems,
       onItemUpdated: _handleValidationItemUpdated,
+      onItemsUpdated: _handleValidationItemsUpdated,
+      onRefreshChangedPaths: _refreshValidationChangedPaths,
       onQuickMarkUsed: _recordQuickMarkUsage,
       onQuickMarkReverted: _revertQuickMarkUsage,
       onRedetectItems: _redetectValidationItems,

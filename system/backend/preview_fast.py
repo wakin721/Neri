@@ -183,6 +183,13 @@ def make_preview_media_items(services_module: Any):
             detection_index, validation_index = load_media_indexes(
                 files, services_module._candidate_detection_dbs_for_roots,
             )
+            if detection_index:
+                from .false_positive import annotate_records
+                projected = annotate_records(
+                    {path: detection_index[str(path)] for path in files if str(path) in detection_index},
+                    {path for path in files if validation_index.get(str(path)) is True},
+                )
+                detection_index = {str(path): data for path, data in projected.items()}
 
         items = []
         for path in files:

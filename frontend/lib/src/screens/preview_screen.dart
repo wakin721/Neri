@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../models/job.dart';
 import '../utils/dino_rejection.dart';
+import '../widgets/annotation_review.dart';
 import '../widgets/dino_rejection_scores.dart';
 import '../utils/detection_species.dart';
 import '../widgets/app_menu_style.dart';
@@ -63,6 +64,17 @@ class PreviewScreen extends StatefulWidget {
 }
 
 class _PreviewScreenState extends State<PreviewScreen> {
+  DetectionBoxFocus? _scoreFocus;
+
+  @override
+  void didUpdateWidget(PreviewScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.showDetections ||
+        !(_scoreFocus?.matches(widget.selectedItem) ?? false)) {
+      _scoreFocus = null;
+    }
+  }
+
   DetectionItem? _filteredItem;
   (String, double)? _filterKey;
   List<DetectionBox> _filteredBoxes = const [];
@@ -154,7 +166,8 @@ class _PreviewScreenState extends State<PreviewScreen> {
       subtitleBuilder: _finalResultLabel,
       trailingBuilder: (item) {
         final selected = item.path == selectedPath;
-        if (!selected && item.error == null) return null;
+        final review = annotationReviewFor(item);
+        if (!selected && item.error == null && review == null) return null;
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -164,8 +177,22 @@ class _PreviewScreenState extends State<PreviewScreen> {
                 color: colorScheme.error,
                 size: 20,
               ),
-            if (selected) ...[
+            if (review != null) ...[
               if (item.error != null) const SizedBox(width: 6),
+              Tooltip(
+                message: review.reason,
+                child: Icon(
+                  review.isConflict
+                      ? Icons.error_outline_rounded
+                      : Icons.report_problem_rounded,
+                  color: colorScheme.error,
+                  size: 20,
+                ),
+              ),
+            ],
+            if (selected) ...[
+              if (item.error != null || review != null)
+                const SizedBox(width: 6),
               Icon(
                 Icons.check_circle_rounded,
                 color: colorScheme.primary,
@@ -193,12 +220,15 @@ class _PreviewScreenState extends State<PreviewScreen> {
         ? widget.selectedSpeciesFilter
         : previewAllSpeciesLabel;
     final visibleBoxes = _filteredPreviewBoxes(item, effectiveSpecies, dino);
+    final review = annotationReviewFor(item);
 
     final media = Card.filled(
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
       child: DetectionMediaViewer(
         item: item,
+        scoreFocus: _scoreFocus,
+        onDismissFocus: () => setState(() => _scoreFocus = null),
         visibleBoxes: visibleBoxes,
         showDetections: widget.showDetections,
         onOpenExternal: () => widget.onOpenExternal(item.path),
@@ -212,9 +242,18 @@ class _PreviewScreenState extends State<PreviewScreen> {
         speciesTypes: widget.speciesTypes,
         useCombinedConfidence: widget.useCombinedConfidence,
       ),
+      if (review != null) ...[
+        const SizedBox(height: 10),
+        AnnotationReviewBanner(review: review),
+      ],
       const SizedBox(height: 10),
       _PreviewDetectionControls(
         item: item,
+        locatedIndex: _scoreFocus?.index,
+        onLocate: (index) {
+          if (!widget.showDetections) widget.onShowDetectionsChanged(true);
+          setState(() => _scoreFocus = DetectionBoxFocus(item, index));
+        },
         dino: dino,
         selectedSpecies: effectiveSpecies,
         speciesOptions: speciesOptions,
@@ -567,6 +606,8 @@ class _DetectionSummary {
 
 class _PreviewDetectionControls extends StatelessWidget {
   const _PreviewDetectionControls({
+    required this.locatedIndex,
+    required this.onLocate,
     required this.item,
     required this.dino,
     required this.selectedSpecies,
@@ -582,6 +623,8 @@ class _PreviewDetectionControls extends StatelessWidget {
 
   final DetectionItem item;
   final bool dino;
+  final int? locatedIndex;
+  final ValueChanged<int> onLocate;
   final String selectedSpecies;
   final List<String> speciesOptions;
   final bool showDetections;
@@ -638,6 +681,9 @@ class _PreviewDetectionControls extends StatelessWidget {
                 ? DinoRejectionScores(
                     boxes: item.detectionBoxes,
                     detectionData: item.detectionData,
+                    locatedIndex: locatedIndex,
+                    onLocate: onLocate,
+                    annotationReview: annotationReviewFor(item),
                   )
                 : _buildConfidenceControls(
                     context,

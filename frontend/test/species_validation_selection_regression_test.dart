@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -11,6 +12,7 @@ import 'package:neri_flutter/src/screens/species_validation_screen.dart';
 import 'package:neri_flutter/src/widgets/dino_feature_scatter.dart';
 import 'package:neri_flutter/src/widgets/detection_media_viewer.dart';
 import 'package:neri_flutter/src/widgets/selectable_list_card.dart';
+import 'package:neri_flutter/src/widgets/validation_group_menu.dart';
 
 import 'support/fake_validation_video_backend.dart';
 
@@ -165,6 +167,46 @@ void main() {
     );
     await settleFrames(tester);
   }
+
+  testWidgets(
+    'pending filter keeps bursts intact and advances after completing a species',
+    (tester) async {
+      configureView(tester);
+      final items = [
+        createPhoto('a.jpg', validated: true),
+        createPhoto('b.jpg'),
+        createPhoto('c.jpg', species: '野猪'),
+        createPhoto('d.jpg', species: '野猪'),
+        createPhoto('e.jpg', species: '赤狐', validated: true),
+      ];
+      await tester.pumpWidget(
+        _RegressionHarness(
+          apiClient: apiClient,
+          initialInputPath: tempDir.path,
+          initialItems: items,
+          burstSize: 2,
+          groupView: (
+            status: GroupValidationStatus.pending,
+            order: SpeciesGroupOrder.nameAscending,
+            targets: const ValidationTargets(),
+          ),
+        ),
+      );
+      await settleFrames(tester);
+      await tapBucket(tester, '豹猫');
+      expect(selectedBucketTitle(tester), '豹猫');
+      expect(find.text('豹猫 · 2 个文件'), findsOneWidget);
+      await tester.tap(find.text('正确').first);
+      await settleFrames(tester);
+      expect(selectedBucketTitle(tester), '野猪');
+      expect(activeViewerPath(tester), items[2].path);
+      await tester.tap(find.text('正确').first);
+      await settleFrames(tester);
+      expect(find.text('没有符合「未校验」的物种分组'), findsOneWidget);
+      expect(find.byType(DetectionMediaViewer), findsNothing);
+      expect(find.byIcon(Icons.undo_rounded), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'species click hydrates details without replacing the bucket list',
@@ -325,6 +367,64 @@ void main() {
       expect(find.textContaining('已标记 ${second.filename}'), findsOneWidget);
     },
   );
+
+  for (final batch in [true, false]) {
+    testWidgets(
+      'corrected photos leave the old species even with an unreviewed empty video (batch=$batch)',
+      (tester) async {
+        configureView(tester);
+        final key = GlobalKey<_RegressionHarnessState>();
+        final photos = [
+          for (var i = 357; i <= 359; i++)
+            createPhoto('IMAG0$i.JPG', species: '赤狐'),
+        ];
+        final video = createPhoto('IMAG0360.MOV', species: '空');
+        await tester.pumpWidget(
+          _RegressionHarness(
+            key: key,
+            apiClient: apiClient,
+            initialInputPath: tempDir.path,
+            initialItems: [...photos, video],
+            quickMarkSpecies: const ['未定'],
+            burstSize: 3,
+          ),
+        );
+        await settleFrames(tester);
+        await tapBucket(tester, '赤狐');
+        await tester.tap(find.byTooltip('展开分组'));
+        await settleFrames(tester);
+        await tester.tap(find.text(photos.first.filename).first);
+        await settleFrames(tester);
+        if (batch) {
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+          await tester.tap(find.text(photos.last.filename).first);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+          await settleFrames(tester);
+        }
+        for (var i = 0; i < (batch ? 1 : 3); i++) {
+          await tester.tap(find.text('未定').last);
+          await settleFrames(tester);
+          await tester.tap(find.text('1').last);
+          await settleFrames(tester);
+        }
+        final updated = key.currentState!._items;
+        expect(
+          updated.take(3).map((item) => item.species.single),
+          everyElement('未定'),
+        );
+        expect(updated.last, same(video));
+        expect(find.text('未定 · 4 个文件'), findsOneWidget);
+        expect(selectedBucketTitle(tester), '未定');
+        expect(isSelectedBucketValidated(tester), isFalse);
+        expect(activeViewerPath(tester), video.path);
+        expect(find.byTooltip('折叠分组'), findsOneWidget);
+        key.currentState!.refreshWith([...updated]);
+        await settleFrames(tester);
+        expect(selectedBucketTitle(tester), '未定');
+        expect(isSelectedBucketValidated(tester), isFalse);
+      },
+    );
+  }
 
   testWidgets(
     'unrelated DINO cluster does not move an unfinished ordinary burst',
@@ -1203,6 +1303,7 @@ void main() {
 
 class _RegressionHarness extends StatefulWidget {
   const _RegressionHarness({
+    this.groupView = defaultValidationGroupView,
     super.key,
     required this.apiClient,
     required this.initialInputPath,
@@ -1216,6 +1317,7 @@ class _RegressionHarness extends StatefulWidget {
   });
 
   final NeriApiClient apiClient;
+  final ValidationGroupView groupView;
   final String initialInputPath;
   final List<DetectionItem> initialItems;
   final String? classificationModelPath;
@@ -1356,6 +1458,7 @@ class _RegressionHarnessState extends State<_RegressionHarness> {
     return MaterialApp(
       home: Scaffold(
         body: SpeciesValidationScreen(
+          groupView: widget.groupView,
           apiClient: widget.apiClient,
           classificationModelPath: widget.classificationModelPath,
           inputPath: _inputPath,

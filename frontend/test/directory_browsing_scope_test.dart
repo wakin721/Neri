@@ -896,6 +896,378 @@ void main() {
     });
   }
 
+  testWidgets(
+    'validation toolbar filters and sorts groups without changing directory scope',
+    (tester) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('window_manager'),
+        (call) async => call.method == 'isMaximized' ? false : null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('neri/windows_shell'),
+        (_) async => null,
+      );
+      final backend = startup.StartupBackend();
+      backend.savedSettings['auto_group'] = false;
+      final input = Directory('startup-test-input').absolute.path;
+      final camera = Directory('$input/camera-a').path;
+      final otherCamera = Directory('$input/camera-b').path;
+      backend.directories = [camera, otherCamera];
+      final data = [
+        for (final entry in ['中亚兔', '中亚兔', '赤狐', '豹猫', '豹猫', '豹猫'].indexed)
+          {
+            'filename': '${entry.$1}.jpg',
+            'path': '${entry.$1 < 2 ? camera : otherCamera}/${entry.$1}.jpg',
+            'file_type': 'jpg',
+            'species': [entry.$2],
+            'confidence': .95,
+            'validated': entry.$2 == '赤狐',
+            'detection_data': {'物种名称': entry.$2},
+          },
+      ];
+      http.Response response(List rows) => http.Response(
+        jsonEncode(rows),
+        200,
+        headers: const {'content-type': 'application/json; charset=utf-8'},
+      );
+      backend.preview.complete(response(data));
+      backend.scopedPreviews[camera] = Completer<http.Response>()
+        ..complete(response(data.take(2).toList()));
+      final filter = find.byKey(const ValueKey('validation-group-filter'));
+      final directory = find.byKey(const ValueKey('directory-scope-selector'));
+      final list = find.byKey(const ValueKey('validation-species-list'));
+      List<String> labels() => tester
+          .widgetList<ListTile>(
+            find.descendant(of: list, matching: find.byType(ListTile)),
+          )
+          .map((tile) => (tile.title! as Text).data!)
+          .where((text) => text.trim().isNotEmpty)
+          .toList();
+      Future<void> tap(Finder target) async {
+        await tester.tap(target);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump();
+      }
+
+      Future<void> choose(String label) =>
+          tap(find.widgetWithText(MenuItemButton, label));
+      try {
+        await startup.mount(tester, backend);
+        expect(filter, findsNothing);
+        await tap(find.text('校验').first);
+        await startup.settleStartup(tester);
+        expect(
+          tester.getTopLeft(filter).dx,
+          greaterThan(tester.getTopRight(directory).dx),
+        );
+        final original = labels();
+        expect(original, hasLength(3));
+        await tap(filter);
+        await choose('物种名 · A → Z');
+        expect(labels(), ['豹猫', '赤狐', '中亚兔']);
+        await choose('物种名 · Z → A');
+        expect(labels(), ['中亚兔', '赤狐', '豹猫']);
+        await choose('文件数量 · 从多到少');
+        expect(labels(), ['豹猫', '中亚兔', '赤狐']);
+        await choose('文件数量 · 从少到多');
+        expect(labels(), ['赤狐', '中亚兔', '豹猫']);
+        await choose('未校验');
+        expect(labels(), ['中亚兔', '豹猫']);
+        await choose('已校验');
+        expect(labels(), ['赤狐']);
+        final screen = tester.widget<SpeciesValidationScreen>(
+          find.byType(SpeciesValidationScreen),
+        );
+        expect(screen.items, hasLength(6));
+        expect(screen.rootItems, hasLength(6));
+        await choose('恢复默认');
+        expect(labels(), original);
+        await tap(filter);
+        await choose('已校验');
+        await tap(filter);
+        await tap(directory);
+        await choose('camera-a');
+        await startup.settleStartup(tester);
+        for (
+          var i = 0;
+          i < 10 && find.text('显示全部分组').hitTestable().evaluate().isEmpty;
+          i++
+        ) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(
+          tester
+              .widget<SpeciesValidationScreen>(
+                find.byType(SpeciesValidationScreen),
+              )
+              .items,
+          hasLength(2),
+        );
+        expect(find.text('没有符合「已校验」的物种分组'), findsOneWidget);
+        await tap(find.text('显示全部分组'));
+        expect(labels(), ['中亚兔']);
+        tester.view.physicalSize = const Size(600, 750);
+        await tester.pump();
+        expect(tester.widget(filter), isA<IconButton>());
+        await tap(filter);
+        expect(find.text('排序方式'), findsOneWidget);
+        await choose('物种和聚类簇');
+        expect(find.widgetWithText(CheckboxListTile, '中亚兔'), findsOneWidget);
+        expect(find.text('当前目录暂无聚类簇'), findsOneWidget);
+        expect(find.widgetWithText(CheckboxListTile, '赤狐'), findsNothing);
+        await tap(find.text('取消'));
+        await tap(find.text('预览').first);
+        expect(filter, findsNothing);
+      } finally {
+        await startup.cleanup(tester, backend);
+      }
+    },
+  );
+
+  testWidgets(
+    'cluster filter uses all cluster numbers and intersects species and status',
+    (tester) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('window_manager'),
+        (call) async => call.method == 'isMaximized' ? false : null,
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('neri/windows_shell'),
+        (_) async => null,
+      );
+      final backend = startup.StartupBackend();
+      final input = Directory('startup-test-input').absolute.path;
+      Map<String, dynamic> sample(
+        int day,
+        List<int> clusters, {
+        String? species,
+        bool validated = false,
+      }) => {
+        'filename': '$day.jpg',
+        'path': '$input/$day.jpg',
+        'file_type': 'jpg',
+        'date_taken': '2026-01-0${day}T10:00:00',
+        'confidence': .95,
+        'validated': validated,
+        'species': [species ?? 'Unknown'],
+        'detection_data': {'sequence_completed': true},
+        'detection_boxes': [
+          if (species != null)
+            {
+              'species': species,
+              'bbox': [.1, .2, .3, .4],
+              'confidence': .9,
+            },
+          for (final n in clusters)
+            {
+              'species': 'Unknown',
+              'bbox': [.2, .2, .7, .7],
+              'observation_id': 'dinov3:$day-$n',
+              'rejection_cluster': {
+                'cluster_id': 'test:$n',
+                'candidate_number': n,
+                'status': 'clustered',
+                'density_verified': true,
+              },
+            },
+        ],
+      };
+      backend.preview.complete(
+        http.Response(
+          jsonEncode([
+            sample(1, [1]),
+            sample(2, [1, 2], species: '赤狐'),
+            sample(3, [10], species: '赤狐'),
+            sample(4, [1, 10], species: '中亚兔', validated: true),
+            sample(5, [2]),
+          ]),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        ),
+      );
+      final filter = find.byKey(const ValueKey('validation-group-filter'));
+      final list = find.byKey(const ValueKey('validation-species-list'));
+      List<String> titles() => tester
+          .widgetList<ListTile>(
+            find.descendant(of: list, matching: find.byType(ListTile)),
+          )
+          .map((tile) => (tile.title! as Text).data!.trim())
+          .where((text) => text.isNotEmpty)
+          .toList();
+      Future<void> tap(Finder finder) async {
+        await tester.tap(finder);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump();
+      }
+
+      Future<void> pick() async {
+        await tap(filter);
+        await tap(find.widgetWithText(MenuItemButton, '物种和聚类簇'));
+      }
+
+      Finder checkbox(String label) =>
+          find.widgetWithText(CheckboxListTile, label);
+      try {
+        await startup.mount(tester, backend);
+        await tap(find.text('校验').first);
+        await startup.settleStartup(tester);
+        final original = titles();
+        expect(original, hasLength(5));
+        await pick();
+        expect(checkbox('簇10'), findsOneWidget);
+        await tester.enterText(
+          find
+              .descendant(
+                of: find.byType(AlertDialog),
+                matching: find.byType(TextField),
+              )
+              .last,
+          '簇1',
+        );
+        await tester.pump();
+        expect(checkbox('簇10'), findsNothing);
+        await tap(checkbox('簇1'));
+        await tap(find.text('应用'));
+        expect(titles(), unorderedEquals(['簇1', '赤狐、簇1、簇2', '中亚兔、簇1、簇10']));
+        await pick();
+        await tap(checkbox('赤狐'));
+        await tap(find.text('应用'));
+        expect(titles(), ['赤狐、簇1、簇2']);
+        await pick();
+        await tap(checkbox('簇10'));
+        await tap(find.text('取消'));
+        expect(titles(), ['赤狐、簇1、簇2']);
+        await pick();
+        await tap(checkbox('簇10'));
+        await tap(find.text('应用'));
+        expect(titles(), unorderedEquals(['赤狐、簇1、簇2', '赤狐、簇10']));
+        await tap(filter);
+        await tap(find.widgetWithText(MenuItemButton, '已校验'));
+        expect(find.text('没有符合当前筛选条件的物种分组'), findsOneWidget);
+        await tap(find.widgetWithText(MenuItemButton, '恢复默认'));
+        expect(titles(), original);
+        await pick();
+        await tap(checkbox('簇2'));
+        await tap(find.text('应用'));
+        expect(titles(), unorderedEquals(['赤狐、簇1、簇2', '簇2']));
+        await pick();
+        await tap(checkbox('簇1'));
+        await tap(checkbox('赤狐'));
+        await tap(checkbox('中亚兔'));
+        await tap(find.text('应用'));
+        expect(titles(), unorderedEquals(['赤狐、簇1、簇2', '中亚兔、簇1、簇10']));
+      } finally {
+        await startup.cleanup(tester, backend);
+      }
+    },
+  );
+
+  testWidgets('an open picker follows the first large validation snapshot', (
+    tester,
+  ) async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('window_manager'),
+      (call) async => call.method == 'isMaximized' ? false : null,
+    );
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('neri/windows_shell'),
+      (_) async => null,
+    );
+    final backend = startup.StartupBackend();
+    final input = Directory('startup-test-input').absolute.path;
+    Future<void> tap(Finder finder) async {
+      await tester.tap(finder);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump();
+    }
+
+    Finder option(String name) => find.widgetWithText(CheckboxListTile, name);
+    try {
+      await startup.mount(tester, backend);
+      await tap(find.text('校验').first);
+      await tap(find.byKey(const ValueKey('validation-group-filter')));
+      await tap(find.widgetWithText(MenuItemButton, '物种和聚类簇'));
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.text('正在加载物种和聚类簇…'), findsOneWidget);
+      expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '应用'))
+            .onPressed,
+        isNull,
+      );
+      backend.preview.complete(
+        http.Response(
+          jsonEncode([
+            for (var i = 0; i < 520; i++)
+              {
+                'filename': 'img$i.jpg',
+                'path': '$input/img$i.jpg',
+                'file_type': 'jpg',
+                'species': ['赤狐'],
+                'detection_data': {'sequence_completed': true},
+                'detection_boxes': [
+                  {
+                    'species': '赤狐',
+                    'bbox': [.1, .2, .3, .4],
+                    'confidence': .95,
+                  },
+                  if (i == 519)
+                    for (final number in [1, 10])
+                      {
+                        'species': 'Unknown',
+                        'bbox': [.5, .5, .9, .9],
+                        'observation_id': 'dinov3:$i-$number',
+                        'rejection_cluster': {
+                          'cluster_id': 'camera:$number',
+                          'candidate_number': number,
+                          'status': 'clustered',
+                          'density_verified': true,
+                        },
+                      },
+                ],
+              },
+          ]),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        ),
+      );
+      for (var i = 0; i < 40 && option('簇10').evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(option('赤狐'), findsOneWidget);
+      expect(find.text('物种（1）'), findsOneWidget);
+      expect(find.text('聚类簇（2）'), findsOneWidget);
+      expect(option('簇1'), findsOneWidget);
+      expect(option('簇10'), findsOneWidget);
+      await tap(option('赤狐'));
+      await tap(option('簇10'));
+      await tap(find.text('应用'));
+      final list = find.byKey(const ValueKey('validation-species-list'));
+      expect(
+        find.descendant(of: list, matching: find.text('赤狐、簇1、簇10')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: list, matching: find.text('赤狐')),
+        findsNothing,
+      );
+    } finally {
+      await startup.cleanup(tester, backend);
+    }
+  });
+
   testWidgets('AppBar directory selector switches duplicate media paths', (
     tester,
   ) async {

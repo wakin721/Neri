@@ -7,6 +7,7 @@ re-classification at job completion.
 from __future__ import annotations
 
 from contextlib import nullcontext
+import base64
 from dataclasses import dataclass, field
 import hashlib
 import logging
@@ -89,6 +90,9 @@ def read_image_with_digest(path: str | Path, collector: DinoV3CropCollector):
         collector.record_image_digest(
             path, hashlib.sha256(encoded).hexdigest(), (after.st_size, after.st_mtime_ns),
         )
+        review = getattr(collector, "review_prebuilder", None)
+        if review is not None:
+            review.remember_photo(path, encoded, (after.st_size, after.st_mtime_ns))
     return image
 
 
@@ -100,6 +104,7 @@ class DinoV3CropCollector:
         # in job size, while deduplicating OOM retries.
         self._records_by_path: dict[str, dict[int, DinoV3CropRecord]] = {}
         self._image_digests: dict[str, tuple[tuple[int, int], str]] = {}
+        self.review_prebuilder = None
 
     def record_image_digest(self, path, digest, stamp) -> None:
         key = os.path.normcase(os.path.abspath(str(path)))
@@ -856,6 +861,7 @@ def finalize_photo_job(
                 continue
 
             new_boxes: list[dict[str, Any]] = []
+            review_features = {}
             species_counts: dict[str, int] = {}
             confidences: list[float] = []
 
@@ -1047,6 +1053,17 @@ def finalize_photo_job(
                     box_dict["event_id"] = event_id
                 if not accepted and obs_id in rejection_clusters:
                     box_dict["rejection_cluster"] = rejection_clusters[obs_id]
+                # The resumable job cache is removed on success. Keep a compact
+                # crop descriptor locally for later camera-level review.
+                if complete_sequence and ".neri-frame-" not in str(item.path):
+                    vector = np.asarray(crop.raw_embedding, dtype=np.float32)
+                    scale = float(np.max(np.abs(vector))) if vector.size else 0
+                    if scale > 0 and np.isfinite(scale):
+                        codes = np.rint(vector / scale * 127).astype(np.int8)
+                        review_features[str(len(new_boxes))] = {
+                            "bbox": list(crop.bbox),
+                            "int8": base64.b64encode(codes.tobytes()).decode("ascii"),
+                        }
                 new_boxes.append(box_dict)
                 species_counts[box_name] = species_counts.get(box_name, 0) + 1
                 confidences.append(box_conf)
@@ -1056,6 +1073,9 @@ def finalize_photo_job(
             count_str = ",".join(str(species_counts[k]) for k in species_counts) if species_counts else "0"
 
             existing_data = dict(getattr(item, "detection_data", {}) or {})
+            existing_data.pop("fp_features", None)
+            if review_features:
+                existing_data["fp_features"] = review_features
             existing_data.update(
                 {
                     "物种名称": species_str,

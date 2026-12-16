@@ -1,0 +1,2802 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+
+import '../models/false_positive.dart';
+
+Future<List<FalsePositiveCandidate>?> showFalsePositiveReview(
+  BuildContext context, {
+  required List<FalsePositiveCandidate> candidates,
+  required bool burst,
+}) {
+  return showDialog<List<FalsePositiveCandidate>>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) =>
+        _FalsePositiveReviewDialog(candidates: candidates, burst: burst),
+  );
+}
+
+Future<Map<String, dynamic>?> showFalsePositiveSettings(
+  BuildContext context, {
+  required Map<String, dynamic> settings,
+  required List<Map<String, dynamic>> rules,
+  required String cameraPath,
+}) {
+  return showDialog<Map<String, dynamic>>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => _FalsePositiveSettingsDialog(
+      settings: settings,
+      rules: rules,
+      cameraPath: cameraPath,
+    ),
+  );
+}
+
+class _CandidateEntry {
+  const _CandidateEntry(this.index, this.candidate);
+
+  final int index;
+  final FalsePositiveCandidate candidate;
+}
+
+class _FalsePositiveReviewDialog extends StatefulWidget {
+  const _FalsePositiveReviewDialog({
+    required this.candidates,
+    required this.burst,
+  });
+
+  final List<FalsePositiveCandidate> candidates;
+  final bool burst;
+
+  @override
+  State<_FalsePositiveReviewDialog> createState() =>
+      _FalsePositiveReviewDialogState();
+}
+
+class _FalsePositiveReviewDialogState
+    extends State<_FalsePositiveReviewDialog> {
+  late final List<_CandidateEntry> _entries;
+  late final Map<int, _CandidateEntry> _entriesByIndex;
+  late final double _scoreScale;
+  final Set<int> _selected = <int>{};
+  double _threshold = 0;
+  int? _activeIndex;
+
+  @override
+  void initState() {
+    super.initState();
+    _scoreScale =
+        widget.candidates.any(
+          (candidate) => candidate.score.isFinite && candidate.score > 1.000001,
+        )
+        ? 100.0
+        : 1.0;
+    final entries = <_CandidateEntry>[
+      for (var index = 0; index < widget.candidates.length; index++)
+        _CandidateEntry(index, widget.candidates[index]),
+    ];
+    entries.sort((left, right) {
+      final byScore = _scoreFor(
+        right.candidate,
+      ).compareTo(_scoreFor(left.candidate));
+      if (byScore != 0) return byScore;
+      if (left.candidate.seed != right.candidate.seed) {
+        return left.candidate.seed ? -1 : 1;
+      }
+      return left.index.compareTo(right.index);
+    });
+    _entries = List<_CandidateEntry>.unmodifiable(entries);
+    _entriesByIndex = <int, _CandidateEntry>{
+      for (final entry in _entries) entry.index: entry,
+    };
+    for (final entry in _entries) {
+      if (entry.candidate.seed && !entry.candidate.onlyBox) {
+        _selected.add(entry.index);
+      }
+    }
+    if (_entries.isNotEmpty) {
+      final seeds = _entries.where((entry) => entry.candidate.seed);
+      _activeIndex = seeds.isNotEmpty
+          ? seeds.first.index
+          : _entries.first.index;
+    }
+  }
+
+  double _scoreFor(FalsePositiveCandidate candidate) {
+    if (!candidate.score.isFinite) return 0;
+    return (candidate.score / _scoreScale).clamp(0.0, 1.0).toDouble();
+  }
+
+  String _scoreText(FalsePositiveCandidate candidate) {
+    return '${(_scoreFor(candidate) * 100).round()}%';
+  }
+
+  List<_CandidateEntry> get _visibleEntries {
+    if (_entries.isEmpty) return const <_CandidateEntry>[];
+    final minimum = _threshold - 1e-9;
+    return _entries
+        .where(
+          (entry) =>
+              entry.candidate.seed || _scoreFor(entry.candidate) >= minimum,
+        )
+        .toList(growable: false);
+  }
+
+  List<_CandidateEntry> get _selectedEntries {
+    return _entries
+        .where((entry) => _selected.contains(entry.index))
+        .toList(growable: false);
+  }
+
+  void _setThreshold(double value) {
+    final next = value.clamp(0.0, 1.0).toDouble();
+    setState(() {
+      _threshold = next;
+      _selected.removeWhere((index) {
+        final entry = _entriesByIndex[index];
+        if (entry == null || entry.candidate.seed) return false;
+        return _scoreFor(entry.candidate) < next - 1e-9;
+      });
+      final visible = _visibleEntries;
+      if (_activeIndex != null &&
+          !visible.any((entry) => entry.index == _activeIndex)) {
+        _activeIndex = visible.isEmpty ? null : visible.first.index;
+      }
+    });
+  }
+
+  void _selectAll(List<_CandidateEntry> visible) {
+    if (visible.isEmpty) return;
+    final selectable = visible
+        .where((entry) => !entry.candidate.onlyBox)
+        .map((entry) => entry.index)
+        .toList(growable: false);
+    if (selectable.isEmpty) return;
+    setState(() {
+      _selected.addAll(selectable);
+    });
+  }
+
+  void _invertSelection(List<_CandidateEntry> visible) {
+    if (visible.isEmpty) return;
+    setState(() {
+      for (final entry in visible) {
+        if (entry.candidate.onlyBox) continue;
+        if (!_selected.add(entry.index)) {
+          _selected.remove(entry.index);
+        }
+      }
+    });
+  }
+
+  void _clearSelection() {
+    if (_selected.isEmpty) return;
+    setState(_selected.clear);
+  }
+
+  void _toggleCandidate(int index, bool? value) {
+    setState(() {
+      if (value == true) {
+        _selected.add(index);
+      } else {
+        _selected.remove(index);
+      }
+    });
+  }
+
+  void _openOriginal(FalsePositiveCandidate candidate) {
+    unawaited(
+      showDialog<void>(
+        context: context,
+        builder: (_) => _OriginalLocationDialog(candidate: candidate),
+      ),
+    );
+  }
+
+  Future<void> _confirmAndSubmit() async {
+    final chosen = _selectedEntries;
+    if (chosen.isEmpty) return;
+    final summaries = <_BatchCandidateSummary>[
+      for (final entry in chosen)
+        _BatchCandidateSummary(
+          filename: _displayFilename(entry.candidate),
+          scoreText: _scoreText(entry.candidate),
+          onlyBox: entry.candidate.onlyBox,
+        ),
+    ];
+    final accepted = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _BatchFalsePositiveConfirmDialog(
+        candidates: summaries,
+        crossGroup: !widget.burst && chosen.length > 1,
+      ),
+    );
+    if (!mounted || accepted != true) return;
+    Navigator.of(context).pop<List<FalsePositiveCandidate>>(
+      <FalsePositiveCandidate>[for (final entry in chosen) entry.candidate],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final screen = MediaQuery.sizeOf(context);
+    final wide = screen.width >= 980;
+    final inset = screen.width < 640 ? 12.0 : 24.0;
+    final dialogWidth = math.min(
+      math.max(280.0, screen.width - inset * 2),
+      1120.0,
+    );
+    final dialogHeight = math.min(
+      math.max(320.0, screen.height - inset * 2),
+      780.0,
+    );
+    final visible = _visibleEntries;
+    final selectedCount = _selected.length;
+    final active = _activeIndex == null ? null : _entriesByIndex[_activeIndex];
+    final originalDecodeWidth =
+        (screen.width * MediaQuery.devicePixelRatioOf(context))
+            .ceil()
+            .clamp(480, 1600)
+            .toInt();
+
+    return Dialog(
+      key: const ValueKey('fp-review-dialog'),
+      insetPadding: EdgeInsets.all(inset),
+      clipBehavior: Clip.antiAlias,
+      child: SizedBox(
+        width: dialogWidth,
+        height: dialogHeight,
+        child: Column(
+          children: [
+            _buildHeader(context, theme),
+            const Divider(height: 1),
+            _buildControls(theme, visible),
+            const Divider(height: 1),
+            Expanded(
+              child: _entries.isEmpty
+                  ? const _ReviewEmptyState()
+                  : wide
+                  ? Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          flex: 11,
+                          child: _buildCandidateList(context, visible, wide),
+                        ),
+                        const VerticalDivider(width: 1),
+                        Expanded(
+                          flex: 9,
+                          child: _ReviewPreviewPane(
+                            key: const ValueKey('fp-wide-preview'),
+                            candidate: active?.candidate,
+                            scoreText: active == null
+                                ? ''
+                                : _scoreText(active.candidate),
+                            selected:
+                                active != null &&
+                                _selected.contains(active.index),
+                            cacheWidth: originalDecodeWidth,
+                            onOpenOriginal: active == null
+                                ? null
+                                : () => _openOriginal(active.candidate),
+                          ),
+                        ),
+                      ],
+                    )
+                  : _buildCandidateList(context, visible, wide),
+            ),
+            const Divider(height: 1),
+            _buildFooter(context, selectedCount),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader(BuildContext context, ThemeData theme) {
+    final scheme = theme.colorScheme;
+    final hasOnlyBox = _entries.any((entry) => entry.candidate.onlyBox);
+    final subtitle = widget.burst
+        ? hasOnlyBox
+              ? '核对同一连拍中的相似框，唯一有效框需逐个手动确认。'
+              : '核对同一连拍中的相似框，原始选中框已默认勾选。'
+        : hasOnlyBox
+        ? '核对同一机位的候选框，唯一有效框需逐个手动确认，多框批量标空仍会额外确认。'
+        : '核对同一机位的候选框，多框批量标空会要求额外确认。';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
+      child: Row(
+        children: [
+          Icon(Icons.filter_alt_off_rounded, color: scheme.primary),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  widget.burst ? '连拍相似框复核' : '机位相似框复核',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleLarge,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: '关闭复核',
+            onPressed: () => Navigator.of(context).pop(),
+            icon: const Icon(Icons.close_rounded),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildControls(ThemeData theme, List<_CandidateEntry> visible) {
+    final scheme = theme.colorScheme;
+    final percentage = (_threshold * 100).round();
+    final hasOnlyBox = visible.any((entry) => entry.candidate.onlyBox);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 4, 12, 6),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              const SizedBox(width: 8),
+              Text('相似度阈值', style: theme.textTheme.labelLarge),
+              Expanded(
+                child: Slider(
+                  key: const ValueKey('fp-threshold-slider'),
+                  value: _threshold,
+                  min: 0,
+                  max: 1,
+                  divisions: 20,
+                  label: '$percentage%',
+                  semanticFormatterCallback: (value) =>
+                      '${(value * 100).round()}%',
+                  onChanged: _entries.isEmpty ? null : _setThreshold,
+                ),
+              ),
+              SizedBox(
+                width: 44,
+                child: Text(
+                  '$percentage%',
+                  key: const ValueKey('fp-threshold-value'),
+                  textAlign: TextAlign.end,
+                  style: theme.textTheme.labelLarge,
+                ),
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Wrap(
+                    spacing: 2,
+                    runSpacing: 2,
+                    children: [
+                      TextButton.icon(
+                        key: const ValueKey('fp-select-all'),
+                        onPressed: visible.isEmpty
+                            ? null
+                            : () => _selectAll(visible),
+                        style: _compactTextButtonStyle(),
+                        icon: const Icon(Icons.select_all_rounded, size: 18),
+                        label: const Text('全选'),
+                      ),
+                      TextButton.icon(
+                        key: const ValueKey('fp-invert-selection'),
+                        onPressed: visible.isEmpty
+                            ? null
+                            : () => _invertSelection(visible),
+                        style: _compactTextButtonStyle(),
+                        icon: const Icon(Icons.flip_rounded, size: 18),
+                        label: const Text('反选'),
+                      ),
+                      TextButton.icon(
+                        key: const ValueKey('fp-clear-selection'),
+                        onPressed: _selected.isEmpty ? null : _clearSelection,
+                        style: _compactTextButtonStyle(),
+                        icon: const Icon(Icons.deselect_rounded, size: 18),
+                        label: const Text('清除'),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '按相似度排序',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (hasOnlyBox)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 2, 0, 2),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.info_outline_rounded,
+                    size: 15,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '唯一有效框需逐个手动勾选，不会随全选或反选自动选中。',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCandidateList(
+    BuildContext context,
+    List<_CandidateEntry> visible,
+    bool wide,
+  ) {
+    if (visible.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            '没有达到当前相似度阈值的候选框。',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      itemCount: visible.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 8),
+      itemBuilder: (context, index) {
+        final entry = visible[index];
+        final selected = _selected.contains(entry.index);
+        return _ReviewCandidateCard(
+          key: ValueKey('fp-candidate-card-${entry.index}'),
+          candidate: entry.candidate,
+          selected: selected,
+          active: wide && _activeIndex == entry.index,
+          wide: wide,
+          scoreText: _scoreText(entry.candidate),
+          checkboxKey: ValueKey('fp-candidate-checkbox-${entry.index}'),
+          cropKey: ValueKey('fp-candidate-crop-${entry.index}'),
+          originalButtonKey: ValueKey('fp-candidate-original-${entry.index}'),
+          onToggle: (value) => _toggleCandidate(entry.index, value),
+          onActivate: () {
+            if (wide) {
+              setState(() => _activeIndex = entry.index);
+            } else {
+              _openOriginal(entry.candidate);
+            }
+          },
+          onOpenOriginal: () => _openOriginal(entry.candidate),
+        );
+      },
+    );
+  }
+
+  Widget _buildFooter(BuildContext context, int selectedCount) {
+    final scheme = Theme.of(context).colorScheme;
+    final selectedText = Text(
+      '已选 $selectedCount 个',
+      key: const ValueKey('fp-selected-count'),
+      style: Theme.of(
+        context,
+      ).textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+    );
+    final cancelButton = TextButton(
+      key: const ValueKey('fp-review-cancel'),
+      onPressed: () => Navigator.of(context).pop(),
+      child: const Text('取消'),
+    );
+    final submitButton = FilledButton.icon(
+      key: const ValueKey('fp-batch-submit'),
+      onPressed: selectedCount == 0
+          ? null
+          : () => unawaited(_confirmAndSubmit()),
+      style: FilledButton.styleFrom(
+        backgroundColor: scheme.error,
+        foregroundColor: scheme.onError,
+        disabledBackgroundColor: scheme.onSurface.withValues(alpha: 0.12),
+        disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
+      ),
+      icon: const Icon(Icons.block_rounded, size: 18),
+      label: Text('批量标空（$selectedCount 框）'),
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth >= 380) {
+            return Row(
+              children: [
+                Expanded(child: selectedText),
+                cancelButton,
+                const SizedBox(width: 8),
+                submitButton,
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              selectedText,
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  cancelButton,
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.icon(
+                      key: const ValueKey('fp-batch-submit'),
+                      onPressed: selectedCount == 0
+                          ? null
+                          : () => unawaited(_confirmAndSubmit()),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: scheme.error,
+                        foregroundColor: scheme.onError,
+                        disabledBackgroundColor: scheme.onSurface.withValues(
+                          alpha: 0.12,
+                        ),
+                        disabledForegroundColor: scheme.onSurface.withValues(
+                          alpha: 0.38,
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      icon: const Icon(Icons.block_rounded, size: 17),
+                      label: Text('批量标空（$selectedCount 框）'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _ReviewEmptyState extends StatelessWidget {
+  const _ReviewEmptyState();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.check_circle_outline_rounded,
+              size: 44,
+              color: scheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 10),
+            Text('没有可复核的相似框', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 4),
+            Text(
+              '可关闭此窗口后继续处理。',
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ReviewCandidateCard extends StatelessWidget {
+  const _ReviewCandidateCard({
+    super.key,
+    required this.candidate,
+    required this.selected,
+    required this.active,
+    required this.wide,
+    required this.scoreText,
+    required this.checkboxKey,
+    required this.cropKey,
+    required this.originalButtonKey,
+    required this.onToggle,
+    required this.onActivate,
+    required this.onOpenOriginal,
+  });
+
+  final FalsePositiveCandidate candidate;
+  final bool selected;
+  final bool active;
+  final bool wide;
+  final String scoreText;
+  final Key checkboxKey;
+  final Key cropKey;
+  final Key originalButtonKey;
+  final ValueChanged<bool?> onToggle;
+  final VoidCallback onActivate;
+  final VoidCallback onOpenOriginal;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final reason = candidate.reason.trim().isEmpty
+        ? '未提供说明'
+        : candidate.reason.trim();
+    final filename = _displayFilename(candidate);
+    final otherBoxCount = _validOtherBoxes(candidate).length;
+    return Card(
+      margin: EdgeInsets.zero,
+      elevation: 0,
+      color: selected
+          ? scheme.secondaryContainer.withValues(alpha: 0.42)
+          : scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(
+          color: active
+              ? scheme.primary
+              : scheme.outlineVariant.withValues(alpha: 0.55),
+          width: active ? 1.5 : 1,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(4, 8, 10, 8),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 40,
+              child: Checkbox(
+                key: checkboxKey,
+                value: selected,
+                onChanged: onToggle,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onActivate,
+              child: Tooltip(
+                message: wide ? '在右侧查看原图位置' : '查看原图位置',
+                child: _ImageBoxCrop(
+                  key: cropKey,
+                  path: candidate.previewPath ?? candidate.path,
+                  bbox: candidate.bbox,
+                  width: wide ? 92 : 104,
+                  height: wide ? 76 : 84,
+                  decodeWidth: wide ? 220 : 240,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Tooltip(
+                          message: candidate.path.isEmpty
+                              ? filename
+                              : candidate.path,
+                          child: Text(
+                            filename,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      _MetaChip(label: '相似度 $scoreText', emphasized: true),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '匹配理由：$reason',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 3,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (candidate.species.trim().isNotEmpty)
+                        _MetaChip(label: candidate.species.trim()),
+                      if (candidate.frameIndex != null)
+                        _MetaChip(label: '帧 ${candidate.frameIndex}'),
+                      if (candidate.onlyBox)
+                        const Tooltip(
+                          message: '该帧没有其它有效框，标空后画面将无有效框。',
+                          child: _MetaChip(
+                            label: '唯一有效框',
+                            warning: true,
+                            icon: Icons.warning_amber_rounded,
+                          ),
+                        )
+                      else if (otherBoxCount > 0)
+                        _MetaChip(label: '同帧其它框 $otherBoxCount'),
+                      if (candidate.seed)
+                        _MetaChip(
+                          label: candidate.onlyBox ? '原始框' : '当前选中框',
+                          emphasized: !candidate.onlyBox,
+                        ),
+                      TextButton.icon(
+                        key: originalButtonKey,
+                        onPressed: onOpenOriginal,
+                        style: _compactTextButtonStyle(),
+                        icon: const Icon(
+                          Icons.center_focus_strong_rounded,
+                          size: 16,
+                        ),
+                        label: const Text('查看原图位置'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ReviewPreviewPane extends StatelessWidget {
+  const _ReviewPreviewPane({
+    super.key,
+    required this.candidate,
+    required this.scoreText,
+    required this.selected,
+    required this.cacheWidth,
+    required this.onOpenOriginal,
+  });
+
+  final FalsePositiveCandidate? candidate;
+  final String scoreText;
+  final bool selected;
+  final int cacheWidth;
+  final VoidCallback? onOpenOriginal;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final current = candidate;
+    if (current == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            '选择左侧候选框查看原图位置。',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      );
+    }
+    final reason = current.reason.trim().isEmpty
+        ? '未提供说明'
+        : current.reason.trim();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(child: Text('原图位置', style: theme.textTheme.titleMedium)),
+              if (selected) ...[
+                const _MetaChip(label: '已选', emphasized: true),
+                const SizedBox(width: 6),
+              ],
+              OutlinedButton.icon(
+                onPressed: onOpenOriginal,
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.open_in_full_rounded, size: 16),
+                label: const Text('放大查看'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: ColoredBox(
+                color: Colors.black,
+                child: _OriginalImageWithBox(
+                  candidate: current,
+                  cacheWidth: cacheWidth,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _ImageBoxCrop(
+                path: current.previewPath ?? current.path,
+                bbox: current.bbox,
+                width: 112,
+                height: 88,
+                decodeWidth: 260,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _displayFilename(current),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '相似度 $scoreText',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: scheme.primary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '匹配理由：$reason',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MetaChip extends StatelessWidget {
+  const _MetaChip({
+    required this.label,
+    this.emphasized = false,
+    this.warning = false,
+    this.icon,
+  });
+
+  final String label;
+  final bool emphasized;
+  final bool warning;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final foreground = warning
+        ? scheme.onErrorContainer
+        : emphasized
+        ? scheme.onPrimaryContainer
+        : scheme.onSurfaceVariant;
+    final background = warning
+        ? scheme.errorContainer
+        : emphasized
+        ? scheme.primaryContainer
+        : scheme.surfaceContainerHighest;
+    final text = Text(
+      label,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: theme.textTheme.labelSmall?.copyWith(
+        color: foreground,
+        fontWeight: warning || emphasized ? FontWeight.w600 : null,
+      ),
+    );
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(999),
+        border: warning
+            ? Border.all(color: scheme.error.withValues(alpha: 0.35))
+            : null,
+      ),
+      child: icon == null
+          ? text
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 13, color: foreground),
+                const SizedBox(width: 3),
+                text,
+              ],
+            ),
+    );
+  }
+}
+
+class _BatchCandidateSummary {
+  const _BatchCandidateSummary({
+    required this.filename,
+    required this.scoreText,
+    this.onlyBox = false,
+  });
+
+  final String filename;
+  final String scoreText;
+  final bool onlyBox;
+}
+
+class _BatchFalsePositiveConfirmDialog extends StatefulWidget {
+  const _BatchFalsePositiveConfirmDialog({
+    required this.candidates,
+    required this.crossGroup,
+  });
+
+  final List<_BatchCandidateSummary> candidates;
+  final bool crossGroup;
+
+  @override
+  State<_BatchFalsePositiveConfirmDialog> createState() =>
+      _BatchFalsePositiveConfirmDialogState();
+}
+
+class _BatchFalsePositiveConfirmDialogState
+    extends State<_BatchFalsePositiveConfirmDialog> {
+  bool _crossConfirmed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final count = widget.candidates.length;
+    final previewCount = math.min(4, count);
+    final uniqueCount = widget.candidates
+        .where((candidate) => candidate.onlyBox)
+        .length;
+    return AlertDialog(
+      key: const ValueKey('fp-confirm-dialog'),
+      title: Text('确认标空（$count 框）'),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('将把 $count 个框标记为空 / 误检。请确认名单：'),
+              const SizedBox(height: 10),
+              for (final candidate in widget.candidates.take(previewCount))
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.crop_square_rounded,
+                        size: 16,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${candidate.filename} · 相似度 ${candidate.scoreText}'
+                          '${candidate.onlyBox ? ' · 唯一有效框' : ''}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (count > previewCount)
+                Text(
+                  '另有 ${count - previewCount} 个框',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              if (uniqueCount > 0) ...[
+                const SizedBox(height: 12),
+                Container(
+                  key: const ValueKey('fp-confirm-unique-box-warning'),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.errorContainer.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.warning_amber_rounded, color: scheme.error),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '所选包含 $uniqueCount 个唯一有效框，继续标空后对应画面将没有其它有效框。',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onErrorContainer,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (widget.crossGroup) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.errorContainer.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.warning_amber_rounded, color: scheme.error),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '当前为机位相似复核，所选 ${widget.candidates.length} 个框可能来自多个独立事件。跨组标空会同时影响这些事件，请确认后再继续。',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onErrorContainer,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                CheckboxListTile(
+                  key: const ValueKey('fp-confirm-cross-group'),
+                  value: _crossConfirmed,
+                  onChanged: (value) =>
+                      setState(() => _crossConfirmed = value == true),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text('我确认跨组标空'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('fp-confirm-cancel'),
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('返回'),
+        ),
+        FilledButton(
+          key: const ValueKey('fp-confirm-batch'),
+          onPressed: widget.crossGroup && !_crossConfirmed
+              ? null
+              : () => Navigator.of(context).pop(true),
+          style: FilledButton.styleFrom(
+            backgroundColor: scheme.error,
+            foregroundColor: scheme.onError,
+            disabledBackgroundColor: scheme.onSurface.withValues(alpha: 0.12),
+            disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
+          ),
+          child: Text('确认标空（$count 框）'),
+        ),
+      ],
+    );
+  }
+}
+
+class _OriginalLocationDialog extends StatelessWidget {
+  const _OriginalLocationDialog({required this.candidate});
+
+  final FalsePositiveCandidate candidate;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final screen = MediaQuery.sizeOf(context);
+    final inset = screen.width < 360 ? 12.0 : 20.0;
+    final width = math.min(math.max(240.0, screen.width - inset * 2), 960.0);
+    final height = math.min(math.max(260.0, screen.height - inset * 2), 720.0);
+    final cacheWidth = (screen.width * MediaQuery.devicePixelRatioOf(context))
+        .ceil()
+        .clamp(480, 1600)
+        .toInt();
+    final otherBoxCount = _validOtherBoxes(candidate).length;
+    final notice = candidate.onlyBox
+        ? '当前候选为唯一有效框，标空后该帧将没有其它有效框。'
+        : otherBoxCount > 0
+        ? '高亮候选框，并以另一颜色标出同帧其它 $otherBoxCount 个有效框及物种。'
+        : '高亮框标出了当前候选在原图中的位置。';
+    return Dialog(
+      key: const ValueKey('fp-original-location-dialog'),
+      insetPadding: EdgeInsets.all(inset),
+      clipBehavior: Clip.antiAlias,
+      child: SizedBox(
+        width: width,
+        height: height,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+              child: Row(
+                children: [
+                  Icon(Icons.crop_free_rounded, color: scheme.primary),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('原图位置', style: theme.textTheme.titleMedium),
+                        Text(
+                          _displayFilename(candidate),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭原图位置',
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: ColoredBox(
+                color: Colors.black,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: _OriginalImageWithBox(
+                    candidate: candidate,
+                    cacheWidth: cacheWidth,
+                  ),
+                ),
+              ),
+            ),
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      notice,
+                      key: const ValueKey('fp-original-location-notice'),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('关闭'),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _OriginalImageWithBox extends StatelessWidget {
+  const _OriginalImageWithBox({
+    required this.candidate,
+    required this.cacheWidth,
+  });
+
+  final FalsePositiveCandidate candidate;
+  final int cacheWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final safeCacheWidth = math.max(64, cacheWidth);
+    final filename = _displayFilename(candidate);
+    return _OriginalImageInfo(
+      path: candidate.previewPath ?? candidate.path,
+      builder: (context, imageBytes, originalSize, failed) {
+        if (imageBytes == null || failed) {
+          return _ImageUnavailable(filename: filename, detailed: true);
+        }
+        if (originalSize == null) {
+          return SizedBox.expand(
+            child: Image.memory(
+              imageBytes,
+              fit: BoxFit.contain,
+              cacheWidth: safeCacheWidth,
+              filterQuality: FilterQuality.medium,
+              errorBuilder: (_, _, _) =>
+                  _ImageUnavailable(filename: filename, detailed: true),
+            ),
+          );
+        }
+        final box = _normalizedBoundingBox(
+          candidate.bbox,
+          imageSize: originalSize,
+        );
+        final otherBoxes = <_OverlayBox>[];
+        for (var index = 0; index < candidate.otherBoxes.length; index++) {
+          final other = candidate.otherBoxes[index];
+          if (other.autoExcluded) continue;
+          final normalized = _normalizedBoundingBox(
+            other.bbox,
+            imageSize: originalSize,
+          );
+          if (normalized == null) continue;
+          otherBoxes.add(
+            _OverlayBox(
+              index: index,
+              normalizedBox: normalized,
+              species: other.species,
+            ),
+          );
+        }
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final maxWidth =
+                constraints.hasBoundedWidth && constraints.maxWidth.isFinite
+                ? constraints.maxWidth
+                : 640.0;
+            final maxHeight =
+                constraints.hasBoundedHeight && constraints.maxHeight.isFinite
+                ? constraints.maxHeight
+                : 480.0;
+            if (maxWidth <= 0 || maxHeight <= 0) {
+              return const SizedBox.shrink();
+            }
+            final scale = math.min(
+              maxWidth / originalSize.width,
+              maxHeight / originalSize.height,
+            );
+            final fitted = Size(
+              originalSize.width * scale,
+              originalSize.height * scale,
+            );
+            final labelMaxWidth = math.min(
+              160.0,
+              math.max(0.0, fitted.width - 8),
+            );
+            final showLabels = fitted.width >= 48 && fitted.height >= 28;
+            final otherLabels = <Widget>[
+              if (showLabels)
+                for (final other in otherBoxes)
+                  _buildOverlayBoxLabel(
+                    key: ValueKey('fp-other-box-label-${other.index}'),
+                    normalizedBox: other.normalizedBox,
+                    fittedSize: fitted,
+                    maxWidth: labelMaxWidth,
+                    label: _otherSpeciesLabel(other.species),
+                    color: _otherValidBoxColor,
+                  ),
+            ];
+            return Center(
+              child: SizedBox(
+                width: fitted.width,
+                height: fitted.height,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Image.memory(
+                      imageBytes,
+                      fit: BoxFit.fill,
+                      cacheWidth: safeCacheWidth,
+                      filterQuality: FilterQuality.medium,
+                      errorBuilder: (_, _, _) => SizedBox.expand(
+                        child: _ImageUnavailable(
+                          filename: filename,
+                          detailed: true,
+                        ),
+                      ),
+                    ),
+                    if (box != null || otherBoxes.isNotEmpty)
+                      CustomPaint(
+                        key: const ValueKey('fp-original-box-overlay'),
+                        painter: _BoundingBoxPainter(
+                          candidateBox: box,
+                          otherBoxes: otherBoxes,
+                        ),
+                      ),
+                    ...otherLabels,
+                    if (showLabels && box != null)
+                      _buildOverlayBoxLabel(
+                        key: const ValueKey('fp-candidate-box-label'),
+                        normalizedBox: box,
+                        fittedSize: fitted,
+                        maxWidth: labelMaxWidth,
+                        label: _candidateSpeciesLabel(candidate.species),
+                        color: _candidateBoxColor,
+                      ),
+                    if (fitted.width >= 48 &&
+                        (box != null || otherBoxes.isNotEmpty))
+                      Positioned(
+                        left: 8,
+                        bottom: 8,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: math.max(0.0, fitted.width - 16),
+                          ),
+                          child: _OriginalBoxLegend(
+                            key: const ValueKey('fp-original-box-legend'),
+                            otherBoxCount: otherBoxes.length,
+                            onlyBox: candidate.onlyBox,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+class _OverlayBox {
+  const _OverlayBox({
+    required this.index,
+    required this.normalizedBox,
+    required this.species,
+  });
+
+  final int index;
+  final Rect normalizedBox;
+  final String species;
+}
+
+Widget _buildOverlayBoxLabel({
+  required Key key,
+  required Rect normalizedBox,
+  required Size fittedSize,
+  required double maxWidth,
+  required String label,
+  required Color color,
+}) {
+  final maxLeft = math.max(2.0, fittedSize.width - maxWidth - 2.0);
+  final left = (normalizedBox.left * fittedSize.width)
+      .clamp(2.0, maxLeft)
+      .toDouble();
+  final boxTop = normalizedBox.top * fittedSize.height;
+  final maxTop = math.max(2.0, fittedSize.height - 24.0);
+  final preferredTop = boxTop >= 26.0 ? boxTop - 23.0 : boxTop + 2.0;
+  final top = preferredTop.clamp(2.0, maxTop).toDouble();
+  return Positioned(
+    left: left,
+    top: top,
+    child: ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: maxWidth),
+      child: _BoxOverlayLabel(key: key, label: label, color: color),
+    ),
+  );
+}
+
+class _BoxOverlayLabel extends StatelessWidget {
+  const _BoxOverlayLabel({super.key, required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.94),
+        borderRadius: BorderRadius.circular(4),
+        boxShadow: const <BoxShadow>[
+          BoxShadow(
+            color: Color(0x66000000),
+            blurRadius: 3,
+            offset: Offset(0, 1),
+          ),
+        ],
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(
+          color: Color(0xFF111111),
+          fontSize: 11,
+          fontWeight: FontWeight.w700,
+          height: 1.15,
+        ),
+      ),
+    );
+  }
+}
+
+class _OriginalBoxLegend extends StatelessWidget {
+  const _OriginalBoxLegend({
+    super.key,
+    required this.otherBoxCount,
+    required this.onlyBox,
+  });
+
+  final int otherBoxCount;
+  final bool onlyBox;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xCC111111),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0x33FFFFFF)),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          const _LegendEntry(color: _candidateBoxColor, label: '当前候选'),
+          if (otherBoxCount > 0)
+            _LegendEntry(
+              color: _otherValidBoxColor,
+              label: '其它有效框 $otherBoxCount',
+            ),
+          if (onlyBox)
+            const _LegendEntry(
+              color: _onlyBoxWarningColor,
+              label: '唯一有效框',
+              icon: Icons.warning_amber_rounded,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LegendEntry extends StatelessWidget {
+  const _LegendEntry({required this.color, required this.label, this.icon});
+
+  final Color color;
+  final String label;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final swatch = icon == null
+        ? Container(
+            width: 11,
+            height: 11,
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.22),
+              border: Border.all(color: color, width: 2),
+              borderRadius: BorderRadius.circular(2),
+            ),
+          )
+        : Icon(icon, size: 14, color: color);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        swatch,
+        const SizedBox(width: 4),
+        Flexible(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+String _candidateSpeciesLabel(String species) {
+  final trimmed = species.trim();
+  return trimmed.isEmpty ? '当前候选' : '候选 · $trimmed';
+}
+
+String _otherSpeciesLabel(String species) {
+  final trimmed = species.trim();
+  return trimmed.isEmpty ? '未知物种' : trimmed;
+}
+
+class _ImageBoxCrop extends StatelessWidget {
+  const _ImageBoxCrop({
+    super.key,
+    required this.path,
+    required this.bbox,
+    required this.width,
+    required this.height,
+    required this.decodeWidth,
+  });
+
+  final String path;
+  final List<double> bbox;
+  final double width;
+  final double height;
+  final int decodeWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final safeDecodeWidth = math.max(64, decodeWidth);
+    final filename = _filenameFromPath(path);
+    Widget placeholder() =>
+        _ImageUnavailable(filename: filename, compact: true);
+    Widget wholeImage(Uint8List imageBytes) => Image.memory(
+      imageBytes,
+      fit: BoxFit.cover,
+      cacheWidth: safeDecodeWidth,
+      filterQuality: FilterQuality.low,
+      errorBuilder: (_, _, _) => placeholder(),
+    );
+
+    return SizedBox(
+      width: width,
+      height: height,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: ColoredBox(
+          color: scheme.surfaceContainerHighest,
+          child: _OriginalImageInfo(
+            path: path,
+            builder: (context, imageBytes, originalSize, failed) {
+              if (imageBytes == null || failed) return placeholder();
+              if (originalSize == null) return wholeImage(imageBytes);
+              final normalized = _normalizedBoundingBox(
+                bbox,
+                imageSize: originalSize,
+              );
+              if (normalized == null) return wholeImage(imageBytes);
+              final crop = _expandBoundingBoxForCrop(normalized);
+              return LayoutBuilder(
+                builder: (context, constraints) {
+                  final viewport = Size(
+                    constraints.maxWidth,
+                    constraints.maxHeight,
+                  );
+                  if (viewport.isEmpty) return const SizedBox.shrink();
+                  final boxWidthPx = crop.width * originalSize.width;
+                  final boxHeightPx = crop.height * originalSize.height;
+                  final scale = math.min(
+                    viewport.width / boxWidthPx,
+                    viewport.height / boxHeightPx,
+                  );
+                  final drawnWidth = originalSize.width * scale;
+                  final drawnHeight = originalSize.height * scale;
+                  final left = viewport.width / 2 - crop.center.dx * drawnWidth;
+                  final top =
+                      viewport.height / 2 - crop.center.dy * drawnHeight;
+                  return Stack(
+                    clipBehavior: Clip.hardEdge,
+                    children: [
+                      const Positioned.fill(
+                        child: ColoredBox(color: Colors.black),
+                      ),
+                      Positioned(
+                        left: left,
+                        top: top,
+                        width: drawnWidth,
+                        height: drawnHeight,
+                        child: Image.memory(
+                          imageBytes,
+                          fit: BoxFit.fill,
+                          cacheWidth: safeDecodeWidth,
+                          filterQuality: FilterQuality.low,
+                          errorBuilder: (_, _, _) => placeholder(),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+typedef _OriginalImageBuilder =
+    Widget Function(
+      BuildContext context,
+      Uint8List? imageBytes,
+      Size? originalSize,
+      bool failed,
+    );
+
+class _OriginalImageInfo extends StatefulWidget {
+  const _OriginalImageInfo({required this.path, required this.builder});
+
+  final String path;
+  final _OriginalImageBuilder builder;
+
+  @override
+  State<_OriginalImageInfo> createState() => _OriginalImageInfoState();
+}
+
+class _OriginalImageInfoState extends State<_OriginalImageInfo> {
+  int _requestId = 0;
+  Uint8List? _imageBytes;
+  Size? _originalSize;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  @override
+  void didUpdateWidget(covariant _OriginalImageInfo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path) _start();
+  }
+
+  @override
+  void dispose() {
+    _requestId++;
+    super.dispose();
+  }
+
+  void _start() {
+    final requestId = ++_requestId;
+    _originalSize = null;
+    _failed = false;
+    _imageBytes = null;
+    unawaited(_readSize(widget.path, requestId));
+  }
+
+  Future<void> _readSize(String path, int requestId) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    try {
+      // Release the Windows file handle before displaying the preview. In
+      // particular, temporary video frames can be removed as soon as review ends.
+      final bytes = await File(path).readAsBytes();
+      if (!mounted || requestId != _requestId) return;
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final size = Size(
+        descriptor.width.toDouble(),
+        descriptor.height.toDouble(),
+      );
+      if (!mounted || requestId != _requestId) return;
+      if (size.isEmpty) {
+        setState(() => _failed = true);
+        return;
+      }
+      setState(() {
+        _imageBytes = bytes;
+        _originalSize = size;
+      });
+    } catch (_) {
+      if (!mounted || requestId != _requestId) return;
+      setState(() => _failed = true);
+    } finally {
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_imageBytes == null && !_failed) return const SizedBox.expand();
+    return widget.builder(context, _imageBytes, _originalSize, _failed);
+  }
+}
+
+class _ImageUnavailable extends StatelessWidget {
+  const _ImageUnavailable({
+    required this.filename,
+    this.compact = false,
+    this.detailed = false,
+  });
+
+  final String filename;
+  final bool compact;
+  final bool detailed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    if (compact) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                Icons.image_not_supported_outlined,
+                size: 24,
+                color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '原图缺失',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (detailed) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.image_not_supported_outlined,
+                size: 48,
+                color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(height: 12),
+              Text('原图不可用', style: theme.textTheme.titleMedium),
+              if (filename.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  filename,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+    return Center(
+      child: Icon(
+        Icons.image_not_supported_outlined,
+        size: 28,
+        color: scheme.onSurfaceVariant,
+      ),
+    );
+  }
+}
+
+const Color _candidateBoxColor = Color(0xFFFFC857);
+const Color _otherValidBoxColor = Color(0xFF4DD0E1);
+const Color _onlyBoxWarningColor = Color(0xFFFF8A65);
+
+class _BoundingBoxPainter extends CustomPainter {
+  const _BoundingBoxPainter({
+    required this.candidateBox,
+    required this.otherBoxes,
+  });
+
+  final Rect? candidateBox;
+  final List<_OverlayBox> otherBoxes;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    for (final other in otherBoxes) {
+      _paintBox(
+        canvas,
+        size,
+        other.normalizedBox,
+        _otherValidBoxColor,
+        emphasized: false,
+      );
+    }
+    final box = candidateBox;
+    if (box != null) {
+      _paintBox(canvas, size, box, _candidateBoxColor, emphasized: true);
+    }
+  }
+
+  void _paintBox(
+    Canvas canvas,
+    Size size,
+    Rect normalizedBox,
+    Color color, {
+    required bool emphasized,
+  }) {
+    final rect = _pixelRectForBox(normalizedBox, size);
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..style = PaintingStyle.fill
+        ..color = color.withValues(alpha: emphasized ? 0.18 : 0.10),
+    );
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = emphasized ? 6.0 : 4.5
+        ..color = const Color(0xCC000000),
+    );
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = emphasized ? 3.0 : 2.2
+        ..color = color,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _BoundingBoxPainter oldDelegate) {
+    if (oldDelegate.candidateBox != candidateBox) return true;
+    if (oldDelegate.otherBoxes.length != otherBoxes.length) return true;
+    for (var index = 0; index < otherBoxes.length; index++) {
+      if (oldDelegate.otherBoxes[index].normalizedBox !=
+          otherBoxes[index].normalizedBox) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+Rect _pixelRectForBox(Rect normalizedBox, Size size) {
+  var rect = Rect.fromLTRB(
+    normalizedBox.left * size.width,
+    normalizedBox.top * size.height,
+    normalizedBox.right * size.width,
+    normalizedBox.bottom * size.height,
+  );
+  if (rect.width >= 6 && rect.height >= 6) return rect;
+  final width = math.min(math.max(rect.width, 6.0), size.width);
+  final height = math.min(math.max(rect.height, 6.0), size.height);
+  final left = (rect.center.dx - width / 2)
+      .clamp(0.0, math.max(0.0, size.width - width))
+      .toDouble();
+  final top = (rect.center.dy - height / 2)
+      .clamp(0.0, math.max(0.0, size.height - height))
+      .toDouble();
+  return Rect.fromLTWH(left, top, width, height);
+}
+
+class _FalsePositiveSettingsDialog extends StatefulWidget {
+  const _FalsePositiveSettingsDialog({
+    required this.settings,
+    required this.rules,
+    required this.cameraPath,
+  });
+
+  final Map<String, dynamic> settings;
+  final List<Map<String, dynamic>> rules;
+  final String cameraPath;
+
+  @override
+  State<_FalsePositiveSettingsDialog> createState() =>
+      _FalsePositiveSettingsDialogState();
+}
+
+class _FalsePositiveRule {
+  const _FalsePositiveRule({
+    required this.number,
+    required this.ruleId,
+    required this.events,
+    required this.reason,
+    required this.highCount,
+    required this.suspectCount,
+  });
+
+  factory _FalsePositiveRule.fromMap(Map<String, dynamic> map) {
+    return _FalsePositiveRule(
+      number: _readInt(map['number']),
+      ruleId: _readString(map['rule_id']),
+      events: math.max(0, _readInt(map['events'])),
+      reason: _readString(map['reason']),
+      highCount: math.max(0, _readInt(map['high_count'])),
+      suspectCount: math.max(0, _readInt(map['suspect_count'])),
+    );
+  }
+
+  final String ruleId;
+  final int number;
+  final int events;
+  final String reason;
+  final int highCount;
+  final int suspectCount;
+}
+
+class _FalsePositiveSettingsDialogState
+    extends State<_FalsePositiveSettingsDialog> {
+  late bool _enabled;
+  late int _minEvents;
+  late String _position;
+  late String _appearance;
+  late bool _applyHistory;
+  late bool _applyFuture;
+  late bool _exportExclude;
+  late bool _showBoxes;
+  late final List<_FalsePositiveRule> _rules;
+  final Set<String> _forgottenRuleIds = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _enabled = _readBool(widget.settings['enabled'], fallback: true);
+    _minEvents = math.max(3, _readInt(widget.settings['min_events']));
+    _position = _readMatchMode(widget.settings['position']);
+    _appearance = _readMatchMode(widget.settings['appearance']);
+    _applyHistory = _readBool(widget.settings['apply_history'], fallback: true);
+    _applyFuture = _readBool(widget.settings['apply_future'], fallback: true);
+    _exportExclude = _readBool(
+      widget.settings['export_exclude'],
+      fallback: true,
+    );
+    _showBoxes = _readBool(widget.settings['show_boxes'], fallback: true);
+    _rules = <_FalsePositiveRule>[
+      for (final rule in widget.rules) _FalsePositiveRule.fromMap(rule),
+    ];
+  }
+
+  void _changeMinEvents(int delta) {
+    final next = math.max(3, _minEvents + delta);
+    if (next == _minEvents) return;
+    setState(() => _minEvents = next);
+  }
+
+  void _toggleForget(_FalsePositiveRule rule) {
+    if (rule.ruleId.isEmpty) return;
+    setState(() {
+      if (!_forgottenRuleIds.add(rule.ruleId)) {
+        _forgottenRuleIds.remove(rule.ruleId);
+      }
+    });
+  }
+
+  void _save() {
+    final forgottenIds = <String>[];
+    final seen = <String>{};
+    for (final rule in _rules) {
+      if (rule.ruleId.isNotEmpty &&
+          _forgottenRuleIds.contains(rule.ruleId) &&
+          seen.add(rule.ruleId)) {
+        forgottenIds.add(rule.ruleId);
+      }
+    }
+    Navigator.of(context).pop(<String, dynamic>{
+      ...Map<String, dynamic>.from(widget.settings),
+      'enabled': _enabled,
+      'min_events': _minEvents,
+      'position': _position,
+      'appearance': _appearance,
+      'apply_history': _applyHistory,
+      'apply_future': _applyFuture,
+      'export_exclude': _exportExclude,
+      'show_boxes': _showBoxes,
+      'forget_rule_ids': forgottenIds,
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    final wide = screen.width >= 980;
+    final inset = screen.width < 640 ? 12.0 : 24.0;
+    final dialogWidth = math.min(
+      math.max(280.0, screen.width - inset * 2),
+      980.0,
+    );
+    final dialogHeight = math.min(
+      math.max(320.0, screen.height - inset * 2),
+      wide ? 720.0 : 780.0,
+    );
+    return Dialog(
+      key: const ValueKey('fp-settings-dialog'),
+      insetPadding: EdgeInsets.all(inset),
+      clipBehavior: Clip.antiAlias,
+      child: SizedBox(
+        width: dialogWidth,
+        height: dialogHeight,
+        child: Column(
+          children: [
+            _buildHeader(context),
+            const Divider(height: 1),
+            Expanded(child: _buildBody(context, wide)),
+            const Divider(height: 1),
+            _buildFooter(context),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final cameraLabel = widget.cameraPath.trim().isEmpty
+        ? '当前机位：未指定目录'
+        : '当前机位：${widget.cameraPath}';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
+      child: Row(
+        children: [
+          Icon(Icons.memory_rounded, color: scheme.primary),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('误检记忆设置', style: theme.textTheme.titleLarge),
+                const SizedBox(height: 2),
+                Tooltip(
+                  message: cameraLabel,
+                  child: Text(
+                    cameraLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: '关闭误检记忆设置',
+            onPressed: () => Navigator.of(context).pop(),
+            icon: const Icon(Icons.close_rounded),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBody(BuildContext context, bool wide) {
+    final config = <Widget>[
+      const _ProtectionNotice(),
+      const SizedBox(height: 10),
+      _buildConfigSection(context),
+    ];
+    final rules = _buildRulesSection(context);
+    if (wide) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            flex: 6,
+            child: SingleChildScrollView(
+              key: const ValueKey('fp-settings-config-pane'),
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: config,
+              ),
+            ),
+          ),
+          const VerticalDivider(width: 1),
+          Expanded(
+            flex: 5,
+            child: SingleChildScrollView(
+              key: const ValueKey('fp-settings-rules-pane'),
+              padding: const EdgeInsets.all(14),
+              child: rules,
+            ),
+          ),
+        ],
+      );
+    }
+    return SingleChildScrollView(
+      key: const ValueKey('fp-settings-config-pane'),
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [...config, const SizedBox(height: 12), rules],
+      ),
+    );
+  }
+
+  Widget _buildConfigSection(BuildContext context) {
+    final theme = Theme.of(context);
+    return _SettingsSection(
+      key: const ValueKey('fp-settings-config-section'),
+      title: '当前机位配置',
+      icon: Icons.tune_rounded,
+      subtitle: '设置判定强度、固化门槛与应用范围。',
+      child: Column(
+        children: [
+          SwitchListTile(
+            key: const ValueKey('fp-setting-enabled'),
+            contentPadding: EdgeInsets.zero,
+            value: _enabled,
+            onChanged: (value) => setState(() => _enabled = value),
+            title: const Text('启用当前机位误检记忆'),
+            subtitle: const Text('关闭后暂停固定误检提示和自动排除，仍可手动复核相似框'),
+          ),
+          const Divider(height: 20),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('固化所需事件数', style: theme.textTheme.titleSmall),
+                    const SizedBox(height: 2),
+                    Text(
+                      '至少 3 次；达到门槛后才形成固定误检记忆。',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton.filledTonal(
+                key: const ValueKey('fp-min-events-decrement'),
+                tooltip: '减少事件数',
+                onPressed: _minEvents > 3 ? () => _changeMinEvents(-1) : null,
+                icon: const Icon(Icons.remove_rounded),
+              ),
+              SizedBox(
+                width: 42,
+                child: Text(
+                  '$_minEvents',
+                  key: const ValueKey('fp-min-events-value'),
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.titleMedium,
+                ),
+              ),
+              IconButton.filledTonal(
+                key: const ValueKey('fp-min-events-increment'),
+                tooltip: '增加事件数',
+                onPressed: () => _changeMinEvents(1),
+                icon: const Icon(Icons.add_rounded),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text('匹配强度', style: theme.textTheme.titleSmall),
+          ),
+          const SizedBox(height: 2),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              '高可信模式更严格；标准模式纳入更多相似候选，仍需人工确认后才批量标空。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          _MatchModeRow(
+            key: const ValueKey('fp-position-mode'),
+            label: '位置匹配',
+            value: _position,
+            onChanged: (value) => setState(() => _position = value),
+          ),
+          const SizedBox(height: 8),
+          _MatchModeRow(
+            key: const ValueKey('fp-appearance-mode'),
+            label: '外观匹配',
+            value: _appearance,
+            onChanged: (value) => setState(() => _appearance = value),
+          ),
+          const Divider(height: 24),
+          SwitchListTile(
+            key: const ValueKey('fp-setting-apply-history'),
+            contentPadding: EdgeInsets.zero,
+            value: _applyHistory,
+            onChanged: (value) => setState(() => _applyHistory = value),
+            title: const Text('应用到历史结果'),
+            subtitle: const Text('自动排除当前机位历史中尚未人工确认的同类误检'),
+          ),
+          SwitchListTile(
+            key: const ValueKey('fp-setting-apply-future'),
+            contentPadding: EdgeInsets.zero,
+            value: _applyFuture,
+            onChanged: (value) => setState(() => _applyFuture = value),
+            title: const Text('应用到后续识别'),
+            subtitle: const Text('后续导入或处理时自动识别并排除同类误检'),
+          ),
+          SwitchListTile(
+            key: const ValueKey('fp-setting-export-exclude'),
+            contentPadding: EdgeInsets.zero,
+            value: _exportExclude,
+            onChanged: (value) => setState(() => _exportExclude = value),
+            title: const Text('高可信误检自动排除导出'),
+            subtitle: const Text('命中固定规则时从导出结果中排除，不删除原图'),
+          ),
+          SwitchListTile(
+            key: const ValueKey('fp-setting-show-boxes'),
+            contentPadding: EdgeInsets.zero,
+            value: _showBoxes,
+            onChanged: (value) => setState(() => _showBoxes = value),
+            title: const Text('结果中显示误检框'),
+            subtitle: const Text('继续显示检测框和误检标记，便于人工核查'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRulesSection(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final forgottenCount = _rules
+        .where(
+          (rule) =>
+              rule.ruleId.isNotEmpty && _forgottenRuleIds.contains(rule.ruleId),
+        )
+        .length;
+    return _SettingsSection(
+      key: const ValueKey('fp-settings-rules-section'),
+      title: '固定误检规则',
+      icon: Icons.rule_folder_outlined,
+      subtitle: forgottenCount == 0
+          ? '忘记规则会在保存后生效，保存前可随时取消。'
+          : '已标记 $forgottenCount 条规则将在保存后忘记。',
+      child: _rules.isEmpty
+          ? Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                children: [
+                  Icon(
+                    Icons.auto_awesome_motion_outlined,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '当前机位还没有固定的误检规则',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodyMedium,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '确认足够次数的误检后，规则会显示在这里。',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          : Column(
+              children: [
+                for (var index = 0; index < _rules.length; index++) ...[
+                  if (index > 0) const SizedBox(height: 8),
+                  _buildRuleTile(context, index, _rules[index]),
+                ],
+              ],
+            ),
+    );
+  }
+
+  Widget _buildRuleTile(
+    BuildContext context,
+    int index,
+    _FalsePositiveRule rule,
+  ) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final forgotten =
+        rule.ruleId.isNotEmpty && _forgottenRuleIds.contains(rule.ruleId);
+    final reason = rule.reason.isEmpty ? '未说明原因' : rule.reason;
+    return Material(
+      key: ValueKey('fp-rule-tile-$index'),
+      color: forgotten
+          ? scheme.errorContainer.withValues(alpha: 0.38)
+          : scheme.surfaceContainerHighest.withValues(alpha: 0.32),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: forgotten
+              ? scheme.error.withValues(alpha: 0.32)
+              : scheme.outlineVariant.withValues(alpha: 0.55),
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          rule.number > 0
+                              ? '误检 ${rule.number} · $reason'
+                              : reason,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            decoration: forgotten
+                                ? TextDecoration.lineThrough
+                                : null,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      if (forgotten) ...[
+                        const SizedBox(width: 6),
+                        const _MetaChip(label: '保存后忘记', emphasized: true),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '事件 ${rule.events} 次 · 高可信 ${rule.highCount} · 疑似 ${rule.suspectCount}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  if (rule.ruleId.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      '规则 ID：${rule.ruleId}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            TextButton.icon(
+              key: ValueKey('fp-forget-rule-$index'),
+              onPressed: rule.ruleId.isEmpty ? null : () => _toggleForget(rule),
+              style: TextButton.styleFrom(
+                foregroundColor: forgotten ? scheme.primary : scheme.error,
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                minimumSize: const Size(0, 32),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              icon: Icon(
+                forgotten ? Icons.undo_rounded : Icons.delete_outline_rounded,
+                size: 16,
+              ),
+              label: Text(forgotten ? '取消忘记' : '忘记'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFooter(BuildContext context) {
+    final theme = Theme.of(context);
+    final forgottenCount = _rules
+        .where(
+          (rule) =>
+              rule.ruleId.isNotEmpty && _forgottenRuleIds.contains(rule.ruleId),
+        )
+        .length;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              forgottenCount == 0 ? '仅影响当前机位目录' : '保存后将忘记 $forgottenCount 条规则',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          TextButton(
+            key: const ValueKey('fp-settings-cancel'),
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.icon(
+            key: const ValueKey('fp-settings-save'),
+            onPressed: _save,
+            icon: const Icon(Icons.save_outlined, size: 18),
+            label: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ProtectionNotice extends StatelessWidget {
+  const _ProtectionNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Container(
+      key: const ValueKey('fp-settings-protection-notice'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.primaryContainer.withValues(alpha: 0.38),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.2)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.shield_outlined, size: 18, color: scheme.primary),
+              const SizedBox(width: 8),
+              Text('同目录与保护机制', style: theme.textTheme.titleSmall),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const _NoticeLine(text: '同目录：规则绑定当前机位目录，只在当前目录内生效，不会影响其他机位。'),
+          const _NoticeLine(
+            text: '保护人工标注：已有明确人工确认或改判的结果不会被自动覆盖，原始文件也不会被删除或改写。',
+          ),
+          const _NoticeLine(text: '可撤销：忘记规则在保存后生效，保存前可点“取消忘记”；点“取消”不会写入更改。'),
+        ],
+      ),
+    );
+  }
+}
+
+class _NoticeLine extends StatelessWidget {
+  const _NoticeLine({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 5),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Container(
+              width: 4,
+              height: 4,
+              decoration: BoxDecoration(
+                color: scheme.primary,
+                shape: BoxShape.circle,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SettingsSection extends StatelessWidget {
+  const _SettingsSection({
+    super.key,
+    required this.title,
+    required this.icon,
+    required this.child,
+    this.subtitle,
+  });
+
+  final String title;
+  final IconData icon;
+  final Widget child;
+  final String? subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Material(
+      color: scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(icon, size: 20, color: scheme.onPrimaryContainer),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title, style: theme.textTheme.titleMedium),
+                      if (subtitle != null) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle!,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            child,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MatchModeRow extends StatelessWidget {
+  const _MatchModeRow({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+  final String value;
+  final ValueChanged<String> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Wrap(
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 8,
+      runSpacing: 6,
+      children: [
+        Text(label, style: theme.textTheme.bodyMedium),
+        SegmentedButton<String>(
+          showSelectedIcon: false,
+          style: const ButtonStyle(
+            visualDensity: VisualDensity.compact,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          segments: const [
+            ButtonSegment<String>(value: 'high', label: Text('高可信')),
+            ButtonSegment<String>(value: 'standard', label: Text('标准')),
+          ],
+          selected: <String>{value},
+          onSelectionChanged: (selection) {
+            if (selection.isNotEmpty) onChanged(selection.first);
+          },
+        ),
+      ],
+    );
+  }
+}
+
+ButtonStyle _compactTextButtonStyle() {
+  return TextButton.styleFrom(
+    visualDensity: VisualDensity.compact,
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+    minimumSize: const Size(0, 30),
+    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+  );
+}
+
+String _displayFilename(FalsePositiveCandidate candidate) {
+  final filename = candidate.filename;
+  return filename.isEmpty ? '未知文件' : filename;
+}
+
+String _filenameFromPath(String path) {
+  final normalized = path.replaceAll('\\', '/');
+  final trimmed = normalized.replaceFirst(RegExp(r'/+$'), '');
+  final index = trimmed.lastIndexOf('/');
+  return index >= 0 ? trimmed.substring(index + 1) : trimmed;
+}
+
+List<FalsePositiveOtherBox> _validOtherBoxes(FalsePositiveCandidate candidate) {
+  return candidate.otherBoxes
+      .where((box) => !box.autoExcluded)
+      .toList(growable: false);
+}
+
+Rect? _normalizedBoundingBox(List<double> bbox, {Size? imageSize}) {
+  if (bbox.length < 4) return null;
+  var x1 = bbox[0];
+  var y1 = bbox[1];
+  var x2 = bbox[2];
+  var y2 = bbox[3];
+  if (!x1.isFinite || !y1.isFinite || !x2.isFinite || !y2.isFinite) {
+    return null;
+  }
+  if (x1 > x2) {
+    final swap = x1;
+    x1 = x2;
+    x2 = swap;
+  }
+  if (y1 > y2) {
+    final swap = y1;
+    y1 = y2;
+    y2 = swap;
+  }
+  final maxCoordinate = math.max(
+    math.max(x1.abs(), x2.abs()),
+    math.max(y1.abs(), y2.abs()),
+  );
+  if (maxCoordinate > 1.5) {
+    if (imageSize == null || imageSize.isEmpty) return null;
+    x1 /= imageSize.width;
+    x2 /= imageSize.width;
+    y1 /= imageSize.height;
+    y2 /= imageSize.height;
+  }
+  x1 = x1.clamp(0.0, 1.0).toDouble();
+  y1 = y1.clamp(0.0, 1.0).toDouble();
+  x2 = x2.clamp(0.0, 1.0).toDouble();
+  y2 = y2.clamp(0.0, 1.0).toDouble();
+  if (x2 <= x1 || y2 <= y1) return null;
+  return Rect.fromLTRB(x1, y1, x2, y2);
+}
+
+Rect _expandBoundingBoxForCrop(Rect box) {
+  const minimumSize = 0.04;
+  var left = box.left;
+  var right = box.right;
+  var top = box.top;
+  var bottom = box.bottom;
+  if (right - left < minimumSize) {
+    final center = box.center.dx;
+    left = (center - minimumSize / 2).clamp(0.0, 1.0 - minimumSize).toDouble();
+    right = left + minimumSize;
+  }
+  if (bottom - top < minimumSize) {
+    final center = box.center.dy;
+    top = (center - minimumSize / 2).clamp(0.0, 1.0 - minimumSize).toDouble();
+    bottom = top + minimumSize;
+  }
+  return Rect.fromLTRB(left, top, right, bottom);
+}
+
+bool _readBool(Object? value, {required bool fallback}) {
+  if (value is bool) return value;
+  if (value is num) return value != 0;
+  if (value is String) {
+    switch (value.trim().toLowerCase()) {
+      case 'true':
+      case '1':
+      case 'yes':
+      case 'on':
+        return true;
+      case 'false':
+      case '0':
+      case 'no':
+      case 'off':
+        return false;
+    }
+  }
+  return fallback;
+}
+
+int _readInt(Object? value, {int fallback = 0}) {
+  if (value is int) return value;
+  if (value is num) return value.round();
+  return int.tryParse(value?.toString() ?? '') ?? fallback;
+}
+
+String _readString(Object? value) {
+  return value?.toString().trim() ?? '';
+}
+
+String _readMatchMode(Object? value) {
+  final text = value?.toString().trim().toLowerCase();
+  return text == 'standard' ? 'standard' : 'high';
+}

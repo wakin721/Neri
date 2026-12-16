@@ -131,9 +131,9 @@ def make_mark_validation_items(services_module: Any):
             updates.append((path, detection_data, validated))
 
             item = services_module._build_fast_metadata_item(path)
+            item = item.model_copy(update={"validated": validated})
             if detection_data:
                 item = services_module._apply_detection_data(item, detection_data)
-            item = item.model_copy(update={"validated": validated})
             updated_items.append(item)
 
             if request.species_type is not None:

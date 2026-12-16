@@ -6,6 +6,58 @@ import 'package:neri_flutter/src/api_client.dart';
 import 'package:neri_flutter/src/screens/model_sync_settings_host.dart';
 
 void main() {
+  testWidgets('repeated status failures warn once, slow down and recover', (
+    tester,
+  ) async {
+    var calls = 0;
+    var refreshed = 0;
+    final client = NeriApiClient(
+      httpClient: MockClient((request) async {
+        expect(request.method, 'GET');
+        if (++calls < 5) throw http.ClientException('closed', request.url);
+        return http.Response('{"state":"completed","run_id":"startup"}', 200);
+      }),
+    );
+    addTearDown(client.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ModelSyncSettingsHost(
+            apiClient: client,
+            enabled: true,
+            onCatalogChanged: () async => refreshed++,
+            child: const ModelSyncSettingsRow(dependenciesReady: true),
+          ),
+        ),
+      ),
+    );
+    const warning = Key('model-sync-status-warning');
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(calls, 2);
+    expect(find.byKey(warning), findsNothing);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    await tester.pump();
+    expect(calls, 3);
+    expect(find.byKey(warning), findsOneWidget);
+    expect(find.text('同步失败'), findsNothing);
+    expect(find.text('同步状态暂不可用，正在重试…'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    expect(calls, 3);
+    await tester.pump(const Duration(seconds: 1));
+    expect(calls, 4);
+    expect(find.byKey(warning), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(warning), findsNothing);
+    expect(find.text('模型已同步'), findsOneWidget);
+    expect(refreshed, 1);
+    expect(calls, 5);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'completed sync stays silent across theme and callback rebuilds',
     (tester) async {

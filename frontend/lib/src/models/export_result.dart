@@ -15,6 +15,8 @@ class ValidationExportResult {
     this.favoriteExportedCount = 0,
     this.deletedEmptyPhotoCount = 0,
     this.emptyPhotoDeleteFailedCount = 0,
+    this.excludedBoxCount = 0,
+    this.excludedFileCount = 0,
   });
 
   factory ValidationExportResult.fromJson(Map<String, dynamic> json) {
@@ -22,6 +24,8 @@ class ValidationExportResult {
       outputPath: json['output_path'] as String? ?? '',
       fileFormat: json['file_format'] as String? ?? '',
       exportedCount: json['exported_count'] as int? ?? 0,
+      excludedBoxCount: json['excluded_box_count'] as int? ?? 0,
+      excludedFileCount: json['excluded_file_count'] as int? ?? 0,
       outputPaths:
           (json['output_paths'] as List<dynamic>?)
               ?.map((item) => item.toString())
@@ -41,6 +45,8 @@ class ValidationExportResult {
   final String outputPath;
   final String fileFormat;
   final int exportedCount;
+  final int excludedBoxCount;
+  final int excludedFileCount;
   final List<String> outputPaths;
   final String? favoriteOutputDir;
   final int favoriteExportedCount;

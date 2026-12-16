@@ -567,6 +567,33 @@ class NeriApiClient {
     return decodeDetectionItem(response.body);
   }
 
+  Future<List<DetectionItem>> fetchPreviewChanges({
+    required String inputPath,
+    required List<String> paths,
+    List<String> markedPaths = const <String>[],
+  }) async {
+    final response = await _httpClient.post(
+      _uri('/api/preview/changes'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode({
+        'input_path': inputPath,
+        'paths': paths,
+        'marked_paths': markedPaths,
+      }),
+    );
+    _ensureSuccess(response);
+    final decoded =
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+    final items = decoded['items'];
+    if (items is! List) {
+      throw const FormatException('预览局部刷新响应缺少 items');
+    }
+    return items
+        .whereType<Map<String, dynamic>>()
+        .map(DetectionItem.fromJson)
+        .toList();
+  }
+
   Future<DetectionItem> markValidationItem({
     required String inputPath,
     required String filePath,

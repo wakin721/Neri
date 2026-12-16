@@ -65,6 +65,7 @@ from .model_services import (
     model_directory,
 )
 from .preview_scan import PreviewScanCoordinator
+from .preview_changes import router as preview_changes_router
 from .preview_directories import preview_directories
 from .services import (
     JobNotFoundError,
@@ -604,6 +605,9 @@ def clear_jobs() -> None:
     """Clear all jobs from the progress list."""
 
     job_manager.clear_jobs()
+
+
+app.include_router(preview_changes_router)
 
 
 @app.get("/api/preview/directories", response_model=list[str])

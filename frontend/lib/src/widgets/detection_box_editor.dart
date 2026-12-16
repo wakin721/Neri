@@ -122,6 +122,7 @@ class _DetectionOverlay extends StatefulWidget {
     required this.selectedId,
     required this.onSelect,
     required this.editing,
+    this.focus,
     this.onBackgroundTap,
   });
 
@@ -131,6 +132,7 @@ class _DetectionOverlay extends StatefulWidget {
   final String? selectedId;
   final ValueChanged<DetectionBox?>? onSelect;
   final DetectionBoxEditing? editing;
+  final DetectionBoxFocus? focus;
   final VoidCallback? onBackgroundTap;
 
   @override
@@ -146,6 +148,8 @@ class _DetectionOverlayState extends State<_DetectionOverlay> {
   DetectionBox? get _selected {
     final id = widget.selectedId;
     if (id == null || id.isEmpty || widget.editing == null) return null;
+    final target = widget.focus?.editTarget;
+    if (target?.observationId == id) return target;
     return widget.boxes.where((box) => box.observationId == id).firstOrNull;
   }
 
@@ -161,12 +165,20 @@ class _DetectionOverlayState extends State<_DetectionOverlay> {
     }
   }
 
-  DetectionBox? _hit(Offset position) => _hitTestDinoBox(
-    position,
-    widget.viewport,
-    widget.mediaSize,
-    widget.boxes,
-  );
+  DetectionBox? _hit(Offset position) {
+    // Give the located box priority even if it overlaps a retained animal.
+    final target = widget.focus?.editTarget;
+    if (target != null && widget.editing != null) {
+      final rect = _renderRectForBox(target, widget.viewport, widget.mediaSize);
+      if (rect != null && rect.contains(position)) return target;
+    }
+    return _hitTestDinoBox(
+      position,
+      widget.viewport,
+      widget.mediaSize,
+      widget.boxes,
+    );
+  }
 
   void _menu(Offset local, Offset global) {
     if (_saving || _drag != null) return;
@@ -216,6 +228,19 @@ class _DetectionOverlayState extends State<_DetectionOverlay> {
         rect != null &&
         !rect.isEmpty &&
         widget.editing!.canEdit(selected);
+    final focus = widget.focus;
+    final editingFocus =
+        selected != null &&
+        identical(selected, focus?.editTarget) &&
+        (editable || _saving);
+    final paintedBoxes = editingFocus
+        ? [
+            ...widget.boxes.where(
+              (b) => b.observationId != selected.observationId,
+            ),
+            selected,
+          ]
+        : widget.boxes;
     return MouseRegion(
       cursor: _saving ? SystemMouseCursors.progress : _cursor,
       onHover: widget.editing == null || _saving
@@ -288,14 +313,20 @@ class _DetectionOverlayState extends State<_DetectionOverlay> {
                   }
                 },
           onPanCancel: !editable ? null : () => setState(() => _drag = null),
-          child: CustomPaint(
-            painter: _DetectionOverlayPainter(
-              boxes: widget.boxes,
-              mediaSize: widget.mediaSize,
-              selected: editable || _saving ? selected : null,
-              draft: _drag?.rect,
-            ),
-            child: const SizedBox.expand(),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              CustomPaint(
+                painter: _DetectionOverlayPainter(
+                  boxes: paintedBoxes,
+                  mediaSize: widget.mediaSize,
+                  selected: editable || _saving ? selected : null,
+                  draft: _drag?.rect,
+                ),
+              ),
+              if (focus != null && !editingFocus)
+                _ScoreSpotlight(focus: focus, mediaSize: widget.mediaSize),
+            ],
           ),
         ),
       ),

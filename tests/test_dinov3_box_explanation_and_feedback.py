@@ -288,6 +288,16 @@ def test_finalize_photo_job_attaches_deterministic_observation_ids(tmp_path):
     )
     updated = finalize_photo_job(detector, [item], tmp_path)
     box = updated[0].detection_data["检测框"][0]
+    from system.backend.false_positive_match import _MatchContext
+    data = updated[0].detection_data
+    context = _MatchContext({image: data})
+    ref = context.ref(image, data, 0)
+    vector, _ = context.explicit_features(ref)
+    np.testing.assert_allclose(vector, np.ones(768) / np.sqrt(768), atol=1e-5)
+    assert "fp_features" not in services._apply_detection_data(item, data).detection_data
+    moved = {**data, "检测框": [dict(box, 边界框=[11, 22, 66, 77])]}
+    context = _MatchContext({image: moved})
+    assert context.explicit_features(context.ref(image, moved, 0))[0] is None
     assert box["observation_id"].startswith("dinov3:")
     assert box["候选项"][0]["observation_id"] == box["observation_id"]
     path, box_index, bbox = parse_dinov3_observation_id(box["observation_id"])

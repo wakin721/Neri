@@ -11,6 +11,7 @@ import 'package:neri_flutter/src/screens/preview_screen.dart';
 import 'package:neri_flutter/src/screens/species_validation_screen.dart';
 import 'package:neri_flutter/src/utils/dino_rejection.dart';
 import 'package:neri_flutter/src/utils/detection_box_label.dart';
+import 'package:neri_flutter/src/widgets/annotation_review.dart';
 import 'package:neri_flutter/src/widgets/detection_media_viewer.dart';
 import 'package:neri_flutter/src/widgets/dino_rejection_scores.dart';
 
@@ -153,6 +154,122 @@ void main() {
       expect(find.text('#2 人工标为空 · 导出已排除'), findsOneWidget);
       expect(find.text('TGEF -0.911 ≥ -1.018'), findsOneWidget);
       expect(find.textContaining('最终接纳 · 赤狐'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'score strip flags annotation conflict and keeps locating non-destructive at narrow width',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const excluded = DetectionBox(
+        species: '空',
+        predictedSpecies: '中亚兔',
+        feedbackStatus: 'confirmed',
+        observationId: 'dinov3:conflict',
+        bbox: [0.1, 0.2, 0.7, 0.8],
+      );
+      final item = DetectionItem(
+        filename: 'IMAG1121.JPG',
+        path: 'IMAG1121.JPG',
+        fileType: 'JPG',
+        detectionBoxes: const [excluded],
+        detectionData: const {
+          'annotation_review': {
+            'kind': 'conflict',
+            'reason': '整图标注中亚兔 1 只，但唯一检测框被人工标为空',
+          },
+        },
+      );
+      var located = -1;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: DinoRejectionScores(
+                  boxes: item.detectionBoxes,
+                  detectionData: item.detectionData,
+                  annotationReview: annotationReviewFor(item),
+                  restoreSupported: true,
+                  onLocate: (index) => located = index,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('dino-score-review-conflict')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('dino-review-box-0')), findsOneWidget);
+      expect(find.text('#1 人工标为空 · 导出已排除'), findsOneWidget);
+      final locate = find.byKey(const ValueKey('locate-detection-0'));
+      await tester.ensureVisible(locate);
+      await tester.pumpAndSettle();
+      await tester.tapAt(
+        tester.getTopLeft(locate) +
+            Offset(24, tester.getSize(locate).height / 2),
+      );
+      await tester.pumpAndSettle();
+      expect(located, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  test(
+    'annotation review parses only supported kinds and keeps preferred names',
+    () {
+      final conflict = DetectionItem(
+        filename: 'IMAG1121.JPG',
+        path: 'IMAG1121.JPG',
+        fileType: 'JPG',
+        detectionData: const {
+          '最低置信度': '人工校验',
+          '物种名称': '中亚兔',
+          'image_annotation': {'species': '中亚兔', 'count': '1'},
+          'annotation_review': {'kind': 'conflict', 'reason': '冲突原因'},
+        },
+      );
+      final risk = DetectionItem(
+        filename: 'risk.JPG',
+        path: 'risk.JPG',
+        fileType: 'JPG',
+        detectionData: const {
+          'annotation_review': {'kind': 'risk', 'reason': '疑似误标原因'},
+        },
+      );
+      const clean = DetectionItem(
+        filename: 'clean.JPG',
+        path: 'clean.JPG',
+        fileType: 'JPG',
+      );
+      final emptyPhoto = DetectionItem(
+        filename: 'empty.JPG',
+        path: 'empty.JPG',
+        fileType: 'JPG',
+        detectionData: const {
+          '最低置信度': '人工校验',
+          '物种名称': '空',
+          'image_annotation': {'species': '空', 'count': '0', 'source': 'human'},
+        },
+      );
+
+      expect(annotationReviewFor(conflict)?.label, '标注冲突');
+      expect(annotationReviewFor(risk)?.label, '疑似误标');
+      expect(annotationReviewFor(clean), isNull);
+      expect(reliableImageAnnotationSpecies(conflict), '中亚兔');
+      expect(reliableImageAnnotationSpecies(risk), isNull);
+      expect(isConfirmedEmptyImage(conflict), isFalse);
+      expect(isConfirmedEmptyImage(emptyPhoto), isTrue);
     },
   );
 
@@ -734,6 +851,26 @@ void main() {
       ]);
       expect(find.textContaining('数量: 4'), findsOneWidget);
       expect(find.textContaining('整图标注 · 岩松鼠'), findsOneWidget);
+      final second = find.byKey(const ValueKey('locate-detection-1'));
+      await tester.ensureVisible(second);
+      await tester.pumpAndSettle();
+      await tester.tap(second);
+      await tester.pumpAndSettle();
+      final highlight = find.byKey(const ValueKey('score-box-1'));
+      expect(highlight, findsOneWidget);
+      final image = tester.getRect(find.byType(Image));
+      expect(
+        tester.getCenter(highlight).dx,
+        closeTo(image.center.dx + image.shortestSide * .2, 1),
+      );
+      expect(
+        tester.getCenter(highlight).dy,
+        closeTo(image.center.dy + image.shortestSide * .2, 1),
+      );
+      expect(find.textContaining('数量: 4'), findsOneWidget);
+      await tester.tapAt(image.center);
+      await tester.pumpAndSettle();
+      expect(highlight, findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

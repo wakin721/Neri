@@ -126,7 +126,7 @@ class DinoV3BoxFeedbackRequest(BaseModel):
     file_path: str = Field(..., min_length=1)
     classification_model_path: str = Field(..., min_length=1)
     observation_id: str = Field(..., min_length=1)
-    action: Literal["correct", "update", "empty", "unverified", "geometry"]
+    action: Literal["correct", "update", "empty", "unverified", "geometry", "keep", "restore"]
     species_name: str | None = None
     bbox: list[float] | None = None
     previous_bbox: list[float] | None = None
@@ -470,6 +470,8 @@ class ValidationExportResponse(BaseModel):
     favorite_exported_count: int = 0
     deleted_empty_photo_count: int = 0
     empty_photo_delete_failed_count: int = 0
+    excluded_box_count: int = 0
+    excluded_file_count: int = 0
 
 
 class JobSummary(BaseModel):

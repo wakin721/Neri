@@ -164,6 +164,287 @@ void main() {
       );
     });
 
+    test(
+      'patches replace matching full paths without rewriting the snapshot',
+      () async {
+        const cameraPhoto = DetectionItem(
+          filename: 'photo.jpg',
+          path: '/camera/photo.jpg',
+          fileType: 'jpg',
+          detectionBoxes: [
+            DetectionBox(species: 'fox', bbox: [1.0, 2.0, 3.0, 4.0]),
+          ],
+        );
+        const otherPhoto = DetectionItem(
+          filename: 'photo.jpg',
+          path: '/other/photo.jpg',
+          fileType: 'jpg',
+          detectionBoxes: [
+            DetectionBox(species: 'deer', bbox: [5.0, 6.0, 7.0, 8.0]),
+          ],
+        );
+        await cache.write(
+          '/root',
+          [cameraPhoto, otherPhoto],
+          directories: ['/camera', '/other'],
+        );
+        final baseFile = (await directory.list().toList())
+            .whereType<File>()
+            .single;
+        final originalBytes = await baseFile.readAsBytes();
+
+        await cache.patch('/root', [
+          const DetectionItem(
+            filename: 'photo.jpg',
+            path: '/camera/photo.jpg',
+            fileType: 'jpg',
+            detectionData: {'cleared': true},
+          ),
+          const DetectionItem(
+            filename: 'ghost.jpg',
+            path: '/camera/ghost.jpg',
+            fileType: 'jpg',
+          ),
+        ]);
+        await cache.patch('/root', [
+          const DetectionItem(
+            filename: 'photo.jpg',
+            path: '/other/photo.jpg',
+            fileType: 'jpg',
+            detectionData: {'cleared': 'other'},
+          ),
+        ]);
+
+        expect(await baseFile.readAsBytes(), originalBytes);
+        final files = (await directory.list().toList())
+            .whereType<File>()
+            .toList();
+        expect(
+          files.where((file) => file.path.endsWith('.patch.json')),
+          hasLength(1),
+        );
+        final restored = await PreviewSnapshotCache(
+          directory: directory,
+        ).read('/root');
+        final byPath = {for (final item in restored!.items) item.path: item};
+        expect(restored.directories, ['/camera', '/other']);
+        expect(
+          byPath.keys,
+          unorderedEquals(['/camera/photo.jpg', '/other/photo.jpg']),
+        );
+        expect(byPath['/camera/photo.jpg']!.detectionBoxes, isEmpty);
+        expect(byPath['/camera/photo.jpg']!.detectionData, {'cleared': true});
+        expect(byPath['/other/photo.jpg']!.detectionBoxes, isEmpty);
+        expect(byPath['/other/photo.jpg']!.detectionData, {'cleared': 'other'});
+      },
+    );
+
+    test(
+      'full writes stay ordered with patches and replace stale sidecars',
+      () async {
+        const boxed = DetectionItem(
+          filename: 'photo.jpg',
+          path: '/camera/photo.jpg',
+          fileType: 'jpg',
+          detectionBoxes: [
+            DetectionBox(species: 'fox', bbox: [1.0, 2.0, 3.0, 4.0]),
+          ],
+        );
+        const cleared = DetectionItem(
+          filename: 'photo.jpg',
+          path: '/camera/photo.jpg',
+          fileType: 'jpg',
+          detectionData: {'cleared': true},
+        );
+        const authoritative = DetectionItem(
+          filename: 'photo.jpg',
+          path: '/camera/photo.jpg',
+          fileType: 'jpg',
+          detectionBoxes: [
+            DetectionBox(species: 'deer', bbox: [5.0, 6.0, 7.0, 8.0]),
+          ],
+          detectionData: {'restored': true},
+        );
+        await cache.write('/camera', [boxed]);
+
+        await cache.patch('/camera', [cleared]);
+        await cache.write('/camera', [authoritative]);
+        var restored = await PreviewSnapshotCache(
+          directory: directory,
+        ).read('/camera');
+        expect(restored!.items.single.detectionBoxes.single.species, 'deer');
+        expect(restored.items.single.detectionData, {'restored': true});
+        expect(
+          (await directory.list().toList()).whereType<File>().where(
+            (file) => file.path.endsWith('.patch.json'),
+          ),
+          isEmpty,
+        );
+
+        final fullWrite = cache.write('/camera', [authoritative]);
+        final followingPatch = cache.patch('/camera', [cleared]);
+        await Future.wait([fullWrite, followingPatch]);
+        restored = await PreviewSnapshotCache(
+          directory: directory,
+        ).read('/camera');
+        expect(restored!.items.single.detectionBoxes, isEmpty);
+        expect(restored.items.single.detectionData, {'cleared': true});
+      },
+    );
+
+    test('patches without a base snapshot do not create sidecars', () async {
+      await cache.patch('/missing', [
+        const DetectionItem(
+          filename: 'ghost.jpg',
+          path: '/missing/ghost.jpg',
+          fileType: 'jpg',
+        ),
+      ]);
+      expect(await directory.list().toList(), isEmpty);
+      expect(await cache.read('/missing'), isNull);
+    });
+
+    test(
+      'sidecars count toward maxBytes and evict with their snapshot',
+      () async {
+        cache = PreviewSnapshotCache(directory: directory, maxBytes: 4096);
+        await cache.write('/first', [
+          const DetectionItem(
+            filename: 'first.jpg',
+            path: '/first/first.jpg',
+            fileType: 'jpg',
+          ),
+        ]);
+        final firstBase = (await directory.list().toList())
+            .whereType<File>()
+            .single;
+        final beforePatch = (await directory.list().toList())
+            .whereType<File>()
+            .map((file) => file.path)
+            .toSet();
+        await cache.patch('/first', [
+          const DetectionItem(
+            filename: 'first.jpg',
+            path: '/first/first.jpg',
+            fileType: 'jpg',
+            detectionData: {'cleared': true},
+          ),
+        ]);
+        final firstPatch = (await directory.list().toList())
+            .whereType<File>()
+            .singleWhere((file) => !beforePatch.contains(file.path));
+        await cache.write('/second', [
+          const DetectionItem(
+            filename: 'second.jpg',
+            path: '/second/second.jpg',
+            fileType: 'jpg',
+          ),
+        ]);
+        final secondBase = (await directory.list().toList())
+            .whereType<File>()
+            .singleWhere(
+              (file) =>
+                  file.path != firstBase.path && file.path != firstPatch.path,
+            );
+
+        await firstBase.setLastModified(DateTime.utc(2000));
+        await secondBase.setLastModified(DateTime.utc(2001));
+        await firstPatch.setLastModified(DateTime.utc(2002));
+        final firstGroupSize =
+            await firstBase.length() + await firstPatch.length();
+        await cache.setMaxBytes(firstGroupSize);
+
+        expect(await cache.read('/first'), isNotNull);
+        expect((await cache.read('/first'))!.items.single.detectionData, {
+          'cleared': true,
+        });
+        expect(await cache.read('/second'), isNull);
+        final retained = (await directory.list().toList())
+            .whereType<File>()
+            .toList();
+        final retainedBytes = (await Future.wait(
+          retained.map((file) => file.length()),
+        )).fold<int>(0, (sum, size) => sum + size);
+        expect(retainedBytes, lessThanOrEqualTo(firstGroupSize));
+
+        await cache.setMaxBytes(0);
+        expect(await directory.list().toList(), isEmpty);
+      },
+    );
+
+    test('oversized patches do not evict smaller usable snapshots', () async {
+      cache = PreviewSnapshotCache(directory: directory, maxBytes: 1024);
+      await cache.write('/small', [
+        const DetectionItem(
+          filename: 'small.jpg',
+          path: '/small/small.jpg',
+          fileType: 'jpg',
+        ),
+      ]);
+      await cache.write('/large', [
+        const DetectionItem(
+          filename: 'large.jpg',
+          path: '/large/large.jpg',
+          fileType: 'jpg',
+        ),
+      ]);
+      await cache.patch('/large', [
+        DetectionItem(
+          filename: 'photo.jpg',
+          path: '/large/large.jpg',
+          fileType: 'jpg',
+          detectionData: {'remark': List.filled(2048, 'x').join()},
+        ),
+      ]);
+      expect(await cache.read('/large'), isNull);
+      expect(await cache.read('/small'), isNotNull);
+      expect((await directory.list().toList()).whereType<File>(), hasLength(1));
+    });
+
+    test('rejects historical version 1 snapshots and patches', () async {
+      await cache.write('/camera', [
+        const DetectionItem(
+          filename: 'photo.jpg',
+          path: '/camera/photo.jpg',
+          fileType: 'jpg',
+        ),
+      ]);
+      final baseFile = (await directory.list().toList())
+          .whereType<File>()
+          .single;
+      final baseData =
+          jsonDecode(await baseFile.readAsString()) as Map<String, dynamic>;
+      expect(baseData['version'], 2);
+      baseData['version'] = 1;
+      await baseFile.writeAsString(jsonEncode(baseData));
+      expect(await cache.read('/camera'), isNull);
+
+      await cache.write('/camera', [
+        const DetectionItem(
+          filename: 'photo.jpg',
+          path: '/camera/photo.jpg',
+          fileType: 'jpg',
+        ),
+      ]);
+      await cache.patch('/camera', [
+        const DetectionItem(
+          filename: 'photo.jpg',
+          path: '/camera/photo.jpg',
+          fileType: 'jpg',
+          detectionData: {'cleared': true},
+        ),
+      ]);
+      final patchFile = (await directory.list().toList())
+          .whereType<File>()
+          .singleWhere((file) => file.path.endsWith('.patch.json'));
+      final patchData =
+          jsonDecode(await patchFile.readAsString()) as Map<String, dynamic>;
+      expect(patchData['version'], 2);
+      patchData['version'] = 1;
+      await patchFile.writeAsString(jsonEncode(patchData));
+      expect(await cache.read('/camera'), isNull);
+    });
+
     for (final invalid in ['malformed', 'version', 'scope', 'item']) {
       test('ignores $invalid cached data', () async {
         await cache.write('/camera', []);

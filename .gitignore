@@ -42,6 +42,15 @@ ENV/
 !/tests/test_job_dependency_gate.py
 !/tests/test_classification_export_results.py
 !/tests/test_csv_export_integration.py
+!/tests/test_false_positive_export.py
+!/tests/test_false_positive_match.py
+!/tests/test_false_positive_workflow.py
+!/tests/test_false_positive_index.py
+!/tests/test_false_positive_prebuild.py
+!/tests/test_false_positive_jobs.py
+!/tests/test_annotation_review.py
+!/tests/test_preview_changes.py
+!/tests/test_box_restore.py
 !/tests/test_job_failed_retry_api.py
 !/tests/test_model_display_names.py
 !/tests/test_model_ssh.py
@@ -104,6 +113,7 @@ frontend/*
 !frontend/test/
 frontend/test/*
 !frontend/test/media_display_order_test.dart
+!frontend/test/false_positive_dialogs_test.dart
 !frontend/test/validation_preparation_test.dart
 !frontend/test/app_updater_test.dart
 !frontend/test/close_behavior_test.dart
@@ -118,6 +128,8 @@ frontend/test/*
 !frontend/test/training_upload_debug_test.dart
 !frontend/test/model_sync_test.dart
 !frontend/test/model_sync_settings_host_test.dart
+!frontend/test/preview_change_refresh_test.dart
+!frontend/test/preview_local_refresh_integration_test.dart
 !frontend/test/notification_card_test.dart
 !frontend/test/expressive_theme_test.dart
 !frontend/test/expressive_start_screen_test.dart

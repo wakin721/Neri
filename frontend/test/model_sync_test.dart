@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:neri_flutter/src/widgets/app_menu_style.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,7 +12,228 @@ import 'package:neri_flutter/src/models/model_sync_status.dart';
 import 'package:neri_flutter/src/models/settings.dart';
 import 'package:neri_flutter/src/screens/start_screen.dart';
 
+// Flutter's widget binding returns a synthetic HTTP 400 for all requests.
+// Use the real Dart transport only for the ephemeral loopback server below.
+class _LoopbackHttpOverrides extends HttpOverrides {}
+
 void main() {
+  test(
+    'real socket closed before response headers recovers on the next GET',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var calls = 0;
+      server.listen((request) async {
+        expect(request.method, 'GET');
+        expect(request.uri.path, '/api/model-sync/status');
+        calls++;
+        if (calls == 2) {
+          final socket = await request.response.detachSocket(
+            writeHeaders: false,
+          );
+          socket.destroy();
+          return;
+        }
+        request.response.write(
+          calls == 1
+              ? '{"state":"downloading","run_id":"real"}'
+              : '{"state":"completed","run_id":"real"}',
+        );
+        await request.response.close();
+      });
+      final client = HttpOverrides.runWithHttpOverrides(
+        () => NeriApiClient(baseUrl: 'http://127.0.0.1:${server.port}'),
+        _LoopbackHttpOverrides(),
+      );
+      addTearDown(client.close);
+      final done = Completer<void>();
+      final controller = ModelSyncController(
+        client,
+        pollInterval: const Duration(milliseconds: 30),
+        onCatalogChanged: () async => done.complete(),
+      );
+      addTearDown(controller.dispose);
+      await controller.refreshStatus();
+      await done.future.timeout(const Duration(seconds: 5));
+      expect(calls, 3);
+      expect(controller.warning, isNull);
+      expect(controller.status?.state, 'completed');
+    },
+  );
+
+  testWidgets('a late startup read cannot overwrite a manual retry', (
+    tester,
+  ) async {
+    final lateResponse = Completer<http.Response>();
+    var reads = 0;
+    var posts = 0;
+    final client = NeriApiClient(
+      httpClient: MockClient((request) async {
+        if (request.method == 'POST') {
+          posts++;
+          return http.Response('{"state":"completed","run_id":"new"}', 200);
+        }
+        if (++reads == 1) throw http.ClientException('offline');
+        return lateResponse.future;
+      }),
+    );
+    addTearDown(client.close);
+    final controller = ModelSyncController(
+      client,
+      onCatalogChanged: () async {},
+    );
+    addTearDown(controller.dispose);
+    await controller.refreshStatus();
+    await tester.pump(controller.pollInterval);
+    expect(reads, 2);
+    await controller.runNow();
+    lateResponse.complete(
+      http.Response('{"state":"checking","run_id":"old"}', 200),
+    );
+    await tester.pump(const Duration(seconds: 6));
+    expect(controller.status?.runId, 'new');
+    expect(reads, 2);
+    expect(posts, 1);
+  });
+
+  testWidgets(
+    'a broken status socket preserves progress and never restarts sync',
+    (tester) async {
+      final calls = <String>[];
+      var refreshes = 0;
+      final client = NeriApiClient(
+        httpClient: MockClient((request) async {
+          calls.add('${request.method} ${request.url.path}');
+          if (calls.length == 1) {
+            return http.Response('{"state":"checking","run_id":"job"}', 202);
+          }
+          if (calls.length == 2) {
+            return http.Response(
+              '{"state":"downloading","run_id":"job","received_bytes":5,"total_bytes":10}',
+              200,
+            );
+          }
+          if (calls.length == 3) {
+            throw http.ClientException(
+              'Connection closed before full header was received',
+              request.url,
+            );
+          }
+          return http.Response('{"state":"completed","run_id":"job"}', 200);
+        }),
+      );
+      addTearDown(client.close);
+      final controller = ModelSyncController(
+        client,
+        onCatalogChanged: () async => refreshes++,
+      );
+      addTearDown(controller.dispose);
+      await controller.runNow();
+      await tester.pump(controller.pollInterval);
+      final active = controller.status;
+      expect(active?.progress, 0.5);
+      await tester.pump(controller.pollInterval);
+      expect(controller.status, same(active));
+      expect(controller.warning, isNull);
+      expect(tester.takeException(), isNull);
+      await tester.pump(controller.pollInterval);
+      await tester.pump(const Duration(seconds: 10));
+      expect(controller.status?.state, 'completed');
+      expect(refreshes, 1);
+      expect(calls, [
+        'POST /api/model-sync/run',
+        'GET /api/model-sync/status',
+        'GET /api/model-sync/status',
+        'GET /api/model-sync/status',
+      ]);
+    },
+  );
+
+  testWidgets(
+    'a stalled read times out and a late response cannot rewind status',
+    (tester) async {
+      final pending = Completer<http.Response>();
+      var reads = 0;
+      var refreshed = 0;
+      final client = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (++reads == 1) return pending.future;
+          return http.Response('{"state":"completed","run_id":"startup"}', 200);
+        }),
+      );
+      addTearDown(client.close);
+      final controller = ModelSyncController(
+        client,
+        onCatalogChanged: () async => refreshed++,
+      );
+      addTearDown(controller.dispose);
+      final first = controller.refreshStatus();
+      await tester.pump(const Duration(seconds: 4));
+      await controller.refreshStatus();
+      expect(reads, 1);
+      await tester.pump(const Duration(seconds: 1));
+      await first;
+      expect(controller.warning, isNull);
+      await tester.pump(controller.pollInterval);
+      pending.complete(http.Response('{"state":"checking"}', 200));
+      await tester.pump(const Duration(seconds: 6));
+      expect(controller.status?.state, 'completed');
+      expect(reads, 2);
+      expect(refreshed, 1);
+    },
+  );
+
+  testWidgets('disposing during a broken read never schedules more requests', (
+    tester,
+  ) async {
+    final pending = Completer<http.Response>();
+    var reads = 0;
+    final client = NeriApiClient(
+      httpClient: MockClient((request) async {
+        reads++;
+        return pending.future;
+      }),
+    );
+    addTearDown(client.close);
+    final controller = ModelSyncController(
+      client,
+      onCatalogChanged: () async {},
+    );
+    final first = controller.refreshStatus();
+    await tester.pump();
+    controller.dispose();
+    pending.completeError(http.ClientException('closed'));
+    await first;
+    await tester.pump(const Duration(seconds: 10));
+    expect(reads, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a catalog error does not start another sync or status loop', (
+    tester,
+  ) async {
+    var reads = 0;
+    final client = NeriApiClient(
+      httpClient: MockClient((request) async {
+        if (++reads == 1) return http.Response('{"state":"checking"}', 200);
+        return http.Response('{"state":"completed"}', 200);
+      }),
+    );
+    addTearDown(client.close);
+    final controller = ModelSyncController(
+      client,
+      onCatalogChanged: () async => throw http.ClientException('catalog'),
+    );
+    addTearDown(controller.dispose);
+    await controller.refreshStatus();
+    await tester.pump(controller.pollInterval);
+    await tester.pump(const Duration(seconds: 6));
+    expect(controller.warning, contains('模型列表刷新失败'));
+    expect(controller.status?.state, 'completed');
+    expect(reads, 2);
+    expect(tester.takeException(), isNull);
+  });
+
   test('model metadata exposes user and NeriCloud source labels', () {
     const user = ModelInfo(
       name: 'bird.pt',

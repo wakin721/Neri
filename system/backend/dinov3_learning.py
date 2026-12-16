@@ -505,10 +505,10 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
             conn.execute("DELETE FROM samples WHERE model=? AND observation=?", (model, observation))
 
 
-def revert_staged_feedback(model_path, operation_id):
+def revert_staged_feedback(model_path, operation_id, *, connection=None):
     """Undo pending supplements alongside annotation undo; never pretend to untrain."""
-    prepare_shared_learning(model_path)
-    with _write_lock() as conn:
+    prepare_shared_learning(model_path, connection=connection)
+    with (nullcontext(connection) if connection is not None else _write_lock()) as conn:
         rows = conn.execute("SELECT * FROM operations WHERE model=? AND operation=?",
                             (_key(model_path), operation_id)).fetchall()
         for row in rows:

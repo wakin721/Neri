@@ -35,6 +35,17 @@ def _human_box(box: Dict) -> bool:
     return box.get('feedback_status') in {'confirmed', 'image_label'}
 
 
+def _is_auto_excluded_box(box: object) -> bool:
+    if not isinstance(box, dict) or _human_box(box):
+        return False
+    annotation = box.get('false_positive')
+    return (
+        isinstance(annotation, dict)
+        and annotation.get('level') == 'high'
+        and annotation.get('exclude') is True
+    )
+
+
 def select_classification_candidate(
     candidates: object,
     confidence_settings: Dict[str, float],
@@ -141,6 +152,8 @@ def select_image_detections(
         for box in boxes:
             if not isinstance(box, dict):
                 continue
+            if _is_auto_excluded_box(box):
+                continue
             species = box.get('物种') or box.get('species')
             if _human_box(box):
                 species = str(species or box.get('species') or '').strip()
@@ -194,6 +207,53 @@ def select_image_detections(
                 counts[species] += 1
                 confidences.append(confidence)
     return counts, confidences
+
+
+def summarize_auto_exclusions(
+    info: Dict,
+    confidence_settings: Dict[str, float],
+) -> tuple[int, bool]:
+    """Return effective auto-excluded boxes and whether they emptied the record."""
+    if not isinstance(info, dict):
+        return 0, False
+    boxes = info.get('检测框')
+    if not isinstance(boxes, list) or not any(_is_auto_excluded_box(box) for box in boxes):
+        return 0, False
+
+    auto_excluded_boxes = [box for box in boxes if _is_auto_excluded_box(box)]
+    if not auto_excluded_boxes:
+        return 0, False
+
+    resolved_settings = _resolve_confidence_settings(confidence_settings)
+    probe_context = {'sequence_completed': True} if info.get('sequence_completed') is True else {}
+    excluded_count = 0
+    for box in auto_excluded_boxes:
+        cleaned_box = {key: value for key, value in box.items() if key != 'false_positive'}
+        counts, _ = select_image_detections(
+            {**probe_context, '检测框': [cleaned_box]}, resolved_settings,
+        )
+        if counts:
+            excluded_count += 1
+
+    if excluded_count == 0:
+        return 0, False
+
+    annotation = info.get('image_annotation')
+    is_manual = info.get('最低置信度') == '人工校验' or (
+        isinstance(annotation, dict) and annotation.get('source') == 'human'
+    )
+    if is_manual or 'tracks' in info:
+        return excluded_count, False
+
+    before_info = dict(info)
+    before_info['检测框'] = [
+        {key: value for key, value in box.items() if key != 'false_positive'}
+        if isinstance(box, dict) else box
+        for box in boxes
+    ]
+    before_counts, _ = select_image_detections(before_info, resolved_settings)
+    after_counts, _ = select_image_detections(info, resolved_settings)
+    return excluded_count, bool(before_counts) and not after_counts
 
 
 def select_track_detections(
@@ -516,10 +576,19 @@ class DataProcessor:
                 def exported_boxes(boxes):
                     if not isinstance(boxes, list):
                         return boxes
-                    return [box for box in boxes if not (
-                        isinstance(box, dict) and _human_box(box)
-                        and str(box.get('物种') or box.get('species') or '').strip() == '空'
-                    )]
+                    return [
+                        box for box in boxes
+                        if not (
+                            isinstance(box, dict)
+                            and (
+                                _is_auto_excluded_box(box)
+                                or (
+                                    _human_box(box)
+                                    and str(box.get('物种') or box.get('species') or '').strip() == '空'
+                                )
+                            )
+                        )
+                    ]
 
                 df['检测框'] = df['检测框'].map(exported_boxes)
 

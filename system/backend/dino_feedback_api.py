@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field
@@ -17,6 +18,38 @@ class DinoV3BoxFeedbackRequest(BaseModel):
     bbox: list[float] | None = None
     previous_bbox: list[float] | None = None
     feedback_operation_id: str = Field(..., min_length=1)
+
+
+class FalsePositiveReviewRequest(BaseModel):
+    input_path: str = Field(min_length=1)
+    file_path: str = Field(min_length=1)
+    classification_model_path: str = Field(min_length=1)
+    observation_id: str = Field(min_length=1)
+    bbox: list[float] = Field(min_length=4, max_length=4)
+    scope: Literal["burst", "camera"]
+    burst_paths: list[str] = Field(default_factory=list, max_length=500)
+
+
+class FalsePositiveApplyRequest(BaseModel):
+    review_id: str = Field(min_length=1)
+    observation_ids: list[str] = Field(min_length=1, max_length=10000)
+
+
+class FalsePositiveSettings(BaseModel):
+    enabled: bool = True
+    min_events: int = Field(default=3, ge=3)
+    position: Literal["high", "standard"] = "high"
+    appearance: Literal["high", "standard"] = "high"
+    apply_history: bool = True
+    apply_future: bool = True
+    export_exclude: bool = True
+    show_boxes: bool = True
+
+
+class CameraMemoryRequest(BaseModel):
+    camera_path: str = Field(min_length=1)
+    settings: FalsePositiveSettings | None = None
+    forget_rule_ids: list[str] = Field(default_factory=list)
 
 
 class DinoV3FeedbackRevertRequest(BaseModel):
@@ -105,6 +138,64 @@ def dino_feedback_router() -> APIRouter:
     @router.post("/feedback/rejection-clusters")
     def rejection_clusters(_request: DinoRejectionClustersRequest):
         return {}
+
+    @router.post("/feedback/false-positives/review")
+    def review_false_positives(request: FalsePositiveReviewRequest):
+        from .false_positive_review import preview_review
+        return learning_call(preview_review, request)
+
+    @router.post("/feedback/false-positives/search")
+    def search_false_positives(request: FalsePositiveReviewRequest):
+        from .false_positive_jobs import SearchCapacityError, start_search
+
+        try:
+            return start_search(request)
+        except SearchCapacityError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @router.get("/feedback/false-positives/search/{job_id}")
+    def false_positive_search_status(job_id: str):
+        from .false_positive_jobs import JobNotFound, get_search
+
+        try:
+            return get_search(job_id)
+        except JobNotFound as exc:
+            raise HTTPException(status_code=404, detail="查找任务不存在或已过期") from exc
+
+    @router.delete("/feedback/false-positives/search/{job_id}")
+    def cancel_false_positive_search(job_id: str):
+        from .false_positive_jobs import JobNotFound, cancel_search
+
+        try:
+            return cancel_search(job_id)
+        except JobNotFound as exc:
+            raise HTTPException(status_code=404, detail="查找任务不存在或已过期") from exc
+
+    @router.post("/feedback/false-positives/search/{job_id}/photos")
+    def request_false_positive_search_photos(job_id: str):
+        from .false_positive_jobs import JobNotFound, request_search_photos
+
+        try:
+            return request_search_photos(job_id)
+        except JobNotFound as exc:
+            raise HTTPException(status_code=404, detail="查找任务不存在或已过期") from exc
+
+    @router.post("/feedback/false-positives/apply")
+    def apply_false_positives(request: FalsePositiveApplyRequest):
+        from .false_positive_review import apply_review
+        return learning_call(apply_review, request)
+
+    @router.delete("/feedback/false-positives/review/{review_id}")
+    def discard_false_positive_review(review_id: str):
+        from .false_positive_review import discard_review
+        return discard_review(review_id)
+
+    @router.post("/feedback/false-positives/settings")
+    def false_positive_settings(request: CameraMemoryRequest):
+        from .false_positive import camera_settings
+        return learning_call(camera_settings, request.camera_path,
+                             request.settings.model_dump() if request.settings else None,
+                             request.forget_rule_ids)
 
     @router.post("/feedback/box")
     def box(request: DinoV3BoxFeedbackRequest):

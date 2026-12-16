@@ -133,6 +133,7 @@ class SettingsScreen extends StatefulWidget {
     required this.onCheckForUpdates,
     required this.onShowMessage,
     this.onOpenDinoCandidateValidation,
+    this.onManageCameraMemory,
     this.isActive = true,
     this.backendReady = true,
     this.backendGeneration = 0,
@@ -150,6 +151,7 @@ class SettingsScreen extends StatefulWidget {
   final SoftwareUpdateCheckCallback onCheckForUpdates;
   final ValueChanged<String> onShowMessage;
   final ValueChanged<Set<String>>? onOpenDinoCandidateValidation;
+  final VoidCallback? onManageCameraMemory;
   final bool isActive;
   final bool backendReady;
   final int backendGeneration;
@@ -2132,6 +2134,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ),
           ],
+          if (widget.onManageCameraMemory != null)
+            _SettingsPanel(
+              title: '固定误检记忆',
+              subtitle: '按机位目录管理人工标空证据、相似度和导出排除。自动判空的原片会保留。',
+              icon: Icons.filter_center_focus_rounded,
+              child: SummaryDialogButton(
+                summary: '管理机位误检记忆',
+                onPressed: widget.onManageCameraMemory!,
+              ),
+            ),
           _SettingsPanel(
             title: '可撤回记录步数',
             subtitle: '最多保留多少次校验操作可供逐步撤回；批量标记会作为一次操作整体记录。',

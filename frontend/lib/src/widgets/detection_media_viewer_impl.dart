@@ -18,6 +18,26 @@ part 'detection_box_editor.dart';
 
 typedef ValidationVideoBackendFactory = ValidationVideoBackend Function();
 
+/// The score strip refers to the original detection list, before filtering
+/// and before the video overlay collapses observations on the same track.
+class DetectionBoxFocus {
+  DetectionBoxFocus(DetectionItem item, this.index, {this.editTarget})
+    : path = item.path,
+      box = item.detectionBoxes[index];
+
+  final String path;
+  final int index;
+  final DetectionBox box;
+  // Validation may expose one otherwise hidden box to the editor only.
+  final DetectionBox? editTarget;
+
+  bool matches(DetectionItem? item) =>
+      item != null &&
+      path == item.path &&
+      index < item.detectionBoxes.length &&
+      identical(item.detectionBoxes[index], box);
+}
+
 const _viewerImageTypes = {'png', 'jpg', 'jpeg', 'bmp', 'gif', 'tiff', 'webp'};
 const _viewerVideoTypes = {
   'mp4',
@@ -40,6 +60,7 @@ class DetectionMediaViewer extends StatelessWidget {
     this.isFavorite = false,
     this.onToggleFavorite,
     this.selectedObservationId,
+    this.scoreFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
     @visibleForTesting this.videoBackendFactory,
@@ -54,6 +75,7 @@ class DetectionMediaViewer extends StatelessWidget {
   final bool isFavorite;
   final VoidCallback? onToggleFavorite;
   final String? selectedObservationId;
+  final DetectionBoxFocus? scoreFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final DetectionBoxEditing? boxEditing;
   final ValidationVideoBackendFactory? videoBackendFactory;
@@ -82,6 +104,7 @@ class DetectionMediaViewer extends StatelessWidget {
                 visibleBoxes: visibleBoxes,
                 showDetections: showDetections,
                 onOpenExternal: onOpenExternal,
+                scoreFocus: scoreFocus,
                 selectedObservationId: selectedObservationId,
                 boxEditing: boxEditing,
                 onDetectionBoxSelected: onDetectionBoxSelected,
@@ -137,6 +160,7 @@ class _MediaContent extends StatelessWidget {
     required this.showDetections,
     required this.onOpenExternal,
     this.selectedObservationId,
+    this.scoreFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
     this.videoBackendFactory,
@@ -148,6 +172,7 @@ class _MediaContent extends StatelessWidget {
   final bool showDetections;
   final VoidCallback onOpenExternal;
   final String? selectedObservationId;
+  final DetectionBoxFocus? scoreFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final DetectionBoxEditing? boxEditing;
   final ValidationVideoBackendFactory? videoBackendFactory;
@@ -166,6 +191,7 @@ class _MediaContent extends StatelessWidget {
         showDetections: showDetections,
         detectionData: item.detectionData,
         onOpenExternal: onOpenExternal,
+        scoreFocus: scoreFocus,
         selectedObservationId: selectedObservationId,
         boxEditing: boxEditing,
         onDetectionBoxSelected: onDetectionBoxSelected,
@@ -177,6 +203,7 @@ class _MediaContent extends StatelessWidget {
         path: item.path,
         visibleBoxes: visibleBoxes,
         showDetections: showDetections,
+        scoreFocus: scoreFocus,
         selectedObservationId: selectedObservationId,
         boxEditing: boxEditing,
         onDetectionBoxSelected: onDetectionBoxSelected,
@@ -191,6 +218,7 @@ class _ImageMediaViewer extends StatefulWidget {
     required this.visibleBoxes,
     required this.showDetections,
     this.selectedObservationId,
+    this.scoreFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
   });
@@ -199,6 +227,7 @@ class _ImageMediaViewer extends StatefulWidget {
   final List<DetectionBox> visibleBoxes;
   final bool showDetections;
   final String? selectedObservationId;
+  final DetectionBoxFocus? scoreFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final DetectionBoxEditing? boxEditing;
 
@@ -298,6 +327,7 @@ class _ImageMediaViewerState extends State<_ImageMediaViewer> {
                 child: _DetectionOverlay(
                   key: ValueKey(widget.path),
                   boxes: widget.visibleBoxes,
+                  focus: widget.scoreFocus,
                   mediaSize: imageSize,
                   viewport: viewport,
                   selectedId: widget.selectedObservationId,
@@ -510,6 +540,7 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
     required this.duration,
     required this.detectionData,
     this.selectedObservationId,
+    this.focus,
     this.onDetectionBoxSelected,
     this.boxEditing,
     this.onBackgroundTap,
@@ -523,6 +554,7 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
   final Duration duration;
   final Map<String, dynamic> detectionData;
   final String? selectedObservationId;
+  final DetectionBoxFocus? focus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final DetectionBoxEditing? boxEditing;
   final VoidCallback? onBackgroundTap;
@@ -542,6 +574,7 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
         final viewport = Size(constraints.maxWidth, constraints.maxHeight);
         return _DetectionOverlay(
           boxes: currentBoxes,
+          focus: focus,
           viewport: viewport,
           mediaSize: mediaSize,
           selectedId: selectedObservationId,
@@ -653,6 +686,7 @@ class ValidationVideoPlayer extends StatefulWidget {
     required this.detectionData,
     required this.onOpenExternal,
     this.selectedObservationId,
+    this.scoreFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
     @visibleForTesting this.backendFactory,
@@ -672,6 +706,7 @@ class ValidationVideoPlayer extends StatefulWidget {
   final Map<String, dynamic> detectionData;
   final VoidCallback onOpenExternal;
   final String? selectedObservationId;
+  final DetectionBoxFocus? scoreFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final DetectionBoxEditing? boxEditing;
   final ValidationVideoBackendFactory? backendFactory;
@@ -685,6 +720,80 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
   late final ValidationVideoSessionController _session;
   bool _didInitSession = false;
   VideoDetectionIndex? _boxIndex;
+  DetectionBoxFocus? _lastFocus;
+
+  Duration? _focusTime(DetectionBox box) {
+    final seconds = box.timestamp;
+    if (seconds != null && seconds.isFinite && seconds >= 0) {
+      return Duration(
+        microseconds: (seconds * Duration.microsecondsPerSecond).round(),
+      );
+    }
+    final frame = box.frameIndex;
+    if (frame == null) return _session.position;
+    if (frame <= 0) return Duration.zero;
+    final data = widget.detectionData;
+    final fps = double.tryParse('${data['fps']}') ?? 0;
+    if (fps.isFinite && fps > 0) {
+      return Duration(
+        microseconds: (frame * Duration.microsecondsPerSecond / fps).round(),
+      );
+    }
+    if (_session.duration <= Duration.zero) return null;
+    int count(String name) => int.tryParse('${data[name]}') ?? 0;
+    final total = count('total_frames') > 0
+        ? count('total_frames')
+        : math.max(
+            math.max(_videoBoxIndex.maxFrame ?? 0, frame) + 1,
+            count('total_frames_processed') * math.max(1, count('vid_stride')),
+          );
+    return Duration(
+      microseconds: (_session.duration.inMicroseconds * frame / total).round(),
+    );
+  }
+
+  DetectionBoxFocus? _focusAt(Duration position) {
+    final focus = widget.scoreFocus;
+    if (focus == null || focus.path != widget.path || _session.playIntent) {
+      return null;
+    }
+    final target = _focusTime(focus.box);
+    return target != null &&
+            (target - position).abs() <= const Duration(milliseconds: 100)
+        ? focus
+        : null;
+  }
+
+  void _scheduleFocus() {
+    final focus = widget.scoreFocus;
+    if (focus == null || !widget.showDetections) {
+      _lastFocus = null;
+      return;
+    }
+    if (identical(focus, _lastFocus) ||
+        focus.path != widget.path ||
+        !_session.isOpened ||
+        !_session.isVisible)
+      return;
+    final target = _focusTime(focus.box);
+    if (target == null) return;
+    _lastFocus = focus;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted ||
+          !identical(widget.scoreFocus, focus) ||
+          !widget.showDetections ||
+          !_session.isVisible)
+        return;
+      if (_session.playIntent) await _session.togglePlayPause();
+      if (!mounted ||
+          !identical(widget.scoreFocus, focus) ||
+          widget.path != focus.path ||
+          !widget.showDetections ||
+          !_session.isVisible)
+        return;
+      await _session.seek(target);
+    });
+  }
 
   VideoDetectionIndex get _videoBoxIndex {
     if (_boxIndex == null ||
@@ -782,6 +891,7 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
     }
 
     final videoSize = _session.videoSize;
+    _scheduleFocus();
     return MouseRegion(
       onHover: (_) => _session.wakeUpControls(),
       onEnter: (_) => _session.wakeUpControls(),
@@ -817,6 +927,7 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
                 return RepaintBoundary(
                   child: DinoVideoDetectionOverlay(
                     boxes: widget.visibleBoxes,
+                    focus: _focusAt(position),
                     mediaSize: videoSize,
                     position: position,
                     duration: _session.duration,
@@ -1032,6 +1143,87 @@ DetectionBox? _hitTestDinoBox(
   return null;
 }
 
+/// Only paints the highlight. The validation editor handles hits separately.
+class _ScoreSpotlight extends StatelessWidget {
+  const _ScoreSpotlight({required this.focus, required this.mediaSize});
+
+  final DetectionBoxFocus focus;
+  final Size mediaSize;
+
+  @override
+  Widget build(BuildContext context) {
+    const amber = Color(0xFFFFD54F);
+    return IgnorePointer(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final size = constraints.biggest;
+          final rect = _renderRectForBox(
+            focus.box,
+            size,
+            mediaSize,
+          )?.intersect(_fittedMediaRect(size, mediaSize));
+          if (rect == null || rect.isEmpty) return const SizedBox.shrink();
+          final status = focus.box.species == '空'
+              ? ' · 已标空'
+              : focus.box.autoExcluded
+              ? ' · 导出排除'
+              : '';
+          return Stack(
+            children: [
+              Positioned.fromRect(
+                rect: rect,
+                child: DecoratedBox(
+                  key: ValueKey('score-box-${focus.index}'),
+                  decoration: BoxDecoration(
+                    color: amber.withValues(alpha: 0.16),
+                    border: Border.all(color: amber, width: 3),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Colors.black87,
+                        spreadRadius: 1.5,
+                        blurStyle: BlurStyle.outer,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned(
+                left: rect.left
+                    .clamp(
+                      0.0,
+                      math.max(0.0, size.width - (status.isEmpty ? 46 : 122)),
+                    )
+                    .toDouble(),
+                top: rect.top >= 24 ? rect.top - 24 : rect.top + 3,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: amber,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    child: Text(
+                      '#${focus.index + 1}$status',
+                      style: const TextStyle(
+                        color: Colors.black,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _TimedBoxMatch {
   const _TimedBoxMatch({
     required this.box,
@@ -1083,7 +1275,16 @@ class _DetectionOverlayPainter extends CustomPainter {
       final color = detectionBoxColor(box);
       paint.color = color;
 
-      canvas.drawRect(rect, paint);
+      if (box.isSuspect) {
+        final outline = Path()..addRect(rect);
+        for (final edge in outline.computeMetrics()) {
+          for (double start = 0; start < edge.length; start += 13) {
+            canvas.drawPath(edge.extractPath(start, start + 8), paint);
+          }
+        }
+      } else {
+        canvas.drawRect(rect, paint);
+      }
 
       final label = detectionBoxLabel(box, index);
 

@@ -47,7 +47,8 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
     super.didUpdateWidget(oldWidget);
     final configurationChanged =
         oldWidget.apiClient != widget.apiClient ||
-        oldWidget.pollInterval != widget.pollInterval;
+        oldWidget.pollInterval != widget.pollInterval ||
+        (oldWidget.enabled && !widget.enabled);
     if (configurationChanged) {
       _removeMessageEntry();
       _controller.removeListener(_handleStatusChanged);
@@ -55,6 +56,7 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
       _dismissedStatusKey = null;
       _retryError = null;
       _retrying = false;
+      _loading = false;
       _createController();
       return;
     }
@@ -77,7 +79,11 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
     final controller = _controller;
     _loading = true;
     try {
-      await controller.refreshStatus();
+      final initial = await controller.refreshStatus();
+      if (initial == null && mounted && controller == _controller) {
+        // Keep the existing manual retry available before the first good read.
+        _retryError = '尚未读取到模型同步状态';
+      }
     } catch (error) {
       if (!mounted || controller != _controller) return;
       setState(() => _retryError = error.toString());
@@ -90,6 +96,10 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
 
   void _handleStatusChanged() {
     if (!mounted) return;
+    if (_controller.warning == null &&
+        _dismissedStatusKey == 'status-warning') {
+      _dismissedStatusKey = null;
+    }
     setState(() => _retryError = null);
     _syncMessageEntry();
   }
@@ -105,17 +115,17 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
     ].join('|');
   }
 
-  bool _shouldShow(ModelSyncStatus status) {
-    if (!widget.enabled) return false;
-    return status.state == 'failed';
+  String? get _messageKey {
+    if (!widget.enabled) return null;
+    final status = _controller.status;
+    if (status != null && status.state == 'failed') return _statusKey(status);
+    return _controller.warning == null ? null : 'status-warning';
   }
 
   void _syncMessageEntry() {
     if (!mounted) return;
-    final status = _controller.status;
-    if (status == null ||
-        !_shouldShow(status) ||
-        _dismissedStatusKey == _statusKey(status)) {
+    final key = _messageKey;
+    if (key == null || _dismissedStatusKey == key) {
       _removeMessageEntry();
       return;
     }
@@ -129,26 +139,41 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
   }
 
   Widget _buildMessageEntry(BuildContext context) {
-    final status = _controller.status;
-    if (status == null ||
-        !_shouldShow(status) ||
-        _dismissedStatusKey == _statusKey(status)) {
+    final key = _messageKey;
+    if (key == null || _dismissedStatusKey == key) {
       return const SizedBox.shrink();
+    }
+    final status = _controller.status;
+    if (status == null || status.state != 'failed') {
+      return NotificationCard(
+        child: Card(
+          key: const Key('model-sync-status-warning'),
+          child: SizedBox(
+            width: 400,
+            child: ListTile(
+              leading: const Icon(Icons.sync_problem_rounded),
+              title: Text(_controller.warning!),
+              trailing: IconButton(
+                tooltip: '关闭',
+                onPressed: _dismissMessage,
+                icon: const Icon(Icons.close_rounded),
+              ),
+            ),
+          ),
+        ),
+      );
     }
     return _ModelSyncMessageCard(
       status: status,
       retryError: _retryError,
       retrying: _retrying,
       onClose: _dismissMessage,
-      onRetry: status.state == 'failed' ? () => unawaited(_retrySync()) : null,
+      onRetry: () => unawaited(_retrySync()),
     );
   }
 
   void _dismissMessage() {
-    final status = _controller.status;
-    if (status != null) {
-      _dismissedStatusKey = _statusKey(status);
-    }
+    _dismissedStatusKey = _messageKey;
     _removeMessageEntry();
   }
 
@@ -196,9 +221,10 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
     return _ModelSyncScope(
       status: _controller.status,
       enabled: widget.enabled,
-      loading: _loading,
+      loading:
+          _loading || (_controller.reconnecting && _controller.warning != null),
       retrying: _retrying,
-      error: _retryError,
+      error: _controller.warning ?? _retryError,
       onSync: () => unawaited(_retrySync()),
       child: widget.child,
     );
@@ -260,6 +286,8 @@ class ModelSyncSettingsRow extends StatelessWidget {
     if (!combined && noticeOnly != unsynced) return const SizedBox.shrink();
     final label = !sync.enabled
         ? '等待本地服务'
+        : sync.loading && sync.error != null
+        ? '同步状态暂不可用，正在重试…'
         : busy
         ? '模型同步中…'
         : failed
@@ -288,7 +316,9 @@ class ModelSyncSettingsRow extends StatelessWidget {
         : unsynced
         ? scheme.error
         : scheme.onSurfaceVariant;
-    final actionLabel = busy
+    final actionLabel = sync.loading && sync.error != null
+        ? '重连中…'
+        : busy
         ? '同步中…'
         : failed
         ? '重试'

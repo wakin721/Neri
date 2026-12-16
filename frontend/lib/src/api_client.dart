@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpClient;
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart' show IOClient;
 
 import 'api_client_core.dart' as core;
 import 'models/dino_explanation.dart';
@@ -18,7 +21,10 @@ class NeriApiClient extends core.NeriApiClient {
     http.Client? httpClient,
     String baseUrl = 'http://127.0.0.1:721',
   }) {
-    final client = httpClient ?? http.Client();
+    // Retire idle sockets before the local Uvicorn server's 5 s cutoff.
+    final client =
+        httpClient ??
+        IOClient(HttpClient()..idleTimeout = const Duration(seconds: 3));
     return NeriApiClient._(client, baseUrl);
   }
 
@@ -26,6 +32,84 @@ class NeriApiClient extends core.NeriApiClient {
     : super(httpClient: _http, baseUrl: baseUrl);
 
   final http.Client _http;
+
+  Future<void> discardFalsePositiveReview(String id) async {
+    await _http.delete(
+      _dinoUri(
+        '/api/dino/feedback/false-positives/review/${Uri.encodeComponent(id)}',
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> falsePositiveRequest(
+    String action,
+    Map<String, dynamic> body,
+  ) async {
+    final response = await _http.post(
+      _dinoUri('/api/dino/feedback/false-positives/$action'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode(body),
+    );
+    if (response.statusCode == 400 || response.statusCode == 409) {
+      try {
+        final error = jsonDecode(utf8.decode(response.bodyBytes));
+        if (error is Map && error['detail'] is String) {
+          throw core.ApiException(
+            error['detail'] as String,
+            statusCode: response.statusCode,
+          );
+        }
+      } on FormatException {
+        // Preserve the standard HTTP error for non-JSON responses.
+      }
+    }
+    _ensureSuccess(response);
+    return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+  }
+
+  Future<FalsePositiveSearchJob> startFalsePositiveSearch(
+    Map<String, dynamic> body,
+  ) async {
+    final response = await falsePositiveRequest('search', body);
+    return FalsePositiveSearchJob.fromJson(response);
+  }
+
+  Future<FalsePositiveSearchJob> fetchFalsePositiveSearch(String jobId) async {
+    final response = await _http.get(
+      _dinoUri(
+        '/api/dino/feedback/false-positives/search/${Uri.encodeComponent(jobId)}',
+      ),
+    );
+    _ensureSuccess(response);
+    return FalsePositiveSearchJob.fromJson(
+      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+      fallbackJobId: jobId,
+    );
+  }
+
+  Future<FalsePositiveSearchJob> prioritizeFalsePositiveSearchPhotos(
+    String jobId,
+  ) async {
+    final response = await _http.post(
+      _dinoUri(
+        '/api/dino/feedback/false-positives/search/${Uri.encodeComponent(jobId)}/photos',
+      ),
+    );
+    _ensureSuccess(response);
+    return FalsePositiveSearchJob.fromJson(
+      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+      fallbackJobId: jobId,
+    );
+  }
+
+  Future<void> cancelFalsePositiveSearch(String jobId) async {
+    final response = await _http.delete(
+      _dinoUri(
+        '/api/dino/feedback/false-positives/search/${Uri.encodeComponent(jobId)}',
+      ),
+    );
+    _ensureSuccess(response);
+  }
 
   Future<Map<String, dynamic>> dinoLearning(
     String action,
@@ -57,11 +141,32 @@ class NeriApiClient extends core.NeriApiClient {
       Uri.parse('$baseUrl$path').replace(queryParameters: query);
 
   Future<ModelSyncStatus> fetchModelSyncStatus() async {
-    final response = await _http.get(_dinoUri('/api/model-sync/status'));
-    _ensureSuccess(response);
-    return ModelSyncStatus.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
+    final abort = Completer<void>();
+    final request = http.AbortableRequest(
+      'GET',
+      _dinoUri('/api/model-sync/status'),
+      abortTrigger: abort.future,
     );
+    // A stalled status read must not hold up later polls or close the shared
+    // client, which may also be saving annotations.
+    final response = await _http
+        .send(request)
+        .then(http.Response.fromStream)
+        .timeout(
+          const Duration(seconds: 5),
+          onTimeout: () {
+            abort.complete();
+            throw TimeoutException('读取模型同步状态超时');
+          },
+        );
+    _ensureSuccess(response);
+    try {
+      return ModelSyncStatus.fromJson(
+        jsonDecode(response.body) as Map<String, dynamic>,
+      );
+    } on TypeError {
+      throw const FormatException('模型同步状态格式异常');
+    }
   }
 
   Future<ModelSyncStatus> runModelSync() async {
@@ -87,7 +192,9 @@ class NeriApiClient extends core.NeriApiClient {
     String packageSource = 'auto',
     String runtimeChoice = 'auto',
   }) async {
-    final normalizedRuntimeChoice = switch (runtimeChoice.trim().toLowerCase()) {
+    final normalizedRuntimeChoice = switch (runtimeChoice
+        .trim()
+        .toLowerCase()) {
       'cpu' => 'cpu',
       'gpu' => 'gpu',
       _ => 'auto',
@@ -239,6 +346,73 @@ class NeriApiClient extends core.NeriApiClient {
       response.request?.url,
     );
   }
+}
+
+class FalsePositiveSearchJob {
+  const FalsePositiveSearchJob({
+    required this.jobId,
+    required this.state,
+    required this.phase,
+    required this.completed,
+    required this.total,
+    required this.progress,
+    required this.photosReady,
+    required this.photoCount,
+    this.error,
+    this.result,
+  });
+
+  factory FalsePositiveSearchJob.fromJson(
+    Map<String, dynamic> json, {
+    String fallbackJobId = '',
+  }) {
+    final rawState = json['state']?.toString().trim() ?? '';
+    final state = switch (rawState) {
+      'running' || 'done' || 'cancelled' || 'error' => rawState,
+      _ => 'error',
+    };
+    final rawCompleted = json['completed'];
+    final rawTotal = json['total'];
+    final rawProgress = json['progress'];
+    final rawPhotoCount = json['photo_count'];
+    final rawProgressValue = rawProgress is num ? rawProgress.toDouble() : 0.0;
+    final progress = rawProgressValue.isFinite
+        ? rawProgressValue.clamp(0.0, 1.0).toDouble()
+        : 0.0;
+    final rawResult = json['result'];
+    final result = rawResult is Map<String, dynamic>
+        ? rawResult
+        : rawResult is Map
+        ? Map<String, dynamic>.from(rawResult)
+        : null;
+    final rawError = json['error'];
+    final error = rawError == null ? null : rawError.toString();
+    return FalsePositiveSearchJob(
+      jobId: json['job_id']?.toString() ?? fallbackJobId,
+      state: state,
+      phase: json['phase']?.toString() ?? '',
+      completed: rawCompleted is num ? rawCompleted.toInt() : 0,
+      total: rawTotal is num ? rawTotal.toInt() : 0,
+      progress: progress,
+      photosReady: json['photos_ready'] == true,
+      photoCount: rawPhotoCount is num ? rawPhotoCount.toInt() : 0,
+      error: error,
+      result: result,
+    );
+  }
+
+  final String jobId;
+  final String state;
+  final String phase;
+  final int completed;
+  final int total;
+  final double progress;
+  final bool photosReady;
+  final int photoCount;
+  final String? error;
+  final Map<String, dynamic>? result;
+
+  bool get isTerminal => state != 'running';
 }
 
 class DinoComponentStatus {

@@ -13,6 +13,7 @@ import 'package:neri_flutter/src/screens/species_validation_screen.dart';
 import 'package:neri_flutter/src/utils/dino_rejection.dart';
 import 'package:neri_flutter/src/utils/detection_box_label.dart';
 import 'package:neri_flutter/src/widgets/detection_media_viewer.dart';
+import 'package:neri_flutter/src/widgets/validation_group_menu.dart';
 
 Map<String, dynamic> cluster(int number, {String status = 'clustered'}) => {
   'cluster_id': 'run:$number',
@@ -201,6 +202,7 @@ void main() {
   Future<void> show(
     WidgetTester tester,
     List<DetectionItem> items, {
+    ValidationTargets targets = const ValidationTargets(),
     bool autoGroup = false,
     int refresh = 0,
     String videoMode = 'fast',
@@ -211,6 +213,11 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: SpeciesValidationScreen(
+            groupView: (
+              status: GroupValidationStatus.all,
+              order: SpeciesGroupOrder.standard,
+              targets: targets,
+            ),
             apiClient: api,
             classificationModelPath: 'model.neri.json',
             videoMode: videoMode,
@@ -414,6 +421,33 @@ void main() {
         isEmpty,
       );
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'combined filters intersect split memberships and follow corrections',
+    (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      const fox = DetectionBox(
+        species: '赤狐',
+        bbox: [.05, .05, .25, .25],
+        confidence: .9,
+      );
+      final mixed = await photo('mixed', [fox, box('mixed1', 1)]);
+      final alone = await photo('alone', [box('only1', 1)]);
+      final other = await photo('other', [fox, box('other10', 10)]);
+      const targets = ValidationTargets(species: {'赤狐'}, clusters: {1});
+      await show(tester, [mixed, alone, other], targets: targets);
+      expect(find.text('拒识（簇1）'), findsOneWidget);
+      expect(find.text('mixed.png'), findsWidgets);
+      expect(find.text('alone.png'), findsNothing);
+      expect(find.text('other.png'), findsNothing);
+      final corrected = await photo('mixed', [fox]);
+      await show(tester, [corrected, alone, other], targets: targets);
+      expect(find.text('没有符合当前筛选条件的物种分组'), findsOneWidget);
+      expect(find.byType(DetectionMediaViewer), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

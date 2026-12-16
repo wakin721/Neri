@@ -27,6 +27,7 @@ Widget _buildViewerHarness({
   ValidationVideoLogger? logger,
   bool visible = true,
   bool showDetections = true,
+  viewer_impl.DetectionBoxFocus? scoreFocus,
   VoidCallback? onOpenExternal,
 }) {
   return MaterialApp(
@@ -40,6 +41,7 @@ Widget _buildViewerHarness({
             item: item,
             visibleBoxes: item.detectionBoxes,
             showDetections: showDetections,
+            scoreFocus: scoreFocus,
             onOpenExternal: onOpenExternal ?? () {},
             videoBackendFactory: backendFactory,
             videoLogger: logger,
@@ -57,6 +59,101 @@ Future<void> _flushMicrotasks(WidgetTester tester, [int turns = 4]) async {
 }
 
 void main() {
+  testWidgets(
+    'frame-only score waits for video metadata and clears on file change',
+    (tester) async {
+      final item = DetectionItem(
+        filename: 'test.mp4',
+        path: 'test.mp4',
+        fileType: 'mp4',
+        detectionData: const {'total_frames': 200},
+        detectionBoxes: const [
+          DetectionBox(
+            species: 'Unknown',
+            bbox: [64, 48, 320, 240],
+            frameIndex: 50,
+          ),
+        ],
+      );
+      final backend = FakeValidationVideoBackend();
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: item,
+          backendFactory: () => backend,
+          scoreFocus: viewer_impl.DetectionBoxFocus(item, 0),
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(backend.operations.where((op) => op.startsWith('seek:')), isEmpty);
+      backend.emitMetadata(
+        duration: const Duration(seconds: 8),
+        videoSize: const Size(640, 480),
+      );
+      await _flushMicrotasks(tester);
+      expect(backend.position, const Duration(seconds: 2));
+      expect(find.byKey(const ValueKey('score-box-0')), findsOneWidget);
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: _videoItem('second.mp4'),
+          backendFactory: () => backend,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(find.byKey(const ValueKey('score-box-0')), findsNothing);
+      expect(backend.isPlaying, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'score focus pauses and seeks even when two boxes share a track',
+    (tester) async {
+      final item = _videoItem(
+        'clip.mp4',
+        boxes: const [
+          DetectionBox(
+            species: 'Unknown',
+            bbox: [.1, .1, .3, .3],
+            trackId: '4',
+            timestamp: .5,
+          ),
+          DetectionBox(
+            species: 'Unknown',
+            bbox: [.6, .5, .9, .85],
+            trackId: '4',
+            timestamp: 3.25,
+          ),
+        ],
+      );
+      final backend = FakeValidationVideoBackend();
+      Widget viewer(int? i) => _buildViewerHarness(
+        item: item,
+        backendFactory: () => backend,
+        scoreFocus: i == null ? null : viewer_impl.DetectionBoxFocus(item, i),
+      );
+      await tester.pumpWidget(viewer(null));
+      await _flushMicrotasks(tester);
+      backend.emitMetadata(
+        duration: const Duration(seconds: 5),
+        videoSize: const Size(640, 480),
+      );
+      await tester.pumpWidget(viewer(1));
+      await _flushMicrotasks(tester);
+      expect(backend.isPlaying, isFalse);
+      expect(backend.position, const Duration(milliseconds: 3250));
+      expect(find.byKey(const ValueKey('score-box-1')), findsOneWidget);
+      await tester.pumpWidget(viewer(0));
+      await _flushMicrotasks(tester);
+      expect(backend.position, const Duration(milliseconds: 500));
+      expect(find.byKey(const ValueKey('score-box-0')), findsOneWidget);
+      expect(
+        backend.operations.where((v) => v.startsWith('open:')),
+        hasLength(1),
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets(
     'stale completed event from previous media does not cancel autoplay of new media',
     (tester) async {

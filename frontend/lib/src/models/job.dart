@@ -11,6 +11,7 @@ class DetectionBox {
     this.predictedSpecies,
     this.feedbackStatus,
     this.photoBoxNumber,
+    this.falsePositive = const {},
     this.rejectionCluster = const <String, dynamic>{},
     this.candidates = const <Map<String, dynamic>>[],
   });
@@ -30,6 +31,8 @@ class DetectionBox {
       registryId: _intFromJson(json['registry_id']),
       predictedSpecies: _stringFromJson(json['predicted_species']),
       feedbackStatus: _stringFromJson(json['feedback_status']),
+      falsePositive:
+          json['false_positive'] as Map<String, dynamic>? ?? const {},
       photoBoxNumber: json['frame_index'] == null && json['timestamp'] == null
           ? photoBoxNumber
           : null,
@@ -59,6 +62,14 @@ class DetectionBox {
   final int? registryId;
   final String? predictedSpecies;
   final String? feedbackStatus;
+  final Map<String, dynamic> falsePositive;
+  bool get isSuspect => !hasHumanLabel && falsePositive.isNotEmpty;
+  bool get autoExcluded =>
+      isSuspect &&
+      falsePositive['level'] == 'high' &&
+      falsePositive['exclude'] == true;
+  String get reviewLabel =>
+      '疑似固定误检 ${falsePositive['number'] ?? ''} · ${autoExcluded ? '导出排除' : '待复核'}';
   // Keep photo overlays aligned with the score list after hiding false positives.
   final int? photoBoxNumber;
   bool get hasHumanLabel =>
@@ -78,6 +89,7 @@ class DetectionBox {
         predictedSpecies: predictedSpecies,
         feedbackStatus: feedbackStatus,
         photoBoxNumber: photoBoxNumber,
+        falsePositive: falsePositive,
         candidates: candidates,
         rejectionCluster: metadata,
       );

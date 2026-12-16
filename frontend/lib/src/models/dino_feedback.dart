@@ -28,13 +28,20 @@ class DinoFeedbackRevertResult {
     required this.operationId,
     required this.affectedSpecies,
     this.item,
+    this.paths = const <String>[],
+    this.items = const <DetectionItem>[],
   });
 
   factory DinoFeedbackRevertResult.fromJson(Map<String, dynamic> json) {
     return DinoFeedbackRevertResult(
+      items: batchFeedbackItems(json),
       item: json['item'] is Map<String, dynamic>
           ? DetectionItem.fromJson(json['item'] as Map<String, dynamic>)
           : null,
+      paths: (json['paths'] as List<dynamic>? ?? const <dynamic>[])
+          .map((value) => value.toString().trim())
+          .where((value) => value.isNotEmpty)
+          .toList(),
       operationId: json['operation_id'] as String? ?? '',
       affectedSpecies:
           (json['affected_species'] as List<dynamic>? ?? const <dynamic>[])
@@ -46,4 +53,12 @@ class DinoFeedbackRevertResult {
   final String operationId;
   final List<String> affectedSpecies;
   final DetectionItem? item;
+  final List<String> paths;
+  final List<DetectionItem> items;
 }
+
+List<DetectionItem> batchFeedbackItems(Map<String, dynamic> json) =>
+    (json['items'] as List? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(DetectionItem.fromJson)
+        .toList(growable: false);
