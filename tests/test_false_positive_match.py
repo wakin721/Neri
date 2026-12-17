@@ -303,7 +303,9 @@ def test_cross_event_requires_target_background_and_unmarked_boxes(tmp_path):
     )
     by_path = {item["path"]: item for item in results}
     assert str(same_path) in by_path
-    assert "跨事件" in by_path[str(same_path)]["reason"]
+    # Camera-wide searches can also return frames of the same burst.
+    assert "同机位同位置" in by_path[str(same_path)]["reason"]
+    assert "跨事件" not in by_path[str(same_path)]["reason"]
     assert str(changed_background_path) not in by_path
     assert str(changed_target_path) not in by_path
     assert str(manual_path) not in by_path

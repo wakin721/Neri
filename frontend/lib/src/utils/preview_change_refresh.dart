@@ -34,6 +34,12 @@ bool detectionItemHasFalsePositiveMark(DetectionItem item) {
 /// Job history contains the original inference, not subsequent feedback.
 /// Only a fresh database read or an explicit edit can supersede a review.
 bool hasPreviewReview(DetectionItem item) =>
+    const {
+      'complete',
+      'empty',
+      'partial',
+      'review',
+    }.contains(item.reviewStatus) ||
     item.validated == true ||
     item.detectionData['image_annotation'] is Map ||
     item.detectionData['最低置信度'] == '人工校验' ||
@@ -87,6 +93,7 @@ bool sameDetectionItemContent(DetectionItem left, DetectionItem right) {
       left.confidence != right.confidence ||
       left.error != right.error ||
       left.validated != right.validated ||
+      left.reviewStatus != right.reviewStatus ||
       !_deepEquals(left.species, right.species) ||
       !_deepEquals(left.detectionData, right.detectionData)) {
     return false;

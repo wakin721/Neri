@@ -103,7 +103,8 @@ def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
     if part_views is not None:
         from .partzoom import pool_views, co_support
         x, vis, sharp = (np.asarray(v)[order] for v in part_views)
-        median = np.median(sharp) + 1e-6
+        # The sign is a night flag, not part of the sharpness magnitude.
+        median = np.median(np.abs(sharp)) + 1e-6
         pooled = []
         for rows in members:
             unique = {}
@@ -145,8 +146,17 @@ def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
                 distances = np.empty((len(members),len(members)), dtype=np.float64)
                 for begin in range(0,len(members),128):
                     _check_cancelled(is_cancelled)
-                    sl = slice(begin,begin+128)
-                    distances[sl] = np.clip(1-co_support(pooled_views[sl],visibility[sl],pooled_views,visibility),0,2)
+                    # Computing both directions separately can give different
+                    # float32 round-off across BLAS blocks. Mirror one triangle
+                    # so sklearn sees an exactly symmetric distance matrix.
+                    sl = slice(begin, begin + 128)
+                    tail = slice(begin, None)
+                    block = np.clip(1 - co_support(pooled_views[sl], visibility[sl],
+                                                   pooled_views[tail], visibility[tail]), 0, 2)
+                    square = block[:, :len(block)]
+                    square[:] = (square + square.T) * .5
+                    distances[sl, tail] = block
+                    distances[tail, sl] = block.T
                 np.fill_diagonal(distances,0)
                 projected, metric = distances, "precomputed"
             elif min(projected.shape) > PCA_DIMENSIONS:
@@ -167,6 +177,12 @@ def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
     numbers = {label: index + 1 for index, label in enumerate(clusters)}
     sizes = {label: len(grouped[label]) for label in clusters}
     review_ranks = {}
+    similarities = {}
+    for label in clusters:
+        indices = grouped[label]
+        center = _unit(representatives[indices].mean(axis=0))
+        scores = np.clip(representatives[indices] @ center, -1, 1)
+        similarities.update(zip(indices, map(float, scores)))
     if distances is not None:
         for label in clusters:
             indices = np.asarray(grouped[label])
@@ -190,6 +206,7 @@ def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,
                 density_verified=not noise, is_noise=noise,
                 status="noise" if noise else "clustered", run_id=run_id,
                 membership_strength=float(strengths[j]), independent_target_count=len(members),
+                **({"center_similarity": similarities[j]} if not noise else {}),
                 algorithm=config,
                 **({"review_unit": ids[rows[0]], "representative_rank": review_ranks.get(j,0)}
                    if pooled_views is not None and not noise else {}),

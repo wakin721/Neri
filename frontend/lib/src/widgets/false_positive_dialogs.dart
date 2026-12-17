@@ -5,19 +5,30 @@ import 'dart:ui' as ui;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
 import '../models/false_positive.dart';
+import '../utils/preview_change_refresh.dart';
+import 'batch_review_layout.dart';
 
 Future<List<FalsePositiveCandidate>?> showFalsePositiveReview(
   BuildContext context, {
   required List<FalsePositiveCandidate> candidates,
   required bool burst,
+  Map<String, String> burstKeys = const {},
+  Future<Uint8List> Function(String)? loadThumbnail,
 }) {
   return showDialog<List<FalsePositiveCandidate>>(
     context: context,
     barrierDismissible: false,
-    builder: (_) =>
-        _FalsePositiveReviewDialog(candidates: candidates, burst: burst),
+    builder: (_) => _FalsePositiveReviewDialog(
+      candidates: candidates,
+      burst: burst,
+      loadThumbnail: loadThumbnail,
+      burstKeys: {
+        for (final e in burstKeys.entries) previewPathKey(e.key): e.value,
+      },
+    ),
   );
 }
 
@@ -39,8 +50,10 @@ Future<Map<String, dynamic>?> showFalsePositiveSettings(
 }
 
 class _CandidateEntry {
-  const _CandidateEntry(this.index, this.candidate);
+  _CandidateEntry(this.index, this.candidate)
+    : pathKey = previewPathKey(candidate.path);
 
+  final String pathKey;
   final int index;
   final FalsePositiveCandidate candidate;
 }
@@ -49,10 +62,14 @@ class _FalsePositiveReviewDialog extends StatefulWidget {
   const _FalsePositiveReviewDialog({
     required this.candidates,
     required this.burst,
+    required this.burstKeys,
+    required this.loadThumbnail,
   });
 
   final List<FalsePositiveCandidate> candidates;
   final bool burst;
+  final Map<String, String> burstKeys;
+  final Future<Uint8List> Function(String)? loadThumbnail;
 
   @override
   State<_FalsePositiveReviewDialog> createState() =>
@@ -66,6 +83,9 @@ class _FalsePositiveReviewDialogState
   late final double _scoreScale;
   final Set<int> _selected = <int>{};
   double _threshold = 0;
+  double _thumbnailSize = 140;
+  bool _lowFirst = false;
+  final _thumbnails = <String, Future<Uint8List>>{};
   int? _activeIndex;
 
   @override
@@ -120,7 +140,8 @@ class _FalsePositiveReviewDialogState
   List<_CandidateEntry> get _visibleEntries {
     if (_entries.isEmpty) return const <_CandidateEntry>[];
     final minimum = _threshold - 1e-9;
-    return _entries
+    final ordered = _lowFirst ? _entries.reversed : _entries;
+    return ordered
         .where(
           (entry) =>
               entry.candidate.seed || _scoreFor(entry.candidate) >= minimum,
@@ -199,6 +220,17 @@ class _FalsePositiveReviewDialogState
     );
   }
 
+  // Null means we cannot establish the burst for every selected file.
+  int? _groupCount(List<_CandidateEntry> chosen) {
+    if (chosen.isEmpty) return 0;
+    if (widget.burst || chosen.length == 1) return 1;
+    final paths = chosen.map((entry) => entry.pathKey).toSet();
+    if (paths.length == 1 && paths.single.isNotEmpty) return 1;
+    final groups = {for (final path in paths) widget.burstKeys[path]};
+    if (groups.contains(null) || groups.contains('')) return null;
+    return groups.length;
+  }
+
   Future<void> _confirmAndSubmit() async {
     final chosen = _selectedEntries;
     if (chosen.isEmpty) return;
@@ -215,7 +247,7 @@ class _FalsePositiveReviewDialogState
       barrierDismissible: false,
       builder: (_) => _BatchFalsePositiveConfirmDialog(
         candidates: summaries,
-        crossGroup: !widget.burst && chosen.length > 1,
+        groupCount: _groupCount(chosen),
       ),
     );
     if (!mounted || accepted != true) return;
@@ -226,149 +258,40 @@ class _FalsePositiveReviewDialogState
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final screen = MediaQuery.sizeOf(context);
-    final wide = screen.width >= 980;
-    final inset = screen.width < 640 ? 12.0 : 24.0;
-    final dialogWidth = math.min(
-      math.max(280.0, screen.width - inset * 2),
-      1120.0,
-    );
-    final dialogHeight = math.min(
-      math.max(320.0, screen.height - inset * 2),
-      780.0,
-    );
     final visible = _visibleEntries;
-    final selectedCount = _selected.length;
-    final active = _activeIndex == null ? null : _entriesByIndex[_activeIndex];
+    final active = _entriesByIndex[_activeIndex];
+    final threshold = '${(_threshold * 100).round()}%';
+    final selectable = visible.any((entry) => !entry.candidate.onlyBox);
+    final unique = visible.where((entry) => entry.candidate.onlyBox).length;
+    final chosen = _selectedEntries;
+    final count = _groupCount(chosen);
+    final files = chosen.map((entry) => entry.pathKey).toSet().length;
     final originalDecodeWidth =
-        (screen.width * MediaQuery.devicePixelRatioOf(context))
+        (MediaQuery.sizeOf(context).width *
+                MediaQuery.devicePixelRatioOf(context))
             .ceil()
             .clamp(480, 1600)
             .toInt();
-
-    return Dialog(
-      key: const ValueKey('fp-review-dialog'),
-      insetPadding: EdgeInsets.all(inset),
-      clipBehavior: Clip.antiAlias,
-      child: SizedBox(
-        width: dialogWidth,
-        height: dialogHeight,
-        child: Column(
-          children: [
-            _buildHeader(context, theme),
-            const Divider(height: 1),
-            _buildControls(theme, visible),
-            const Divider(height: 1),
-            Expanded(
-              child: _entries.isEmpty
-                  ? const _ReviewEmptyState()
-                  : wide
-                  ? Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          flex: 11,
-                          child: _buildCandidateList(context, visible, wide),
-                        ),
-                        const VerticalDivider(width: 1),
-                        Expanded(
-                          flex: 9,
-                          child: _ReviewPreviewPane(
-                            key: const ValueKey('fp-wide-preview'),
-                            candidate: active?.candidate,
-                            scoreText: active == null
-                                ? ''
-                                : _scoreText(active.candidate),
-                            selected:
-                                active != null &&
-                                _selected.contains(active.index),
-                            cacheWidth: originalDecodeWidth,
-                            onOpenOriginal: active == null
-                                ? null
-                                : () => _openOriginal(active.candidate),
-                          ),
-                        ),
-                      ],
-                    )
-                  : _buildCandidateList(context, visible, wide),
-            ),
-            const Divider(height: 1),
-            _buildFooter(context, selectedCount),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildHeader(BuildContext context, ThemeData theme) {
-    final scheme = theme.colorScheme;
-    final hasOnlyBox = _entries.any((entry) => entry.candidate.onlyBox);
-    final subtitle = widget.burst
-        ? hasOnlyBox
-              ? '核对同一连拍中的相似框，唯一有效框需逐个手动确认。'
-              : '核对同一连拍中的相似框，原始选中框已默认勾选。'
-        : hasOnlyBox
-        ? '核对同一机位的候选框，唯一有效框需逐个手动确认，多框批量标空仍会额外确认。'
-        : '核对同一机位的候选框，多框批量标空会要求额外确认。';
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
-      child: Row(
-        children: [
-          Icon(Icons.filter_alt_off_rounded, color: scheme.primary),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  widget.burst ? '连拍相似框复核' : '机位相似框复核',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleLarge,
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          IconButton(
-            tooltip: '关闭复核',
-            onPressed: () => Navigator.of(context).pop(),
-            icon: const Icon(Icons.close_rounded),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildControls(ThemeData theme, List<_CandidateEntry> visible) {
-    final scheme = theme.colorScheme;
-    final percentage = (_threshold * 100).round();
-    final hasOnlyBox = visible.any((entry) => entry.candidate.onlyBox);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 4, 12, 6),
-      child: Column(
-        children: [
-          Row(
+    final narrow = MediaQuery.sizeOf(context).width < 640;
+    return BatchReviewLayout(
+      dialogKey: const ValueKey('fp-review-dialog'),
+      title: widget.burst ? '连拍相似框复核' : '机位相似框复核',
+      subtitle:
+          '显示 ${visible.length} / ${_entries.length} 个目标框 · 黄色为当前框，青色为同帧其他框',
+      closeTooltip: '关闭复核',
+      controls: BatchReviewControls(
+        prefix: 'fp',
+        leading: SizedBox(
+          width: narrow ? double.infinity : 336,
+          child: Row(
             children: [
-              const SizedBox(width: 8),
-              Text('相似度阈值', style: theme.textTheme.labelLarge),
+              Text('相似度阈值', style: Theme.of(context).textTheme.labelLarge),
               Expanded(
                 child: Slider(
                   key: const ValueKey('fp-threshold-slider'),
                   value: _threshold,
-                  min: 0,
-                  max: 1,
                   divisions: 20,
-                  label: '$percentage%',
+                  label: threshold,
                   semanticFormatterCallback: (value) =>
                       '${(value * 100).round()}%',
                   onChanged: _entries.isEmpty ? null : _setThreshold,
@@ -377,142 +300,255 @@ class _FalsePositiveReviewDialogState
               SizedBox(
                 width: 44,
                 child: Text(
-                  '$percentage%',
+                  threshold,
                   key: const ValueKey('fp-threshold-value'),
                   textAlign: TextAlign.end,
-                  style: theme.textTheme.labelLarge,
+                  style: Theme.of(context).textTheme.labelLarge,
                 ),
               ),
             ],
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Wrap(
-                    spacing: 2,
-                    runSpacing: 2,
-                    children: [
-                      TextButton.icon(
-                        key: const ValueKey('fp-select-all'),
-                        onPressed: visible.isEmpty
-                            ? null
-                            : () => _selectAll(visible),
-                        style: _compactTextButtonStyle(),
-                        icon: const Icon(Icons.select_all_rounded, size: 18),
-                        label: const Text('全选'),
-                      ),
-                      TextButton.icon(
-                        key: const ValueKey('fp-invert-selection'),
-                        onPressed: visible.isEmpty
-                            ? null
-                            : () => _invertSelection(visible),
-                        style: _compactTextButtonStyle(),
-                        icon: const Icon(Icons.flip_rounded, size: 18),
-                        label: const Text('反选'),
-                      ),
-                      TextButton.icon(
-                        key: const ValueKey('fp-clear-selection'),
-                        onPressed: _selected.isEmpty ? null : _clearSelection,
-                        style: _compactTextButtonStyle(),
-                        icon: const Icon(Icons.deselect_rounded, size: 18),
-                        label: const Text('清除'),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  '按相似度排序',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (hasOnlyBox)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 2, 0, 2),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.info_outline_rounded,
-                    size: 15,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      '唯一有效框需逐个手动勾选，不会随全选或反选自动选中。',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+        ),
+        lowFirst: _lowFirst,
+        onSort: () => setState(() => _lowFirst = !_lowFirst),
+        thumbnailSize: _thumbnailSize,
+        onSize: (size) => setState(() => _thumbnailSize = size),
+        onAll: selectable ? () => _selectAll(visible) : null,
+        onInvert: selectable ? () => _invertSelection(visible) : null,
+        onClear: _selected.isEmpty ? null : _clearSelection,
+        selectedCount: chosen.length,
+        badges: [
+          if (unique > 0) ReviewChip(label: '唯一有效框 $unique', warning: true),
         ],
+        description: unique > 0
+            ? '唯一有效框需逐个勾选，全选和反选会跳过。'
+            : '按相似度排序 · 点击缩略图查看原图，勾选要标空的框。',
       ),
+      targets: _entries.isEmpty
+          ? const _ReviewEmptyState()
+          : _buildCandidateGrid(visible),
+      preview: active == null
+          ? null
+          : _ReviewPreviewPane(
+              key: ValueKey(
+                MediaQuery.sizeOf(context).width >= 888
+                    ? 'fp-wide-preview'
+                    : 'fp-stacked-preview',
+              ),
+              candidate: active.candidate,
+              scoreText: _scoreText(active.candidate),
+              selected: _selected.contains(active.index),
+              cacheWidth: originalDecodeWidth,
+              onOpenOriginal: () => _openOriginal(active.candidate),
+            ),
+      footer: _buildFooter(context, chosen.length, files, count),
     );
   }
 
-  Widget _buildCandidateList(
-    BuildContext context,
-    List<_CandidateEntry> visible,
-    bool wide,
-  ) {
-    if (visible.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Text(
-            '没有达到当前相似度阈值的候选框。',
-            textAlign: TextAlign.center,
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
+  Widget _crop(_CandidateEntry entry, double height) {
+    final candidate = entry.candidate;
+    final load = widget.loadThumbnail;
+    final id = candidate.observationId;
+    final fallback = _ImageBoxCrop(
+      path: candidate.previewPath ?? candidate.path,
+      bbox: candidate.bbox,
+      width: double.infinity,
+      height: height,
+      decodeWidth: math.max(
+        240,
+        (_thumbnailSize * MediaQuery.devicePixelRatioOf(context)).round(),
+      ),
+    );
+    // Decode the saved crop at thumbnail resolution, not an enlarged region
+    // of a tiny full-frame image. Older candidates still have a local preview.
+    if (load == null || !id.startsWith('dinov3:')) return fallback;
+    final future = _thumbnails.putIfAbsent(id, () => load(id));
+    if (_thumbnails.length > 256) _thumbnails.remove(_thumbnails.keys.first);
+    return FutureBuilder<Uint8List>(
+      key: ValueKey(id),
+      future: future,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) return fallback;
+        if (!snapshot.hasData) return const SizedBox.expand();
+        return ColoredBox(
+          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          child: Image.memory(
+            snapshot.data!,
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => fallback,
           ),
-        ),
-      );
-    }
-    return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-      itemCount: visible.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 8),
-      itemBuilder: (context, index) {
-        final entry = visible[index];
-        final selected = _selected.contains(entry.index);
-        return _ReviewCandidateCard(
-          key: ValueKey('fp-candidate-card-${entry.index}'),
-          candidate: entry.candidate,
-          selected: selected,
-          active: wide && _activeIndex == entry.index,
-          wide: wide,
-          scoreText: _scoreText(entry.candidate),
-          checkboxKey: ValueKey('fp-candidate-checkbox-${entry.index}'),
-          cropKey: ValueKey('fp-candidate-crop-${entry.index}'),
-          originalButtonKey: ValueKey('fp-candidate-original-${entry.index}'),
-          onToggle: (value) => _toggleCandidate(entry.index, value),
-          onActivate: () {
-            if (wide) {
-              setState(() => _activeIndex = entry.index);
-            } else {
-              _openOriginal(entry.candidate);
-            }
-          },
-          onOpenOriginal: () => _openOriginal(entry.candidate),
         );
       },
     );
   }
 
-  Widget _buildFooter(BuildContext context, int selectedCount) {
+  Widget _buildCandidateGrid(List<_CandidateEntry> visible) {
+    if (visible.isEmpty) {
+      return const Center(child: Text('没有达到当前相似度阈值的候选框。'));
+    }
+    final positions = {
+      for (final (i, entry) in visible.indexed)
+        ValueKey('fp-candidate-card-${entry.index}'): i,
+    };
+    return GridView.builder(
+      key: const ValueKey('fp-grid-scroll'),
+      findChildIndexCallback: (key) => positions[key],
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 12),
+      gridDelegate: reviewGrid(_thumbnailSize),
+      itemCount: visible.length,
+      addAutomaticKeepAlives: false,
+      scrollCacheExtent: const ScrollCacheExtent.pixels(120),
+      itemBuilder: (context, index) {
+        final entry = visible[index];
+        final candidate = entry.candidate;
+        final scheme = Theme.of(context).colorScheme;
+        final theme = Theme.of(context).textTheme;
+        final others = _validOtherBoxes(candidate).length;
+        final filename = _displayFilename(candidate);
+        final height = reviewImageHeight(_thumbnailSize);
+        final reason = _reason(candidate);
+        final score = _scoreText(candidate);
+        return ReviewTile(
+          key: ValueKey('fp-candidate-card-${entry.index}'),
+          active: _activeIndex == entry.index,
+          selected: _selected.contains(entry.index),
+          onTap: () => setState(() => _activeIndex = entry.index),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                height: height,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    KeyedSubtree(
+                      key: ValueKey('fp-candidate-crop-${entry.index}'),
+                      child: _crop(entry, height),
+                    ),
+                    Positioned(
+                      left: 2,
+                      top: 2,
+                      child: Material(
+                        color: scheme.surface.withValues(alpha: .9),
+                        shape: const CircleBorder(),
+                        child: Checkbox(
+                          key: ValueKey('fp-candidate-checkbox-${entry.index}'),
+                          value: _selected.contains(entry.index),
+                          onChanged: (v) => _toggleCandidate(entry.index, v),
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      right: 2,
+                      top: 2,
+                      child: Material(
+                        color: scheme.surface.withValues(alpha: .9),
+                        shape: const CircleBorder(),
+                        child: IconButton(
+                          key: ValueKey('fp-candidate-original-${entry.index}'),
+                          tooltip: '查看原图位置',
+                          onPressed: () => _openOriginal(candidate),
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(
+                            Icons.open_in_full_rounded,
+                            size: 16,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      left: 4,
+                      bottom: 4,
+                      right: 4,
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: ReviewChip(
+                          label: '相似度 $score',
+                          emphasized: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 4,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Tooltip(
+                        message: candidate.path,
+                        child: Text(
+                          filename,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.labelMedium,
+                        ),
+                      ),
+                      Tooltip(
+                        message: reason,
+                        child: Text(
+                          '匹配理由：$reason',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      if (candidate.onlyBox)
+                        const ReviewChip(label: '唯一有效框', warning: true)
+                      else if (others > 0)
+                        ReviewChip(label: '同帧其它框 $others')
+                      else if (candidate.seed)
+                        const ReviewChip(label: '当前选中框', emphasized: true)
+                      else if (candidate.species.isNotEmpty)
+                        ReviewChip(label: candidate.species),
+                      if (candidate.seed && (candidate.onlyBox || others > 0))
+                        Text(
+                          '当前选中框',
+                          style: theme.labelSmall?.copyWith(
+                            color: scheme.primary,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildFooter(
+    BuildContext context,
+    int selectedCount,
+    int fileCount,
+    int? groupCount,
+  ) {
     final scheme = Theme.of(context).colorScheme;
     final selectedText = Text(
-      '已选 $selectedCount 个',
+      selectedCount == 0
+          ? '尚未选择目标'
+          : '已选 $selectedCount 框 · $fileCount 文件 · ${groupCount == null
+                ? "分组待核对"
+                : groupCount == 1
+                ? "同一连拍组"
+                : "$groupCount 个连拍组"}',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
       key: const ValueKey('fp-selected-count'),
       style: Theme.of(
         context,
@@ -625,168 +661,9 @@ class _ReviewEmptyState extends StatelessWidget {
   }
 }
 
-class _ReviewCandidateCard extends StatelessWidget {
-  const _ReviewCandidateCard({
-    super.key,
-    required this.candidate,
-    required this.selected,
-    required this.active,
-    required this.wide,
-    required this.scoreText,
-    required this.checkboxKey,
-    required this.cropKey,
-    required this.originalButtonKey,
-    required this.onToggle,
-    required this.onActivate,
-    required this.onOpenOriginal,
-  });
-
-  final FalsePositiveCandidate candidate;
-  final bool selected;
-  final bool active;
-  final bool wide;
-  final String scoreText;
-  final Key checkboxKey;
-  final Key cropKey;
-  final Key originalButtonKey;
-  final ValueChanged<bool?> onToggle;
-  final VoidCallback onActivate;
-  final VoidCallback onOpenOriginal;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final reason = candidate.reason.trim().isEmpty
-        ? '未提供说明'
-        : candidate.reason.trim();
-    final filename = _displayFilename(candidate);
-    final otherBoxCount = _validOtherBoxes(candidate).length;
-    return Card(
-      margin: EdgeInsets.zero,
-      elevation: 0,
-      color: selected
-          ? scheme.secondaryContainer.withValues(alpha: 0.42)
-          : scheme.surfaceContainerLow,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
-        side: BorderSide(
-          color: active
-              ? scheme.primary
-              : scheme.outlineVariant.withValues(alpha: 0.55),
-          width: active ? 1.5 : 1,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(4, 8, 10, 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-              width: 40,
-              child: Checkbox(
-                key: checkboxKey,
-                value: selected,
-                onChanged: onToggle,
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-            ),
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: onActivate,
-              child: Tooltip(
-                message: wide ? '在右侧查看原图位置' : '查看原图位置',
-                child: _ImageBoxCrop(
-                  key: cropKey,
-                  path: candidate.previewPath ?? candidate.path,
-                  bbox: candidate.bbox,
-                  width: wide ? 92 : 104,
-                  height: wide ? 76 : 84,
-                  decodeWidth: wide ? 220 : 240,
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Tooltip(
-                          message: candidate.path.isEmpty
-                              ? filename
-                              : candidate.path,
-                          child: Text(
-                            filename,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleSmall,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      _MetaChip(label: '相似度 $scoreText', emphasized: true),
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    '匹配理由：$reason',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 3,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (candidate.species.trim().isNotEmpty)
-                        _MetaChip(label: candidate.species.trim()),
-                      if (candidate.frameIndex != null)
-                        _MetaChip(label: '帧 ${candidate.frameIndex}'),
-                      if (candidate.onlyBox)
-                        const Tooltip(
-                          message: '该帧没有其它有效框，标空后画面将无有效框。',
-                          child: _MetaChip(
-                            label: '唯一有效框',
-                            warning: true,
-                            icon: Icons.warning_amber_rounded,
-                          ),
-                        )
-                      else if (otherBoxCount > 0)
-                        _MetaChip(label: '同帧其它框 $otherBoxCount'),
-                      if (candidate.seed)
-                        _MetaChip(
-                          label: candidate.onlyBox ? '原始框' : '当前选中框',
-                          emphasized: !candidate.onlyBox,
-                        ),
-                      TextButton.icon(
-                        key: originalButtonKey,
-                        onPressed: onOpenOriginal,
-                        style: _compactTextButtonStyle(),
-                        icon: const Icon(
-                          Icons.center_focus_strong_rounded,
-                          size: 16,
-                        ),
-                        label: const Text('查看原图位置'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+String _reason(FalsePositiveCandidate candidate) {
+  final reason = candidate.reason.trim();
+  return reason.isEmpty ? '未提供说明' : reason.replaceFirst('跨事件同位置', '同机位同位置');
 }
 
 class _ReviewPreviewPane extends StatelessWidget {
@@ -799,180 +676,142 @@ class _ReviewPreviewPane extends StatelessWidget {
     required this.onOpenOriginal,
   });
 
-  final FalsePositiveCandidate? candidate;
+  final FalsePositiveCandidate candidate;
   final String scoreText;
   final bool selected;
   final int cacheWidth;
-  final VoidCallback? onOpenOriginal;
+  final VoidCallback onOpenOriginal;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final current = candidate;
-    if (current == null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Text(
-            '选择左侧候选框查看原图位置。',
-            textAlign: TextAlign.center,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: scheme.onSurfaceVariant,
-            ),
+    final reason = _reason(current);
+    final file = _displayFilename(current);
+    final meta = [
+      if (current.species.isNotEmpty) current.species,
+      if (current.frameIndex != null) '帧 ${current.frameIndex}',
+      scoreText,
+    ].join(' · ');
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxHeight < 330;
+        return Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: compact ? 4 : 10,
           ),
-        ),
-      );
-    }
-    final reason = current.reason.trim().isEmpty
-        ? '未提供说明'
-        : current.reason.trim();
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(child: Text('原图位置', style: theme.textTheme.titleMedium)),
-              if (selected) ...[
-                const _MetaChip(label: '已选', emphasized: true),
-                const SizedBox(width: 6),
-              ],
-              OutlinedButton.icon(
-                onPressed: onOpenOriginal,
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
+              Row(
+                children: [
+                  Expanded(
+                    child: Tooltip(
+                      message: '$file · $meta\n$reason',
+                      child: Text(
+                        compact ? '当前目标 · $file' : '原图位置',
+                        style: theme.textTheme.titleMedium,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ),
-                  minimumSize: const Size(0, 32),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                icon: const Icon(Icons.open_in_full_rounded, size: 16),
-                label: const Text('放大查看'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(16),
-              child: ColoredBox(
-                color: Colors.black,
-                child: _OriginalImageWithBox(
-                  candidate: current,
-                  cacheWidth: cacheWidth,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _ImageBoxCrop(
-                path: current.previewPath ?? current.path,
-                bbox: current.bbox,
-                width: 112,
-                height: 88,
-                decodeWidth: 260,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      _displayFilename(current),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '相似度 $scoreText',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: scheme.primary,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '匹配理由：$reason',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
+                  if (selected && constraints.maxWidth > 370) ...[
+                    const ReviewChip(label: '已选', emphasized: true),
+                    const SizedBox(width: 6),
                   ],
+                  OutlinedButton.icon(
+                    onPressed: onOpenOriginal,
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.open_in_full_rounded, size: 17),
+                    label: const Text('放大查看'),
+                  ),
+                ],
+              ),
+              SizedBox(height: compact ? 3 : 8),
+              Expanded(
+                flex: 5,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: ColoredBox(
+                    color: Colors.black,
+                    child: _OriginalImageWithBox(
+                      candidate: current,
+                      cacheWidth: cacheWidth,
+                    ),
+                  ),
                 ),
               ),
+              if (!compact) ...[
+                const SizedBox(height: 8),
+                Expanded(
+                  flex: 2,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _ImageBoxCrop(
+                        path: current.previewPath ?? current.path,
+                        bbox: current.bbox,
+                        width: math.min(128.0, constraints.maxWidth * .3),
+                        height: 100,
+                        decodeWidth: 260,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text(
+                              file,
+                              style: theme.textTheme.titleSmall,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              meta,
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: scheme.primary,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 3),
+                            Flexible(
+                              child: Tooltip(
+                                message: reason,
+                                child: Text(
+                                  reason,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ],
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MetaChip extends StatelessWidget {
-  const _MetaChip({
-    required this.label,
-    this.emphasized = false,
-    this.warning = false,
-    this.icon,
-  });
-
-  final String label;
-  final bool emphasized;
-  final bool warning;
-  final IconData? icon;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final foreground = warning
-        ? scheme.onErrorContainer
-        : emphasized
-        ? scheme.onPrimaryContainer
-        : scheme.onSurfaceVariant;
-    final background = warning
-        ? scheme.errorContainer
-        : emphasized
-        ? scheme.primaryContainer
-        : scheme.surfaceContainerHighest;
-    final text = Text(
-      label,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: theme.textTheme.labelSmall?.copyWith(
-        color: foreground,
-        fontWeight: warning || emphasized ? FontWeight.w600 : null,
-      ),
-    );
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(999),
-        border: warning
-            ? Border.all(color: scheme.error.withValues(alpha: 0.35))
-            : null,
-      ),
-      child: icon == null
-          ? text
-          : Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(icon, size: 13, color: foreground),
-                const SizedBox(width: 3),
-                text,
-              ],
-            ),
+        );
+      },
     );
   }
 }
@@ -992,11 +831,11 @@ class _BatchCandidateSummary {
 class _BatchFalsePositiveConfirmDialog extends StatefulWidget {
   const _BatchFalsePositiveConfirmDialog({
     required this.candidates,
-    required this.crossGroup,
+    required this.groupCount,
   });
 
   final List<_BatchCandidateSummary> candidates;
-  final bool crossGroup;
+  final int? groupCount;
 
   @override
   State<_BatchFalsePositiveConfirmDialog> createState() =>
@@ -1012,6 +851,8 @@ class _BatchFalsePositiveConfirmDialogState
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final count = widget.candidates.length;
+    final needsCheck = widget.groupCount != 1;
+    final unknown = widget.groupCount == null;
     final previewCount = math.min(4, count);
     final uniqueCount = widget.candidates
         .where((candidate) => candidate.onlyBox)
@@ -1083,7 +924,7 @@ class _BatchFalsePositiveConfirmDialogState
                   ),
                 ),
               ],
-              if (widget.crossGroup) ...[
+              if (needsCheck) ...[
                 const SizedBox(height: 12),
                 Container(
                   padding: const EdgeInsets.all(10),
@@ -1098,7 +939,9 @@ class _BatchFalsePositiveConfirmDialogState
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          '当前为机位相似复核，所选 ${widget.candidates.length} 个框可能来自多个独立事件。跨组标空会同时影响这些事件，请确认后再继续。',
+                          unknown
+                              ? '部分文件缺少分组信息，无法确认是否属于同一连拍组，请核对后继续。'
+                              : '所选 $count 个框分属 ${widget.groupCount} 个连拍组。请核对各组后再批量标空。',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: scheme.onErrorContainer,
                           ),
@@ -1114,7 +957,7 @@ class _BatchFalsePositiveConfirmDialogState
                       setState(() => _crossConfirmed = value == true),
                   contentPadding: EdgeInsets.zero,
                   controlAffinity: ListTileControlAffinity.leading,
-                  title: const Text('我确认跨组标空'),
+                  title: Text(unknown ? '已核对所选文件，确认标空' : '我确认跨组标空'),
                 ),
               ],
             ],
@@ -1129,7 +972,7 @@ class _BatchFalsePositiveConfirmDialogState
         ),
         FilledButton(
           key: const ValueKey('fp-confirm-batch'),
-          onPressed: widget.crossGroup && !_crossConfirmed
+          onPressed: needsCheck && !_crossConfirmed
               ? null
               : () => Navigator.of(context).pop(true),
           style: FilledButton.styleFrom(
@@ -1573,7 +1416,6 @@ String _otherSpeciesLabel(String species) {
 
 class _ImageBoxCrop extends StatelessWidget {
   const _ImageBoxCrop({
-    super.key,
     required this.path,
     required this.bbox,
     required this.width,
@@ -1803,13 +1645,13 @@ class _ImageUnavailable extends StatelessWidget {
     if (detailed) {
       return Center(
         child: Padding(
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.all(4),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
                 Icons.image_not_supported_outlined,
-                size: 48,
+                size: 24,
                 color: scheme.onSurfaceVariant,
               ),
               const SizedBox(height: 12),
@@ -2405,7 +2247,7 @@ class _FalsePositiveSettingsDialogState
                       ),
                       if (forgotten) ...[
                         const SizedBox(width: 6),
-                        const _MetaChip(label: '保存后忘记', emphasized: true),
+                        const ReviewChip(label: '保存后忘记', emphasized: true),
                       ],
                     ],
                   ),
@@ -2680,15 +2522,6 @@ class _MatchModeRow extends StatelessWidget {
       ],
     );
   }
-}
-
-ButtonStyle _compactTextButtonStyle() {
-  return TextButton.styleFrom(
-    visualDensity: VisualDensity.compact,
-    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-    minimumSize: const Size(0, 30),
-    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-  );
 }
 
 String _displayFilename(FalsePositiveCandidate candidate) {

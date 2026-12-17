@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../utils/species_search.dart';
 import 'app_menu_style.dart';
 
 class ValidationTargets {
@@ -239,6 +240,7 @@ class _TargetPickerState extends State<_TargetPicker> {
   late final clusters = {...widget.selected.clusters};
   List<String> names = const [];
   List<int> numbers = const [];
+  SpeciesSearchIndex speciesIndex = SpeciesSearchIndex(const <String>[]);
   String nameQuery = '';
   String numberQuery = '';
 
@@ -257,24 +259,27 @@ class _TargetPickerState extends State<_TargetPicker> {
   void _updateChoices() {
     final available = widget.available;
     if (available == null) {
+      names = const [];
+      numbers = const [];
+      speciesIndex = SpeciesSearchIndex(const <String>[]);
       nameQuery = '';
       numberQuery = '';
       return;
     }
     names = available.species.toList()..sort();
     numbers = available.clusters.toList()..sort();
+    speciesIndex = SpeciesSearchIndex(names);
     species.retainAll(available.species);
     clusters.retainAll(available.clusters);
   }
 
   Widget choices<T>({
     required String title,
-    required String hint,
     required List<T> values,
     required int total,
     required Set<T> selected,
     required String Function(T) label,
-    required ValueChanged<String> search,
+    required Widget searchField,
   }) {
     return Expanded(
       child: Column(
@@ -298,15 +303,7 @@ class _TargetPickerState extends State<_TargetPicker> {
               ),
             ],
           ),
-          TextField(
-            decoration: InputDecoration(
-              isDense: true,
-              hintText: hint,
-              prefixIcon: const Icon(Icons.search_rounded, size: 20),
-              border: const OutlineInputBorder(),
-            ),
-            onChanged: (text) => setState(() => search(text.trim())),
-          ),
+          searchField,
           const SizedBox(height: 6),
           Expanded(
             child: values.isEmpty
@@ -375,21 +372,25 @@ class _TargetPickerState extends State<_TargetPicker> {
                     choices<String>(
                       title: '物种',
                       total: names.length,
-                      hint: '搜索物种',
-                      values: names
-                          .where(
-                            (name) => name.toLowerCase().contains(nameQuery),
-                          )
-                          .toList(),
+                      values: speciesIndex.search(nameQuery),
                       selected: species,
                       label: (name) => name,
-                      search: (text) => nameQuery = text.toLowerCase(),
+                      searchField: TextField(
+                        key: const ValueKey('validation-group-species-search'),
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          hintText: '搜索物种',
+                          prefixIcon: Icon(Icons.search_rounded, size: 20),
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (text) =>
+                            setState(() => nameQuery = text.trim()),
+                      ),
                     ),
                     const VerticalDivider(width: 32),
                     choices<int>(
                       title: '聚类簇',
                       total: numbers.length,
-                      hint: '搜索簇编号',
                       values: numbers
                           .where(
                             (n) =>
@@ -399,9 +400,19 @@ class _TargetPickerState extends State<_TargetPicker> {
                           .toList(),
                       selected: clusters,
                       label: (n) => '簇$n',
-                      search: (text) => numberQuery = text.replaceFirst(
-                        RegExp(r'^簇?\s*#?\s*'),
-                        '',
+                      searchField: TextField(
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          hintText: '搜索簇编号',
+                          prefixIcon: Icon(Icons.search_rounded, size: 20),
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (text) => setState(() {
+                          numberQuery = text.trim().replaceFirst(
+                            RegExp(r'^簇?\s*#?\s*'),
+                            '',
+                          );
+                        }),
                       ),
                     ),
                   ],

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -37,6 +38,8 @@ Future<void> _openReview(
   required bool burst,
   required ValueChanged<List<FalsePositiveCandidate>?> onResult,
   Size size = const Size(600, 750),
+  Map<String, String> burstKeys = const {},
+  Future<Uint8List> Function(String)? loadThumbnail,
 }) async {
   _setScreen(tester, size);
   await tester.pumpWidget(
@@ -50,6 +53,8 @@ Future<void> _openReview(
                   context,
                   candidates: candidates,
                   burst: burst,
+                  burstKeys: burstKeys,
+                  loadThumbnail: loadThumbnail,
                 ),
               );
             },
@@ -327,17 +332,32 @@ void main() {
         isFalse,
       );
 
-      final highTop = tester
-          .getTopLeft(find.byKey(const ValueKey('fp-candidate-card-2')))
-          .dy;
-      final seedTop = tester
-          .getTopLeft(find.byKey(const ValueKey('fp-candidate-card-1')))
-          .dy;
-      final lowTop = tester
-          .getTopLeft(find.byKey(const ValueKey('fp-candidate-card-0')))
-          .dy;
-      expect(highTop, lessThan(seedTop));
-      expect(seedTop, lessThan(lowTop));
+      Offset position(int i) =>
+          tester.getTopLeft(find.byKey(ValueKey('fp-candidate-card-$i')));
+      final high = position(2);
+      expect(position(1).dy, high.dy);
+      expect(position(1).dx, greaterThan(high.dx));
+      expect(position(0).dx, greaterThan(position(1).dx));
+      await tester.tap(find.byKey(const ValueKey('fp-sort-direction')));
+      await tester.pumpAndSettle();
+      expect(position(0), high);
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(const ValueKey('fp-candidate-checkbox-1')),
+            )
+            .value,
+        isTrue,
+      );
+      final thumbnailSlider = tester.widget<Slider>(
+        find.byKey(const ValueKey('fp-thumbnail-size')),
+      );
+      thumbnailSlider.onChanged!(200);
+      await tester.pumpAndSettle();
+      expect(find.text('200px'), findsOneWidget);
+      thumbnailSlider.onChanged!(140);
+      await tester.pumpAndSettle();
+      await _flushPreviewReads(tester);
 
       expect(find.text('frame_02.png'), findsOneWidget);
       expect(find.text('frame_01.mp4'), findsOneWidget);
@@ -367,7 +387,10 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('原图位置'), findsOneWidget);
-      final overlay = find.byKey(const ValueKey('fp-original-box-overlay'));
+      final overlay = find.descendant(
+        of: find.byKey(const ValueKey('fp-original-location-dialog')),
+        matching: find.byKey(const ValueKey('fp-original-box-overlay')),
+      );
       await _waitForFinder(tester, overlay);
       expect(overlay, findsOneWidget);
       await tester.tap(find.byTooltip('关闭原图位置'));
@@ -506,7 +529,8 @@ void main() {
       await _flushPreviewReads(tester);
       expect(find.byKey(const ValueKey('fp-confirm-dialog')), findsOneWidget);
       expect(find.text('将把 2 个框标记为空 / 误检。请确认名单：'), findsOneWidget);
-      expect(find.textContaining('多个独立事件'), findsOneWidget);
+      expect(find.textContaining('无法确认是否属于同一连拍组'), findsOneWidget);
+      expect(find.text('我确认跨组标空'), findsNothing);
       expect(
         find.byKey(const ValueKey('fp-confirm-cross-group')),
         findsOneWidget,
@@ -541,6 +565,103 @@ void main() {
       expect(find.byKey(const ValueKey('fp-review-dialog')), findsNothing);
     },
   );
+
+  testWidgets(
+    'a large camera review requests only visible crops and keeps the current preview',
+    (tester) async {
+      final file = _writeImage('camera/seed.png');
+      final bytes = File(file).readAsBytesSync();
+      final loads = <String>[];
+      await _openReview(
+        tester,
+        candidates: [
+          for (var i = 0; i < 500; i++)
+            FalsePositiveCandidate(
+              path: file,
+              observationId: 'dinov3:$i',
+              score: 1 - i / 500,
+              bbox: const [.1, .1, .7, .7],
+              frameIndex: i,
+              seed: i == 0,
+            ),
+        ],
+        burst: false,
+        size: const Size(1260, 780),
+        loadThumbnail: (id) async {
+          loads.add(id);
+          return bytes;
+        },
+        onResult: (_) {},
+      );
+      expect(loads.length, inInclusiveRange(2, 60));
+      expect(find.byKey(const ValueKey('fp-candidate-card-499')), findsNothing);
+      final initial = loads.length;
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-crop-1')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('帧 1 ·'), findsOneWidget);
+      expect(loads.length, initial);
+      await tester.drag(
+        find.byKey(const ValueKey('fp-grid-scroll')),
+        const Offset(0, -720),
+      );
+      await tester.pumpAndSettle();
+      expect(loads.length, greaterThan(initial));
+      expect(loads.length, lessThan(500));
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets('camera scope checks selected bursts, not the number of files', (
+    tester,
+  ) async {
+    final entries = [
+      for (final n in ['0415', '0416', '0417', '0419'])
+        FalsePositiveCandidate(
+          path: _writeImage('03/IMAG$n.JPG'),
+          observationId: n,
+          bbox: const [.1, .2, .4, .6],
+          score: n == '0419' ? .7 : .95,
+          seed: n == '0415',
+          reason: '跨事件同位置',
+        ),
+    ];
+    List<FalsePositiveCandidate>? submitted;
+    await _openReview(
+      tester,
+      candidates: entries,
+      burst: false,
+      burstKeys: {
+        for (final c in entries) c.path: c.observationId == '0419' ? 'B' : 'A',
+      },
+      size: const Size(1260, 780),
+      onResult: (v) => submitted = v,
+    );
+    Future<void> press(String key) async {
+      await tester.tap(find.byKey(ValueKey(key)));
+      await tester.pumpAndSettle();
+    }
+
+    expect(find.textContaining('跨事件同位置'), findsNothing);
+    await press('fp-select-all');
+    expect(find.textContaining('2 个连拍组'), findsOneWidget);
+    await press('fp-batch-submit');
+    expect(find.text('我确认跨组标空'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.byKey(const ValueKey('fp-confirm-batch')))
+          .onPressed,
+      isNull,
+    );
+    await press('fp-confirm-cancel');
+    await press('fp-candidate-checkbox-3');
+    expect(find.textContaining('同一连拍组'), findsOneWidget);
+    await press('fp-batch-submit');
+    expect(find.byKey(const ValueKey('fp-confirm-cross-group')), findsNothing);
+    await press('fp-confirm-batch');
+    expect(submitted?.map((c) => c.observationId), ['0415', '0416', '0417']);
+  });
 
   testWidgets(
     'unique-box candidates stay unselected by bulk controls but allow manual confirmation',

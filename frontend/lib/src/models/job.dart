@@ -135,6 +135,7 @@ class DetectionItem {
     this.detectionData = const <String, dynamic>{},
     this.error,
     this.validated,
+    this.reviewStatus,
     this.previewGroupingTime,
   });
 
@@ -168,6 +169,7 @@ class DetectionItem {
           const <String, dynamic>{},
       error: json['error'] as String?,
       validated: json['validated'] as bool?,
+      reviewStatus: json['review_status'] as String?,
     );
   }
 
@@ -185,6 +187,9 @@ class DetectionItem {
   final Map<String, dynamic> detectionData;
   final String? error;
   final bool? validated;
+
+  /// Read-only reconciliation. Never use it as an explicit whole-image edit.
+  final String? reviewStatus;
 
   /// Lazy detail loading must not change the current scan's sequence. This
   /// snapshot is session-local; a fresh scan can adopt new capture metadata.
@@ -207,6 +212,7 @@ class DetectionItem {
         fileType != previous.fileType ||
         error != previous.error ||
         validated != previous.validated ||
+        reviewStatus != previous.reviewStatus ||
         confidence != previous.confidence ||
         !identical(species, previous.species) ||
         !identical(detectionBoxes, previous.detectionBoxes)) {
@@ -251,6 +257,7 @@ class DetectionItem {
       },
       error: error,
       validated: validated,
+      reviewStatus: reviewStatus,
       previewGroupingTime: groupingTime,
     );
   }
@@ -309,6 +316,7 @@ class DetectionItem {
       detectionData: update.detectionData,
       error: update.error,
       validated: update.validated,
+      reviewStatus: update.reviewStatus,
       // Batch targets may not have had their preview loaded yet.
       previewGroupingTime: groupingTime,
     );

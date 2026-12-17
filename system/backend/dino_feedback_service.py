@@ -77,6 +77,11 @@ def apply_box_feedback(request: Any) -> dict[str, Any]:
 
 
 def revert_feedback_operation(request: Any) -> dict[str, Any]:
+    operation_id = str(getattr(request, "feedback_operation_id", "") or "").strip()
+    if operation_id.startswith("cr:"):
+        from .cluster_review import revert_cluster_review
+
+        return revert_cluster_review(request)
     from system.dinov3.observation_support import revert_dinov3_feedback_operation
 
     return revert_dinov3_feedback_operation(request)

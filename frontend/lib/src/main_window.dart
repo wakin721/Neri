@@ -38,6 +38,7 @@ import 'utils/media_display_order.dart';
 import 'utils/directory_browsing_scope.dart';
 import 'utils/preview_snapshot_cache.dart';
 import 'utils/preview_change_refresh.dart';
+import 'utils/species_search.dart';
 import 'widgets/retained_tab.dart';
 import 'widgets/app_menu_style.dart';
 import 'widgets/validation_group_menu.dart';
@@ -171,6 +172,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   int _previewChangesContextVersion = 0;
   final _scopedPreviewSnapshots = <String, List<DetectionItem>>{};
   int _previewContentVersion = 0;
+  int _previewEditVersion = 0;
   int _startSettingsRevision = 0;
   int _backendStartupGeneration = 0;
   int _closeFlowId = 0;
@@ -2231,12 +2233,14 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     bool rootScan = false,
   }) async {
     final version = _previewContentVersion;
+    final editVersion = _previewEditVersion;
     bool current() =>
         mounted &&
         !_closeFlowBlocksBackendStartup &&
         _inputController.text.trim() == root &&
         startupGeneration == _backendStartupGeneration &&
         version == _previewContentVersion &&
+        editVersion == _previewEditVersion &&
         (rootScan
             ? requestId == _rootPreviewRequestId
             : requestId == _previewRefreshRequestId &&
@@ -2564,8 +2568,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   void _patchPreviewCache(List<DetectionItem> updates) {
     if (updates.isEmpty) return;
-    // Invalidate in-flight disk reads, without triggering a fresh scan.
-    _previewContentVersion++;
+    // Cancel stale disk reads without invalidating every validation group.
+    _previewEditVersion++;
     final root = _inputController.text.trim();
     if (root.isEmpty || _previewCache.maxBytes == 0) return;
     final rootKey = previewPathKey(root);
@@ -2898,6 +2902,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       }
       if (settingsChanged) {
         unawaited(_applyPreviewCacheSettings(settings));
+        _warmSpeciesSearch(settings);
       }
 
       // 清理加载状态
@@ -3004,6 +3009,23 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     } finally {
       if (mounted) setState(() => _settingsSaving = false);
     }
+  }
+
+  int _speciesWarmupGeneration = 0;
+
+  void _warmSpeciesSearch(NeriSettings settings) {
+    if (settings.speciesTypes.isEmpty) return;
+    final generation = ++_speciesWarmupGeneration;
+    final slices = SpeciesSearchIndex.warmUp(
+      settings.speciesTypes.keys,
+    ).iterator;
+    void step(Duration _) {
+      if (!mounted || generation != _speciesWarmupGeneration) return;
+      if (slices.moveNext())
+        WidgetsBinding.instance.scheduleFrameCallback(step);
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback(step);
   }
 
   Future<void> _applyPreviewCacheSettings(NeriSettings settings) =>

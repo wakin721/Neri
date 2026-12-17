@@ -2247,7 +2247,7 @@ def find_candidates(
                 score = 0.35 * spatial.score + 0.40 * target_score + 0.25 * background_score
                 if score < 0.58:
                     continue
-                reason = _format_visual_reason("跨事件同位置", spatial, target_match, background_match)
+                reason = _format_visual_reason("同机位同位置", spatial, target_match, background_match)
             if video_review:
                 score = min(score, 0.88)
                 reason = "视频待复核；" + reason

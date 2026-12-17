@@ -13,6 +13,8 @@ class RejectionCluster {
     this.runId = '',
     this.reviewUnit = '',
     this.representativeRank = 0,
+    this.centerSimilarity,
+    this.membershipStrength,
   });
 
   factory RejectionCluster.fromJson(Map<String, dynamic> json) {
@@ -31,6 +33,10 @@ class RejectionCluster {
       runId: json['run_id']?.toString() ?? '',
       reviewUnit: json['review_unit']?.toString() ?? '',
       representativeRank: (json['representative_rank'] as num?)?.toInt() ?? 0,
+      centerSimilarity: _finiteDouble(
+        json['center_similarity'] ?? json['centroid_similarity'],
+      ),
+      membershipStrength: _finiteDouble(json['membership_strength']),
     );
   }
 
@@ -45,6 +51,8 @@ class RejectionCluster {
   final String runId;
   final String reviewUnit;
   final int representativeRank;
+  final double? centerSimilarity;
+  final double? membershipStrength;
 
   bool get isFailed => status == 'failed';
   bool get isClustered => !isFailed && !isNoise && number > 0 && id.isNotEmpty;
@@ -56,6 +64,13 @@ class RejectionCluster {
     }
     return isNoiseFlag || eventCount < minClusterEvents || !densityVerified;
   }
+}
+
+double? _finiteDouble(Object? value) {
+  final parsed = value is num
+      ? value.toDouble()
+      : double.tryParse(value?.toString() ?? '');
+  return parsed != null && parsed.isFinite ? parsed : null;
 }
 
 class ClusterLearningResult {

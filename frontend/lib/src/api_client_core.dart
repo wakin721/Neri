@@ -113,6 +113,36 @@ class NeriApiClient {
     );
   }
 
+  Future<DinoClusterReviewResult> reviewDinoCluster({
+    required String inputPath,
+    required String classificationModelPath,
+    required String clusterId,
+    required List<String> observationIds,
+    required Map<String, List<double>> previousBoxes,
+    required String speciesName,
+    required String feedbackOperationId,
+  }) async {
+    final response = await _httpClient
+        .post(
+          _uri('/api/dino/feedback/cluster-review'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({
+            'input_path': inputPath,
+            'classification_model_path': classificationModelPath,
+            'cluster_id': clusterId,
+            'observation_ids': observationIds,
+            'previous_boxes': previousBoxes,
+            'species_name': speciesName,
+            'feedback_operation_id': feedbackOperationId,
+          }),
+        )
+        .timeout(const Duration(minutes: 2));
+    _ensureSuccess(response);
+    return DinoClusterReviewResult.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
   Future<Map<String, RejectionCluster>> fetchDinoRejectionClusters(
     String classificationModelPath,
     List<String> observationIds,
@@ -203,6 +233,18 @@ class NeriApiClient {
             'classification_model_path': classificationModelPath,
           },
         );
+    final response = await _httpClient.get(uri);
+    _ensureSuccess(response);
+    return response.bodyBytes;
+  }
+
+  Future<Uint8List> fetchDinoObservationReviewImage(
+    String observationId, {
+    required bool context,
+  }) async {
+    final uri = _uri(
+      '/api/dino/feedback/observations/${Uri.encodeComponent(observationId)}/review-image',
+    ).replace(queryParameters: {'context': context ? 'true' : 'false'});
     final response = await _httpClient.get(uri);
     _ensureSuccess(response);
     return response.bodyBytes;

@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import '../utils/species_search.dart';
+import 'species_autocomplete.dart';
 
 class ClusterReviewFrame {
   const ClusterReviewFrame(this.id, this.filename, this.unit, this.rank);
@@ -18,9 +20,11 @@ class PartZoomReviewDialog extends StatefulWidget {
   const PartZoomReviewDialog({
     super.key,
     required this.frames,
+    this.existingSpecies = const [],
     required this.loadImage,
   });
   final List<ClusterReviewFrame> frames;
+  final List<String> existingSpecies;
   final Future<Uint8List> Function(String id) loadImage;
 
   @override
@@ -35,6 +39,7 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
   final frameIndex = <String, int>{};
   final groups = <String, List<ClusterReviewFrame>>{};
   final species = TextEditingController();
+  late final _search = SpeciesSearchIndex(widget.existingSpecies);
 
   @override
   void initState() {
@@ -67,10 +72,12 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
         )
         .toList();
     final requiredUnits = retained.take(3).toSet();
+    final resolved = _search.resolve(species.text);
     final ready =
         requiredUnits.isNotEmpty &&
         requiredUnits.every(confirmed.containsKey) &&
-        species.text.trim().isNotEmpty;
+        resolved != null &&
+        resolved.isNotEmpty;
     return AlertDialog(
       title: const Text('按簇审核'),
       content: SizedBox(
@@ -78,10 +85,14 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
         height: 480,
         child: Column(
           children: [
-            TextField(
+            SpeciesAutocomplete(
+              index: _search,
               controller: species,
               onChanged: (_) => setState(confirmed.clear),
-              decoration: const InputDecoration(labelText: '簇内物种'),
+              decoration: const InputDecoration(
+                labelText: '簇内物种',
+                hintText: '物种名、拼音或首字母',
+              ),
             ),
             Align(
               alignment: Alignment.centerLeft,
@@ -224,7 +235,7 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
               ? () => Navigator.pop(
                   context,
                   ClusterReviewSelection(
-                    species.text.trim(),
+                    resolved,
                     [
                       for (final u in retained)
                         for (final f in groups[u]!)

@@ -662,6 +662,10 @@ class ProcessingJobManager:
                 data = normalize_detector_categories(item.detection_data, human_confirmed=item.validated is True)
                 if data is not item.detection_data:
                     results[index] = _apply_detection_data(item, data)
+                elif item.review_status is None:
+                    results[index] = _apply_detection_data(item, data) if data else item.model_copy(
+                        update={"review_status": "pending"},
+                    )
         return job.model_copy(
             update={
                 "active": job_id in self._active_job_ids,
@@ -1976,6 +1980,7 @@ def _build_fast_metadata_item(path: Path) -> DetectionItem:
         file_type=path.suffix.lower().lstrip("."),
         modified_at=_file_modified_at(path),
         size_bytes=_file_size(path),
+        review_status="pending",
     )
 
 
@@ -1994,6 +1999,7 @@ def _build_metadata_item(path: Path) -> DetectionItem:
             size_bytes=size_bytes,
             date_taken=capture_time.get("date_taken"),
             detection_data={"capture_time": capture_time},
+            review_status="pending",
         )
 
     try:
@@ -2021,6 +2027,7 @@ def _build_metadata_item(path: Path) -> DetectionItem:
             width=int(width) if width else None,
             height=int(height) if height else None,
             size_bytes=size_bytes,
+            review_status="pending",
         )
     except Exception as exc:  # noqa: BLE001 - per-file errors should not fail the whole job
         return DetectionItem(
@@ -2030,6 +2037,7 @@ def _build_metadata_item(path: Path) -> DetectionItem:
             modified_at=_file_modified_at(path),
             size_bytes=size_bytes,
             error=str(exc),
+            review_status="pending",
         )
 
 
@@ -2444,9 +2452,14 @@ def _apply_validation_state(
     filename: str,
     validation_index: dict[str, bool],
 ) -> DetectionItem:
-    if filename not in validation_index:
+    updates: dict[str, Any] = {}
+    if filename in validation_index:
+        updates["validated"] = validation_index[filename]
+    if item.review_status is None:
+        updates["review_status"] = "pending"
+    if not updates:
         return item
-    return item.model_copy(update={"validated": validation_index[filename]})
+    return item.model_copy(update=updates)
 
 
 def _value_from_keys(data: dict[str, Any], keys: Iterable[str]) -> Any:
@@ -2636,12 +2649,13 @@ def _boxes_from_tracks(raw_tracks: Any) -> list[dict[str, Any]]:
 
 
 def _apply_detection_data(item: DetectionItem, detection_data: dict[str, Any]) -> DetectionItem:
-    from .annotation_review import with_annotation_review
+    from .annotation_review import review_status_from_reviewed_data, with_annotation_review
     from .dinov3_image_feedback import restore_frozen_image_labels
     from system.dinov3.detection_categories import normalize_detector_categories
     detection_data = restore_frozen_image_labels(detection_data, Path(item.path))
     detection_data = normalize_detector_categories(detection_data, human_confirmed=item.validated is True)
     detection_data = with_annotation_review(Path(item.path), detection_data, item.validated is True)
+    status = review_status_from_reviewed_data(detection_data)
     if "fp_features" in detection_data:
         detection_data = {k: v for k, v in detection_data.items() if k != "fp_features"}
     boxes = _normalize_detection_boxes(detection_data, file_path=item.path)
@@ -2656,6 +2670,7 @@ def _apply_detection_data(item: DetectionItem, detection_data: dict[str, Any]) -
             "confidence": confidence,
             "detection_boxes": boxes,
             "detection_data": detection_data,
+            "review_status": status,
             **({"error": detection_data["error"]} if "error" in detection_data else {}),
         }
     )
@@ -3543,9 +3558,9 @@ def mark_validation_items(request: ValidationBatchMarkRequest) -> list[Detection
         updates.append((path, detection_data, validated))
 
         item = _build_fast_metadata_item(path)
+        item = item.model_copy(update={"validated": validated})
         if detection_data:
             item = _apply_detection_data(item, detection_data)
-        item = item.model_copy(update={"validated": validated})
         updated_items.append(item)
 
         if request.species_type is not None:
@@ -3729,12 +3744,18 @@ def export_validation_data(request: ValidationExportRequest) -> ValidationExport
 
     from .false_positive import annotate_records
     annotated_records = annotate_records(records, validated, for_export=True)
+    from .annotation_review import review_status_from_reviewed_data
 
     for path in files:
         metadata = metadata_by_path[path]
         detection_data = annotated_records.get(path, records.get(path))
         if detection_data:
             metadata.update({key: value for key, value in detection_data.items() if key != "fp_features"})
+        metadata["review_status"] = (
+            review_status_from_reviewed_data(detection_data)
+            if detection_data
+            else "pending"
+        )
         metadata["文件名"] = path.name
         metadata["格式"] = path.suffix.lstrip(".").upper()
         metadata["相对路径"] = path.relative_to(relative_root).as_posix()

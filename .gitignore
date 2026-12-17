@@ -188,3 +188,11 @@ frontend/windows/runner/*
 /res/model/cls/user/partzoom-assets/
 !tests/test_partzoom_review.py
 !frontend/test/partzoom_review_test.dart
+
+# Batch review, species search and validation status
+!frontend/test/cluster_batch_review_test.dart
+!frontend/test/species_search_inputs_test.dart
+!frontend/test/species_search_test.dart
+!/tests/test_cluster_images.py
+!/tests/test_cluster_review.py
+!/tests/test_review_status.py

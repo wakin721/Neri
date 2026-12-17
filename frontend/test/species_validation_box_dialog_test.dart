@@ -13,6 +13,7 @@ import 'package:neri_flutter/src/api_client.dart';
 import 'package:neri_flutter/src/app_theme.dart';
 import 'package:neri_flutter/src/main_window.dart';
 import 'package:neri_flutter/src/models/job.dart';
+import 'package:neri_flutter/src/utils/validation_status.dart';
 import 'package:neri_flutter/src/models/settings.dart';
 import 'package:neri_flutter/src/screens/species_validation_screen.dart';
 import 'package:neri_flutter/src/screens/preview_screen.dart';
@@ -35,6 +36,177 @@ void main() {
   });
 
   tearDown(() async => directory.delete(recursive: true));
+
+  const sampled = {
+    '物种名称': '空',
+    'video_mode': 'fast',
+    'sequence_completed': true,
+    'sequence_status': 'complete',
+    'sampled_frames': [0, 165, 329],
+    'total_frames': 330,
+    'total_frames_processed': 330,
+    '检测框': [],
+  };
+
+  test(
+    'legacy feedback reconciles all original boxes without setting validated',
+    () {
+      DetectionItem legacy(
+        List<Map<String, dynamic>> boxes, {
+        bool risk = false,
+      }) => DetectionItem(
+        filename: 'a.jpg',
+        path: imagePath,
+        fileType: 'jpg',
+        validated: false,
+        detectionData: {
+          '检测框': boxes,
+          if (risk) 'annotation_review': {'kind': 'risk'},
+        },
+      );
+      const rabbit = {
+        '物种': '中亚兔',
+        'feedback_status': 'confirmed',
+        'label_source': 'cluster_review',
+      };
+      const empty = {
+        '物种': '空',
+        'feedback_status': 'confirmed',
+        'label_source': 'box_annotation',
+      };
+      const automatic = {
+        '物种': 'Unknown',
+        'false_positive': {'level': 'high', 'exclude': true},
+      };
+      final complete = legacy([rabbit, empty]);
+      expect(complete.effectiveReview, ReviewState.complete);
+      expect(complete.validated, isFalse);
+      expect(legacy([empty]).effectiveReview, ReviewState.empty);
+      expect(legacy([empty], risk: true).effectiveReview, ReviewState.review);
+      expect(legacy([rabbit, automatic]).effectiveReview, ReviewState.partial);
+      expect(legacy([automatic]).effectiveReview, ReviewState.pending);
+      expect(legacy([]).effectiveReview, ReviewState.pending);
+      final changed = DetectionItem.fromJson({
+        'path': imagePath,
+        'review_status': 'partial',
+      });
+      expect(
+        complete.mergeValidationUpdate(changed).reviewSummary('0.47'),
+        '部分校验',
+      );
+      expect(changed.mergePreviewMetadata(complete).reviewStatus, 'partial');
+      expect(
+        changed.mergeValidationUpdate(legacy([])).effectiveReview,
+        ReviewState.pending,
+      );
+    },
+  );
+
+  test(
+    'sampled empty video requires a successful run and no hidden targets',
+    () {
+      DetectionItem video(Map<String, dynamic> extra) => DetectionItem(
+        filename: 'a.mov',
+        path: 'a.mov',
+        fileType: 'mov',
+        detectionData: {...sampled, ...extra},
+      );
+      expect(video({}).sampledWithoutTarget, isTrue);
+      expect(video({}).effectiveReview.completed, isFalse);
+      for (final extra in [
+        {'sequence_status': 'failed'},
+        {'sequence_pending': true},
+        {'error': 'decode'},
+        {'total_frames_processed': 2},
+        {'sampled_frames': []},
+        {
+          '检测框': [
+            {'物种': 'Unknown'},
+          ],
+        },
+        {
+          'species_votes': {'赤狐': 1},
+        },
+        {
+          'annotation_review': {'kind': 'conflict'},
+        },
+      ]) {
+        expect(video(extra).sampledWithoutTarget, isFalse, reason: '$extra');
+      }
+    },
+  );
+
+  testWidgets(
+    'cluster-confirmed burst completes with a sampled video and reopens on undo',
+    (tester) async {
+      _setSize(tester, 1280);
+      final api = NeriApiClient(
+        httpClient: MockClient((_) async => _jsonResponse({})),
+      );
+      addTearDown(api.close);
+      for (final i in [1, 2, 3]) {
+        File(imagePath).copySync('${directory.path}/$i.png');
+      }
+      Future<void> show({bool undo = false, bool videoTarget = false}) async {
+        final items = [
+          for (final i in [1, 2, 3])
+            DetectionItem(
+              filename: '$i.png',
+              path: '${directory.path}/$i.png',
+              fileType: 'png',
+              dateTaken: '2026-01-01T07:13:0$i',
+              width: 10,
+              height: 10,
+              validated: false,
+              species: const ['中亚兔'],
+              detectionData: const {
+                '物种名称': '中亚兔',
+                '最低置信度': '0.473',
+                '物种数量': '1',
+              },
+              detectionBoxes: [
+                DetectionBox(
+                  species: '中亚兔',
+                  bbox: const [1, 1, 8, 8],
+                  confidence: 0.473,
+                  feedbackStatus: undo && i == 3 ? null : 'confirmed',
+                ),
+              ],
+            ),
+          DetectionItem(
+            filename: '4.mov',
+            path: '${directory.path}/4.mov',
+            fileType: 'mov',
+            dateTaken: '2026-01-01T07:13:05',
+            detectionData: sampled,
+            detectionBoxes: videoTarget
+                ? const [
+                    DetectionBox(species: 'Unknown', bbox: [1, 1, 8, 8]),
+                  ]
+                : const [],
+          ),
+        ];
+        await tester.pumpWidget(
+          _screen(
+            api,
+            directory.path,
+            items.first,
+            itemsOverride: items,
+            autoGroup: true,
+          ),
+        );
+        await _waitForImage(tester);
+      }
+
+      await show();
+      expect(find.byIcon(Icons.pending_actions_rounded), findsNothing);
+      expect(find.textContaining('置信度: 人工校验'), findsOneWidget);
+      await show(undo: true);
+      expect(find.byIcon(Icons.pending_actions_rounded), findsOneWidget);
+      await show(videoTarget: true);
+      expect(find.byIcon(Icons.pending_actions_rounded), findsOneWidget);
+    },
+  );
 
   DetectionItem rejectedDinoItem() => DetectionItem(
     filename: 'bird.png',
@@ -1056,7 +1228,7 @@ void main() {
   );
 
   testWidgets(
-    'camera false-positive search reports progress and applies completed review',
+    'camera search reports progress and recognises a single validation burst',
     (tester) async {
       _setSize(tester, 1280);
       final secondPath = '${directory.path}/other.png';
@@ -1138,7 +1310,13 @@ void main() {
       addTearDown(api.close);
       final first = item();
       await tester.pumpWidget(
-        _screen(api, directory.path, first, itemsOverride: [first, second]),
+        _screen(
+          api,
+          directory.path,
+          first,
+          itemsOverride: [first, second],
+          autoGroup: true,
+        ),
       );
       await _waitForImage(tester);
       await _openBoxMenu(tester);
@@ -1185,9 +1363,14 @@ void main() {
       for (final key in [
         'fp-select-all',
         'fp-batch-submit',
-        'fp-confirm-cross-group',
         'fp-confirm-batch',
       ]) {
+        if (key == 'fp-confirm-batch') {
+          expect(
+            find.byKey(const ValueKey('fp-confirm-cross-group')),
+            findsNothing,
+          );
+        }
         await tester.tap(find.byKey(ValueKey(key)));
         await tester.pumpAndSettle();
       }
@@ -2865,6 +3048,9 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('整图标注中亚兔 1 只'), findsOneWidget);
+      final banner = find.byKey(const ValueKey('annotation-review-conflict'));
+      final beforeLocation = tester.getRect(banner);
+      final viewerSize = tester.getSize(find.byType(DetectionMediaViewer));
 
       final locate = find.byKey(const ValueKey('locate-detection-0'));
       await tester.ensureVisible(locate);
@@ -2878,6 +3064,12 @@ void main() {
       expect(find.byKey(const ValueKey('score-box-0')), findsOneWidget);
 
       final confirm = find.byKey(const ValueKey('confirm-restore-focused-box'));
+      expect(tester.getRect(banner), beforeLocation);
+      expect(tester.getSize(find.byType(DetectionMediaViewer)), viewerSize);
+      expect(
+        tester.getRect(confirm).right,
+        closeTo(beforeLocation.right - 11, 2),
+      );
       await tester.ensureVisible(confirm);
       await tester.pumpAndSettle();
       await tester.tap(confirm);
@@ -2989,7 +3181,14 @@ void main() {
       );
       addTearDown(api.close);
 
-      await tester.pumpWidget(_screen(api, directory.path, risk));
+      await tester.pumpWidget(
+        _screen(
+          api,
+          directory.path,
+          risk,
+          speciesTypes: const {'中亚兔': '兽类', '赤狐': '兽类'},
+        ),
+      );
       await _waitForImage(tester);
       expect(tester.takeException(), isNull);
       final speciesList = find.byKey(const ValueKey('validation-species-list'));
@@ -2997,6 +3196,8 @@ void main() {
         find.descendant(of: speciesList, matching: find.text('疑似误标')),
         findsOneWidget,
       );
+      final riskBanner = find.byKey(const ValueKey('annotation-review-risk'));
+      final riskBefore = tester.getRect(riskBanner);
 
       final locate = find.byKey(const ValueKey('locate-detection-0'));
       await tester.ensureVisible(locate);
@@ -3007,6 +3208,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       final confirm = find.byKey(const ValueKey('confirm-restore-focused-box'));
+      expect(tester.getRect(riskBanner), riskBefore);
+      expect(tester.getRect(confirm).right, closeTo(riskBefore.right - 11, 2));
       await tester.ensureVisible(confirm);
       await tester.pumpAndSettle();
       await tester.tap(confirm);
@@ -3015,10 +3218,17 @@ void main() {
 
       final confirmButton = find.byKey(const ValueKey('dino-restore-confirm'));
       expect(tester.widget<FilledButton>(confirmButton).onPressed, isNull);
-      await tester.enterText(
-        find.byKey(const ValueKey('dino-restore-species-field')),
-        '赤狐',
-      );
+      final input = find.byKey(const ValueKey('dino-restore-species-field'));
+      await tester.enterText(input, 'zyt');
+      await tester.pumpAndSettle();
+      final match = find.byKey(const ValueKey('species-option-中亚兔'));
+      expect(match, findsOneWidget);
+      await tester.enterText(input, 'zhongya');
+      await tester.pumpAndSettle();
+      await tester.tap(match);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(input).controller!.text, '中亚兔');
+      expect(feedbackBody, isNull);
       await tester.pump();
       expect(tester.widget<FilledButton>(confirmButton).onPressed, isNotNull);
       await tester.tap(confirmButton);
@@ -3026,7 +3236,7 @@ void main() {
 
       expect(feedbackBody, isNotNull);
       expect(feedbackBody!['action'], 'restore');
-      expect(feedbackBody!['species_name'], '赤狐');
+      expect(feedbackBody!['species_name'], '中亚兔');
       expect(feedbackBody!['previous_bbox'], [0.2, 0.25, 0.6, 0.75]);
       expect(feedbackBody!.containsKey('bbox'), isFalse);
 
@@ -3584,6 +3794,7 @@ Widget _screen(
   Future<void> Function()? onRefresh,
   ValueChanged<DetectionItem>? onItemUpdated,
   RefreshValidationChangedPaths? onRefreshChangedPaths,
+  Map<String, String> speciesTypes = const {},
 }) => MaterialApp(
   theme: theme,
   home: Scaffold(
@@ -3597,7 +3808,7 @@ Widget _screen(
       items: itemsOverride ?? [item],
       loading: false,
       refreshVersion: 0,
-      speciesTypes: const {},
+      speciesTypes: speciesTypes,
       useCombinedConfidence: false,
       minFrameRatio: minFrameRatio,
       autoGroup: autoGroup,

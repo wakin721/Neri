@@ -409,6 +409,7 @@ class DetectionItem(BaseModel):
     detection_data: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     validated: bool | None = None
+    review_status: str | None = None
 
 
 class ValidationMarkRequest(BaseModel):

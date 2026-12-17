@@ -66,6 +66,7 @@ from .model_services import (
 )
 from .preview_scan import PreviewScanCoordinator
 from .preview_changes import router as preview_changes_router
+from .cluster_images import router as cluster_images_router
 from .preview_directories import preview_directories
 from .services import (
     JobNotFoundError,
@@ -608,6 +609,7 @@ def clear_jobs() -> None:
 
 
 app.include_router(preview_changes_router)
+app.include_router(cluster_images_router)
 
 
 @app.get("/api/preview/directories", response_model=list[str])

@@ -12,6 +12,8 @@ import '../widgets/detection_media_viewer.dart';
 import '../widgets/selectable_list_card.dart';
 import '../widgets/sequence_pending_notice.dart';
 import '../widgets/workspace_split_metrics.dart';
+import '../utils/species_search.dart';
+import '../utils/validation_status.dart';
 
 const previewAllSpeciesLabel = '全局设置';
 
@@ -514,11 +516,15 @@ class _ImageInfoCard extends StatelessWidget {
       confidence = item.confidence?.toStringAsFixed(2) ?? 'N/A';
     }
 
+    if (item.effectiveReview == ReviewState.empty) {
+      species = '空';
+      count = '空';
+    }
     return _DetectionSummary(
       species: species,
       count: count,
       type: _typeLabel(species, item),
-      confidence: confidence,
+      confidence: item.reviewSummary(confidence),
     );
   }
 
@@ -725,6 +731,7 @@ class _PreviewDetectionControls extends StatelessWidget {
     BuildContext context, {
     required bool stacked,
   }) {
+    final speciesIndex = SpeciesSearchIndex(speciesOptions);
     final speciesMenu = Wrap(
       spacing: 8,
       crossAxisAlignment: WrapCrossAlignment.center,
@@ -733,10 +740,22 @@ class _PreviewDetectionControls extends StatelessWidget {
         SizedBox(
           width: 150,
           child: DropdownMenu<String>(
+            key: const ValueKey('preview-species-filter'),
             initialSelection: selectedSpecies,
             expandedInsets: EdgeInsets.zero,
             menuStyle: appDropdownMenuStyle(context, minWidth: 150),
             label: const Text('物种'),
+            enableFilter: true,
+            requestFocusOnTap: true,
+            filterCallback: (entries, filter) {
+              final query = filter.trim();
+              if (query.isEmpty || query == selectedSpecies) return entries;
+              final matches = speciesIndex.search(query).toSet();
+              return [
+                for (final entry in entries)
+                  if (matches.contains(entry.value)) entry,
+              ];
+            },
             dropdownMenuEntries: [
               for (final species in speciesOptions)
                 DropdownMenuEntry<String>(value: species, label: species),

@@ -119,6 +119,7 @@ class AnnotationReviewBanner extends StatelessWidget {
     this.review,
     this.title,
     this.message,
+    this.status,
     this.actionLabel,
     this.onAction,
     this.actionKey,
@@ -129,6 +130,7 @@ class AnnotationReviewBanner extends StatelessWidget {
   final AnnotationReview? review;
   final String? title;
   final String? message;
+  final String? status;
   final String? actionLabel;
   final VoidCallback? onAction;
   final Key? actionKey;
@@ -158,6 +160,7 @@ class AnnotationReviewBanner extends StatelessWidget {
     final resolvedTitle = title ?? review?.label ?? '标注提示';
     final resolvedMessage = message ?? review?.reason ?? '';
 
+    final action = actionLabel;
     return Container(
       key: ValueKey('annotation-review-${review?.kindValue ?? 'manual-empty'}'),
       width: double.infinity,
@@ -168,7 +171,7 @@ class AnnotationReviewBanner extends StatelessWidget {
         border: Border.all(color: foreground.withValues(alpha: 0.24)),
       ),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Icon(icon, size: 20, color: foreground),
           const SizedBox(width: 8),
@@ -195,31 +198,41 @@ class AnnotationReviewBanner extends StatelessWidget {
                     ),
                   ),
                 ],
-                if (actionLabel != null && actionLabel!.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  TextButton.icon(
-                    key: actionKey,
-                    onPressed: onAction,
-                    style: TextButton.styleFrom(
-                      foregroundColor: foreground,
-                      disabledForegroundColor: foreground.withValues(
-                        alpha: 0.45,
+                if (status != null) ...[
+                  const SizedBox(height: 2),
+                  Tooltip(
+                    message: status!,
+                    child: Text(
+                      status!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: foreground,
+                        height: 1.35,
                       ),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      minimumSize: const Size(0, 32),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      visualDensity: VisualDensity.compact,
                     ),
-                    icon: Icon(actionIcon, size: 18),
-                    label: Text(actionLabel!),
                   ),
                 ],
               ],
             ),
           ),
+          if (action != null) ...[
+            const SizedBox(width: 8),
+            TextButton.icon(
+              key: actionKey,
+              onPressed: onAction,
+              style: TextButton.styleFrom(
+                foregroundColor: foreground,
+                disabledForegroundColor: foreground.withValues(alpha: 0.45),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                minimumSize: const Size(0, 36),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                visualDensity: VisualDensity.compact,
+              ),
+              icon: Icon(actionIcon, size: 18),
+              label: Text(action),
+            ),
+          ],
         ],
       ),
     );

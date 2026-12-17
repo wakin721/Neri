@@ -20,10 +20,12 @@ import '../privacy/privacy_settings_card.dart';
 import '../privacy/training_upload_debug_dialog.dart';
 import '../utils/quick_mark_sort.dart';
 import '../utils/preview_snapshot_cache.dart';
+import '../utils/species_search.dart';
 import '../widgets/app_menu_style.dart';
 import '../widgets/section_card.dart';
 import '../widgets/settings_progress_indicator.dart';
 import '../widgets/dino_learning_status.dart';
+import '../widgets/species_autocomplete.dart';
 import '../widgets/summary_dialog_button.dart';
 import '../widgets/workspace_split_metrics.dart';
 import 'model_sync_settings_host.dart';
@@ -1669,13 +1671,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _showSpeciesSelectionDialog(List<String> speciesNames) async {
     final initialSelection = _stringList('selected_species_names').toSet();
+    final selected = initialSelection.toSet();
+    final searchIndex = SpeciesSearchIndex(speciesNames);
+    var nameQuery = '';
     final result = await showDialog<List<String>>(
       context: context,
       builder: (context) {
-        final selected = initialSelection.toSet();
         return StatefulBuilder(
           builder: (context, setDialogState) {
             final hasOptions = speciesNames.isNotEmpty;
+            final visibleNames = searchIndex.search(nameQuery);
             return AlertDialog(
               title: const Text('选择识别物种'),
               content: SizedBox(
@@ -1686,6 +1691,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const _MutedText('不勾选时默认识别全部模型类别。'),
+                          const SizedBox(height: 8),
+                          TextField(
+                            key: const ValueKey('settings-species-search'),
+                            decoration: const InputDecoration(
+                              isDense: true,
+                              hintText: '搜索物种',
+                              prefixIcon: Icon(Icons.search_rounded, size: 20),
+                              border: OutlineInputBorder(),
+                            ),
+                            onChanged: (text) =>
+                                setDialogState(() => nameQuery = text.trim()),
+                          ),
                           const SizedBox(height: 8),
                           Wrap(
                             spacing: 8,
@@ -1712,26 +1729,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                           const Divider(height: 20),
                           Expanded(
-                            child: ListView.builder(
-                              itemCount: speciesNames.length,
-                              itemBuilder: (context, index) {
-                                final name = speciesNames[index];
-                                return CheckboxListTile(
-                                  dense: true,
-                                  value: selected.contains(name),
-                                  title: Text(name),
-                                  onChanged: (value) {
-                                    setDialogState(() {
-                                      if (value == true) {
-                                        selected.add(name);
-                                      } else {
-                                        selected.remove(name);
-                                      }
-                                    });
-                                  },
-                                );
-                              },
-                            ),
+                            child: visibleNames.isEmpty
+                                ? const Center(child: Text('没有匹配的物种'))
+                                : ListView.builder(
+                                    itemCount: visibleNames.length,
+                                    itemBuilder: (context, index) {
+                                      final name = visibleNames[index];
+                                      return CheckboxListTile(
+                                        dense: true,
+                                        value: selected.contains(name),
+                                        title: Text(name),
+                                        onChanged: (value) {
+                                          setDialogState(() {
+                                            if (value == true) {
+                                              selected.add(name);
+                                            } else {
+                                              selected.remove(name);
+                                            }
+                                          });
+                                        },
+                                      );
+                                    },
+                                  ),
                           ),
                         ],
                       )
@@ -1763,7 +1782,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
       },
     );
-
     if (result != null) {
       _set('selected_species_names', result);
     }
@@ -2582,219 +2600,260 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _showQuickMarkButtonsDialog() async {
-    final markControllers = _stringList(
-      'quick_mark_list',
-    ).map((value) => TextEditingController(text: value)).toList();
+    final initialMarks = _stringList('quick_mark_list');
+    final markControllers = initialMarks
+        .map((value) => TextEditingController(text: value))
+        .toList();
     final removedMarkControllers = <TextEditingController>[];
     final newMarkController = TextEditingController();
+    final quickMarkIndex = SpeciesSearchIndex([
+      ..._modelSpeciesNames(),
+      ..._defaultQuickMarks,
+      ...initialMarks,
+    ], usageCounts: _intMapSetting(_draft, 'quick_mark_usage_counts'));
     Map<String, dynamic>? result;
 
-    try {
-      result = await showDialog<Map<String, dynamic>>(
-        context: context,
-        builder: (context) {
-          var autoSort = _bool('auto_sort');
-          return StatefulBuilder(
-            builder: (context, setDialogState) {
-              List<TextEditingController> displayedControllers() {
-                if (!autoSort) return markControllers;
-                final sorted = autoSortedQuickMarks(
-                  configuredMarks: markControllers.map(
-                    (controller) => controller.text.trim(),
-                  ),
-                  usageCounts: _intMapSetting(
-                    _draft,
-                    'quick_mark_usage_counts',
-                  ),
-                  recentHistory: _stringList('quick_mark_recent_history'),
+    final route = DialogRoute<Map<String, dynamic>>(
+      context: context,
+      builder: (context) {
+        var autoSort = _bool('auto_sort');
+        String? resolveHint;
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            List<TextEditingController> displayedControllers() {
+              if (!autoSort) return markControllers;
+              final sorted = autoSortedQuickMarks(
+                configuredMarks: markControllers.map(
+                  (controller) => controller.text.trim(),
+                ),
+                usageCounts: _intMapSetting(_draft, 'quick_mark_usage_counts'),
+                recentHistory: _stringList('quick_mark_recent_history'),
+              );
+              final remaining = markControllers.toList();
+              final result = <TextEditingController>[];
+              for (final species in sorted) {
+                final index = remaining.indexWhere(
+                  (controller) => controller.text.trim() == species,
                 );
-                final remaining = markControllers.toList();
-                final result = <TextEditingController>[];
-                for (final species in sorted) {
-                  final index = remaining.indexWhere(
-                    (controller) => controller.text.trim() == species,
-                  );
-                  if (index < 0) continue;
-                  result.add(remaining.removeAt(index));
-                }
-                result.addAll(remaining);
-                return result;
+                if (index < 0) continue;
+                result.add(remaining.removeAt(index));
               }
+              result.addAll(remaining);
+              return result;
+            }
 
-              void addQuickMark() {
-                final value = newMarkController.text.trim();
-                if (value.isEmpty) return;
-                setDialogState(() {
-                  markControllers.add(TextEditingController(text: value));
-                  newMarkController.clear();
-                });
+            void addQuickMark() {
+              final raw = newMarkController.text.trim();
+              if (raw.isEmpty) return;
+              final value = quickMarkIndex.resolve(raw);
+              if (value == null) {
+                setDialogState(() => resolveHint = '请从物种联想结果中选择「$raw」对应的规范物种');
+                return;
               }
+              setDialogState(() {
+                resolveHint = null;
+                markControllers.add(TextEditingController(text: value));
+                newMarkController.clear();
+              });
+            }
 
-              return AlertDialog(
-                title: const Text('物种按钮'),
-                content: SizedBox(
-                  width: 460,
-                  height: 480,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const _MutedText('设置校验界面右侧快速标记列显示的物种按钮。拖拽可调整按钮顺序。'),
-                      const SizedBox(height: 8),
-                      SwitchListTile(
-                        value: autoSort,
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('自动排序'),
-                        subtitle: const Text('开启后下方列表按校验页当前自动排序展示'),
-                        onChanged: (value) {
-                          setDialogState(() => autoSort = value);
-                        },
-                      ),
-                      const Divider(height: 20),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: newMarkController,
-                              decoration: const InputDecoration(
-                                labelText: '新增快速标记',
-                                isDense: true,
-                                border: OutlineInputBorder(),
-                              ),
-                              onSubmitted: (_) => addQuickMark(),
+            return AlertDialog(
+              title: const Text('物种按钮'),
+              content: SizedBox(
+                width: 460,
+                height: 480,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const _MutedText('设置校验界面右侧快速标记列显示的物种按钮。拖拽可调整按钮顺序。'),
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      value: autoSort,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('自动排序'),
+                      subtitle: const Text('开启后下方列表按校验页当前自动排序展示'),
+                      onChanged: (value) {
+                        setDialogState(() => autoSort = value);
+                      },
+                    ),
+                    const Divider(height: 20),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: SpeciesAutocomplete(
+                            index: quickMarkIndex,
+                            controller: newMarkController,
+                            fieldKey: const ValueKey('settings-quick-mark-new'),
+                            decoration: const InputDecoration(
+                              labelText: '新增快速标记',
+                              isDense: true,
+                              border: OutlineInputBorder(),
                             ),
+                            onChanged: (_) {
+                              if (resolveHint != null) {
+                                setDialogState(() => resolveHint = null);
+                              }
+                            },
+                            onSubmitted: (_) => addQuickMark(),
                           ),
-                          const SizedBox(width: 10),
-                          FilledButton.icon(
-                            onPressed: addQuickMark,
-                            icon: const Icon(Icons.add_rounded),
-                            label: const Text('新增'),
-                          ),
-                        ],
+                        ),
+                        const SizedBox(width: 10),
+                        FilledButton.icon(
+                          onPressed: addQuickMark,
+                          icon: const Icon(Icons.add_rounded),
+                          label: const Text('新增'),
+                        ),
+                      ],
+                    ),
+                    if (resolveHint != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        resolveHint!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
                       ),
-                      const Divider(height: 20),
-                      Expanded(
-                        child: markControllers.isEmpty
-                            ? const Center(child: Text('保存空列表时会使用默认物种按钮。'))
-                            : Builder(
-                                builder: (context) {
-                                  final displayItems = displayedControllers();
-                                  return ReorderableListView.builder(
-                                    buildDefaultDragHandles: false,
-                                    itemCount: displayItems.length,
-                                    onReorderItem: (oldIndex, newIndex) {
-                                      if (autoSort) return;
-                                      setDialogState(() {
-                                        final item = markControllers.removeAt(
-                                          oldIndex,
-                                        );
-                                        markControllers.insert(newIndex, item);
-                                      });
-                                    },
-                                    itemBuilder: (context, index) {
-                                      final controller = displayItems[index];
-                                      return Padding(
-                                        key: ObjectKey(controller),
-                                        padding: const EdgeInsets.only(
-                                          bottom: 8,
-                                        ),
-                                        child: Row(
-                                          children: [
-                                            SizedBox(
-                                              width: 36,
-                                              child: Text('${index + 1}'),
-                                            ),
-                                            Expanded(
-                                              child: TextField(
-                                                controller: controller,
-                                                decoration:
-                                                    const InputDecoration(
-                                                      isDense: true,
-                                                      border:
-                                                          OutlineInputBorder(),
-                                                    ),
-                                                onChanged: (_) {
-                                                  if (autoSort) {
-                                                    setDialogState(() {});
-                                                  }
-                                                },
+                    ],
+                    const Divider(height: 20),
+                    Expanded(
+                      child: markControllers.isEmpty
+                          ? const Center(child: Text('保存空列表时会使用默认物种按钮。'))
+                          : Builder(
+                              builder: (context) {
+                                final displayItems = displayedControllers();
+                                return ReorderableListView.builder(
+                                  buildDefaultDragHandles: false,
+                                  itemCount: displayItems.length,
+                                  onReorderItem: (oldIndex, newIndex) {
+                                    if (autoSort) return;
+                                    setDialogState(() {
+                                      final item = markControllers.removeAt(
+                                        oldIndex,
+                                      );
+                                      markControllers.insert(newIndex, item);
+                                    });
+                                  },
+                                  itemBuilder: (context, index) {
+                                    final controller = displayItems[index];
+                                    return Padding(
+                                      key: ObjectKey(controller),
+                                      padding: const EdgeInsets.only(bottom: 8),
+                                      child: Row(
+                                        children: [
+                                          SizedBox(
+                                            width: 36,
+                                            child: Text('${index + 1}'),
+                                          ),
+                                          Expanded(
+                                            child: SpeciesAutocomplete(
+                                              index: quickMarkIndex,
+                                              controller: controller,
+                                              decoration: const InputDecoration(
+                                                isDense: true,
+                                                border: OutlineInputBorder(),
                                               ),
+                                              onChanged: (_) {
+                                                if (autoSort ||
+                                                    resolveHint != null) {
+                                                  setDialogState(() {
+                                                    resolveHint = null;
+                                                  });
+                                                }
+                                              },
                                             ),
-                                            if (autoSort)
-                                              IconButton(
-                                                tooltip: '自动排序开启时由使用记录决定顺序',
-                                                onPressed: null,
+                                          ),
+                                          if (autoSort)
+                                            IconButton(
+                                              tooltip: '自动排序开启时由使用记录决定顺序',
+                                              onPressed: null,
+                                              icon: const Icon(
+                                                Icons.drag_handle_rounded,
+                                              ),
+                                            )
+                                          else
+                                            ReorderableDragStartListener(
+                                              index: index,
+                                              child: IconButton(
+                                                tooltip: '拖拽排序',
+                                                onPressed: () {},
                                                 icon: const Icon(
                                                   Icons.drag_handle_rounded,
                                                 ),
-                                              )
-                                            else
-                                              ReorderableDragStartListener(
-                                                index: index,
-                                                child: IconButton(
-                                                  tooltip: '拖拽排序',
-                                                  onPressed: () {},
-                                                  icon: const Icon(
-                                                    Icons.drag_handle_rounded,
-                                                  ),
-                                                ),
-                                              ),
-                                            IconButton(
-                                              tooltip: '删除',
-                                              onPressed: () {
-                                                setDialogState(() {
-                                                  final removedIndex =
-                                                      markControllers.indexOf(
-                                                        controller,
-                                                      );
-                                                  if (removedIndex < 0) return;
-                                                  final removed =
-                                                      markControllers.removeAt(
-                                                        removedIndex,
-                                                      );
-                                                  removedMarkControllers.add(
-                                                    removed,
-                                                  );
-                                                });
-                                              },
-                                              icon: const Icon(
-                                                Icons.delete_outline_rounded,
                                               ),
                                             ),
-                                          ],
-                                        ),
-                                      );
-                                    },
-                                  );
-                                },
-                              ),
-                      ),
-                    ],
-                  ),
+                                          IconButton(
+                                            tooltip: '删除',
+                                            onPressed: () {
+                                              setDialogState(() {
+                                                final removedIndex =
+                                                    markControllers.indexOf(
+                                                      controller,
+                                                    );
+                                                if (removedIndex < 0) return;
+                                                final removed = markControllers
+                                                    .removeAt(removedIndex);
+                                                removedMarkControllers.add(
+                                                  removed,
+                                                );
+                                              });
+                                            },
+                                            icon: const Icon(
+                                              Icons.delete_outline_rounded,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                );
+                              },
+                            ),
+                    ),
+                  ],
                 ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('取消'),
-                  ),
-                  FilledButton(
-                    onPressed: () {
-                      final next = markControllers
-                          .map((controller) => controller.text.trim())
-                          .where((value) => value.isNotEmpty)
-                          .toList(growable: false);
-                      Navigator.of(
-                        context,
-                      ).pop({'auto_sort': autoSort, 'quick_mark_list': next});
-                    },
-                    child: const Text('保存'),
-                  ),
-                ],
-              );
-            },
-          );
-        },
-      );
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () {
+                    final next = <String>[];
+                    String? unresolved;
+                    for (final controller in markControllers) {
+                      final raw = controller.text.trim();
+                      if (raw.isEmpty) continue;
+                      final value = quickMarkIndex.resolve(raw);
+                      if (value == null) {
+                        unresolved = raw;
+                        break;
+                      }
+                      if (value.trim().isNotEmpty) next.add(value.trim());
+                    }
+                    if (unresolved != null) {
+                      setDialogState(
+                        () => resolveHint = '请从物种联想结果中选择「$unresolved」对应的规范物种',
+                      );
+                      return;
+                    }
+                    Navigator.of(
+                      context,
+                    ).pop({'auto_sort': autoSort, 'quick_mark_list': next});
+                  },
+                  child: const Text('保存'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    try {
+      result = await Navigator.of(context, rootNavigator: true).push(route);
     } finally {
+      // The fields stay mounted for the dialog's closing animation.
+      await route.completed;
       newMarkController.dispose();
       for (final controller in markControllers) {
         controller.dispose();
@@ -2805,7 +2864,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
 
     final savedResult = result;
-    if (savedResult != null) {
+    if (mounted && savedResult != null) {
       setState(() {
         _draft['auto_sort'] = savedResult['auto_sort'];
         _draft['quick_mark_list'] = savedResult['quick_mark_list'];

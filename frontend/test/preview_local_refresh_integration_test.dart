@@ -182,6 +182,7 @@ void main() {
         tester,
       ).items.map((item) => item.path).toList();
       final previewRequestsBefore = backend.previewRequests;
+      final groupingVersion = validationScreen(tester).refreshVersion;
       final changedPath = path('camera-a/photo.png');
       final saved = DetectionItem.fromJson(
         itemJson(
@@ -194,6 +195,11 @@ void main() {
       validationScreen(tester).onItemUpdated!(saved);
       await tester.pump();
       final afterImmediate = validationScreen(tester).items;
+      expect(
+        validationScreen(tester).refreshVersion,
+        groupingVersion,
+        reason: 'Saving a box must not rebuild the whole directory',
+      );
       expect(
         afterImmediate.map((item) => item.path).toList(),
         initialPaths,
@@ -241,6 +247,11 @@ void main() {
       await tester.pump();
 
       final updated = validationScreen(tester).items;
+      expect(
+        validationScreen(tester).refreshVersion,
+        groupingVersion,
+        reason: 'Updating camera markers must preserve incremental grouping',
+      );
       expect(updated.map((item) => item.path).toList(), initialPaths);
       final changed = updated.firstWhere((item) => item.path == changedPath);
       expect(changed.detectionBoxes.single.falsePositive['number'], 1);

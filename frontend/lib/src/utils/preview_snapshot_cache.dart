@@ -428,4 +428,5 @@ Map<String, dynamic> _itemJson(DetectionItem item) => {
   'detection_data': item.detectionData,
   'error': item.error,
   'validated': item.validated,
+  'review_status': item.reviewStatus,
 };

@@ -1,4 +1,4 @@
-"""Read-only checks for contradictory labels and legacy batch exclusions."""
+"""Read-only checks for contradictory labels, review status, and legacy batch exclusions."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -9,10 +9,33 @@ import logging
 import math
 from pathlib import Path
 import sqlite3
+from typing import Any, Mapping
 
 from system.dino.state import default_state_root
 
 log = logging.getLogger(__name__)
+
+REVIEW_COMPLETE = "complete"
+REVIEW_EMPTY = "empty"
+REVIEW_PARTIAL = "partial"
+REVIEW_REVIEW = "review"
+REVIEW_PENDING = "pending"
+
+_HUMAN_BOX_STATUSES = {"confirmed", "image_label"}
+_EXPLICIT_EMPTY_SPECIES = {"空", "empty", "无"}
+_UNKNOWN_SPECIES = {
+    "",
+    "空",
+    "empty",
+    "unknown",
+    "unknow",
+    "未知",
+    "未知物种",
+    "待确认",
+    "待核实",
+    "无",
+    "拒识/unknown",
+}
 
 
 def _rect(box):
@@ -101,6 +124,90 @@ def review_snapshot():
     return lru_cache(maxsize=1)(_legacy_index)
 
 
+def _box_species(box: Mapping[str, Any]) -> str:
+    for key in ("物种", "species"):
+        value = box.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _confirmed_target(box: Mapping[str, Any]) -> bool:
+    species = _box_species(box)
+    return bool(species) and species.casefold() not in _UNKNOWN_SPECIES
+
+
+def _box_confirmation(box: Any) -> str | None:
+    """Classify one box without treating automatic exclusions or Unknown as manual."""
+    if not isinstance(box, Mapping):
+        return None
+    status = str(box.get("feedback_status") or "").strip().casefold()
+    if status not in _HUMAN_BOX_STATUSES:
+        return None
+    species = _box_species(box)
+    normalized = species.casefold()
+    if normalized in _EXPLICIT_EMPTY_SPECIES:
+        return "empty"
+    if not normalized or normalized in _UNKNOWN_SPECIES:
+        return None
+    return "target"
+
+
+def review_status_from_reviewed_data(data: Mapping[str, Any]) -> str:
+    """Use the original boxes after projecting any conflict or legacy risk."""
+    from .box_restore import whole_image_state
+
+    issue = data.get("annotation_review")
+    if isinstance(issue, Mapping) and issue.get("kind") in {"conflict", "risk"}:
+        return REVIEW_REVIEW
+    whole = whole_image_state(data)
+    if whole.is_manual:
+        if whole.is_empty:
+            return REVIEW_EMPTY
+        if whole.has_species:
+            return REVIEW_COMPLETE
+        return REVIEW_REVIEW
+
+    boxes = data.get("检测框")
+    if not isinstance(boxes, list) or not boxes:
+        return REVIEW_PENDING
+    confirmed_empty = 0
+    confirmed_target = 0
+    for box in boxes:
+        confirmation = _box_confirmation(box)
+        if confirmation == "empty":
+            confirmed_empty += 1
+        elif confirmation == "target":
+            confirmed_target += 1
+    confirmed = confirmed_empty + confirmed_target
+    if confirmed == 0:
+        return REVIEW_PENDING
+    if confirmed < len(boxes):
+        return REVIEW_PARTIAL
+    if confirmed_target == 0:
+        return REVIEW_EMPTY
+    return REVIEW_COMPLETE
+
+
+def review_status(
+    path: Path,
+    data: dict,
+    validated: bool | None = False,
+    *,
+    history=None,
+) -> str:
+    """Return the read-only review status for one detection payload.
+
+    Precedence: conflict/risk, explicit manual whole-image content, box
+    confirmations. Original ``validated``, ``image_annotation``, and
+    ``最低置信度`` are never modified; a bare validation-table flag does not
+    replace content evidence.
+    """
+    return review_status_from_reviewed_data(
+        with_annotation_review(path, data, validated is True, history=history)
+    )
+
+
 def review_issue(path: Path, data: dict, validated=False, *, history=None) -> dict | None:
     boxes = data.get("检测框")
     if not isinstance(boxes, list) or not boxes:
@@ -114,8 +221,7 @@ def review_issue(path: Path, data: dict, validated=False, *, history=None) -> di
 
     whole = whole_image_state(manual_summary(data, validated))
     if whole.is_empty:
-        if any(box.get("物种") not in (None, "", "空", "Unknown")
-               and box.get("label_source") == "box_annotation" for box in confirmed):
+        if any(_confirmed_target(box) for box in confirmed):
             return {"kind": "conflict", "reason": "整图标为空，但仍有人工确认的目标框。请核对整图标注。"}
         return None
     excluded = [b for b in confirmed if b.get("物种") == "空"]

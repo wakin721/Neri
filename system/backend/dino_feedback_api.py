@@ -78,6 +78,7 @@ class DinoClusterFeedbackRequest(BaseModel):
     observation_ids: list[str] = Field(..., min_length=1, max_length=10000)
     species_name: str = Field(..., min_length=1)
     feedback_operation_id: str = Field(..., min_length=1)
+    previous_boxes: dict[str, list[float]] | None = None
 
 
 class PartZoomClusterReviewRequest(DinoClusterFeedbackRequest):
@@ -127,6 +128,11 @@ def dino_feedback_router() -> APIRouter:
     def partzoom_cluster(request: PartZoomClusterReviewRequest):
         from .partzoom_review import label_selection
         return learning_call(label_selection,request)
+
+    @router.post("/feedback/cluster-review")
+    def cluster_review(request: DinoClusterFeedbackRequest):
+        from .cluster_review import apply_cluster_review
+        return learning_call(apply_cluster_review, request)
 
     @router.post("/feedback/cluster")
     def cluster(_request: DinoClusterFeedbackRequest):
@@ -257,5 +263,7 @@ def dino_feedback_router() -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, OSError, sqlite3.OperationalError) as exc:
+            raise HTTPException(status_code=409, detail=f"撤销未完成：{exc}") from exc
 
     return router
