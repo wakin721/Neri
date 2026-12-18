@@ -29,6 +29,7 @@ class _OverflowMarqueeState extends State<OverflowMarquee> {
     super.didChangeDependencies();
     final enabled =
         TickerMode.valuesOf(context).enabled &&
+        (ModalRoute.isCurrentOf(context) ?? true) &&
         !MediaQuery.disableAnimationsOf(context) &&
         !MediaQuery.accessibleNavigationOf(context);
     if (enabled != _enabled) {

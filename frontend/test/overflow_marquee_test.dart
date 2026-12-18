@@ -40,6 +40,31 @@ Future<void> advance(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('covered values stop while a modal is open and resume on close', (
+    tester,
+  ) async {
+    await tester.pumpWidget(example());
+    await tester.pumpAndSettle();
+    await advance(tester);
+    final scroll = position(tester);
+    expect(scroll.pixels, greaterThan(0));
+    final context = tester.element(find.byType(OverflowMarquee));
+    final dialog = showDialog<void>(
+      context: context,
+      builder: (_) => const AlertDialog(content: Text('Details')),
+    );
+    await tester.pumpAndSettle();
+    await advance(tester);
+    expect(scroll.pixels, 0);
+    expect(scroll.isScrollingNotifier.value, isFalse);
+    Navigator.of(context).pop();
+    await tester.pumpAndSettle();
+    await dialog;
+    await advance(tester);
+    expect(scroll.pixels, greaterThan(0));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('only overlong values move, pause at the edges and reverse', (
     tester,
   ) async {
