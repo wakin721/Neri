@@ -43,6 +43,14 @@ Set-RequiredProductText $cmakePath `
 Set-RequiredProductText $cmakePath `
     'set(BINARY_NAME "neri_flutter")' `
     'set(BINARY_NAME "Neri")'
+
+# Flutter generates this file locally. Keep the app's Release DLL guarded
+# even when launching from build/windows before creating a package.
+$guardInclude = 'include("${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/neri_windows_engine.cmake")'
+$cmake = [System.IO.File]::ReadAllText($cmakePath)
+if (-not $cmake.Contains($guardInclude)) {
+    [System.IO.File]::AppendAllText($cmakePath, "`n$guardInclude`n", $utf8WithoutBom)
+}
 Set-RequiredProductText `
     -Path $mainPath `
     -GeneratedText 'window.Create(L"neri_flutter", origin, size)' `

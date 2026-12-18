@@ -303,6 +303,7 @@ def build_dinov3_vitb16_tflite(
     out_tflite_path: Path,
     *,
     fp16_weights: bool = False,
+    include_patches: bool = False,
 ) -> Path:
     """Convert official DINOv3 ViT-B/16 weights to a LiteRT (.tflite) model.
 
@@ -599,6 +600,15 @@ def build_dinov3_vitb16_tflite(
         version=1,
     )
     gb.sg.outputs = [cls_l2]
+    if include_patches:
+        shape = [1, n_patches, embed_dim]
+        signature = [-1, n_patches, embed_dim]
+        patches = gb.slice(x, [0, n_prefix, 0], [-1, n_patches, embed_dim],
+                           shape, signature, "patch_slice")
+        gb.sg.outputs.append(gb.layer_norm(
+            patches, shape, signature, model.norm.weight.detach().cpu().numpy(),
+            model.norm.bias.detach().cpu().numpy(), float(model.norm.eps), "patch_norm",
+        ))
 
     out_tflite_path.parent.mkdir(parents=True, exist_ok=True)
     fb.write_model(gb.model, str(out_tflite_path))

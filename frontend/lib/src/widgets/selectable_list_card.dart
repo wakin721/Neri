@@ -1,6 +1,8 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
+import 'rounded_scroll_viewport.dart';
+
 class SelectableListCard<T> extends StatefulWidget {
   const SelectableListCard({
     required this.items,
@@ -49,9 +51,6 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
   final _prototypeKey = GlobalKey();
   PointerDeviceKind? _lastPointerKind;
 
-  EdgeInsetsGeometry get _contentPadding =>
-      widget.padding.add(const EdgeInsets.all(8));
-
   @override
   void initState() {
     super.initState();
@@ -61,7 +60,8 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
   @override
   void didUpdateWidget(covariant SelectableListCard<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final newlyAvailable = oldWidget.items.length <= widget.selectedIndex &&
+    final newlyAvailable =
+        oldWidget.items.length <= widget.selectedIndex &&
         widget.selectedIndex < widget.items.length;
     if (oldWidget.selectedIndex != widget.selectedIndex || newlyAvailable) {
       _scheduleSelectedTileScroll();
@@ -82,7 +82,7 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
       final extent = _prototypeKey.currentContext?.size?.height;
       if (extent == null) return;
       final position = _scrollController.position;
-      final insets = _contentPadding.resolve(Directionality.of(context));
+      final insets = widget.padding.resolve(Directionality.of(context));
       final top = insets.top + index * extent;
       final bottom = top + extent - _rowGap;
       final offset = position.pixels;
@@ -97,15 +97,26 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Card.filled(
-      margin: EdgeInsets.zero,
-      color: scheme.surfaceContainerLow,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
-      clipBehavior: Clip.antiAlias,
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final titleStyle = theme.textTheme.titleSmall;
+    final subtitleStyle = theme.textTheme.bodySmall;
+    final selectedTitle = titleStyle?.copyWith(fontWeight: FontWeight.w700);
+    final selectedShape = RoundedRectangleBorder(
+      borderRadius: const BorderRadius.only(
+        topLeft: Radius.circular(20),
+        topRight: Radius.circular(20),
+        bottomLeft: Radius.circular(7),
+        bottomRight: Radius.circular(20),
+      ),
+    );
+    final rowShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(12),
+    );
+    return RoundedScrollCard(
       child: ListView.builder(
         controller: _scrollController,
-        padding: _contentPadding,
+        padding: widget.padding,
         itemCount: widget.items.length,
         // Measure a one- or two-line tile using the actual theme and text scale.
         // The resulting stride also locates selected rows outside the lazy cache.
@@ -113,6 +124,8 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
           key: _prototypeKey,
           padding: const EdgeInsets.only(bottom: _rowGap),
           child: ListTile(
+            titleTextStyle: titleStyle,
+            subtitleTextStyle: subtitleStyle,
             title: const Text(' '),
             subtitle: widget.subtitleBuilder == null ? null : const Text(' '),
           ),
@@ -153,13 +166,21 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
                         }
                       },
                 child: ListTile(
-                  selected: selected,
-                  selectedColor: scheme.onSecondaryContainer,
-                  selectedTileColor: scheme.secondaryContainer,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
+                  contentPadding: const EdgeInsetsDirectional.only(
+                    start: 12,
+                    end: 8,
                   ),
-                  tileColor: widget.tileColorBuilder?.call(index, item),
+                  minLeadingWidth: 24,
+                  horizontalTitleGap: 8,
+                  titleTextStyle: selected ? selectedTitle : titleStyle,
+                  subtitleTextStyle: subtitleStyle,
+                  selected: selected,
+                  selectedColor: scheme.onPrimaryContainer,
+                  selectedTileColor: scheme.primaryContainer,
+                  shape: selected ? selectedShape : rowShape,
+                  tileColor: widget.tileColorBuilder == null
+                      ? scheme.surface
+                      : widget.tileColorBuilder!(index, item),
                   leading: widget.leadingBuilder?.call(item),
                   title: Text(
                     widget.titleBuilder(item),
@@ -214,10 +235,12 @@ class LazyContextMenu extends StatefulWidget {
     required this.anchorId,
     required this.builder,
     this.menuStyle,
+    this.onClose,
   });
 
   final Object anchorId;
   final MenuStyle? menuStyle;
+  final VoidCallback? onClose;
   final Widget Function(
     BuildContext context,
     void Function(Offset globalPosition, List<Widget> children) openMenu,
@@ -259,6 +282,7 @@ class _LazyContextMenuState extends State<LazyContextMenu> {
   Widget build(BuildContext context) {
     return MenuAnchor(
       style: widget.menuStyle,
+      onClose: widget.onClose,
       clipBehavior: Clip.antiAlias,
       menuChildren: _menuChildren,
       builder: (context, controller, child) {

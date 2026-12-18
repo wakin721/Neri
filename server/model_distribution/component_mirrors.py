@@ -11,6 +11,8 @@ class ComponentMirrorStore:
         self.local = local
         self.drive = drive
         self.roots = {
+            # Current multi-model releases have independent assets and hashes.
+            '/Neri_Data/Model/DINOv3/current': None,
             '/Neri_Data/Model/DINOv3/cpu': self._root(cpu_root),
             '/Neri_Data/Model/DINOv3': self._root(gpu_root),
         }

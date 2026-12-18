@@ -3,17 +3,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../models/job.dart';
-import '../utils/dino_rejection.dart';
-import '../widgets/annotation_review.dart';
-import '../widgets/dino_rejection_scores.dart';
 import '../utils/detection_species.dart';
-import '../widgets/app_menu_style.dart';
-import '../widgets/detection_media_viewer.dart';
-import '../widgets/selectable_list_card.dart';
-import '../widgets/sequence_pending_notice.dart';
-import '../widgets/workspace_split_metrics.dart';
-import '../utils/species_search.dart';
+import '../utils/dino_rejection.dart';
 import '../utils/validation_status.dart';
+import '../widgets/annotation_review.dart';
+import '../widgets/detection_media_viewer.dart';
+import '../widgets/expressive_action_button.dart';
+import '../widgets/rounded_scroll_viewport.dart';
+import '../widgets/selectable_list_card.dart';
+import '../widgets/workspace_panels.dart';
+import '../widgets/workspace_split_metrics.dart';
 
 const previewAllSpeciesLabel = '全局设置';
 
@@ -84,35 +83,22 @@ class _PreviewScreenState extends State<PreviewScreen> {
   @override
   Widget build(BuildContext context) {
     if (widget.items.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.all(16),
-        child: _EmptyPreviewState(
-          inputPath: widget.inputPath,
-          loading: widget.loading,
-          onRefresh: widget.onRefresh,
-        ),
+      final hasInputPath = widget.inputPath.trim().isNotEmpty;
+      return WorkspaceEmptyState(
+        icon: Icons.image_search_rounded,
+        message: !hasInputPath
+            ? '请先在开始界面设置输入文件夹。'
+            : widget.loading
+            ? '正在读取预览图像…'
+            : '暂无预览图像。',
+        loading: hasInputPath && widget.loading,
+        onRefresh: hasInputPath ? widget.onRefresh : null,
       );
     }
 
     return Padding(
       padding: const EdgeInsets.all(previewPagePadding),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (widget.items.isEmpty)
-            Text(
-              widget.inputPath.isEmpty ? '请先在开始界面设置输入文件夹。' : '该输入文件夹中暂无可预览图像。',
-            )
-          else
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  return _buildWorkspace(context, constraints);
-                },
-              ),
-            ),
-        ],
-      ),
+      child: LayoutBuilder(builder: _buildWorkspace),
     );
   }
 
@@ -130,7 +116,7 @@ class _PreviewScreenState extends State<PreviewScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(width: listWidth, child: _buildFileList(context)),
-          const VerticalDivider(width: previewWorkspaceDividerWidth),
+          const SizedBox(width: previewWorkspaceDividerWidth),
           Expanded(child: _buildPreviewDetail(context, item)),
         ],
       );
@@ -163,7 +149,15 @@ class _PreviewScreenState extends State<PreviewScreen> {
     return SelectableListCard<DetectionItem>(
       items: widget.items,
       selectedIndex: widget.selectedIndex,
-      leadingBuilder: (item) => Icon(_previewFileIcon(item)),
+      leadingBuilder: (item) {
+        final selected = item.path == selectedPath;
+        return Icon(
+          _previewFileIcon(item),
+          color: selected
+              ? colorScheme.onSecondaryContainer
+              : colorScheme.onSurfaceVariant,
+        );
+      },
       titleBuilder: (item) => item.filename,
       subtitleBuilder: _finalResultLabel,
       trailingBuilder: (item) {
@@ -176,6 +170,7 @@ class _PreviewScreenState extends State<PreviewScreen> {
             if (item.error != null)
               Icon(
                 Icons.error_outline_rounded,
+                semanticLabel: '错误',
                 color: colorScheme.error,
                 size: 20,
               ),
@@ -197,7 +192,8 @@ class _PreviewScreenState extends State<PreviewScreen> {
                 const SizedBox(width: 6),
               Icon(
                 Icons.check_circle_rounded,
-                color: colorScheme.primary,
+                semanticLabel: '当前选中',
+                color: colorScheme.onSecondaryContainer,
                 size: 20,
               ),
             ],
@@ -222,10 +218,13 @@ class _PreviewScreenState extends State<PreviewScreen> {
         ? widget.selectedSpeciesFilter
         : previewAllSpeciesLabel;
     final visibleBoxes = _filteredPreviewBoxes(item, effectiveSpecies, dino);
+    final colorScheme = Theme.of(context).colorScheme;
     final review = annotationReviewFor(item);
 
     final media = Card.filled(
       margin: EdgeInsets.zero,
+      color: colorScheme.surfaceContainerLowest,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       clipBehavior: Clip.antiAlias,
       child: DetectionMediaViewer(
         item: item,
@@ -236,42 +235,51 @@ class _PreviewScreenState extends State<PreviewScreen> {
         onOpenExternal: () => widget.onOpenExternal(item.path),
       ),
     );
-    final details = [
-      const SizedBox(height: 10), // 与校验界面保持 10 的间距
-      _ImageInfoCard(
-        item: item,
-        visibleBoxes: visibleBoxes,
-        speciesTypes: widget.speciesTypes,
-        useCombinedConfidence: widget.useCombinedConfidence,
+    final summary = _summaryFor(item, visibleBoxes);
+    final confidenceLabel = widget.useCombinedConfidence ? '综合置信度' : '置信度';
+    final details = WorkspaceResultPanel(
+      item: item,
+      summary:
+          '物种: ${summary.species}  |  数量: ${summary.count}  |  类型: ${summary.type}  |  $confidenceLabel: ${summary.confidence}',
+      showDetections: widget.showDetections,
+      onShowDetectionsChanged: widget.onShowDetectionsChanged,
+      locatedIndex: _scoreFocus?.index,
+      onLocate: (index) {
+        if (!widget.showDetections) widget.onShowDetectionsChanged(true);
+        setState(() => _scoreFocus = DetectionBoxFocus(item, index));
+      },
+      confidence: dino
+          ? null
+          : WorkspaceConfidenceControls(
+              filterKey: const ValueKey('preview-species-filter'),
+              speciesOptions: speciesOptions,
+              selectedSpecies: effectiveSpecies,
+              globalOption: previewAllSpeciesLabel,
+              onSpeciesChanged: widget.onSpeciesFilterChanged,
+              value: widget.confidenceThreshold,
+              onChanged: widget.onConfidenceThresholdChanged,
+            ),
+      action: ExpressiveActionButton(
+        onPressed: widget.detecting || !_isPreviewImage(item)
+            ? null
+            : () => widget.onDetectCurrentImage(item),
+        icon: widget.detecting
+            ? const SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.center_focus_strong_rounded),
+        label: Text(widget.detecting ? '检测中...' : '检测当前图像'),
       ),
-      if (review != null) ...[
-        const SizedBox(height: 10),
-        AnnotationReviewBanner(review: review),
-      ],
-      const SizedBox(height: 10),
-      _PreviewDetectionControls(
-        item: item,
-        locatedIndex: _scoreFocus?.index,
-        onLocate: (index) {
-          if (!widget.showDetections) widget.onShowDetectionsChanged(true);
-          setState(() => _scoreFocus = DetectionBoxFocus(item, index));
-        },
-        dino: dino,
-        selectedSpecies: effectiveSpecies,
-        speciesOptions: speciesOptions,
-        showDetections: widget.showDetections,
-        onShowDetectionsChanged: widget.onShowDetectionsChanged,
-        confidenceThreshold: widget.confidenceThreshold,
-        onConfidenceThresholdChanged: widget.onConfidenceThresholdChanged,
-        detecting: widget.detecting,
-        onSpeciesFilterChanged: widget.onSpeciesFilterChanged,
-        onDetectCurrentImage: widget.onDetectCurrentImage,
-      ),
-    ];
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
-        final minHeight = 280 + _previewTextGrowth(context) * 12;
-        return SingleChildScrollView(
+        final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+        final minHeight =
+            (constraints.maxWidth < 420 ? 400.0 : 320.0) +
+            180 * (scale - 1).clamp(0.0, double.infinity);
+        return RoundedScrollViewport.singleChild(
+          radius: 20,
           primary: false,
           child: SizedBox(
             height: constraints.maxHeight.clamp(minHeight, double.infinity),
@@ -279,7 +287,12 @@ class _PreviewScreenState extends State<PreviewScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(child: media),
-                ...details,
+                if (review != null) ...[
+                  const SizedBox(height: 10),
+                  AnnotationReviewBanner(review: review),
+                ],
+                const SizedBox(height: 10),
+                details,
               ],
             ),
           ),
@@ -298,6 +311,7 @@ class _PreviewScreenState extends State<PreviewScreen> {
       return _filteredBoxes;
     final boxes = <DetectionBox>[];
     for (final box in item.detectionBoxes) {
+      if (box.hasHumanLabel && box.species == '空') continue;
       if (dino) {
         final finalBox = dinoFinalBox(box);
         if (finalBox.species != '空' &&
@@ -370,111 +384,6 @@ class _PreviewScreenState extends State<PreviewScreen> {
     const imageTypes = {'png', 'jpg', 'jpeg', 'bmp', 'gif', 'tiff', 'webp'};
     return imageTypes.contains(item.fileType.toLowerCase());
   }
-}
-
-class _EmptyPreviewState extends StatelessWidget {
-  const _EmptyPreviewState({
-    required this.inputPath,
-    required this.loading,
-    required this.onRefresh,
-  });
-
-  final String inputPath;
-  final bool loading;
-  final Future<void> Function() onRefresh;
-
-  @override
-  Widget build(BuildContext context) {
-    final hasInputPath = inputPath.trim().isNotEmpty;
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Icon(Icons.image_search_rounded, size: 56),
-          const SizedBox(height: 12),
-          Text(hasInputPath ? '暂无预览图像。' : '请先在开始界面设置输入文件夹。'),
-          if (hasInputPath) ...[
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              onPressed: loading ? null : onRefresh,
-              icon: loading
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.refresh_rounded),
-              label: const Text('重新获取'),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _ImageInfoCard extends StatelessWidget {
-  const _ImageInfoCard({
-    required this.item,
-    required this.visibleBoxes,
-    required this.speciesTypes,
-    required this.useCombinedConfidence,
-  });
-
-  final DetectionItem item;
-  final List<DetectionBox> visibleBoxes;
-  final Map<String, String> speciesTypes;
-  final bool useCombinedConfidence;
-
-  @override
-  Widget build(BuildContext context) {
-    final summary = _summaryFor(item, visibleBoxes);
-    final colorScheme = Theme.of(context).colorScheme;
-    final confidenceLabel = useCombinedConfidence ? '综合置信度' : '置信度';
-
-    return Card.outlined(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: colorScheme.primaryContainer,
-                shape: BoxShape.circle,
-              ),
-              child: Icon(
-                Icons.analytics_rounded,
-                color: colorScheme.onPrimaryContainer,
-                size: 20,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      '物种: ${summary.species}  |  数量: ${summary.count}  |  类型: ${summary.type}  |  $confidenceLabel: ${summary.confidence}',
-                      textWidthBasis: TextWidthBasis.longestLine,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  SequencePendingNotice(item: item),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 
   _DetectionSummary _summaryFor(
     DetectionItem item,
@@ -546,7 +455,7 @@ class _ImageInfoCard extends StatelessWidget {
         .split(',')
         .map((name) => name.trim())
         .where((name) => name.isNotEmpty)
-        .map((name) => speciesTypes[name] ?? '')
+        .map((name) => widget.speciesTypes[name] ?? '')
         .where((speciesType) => speciesType.isNotEmpty)
         .toSet()
         .toList();
@@ -609,205 +518,3 @@ class _DetectionSummary {
   final String type;
   final String confidence;
 }
-
-class _PreviewDetectionControls extends StatelessWidget {
-  const _PreviewDetectionControls({
-    required this.locatedIndex,
-    required this.onLocate,
-    required this.item,
-    required this.dino,
-    required this.selectedSpecies,
-    required this.speciesOptions,
-    required this.showDetections,
-    required this.onShowDetectionsChanged,
-    required this.confidenceThreshold,
-    required this.onConfidenceThresholdChanged,
-    required this.detecting,
-    required this.onSpeciesFilterChanged,
-    required this.onDetectCurrentImage,
-  });
-
-  final DetectionItem item;
-  final bool dino;
-  final int? locatedIndex;
-  final ValueChanged<int> onLocate;
-  final String selectedSpecies;
-  final List<String> speciesOptions;
-  final bool showDetections;
-  final ValueChanged<bool> onShowDetectionsChanged;
-  final double confidenceThreshold;
-  final ValueChanged<double> onConfidenceThresholdChanged;
-  final bool detecting;
-  final ValueChanged<String> onSpeciesFilterChanged;
-  final ValueChanged<DetectionItem> onDetectCurrentImage;
-
-  @override
-  Widget build(BuildContext context) {
-    final toggle = Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          '显示结果',
-          style: dino ? null : const TextStyle(fontWeight: FontWeight.w500),
-        ),
-        if (!dino) const SizedBox(width: 4),
-        Switch(value: showDetections, onChanged: onShowDetectionsChanged),
-      ],
-    );
-    final onDetect = detecting || !_isPreviewImage(item)
-        ? null
-        : () => onDetectCurrentImage(item);
-    final detectLabel = Text(detecting ? '检测中...' : '检测当前图像');
-    final detectButton = dino
-        ? FilledButton(onPressed: onDetect, child: detectLabel)
-        : FilledButton.icon(
-            onPressed: onDetect,
-            icon: detecting
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.center_focus_strong_rounded, size: 18),
-            label: detectLabel,
-          );
-
-    return Card.outlined(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final width = constraints.maxWidth;
-            final textGrowth = _previewTextGrowth(context);
-            final singleRow = dino
-                ? width >= 480 + textGrowth * 10
-                : width >= 640 + textGrowth * 17;
-            final filters = dino
-                ? DinoRejectionScores(
-                    boxes: item.detectionBoxes,
-                    detectionData: item.detectionData,
-                    locatedIndex: locatedIndex,
-                    onLocate: onLocate,
-                    annotationReview: annotationReviewFor(item),
-                  )
-                : _buildConfidenceControls(
-                    context,
-                    stacked: width < 360 + textGrowth * 7,
-                  );
-            if (singleRow) {
-              final gap = dino ? 10.0 : 16.0;
-              return Row(
-                children: [
-                  toggle,
-                  SizedBox(width: gap),
-                  Expanded(child: filters),
-                  SizedBox(width: gap),
-                  detectButton,
-                ],
-              );
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Wrap(
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 12,
-                  runSpacing: 8,
-                  children: [toggle, detectButton],
-                ),
-                const SizedBox(height: 8),
-                filters,
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  Widget _buildConfidenceControls(
-    BuildContext context, {
-    required bool stacked,
-  }) {
-    final speciesIndex = SpeciesSearchIndex(speciesOptions);
-    final speciesMenu = Wrap(
-      spacing: 8,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        const Text('置信度', style: TextStyle(fontWeight: FontWeight.w500)),
-        SizedBox(
-          width: 150,
-          child: DropdownMenu<String>(
-            key: const ValueKey('preview-species-filter'),
-            initialSelection: selectedSpecies,
-            expandedInsets: EdgeInsets.zero,
-            menuStyle: appDropdownMenuStyle(context, minWidth: 150),
-            label: const Text('物种'),
-            enableFilter: true,
-            requestFocusOnTap: true,
-            filterCallback: (entries, filter) {
-              final query = filter.trim();
-              if (query.isEmpty || query == selectedSpecies) return entries;
-              final matches = speciesIndex.search(query).toSet();
-              return [
-                for (final entry in entries)
-                  if (matches.contains(entry.value)) entry,
-              ];
-            },
-            dropdownMenuEntries: [
-              for (final species in speciesOptions)
-                DropdownMenuEntry<String>(value: species, label: species),
-            ],
-            onSelected: (value) {
-              if (value != null) onSpeciesFilterChanged(value);
-            },
-          ),
-        ),
-      ],
-    );
-    final confidenceText = confidenceThreshold.toStringAsFixed(2);
-    final slider = Row(
-      children: [
-        Expanded(
-          child: Slider(
-            value: confidenceThreshold,
-            min: 0.05,
-            max: 0.95,
-            divisions: 90,
-            label: confidenceText,
-            onChanged: onConfidenceThresholdChanged,
-          ),
-        ),
-        ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 36),
-          child: Text(confidenceText, maxLines: 1),
-        ),
-      ],
-    );
-    if (stacked) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [speciesMenu, slider],
-      );
-    }
-    return Row(
-      children: [
-        speciesMenu,
-        const SizedBox(width: 16),
-        Expanded(child: slider),
-      ],
-    );
-  }
-
-  bool _isPreviewImage(DetectionItem item) {
-    const imageTypes = {'png', 'jpg', 'jpeg', 'bmp', 'gif', 'tiff', 'webp'};
-    return imageTypes.contains(item.fileType.toLowerCase());
-  }
-}
-
-double _previewTextGrowth(BuildContext context) =>
-    (MediaQuery.textScalerOf(context).scale(14) - 14)
-        .clamp(0.0, double.infinity)
-        .toDouble();

@@ -6,6 +6,7 @@ import 'package:http/testing.dart';
 import 'package:neri_flutter/src/api_client.dart';
 import 'package:neri_flutter/src/models/job.dart';
 import 'package:neri_flutter/src/screens/species_validation_screen.dart';
+import 'package:neri_flutter/src/widgets/expressive_loading_indicator.dart';
 
 void main() {
   testWidgets('refresh and regroup settings retain media without a central bar', (
@@ -605,6 +606,7 @@ Finder _preparingContent() => find.byWidgetPredicate(
 
 void _expectInitialValidationLoading(WidgetTester tester) {
   expect(find.byType(LinearProgressIndicator), findsNothing);
+  expect(find.byType(ExpressiveLoadingIndicator), findsOneWidget);
   expect(find.byIcon(Icons.fact_check_outlined), findsOneWidget);
   expect(find.textContaining('正在'), findsWidgets);
   expect(find.text('暂无待校验图像。'), findsNothing);

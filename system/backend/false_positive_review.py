@@ -18,8 +18,8 @@ from uuid import uuid4
 from system.detection_db import get_db_path
 from system.dinov3.observation_support import (
     _box_bbox, _box_observation_ids, _confirmed_empty_feedback, _locate_raw_box,
-    _same_geometry, _sync_empty_training_contribution, is_dinov3_observation_id,
-    make_dinov3_observation_id, parse_dinov3_observation_id,
+    _same_geometry, _sync_empty_training_contribution, decode_saved_box_id,
+    is_dinov3_box_mapping, make_dinov3_observation_id, make_local_box_id,
 )
 from . import dinov3_learning as learning
 from .dino_feedback_service import _path_identity, _recompute_detection_summary
@@ -36,7 +36,7 @@ class Proposal:
     created: float
     camera: Path
     root: Path
-    model: str
+    model: str | None
     burst_id: str | None
     # The client can select proposed IDs, never submit arbitrary paths or boxes.
     entries: dict[str, tuple[Path, int, str]]
@@ -45,6 +45,13 @@ class Proposal:
 
 _proposals: dict[str, Proposal] = {}
 _lock = Lock()
+
+
+def _learning_model(model):
+    if model is None:
+        return None
+    value = str(model)
+    return value.strip() or None
 
 
 def _camera_db(directory):
@@ -401,7 +408,7 @@ def _validate_seed(request, seed_path, records, validated):
         raise ValueError("此文件有标注冲突或疑似误标，请先核对标注再使用联动标空")
     boxes = records.get(seed_path, {}).get("检测框") or []
     obs = request.observation_id
-    decoded = parse_dinov3_observation_id(obs) if is_dinov3_observation_id(obs) else None
+    decoded = decode_saved_box_id(obs)
     if decoded and _path_identity(decoded[0]) != _path_identity(seed_path):
         raise ValueError("目标框与照片不匹配")
     box = _locate_raw_box(boxes, obs, decoded)
@@ -493,7 +500,14 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
         if len(coords) != 4 or b.get("物种") == "空":
             continue
         ids = _box_observation_ids(b)
-        identifier = obs if is_seed else ids[0] if ids else make_dinov3_observation_id(path, index, coords)
+        if is_seed:
+            identifier = obs
+        elif ids:
+            identifier = ids[0]
+        elif is_dinov3_box_mapping(b, records[path]):
+            identifier = make_dinov3_observation_id(path, index, coords)
+        else:
+            identifier = make_local_box_id(path, index, coords)
         if identifier in entries:
             raise ValueError("存在重复检测框标识，请重新识别后再复核")
         preview_path = None
@@ -528,7 +542,8 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
             _proposals.pop(next(iter(_proposals)))
         burst_id = sha256("\0".join(sorted(path.name for path in allowed)).encode()).hexdigest() if burst else None
         _proposals[review_id] = Proposal(time.monotonic(), directory, root,
-                                         request.classification_model_path, burst_id, entries, frames)
+                                         _learning_model(getattr(request, "classification_model_path", None)),
+                                         burst_id, entries, frames)
     return {"review_id": review_id, "candidates": candidates}
 
 
@@ -611,7 +626,8 @@ def apply_review(request):
                 box.pop("false_positive_protected", None)
                 if proposal.burst_id:
                     box["empty_burst_id"] = proposal.burst_id
-                learning.stage_feedback(proposal.model, proposal.root, path, box, "empty", op, connection=conn)
+                if proposal.model:
+                    learning.stage_feedback(proposal.model, proposal.root, path, box, "empty", op, connection=conn)
             if not _is_manual(data):
                 _recompute_detection_summary(data)
             after = json.dumps(data, ensure_ascii=False)
@@ -619,12 +635,13 @@ def apply_review(request):
             changes.append((path.name, raw, _fingerprint(path, after, flag)))
             notifications.append((path, data, was_empty, flag))
         conn.execute("INSERT INTO false_positive_batches VALUES(?,?,?,?)",
-                     (op, str(proposal.camera), proposal.model, json.dumps(changes, ensure_ascii=False)))
+                     (op, str(proposal.camera), proposal.model or "", json.dumps(changes, ensure_ascii=False)))
     with _lock:
         _proposals.pop(request.review_id, None)
     for path, data, was_empty, _ in notifications:
         _sync_empty_training_contribution(path, data, was_empty=was_empty)
-    learning.schedule_learning(proposal.model)
+    if proposal.model:
+        learning.schedule_learning(proposal.model)
     return {"operation_id": op, "paths": [str(path) for path in grouped],
             "count": len(selected), "items": _saved_items(notifications)}
 
@@ -636,7 +653,7 @@ def revert_review(operation_id):
         row = conn.execute("SELECT * FROM false_positive_batches WHERE operation=?", (operation_id,)).fetchone()
         if not row:
             raise ValueError("该批标空记录不存在或已撤销")
-        directory, model = Path(row["camera"]), row["model"]
+        directory, model = Path(row["camera"]), _learning_model(row["model"])
         conn.execute("ATTACH DATABASE ? AS camera", (str(_camera_db(directory)),))
         for name, original, revision in json.loads(row["changes"]):
             path = directory / name
@@ -645,12 +662,13 @@ def revert_review(operation_id):
                 raise ValueError(f"{name} 已有新的标注，请先撤销更新的操作")
             _replace(conn, path, original)
             notifications.append((path, json.loads(original), _confirmed_empty_feedback(json.loads(raw)), flag))
-        if not learning._is_fixed_dual_evidence(model):
+        if model and not learning._is_fixed_dual_evidence(model):
             learning.revert_staged_feedback(model, operation_id, connection=conn)
         conn.execute("DELETE FROM false_positive_batches WHERE operation=?", (operation_id,))
     for path, data, was_empty, _ in notifications:
         _sync_empty_training_contribution(path, data, was_empty=was_empty)
-    learning.schedule_learning(model)
+    if model:
+        learning.schedule_learning(model)
     return {
         "operation_id": operation_id,
         "affected_species": [],

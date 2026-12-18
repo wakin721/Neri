@@ -27,7 +27,8 @@ def _recompute_detection_summary(detection_data: dict) -> None:
         for box in boxes:
             if isinstance(box, dict):
                 species = str(box.get("物种") or "").strip()
-                if species not in {"", "空", "Unknown", "unknown"}:
+                # Unknown is an unresolved target, distinct from a box marked empty.
+                if species not in {"", "空"}:
                     if box.get("frame_index") is not None:
                         frame = by_frame.setdefault(box["frame_index"], Counter())
                         frame[species] += 1

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 from .layout import ModelLayout
 
@@ -22,6 +22,24 @@ _SOURCE_ORDER: dict[ModelSource, int] = {"bundled": 0, "user": 1, "sync": 2}
 _LEGACY_BUNDLED_NAMES: dict[str, str] = {
     "Neri1.2preview（LiteRT FP32 CPU）": "Neri1.2preview·LiteRT",
 }
+_LEGACY_PREVIEW_NAMES = frozenset(
+    {
+        "neri1.2preview",
+        "neri1.2preview·litert",
+        "neri1.2preview（litert fp32 cpu）",
+    }
+)
+_LEGACY_PREVIEW_FILENAMES = frozenset(
+    {
+        "neri1.2preview.neri.json",
+        "neri1.2preview-litert.neri.json",
+    }
+)
+_LEGACY_PREVIEW_SUFFIXES = tuple(
+    "/model/" + directory + "/" + filename
+    for directory in ("cls/bundled", "dinov3")
+    for filename in _LEGACY_PREVIEW_FILENAMES
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +59,7 @@ class DiscoveredModel:
     encoder_backend: str | None = None
     learning_family_id: str | None = None
     inference_recipe: str | None = None
+    local_learning_mode: str | None = None
 
 
 def _size(path: Path) -> int | None:
@@ -87,7 +106,7 @@ def _manifest_model(path: Path, source: ModelSource):
     backend = payload.get("backend")
     if backend == "dinov3":
         try:
-            from system.dinov3.runtime import read_manifest
+            from system.dinov3.runtime import read_manifest, supports_tracked_video
             valid_payload = read_manifest(path)
         except Exception:
             return None
@@ -110,11 +129,12 @@ def _manifest_model(path: Path, source: ModelSource):
             dim,
             bool(valid_payload.get("requires_detector", True)),
             True,
-            False,
+            supports_tracked_video(valid_payload),
             str(checkpoint),
             str(valid_payload.get("encoder_backend", "pytorch")),
             identifier,
             valid_payload.get("inference_recipe"),
+            valid_payload.get("local_learning_mode"),
         )
         return model, checkpoint
     return None
@@ -203,17 +223,24 @@ def discover_models(layout: ModelLayout, kind: ModelKind) -> list[DiscoveredMode
         status = dinov3_component_status(root=layout.dinov3_root)
         if status.get("healthy") is True:
             known_paths = {model.path for model in models}
-            known_names = {model.name.casefold() for model in models}
+            known_models = {
+                (model.name.casefold(), (model.encoder_backend or "").casefold())
+                for model in models
+            }
             for manifest in installed_dinov3_manifests(root=layout.dinov3_root):
                 resolved = _manifest_model(manifest, "sync")
                 if resolved is None:
                     continue
                 model = resolved[0]
-                if model.path in known_paths or model.name.casefold() in known_names:
+                identity = (
+                    model.name.casefold(),
+                    (model.encoder_backend or "").casefold(),
+                )
+                if model.path in known_paths or identity in known_models:
                     continue
                 models.append(model)
                 known_paths.add(model.path)
-                known_names.add(model.name.casefold())
+                known_models.add(identity)
 
     unique: dict[str, DiscoveredModel] = {}
     for model in models:
@@ -268,3 +295,116 @@ def resolve_saved_model_path(
         (model.path for model in named if model.source == "user"),
         named[0].path,
     )
+
+
+def _legacy_preview_value(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    normalized = value.strip().replace("\\", "/").casefold()
+    if not normalized:
+        return False
+    if normalized in _LEGACY_PREVIEW_NAMES:
+        return True
+    if normalized in _LEGACY_PREVIEW_FILENAMES:
+        return True
+    return any(normalized.endswith(suffix) for suffix in _LEGACY_PREVIEW_SUFFIXES)
+
+
+def _is_legacy_preview_model(model: Any) -> bool:
+    return (
+        getattr(model, "source", None) == "bundled"
+        and getattr(model, "backend", None) == "dinov3"
+        and (
+            _legacy_preview_value(getattr(model, "path", None))
+            or _legacy_preview_value(getattr(model, "name", None))
+        )
+    )
+
+
+def preferred_installed_dinov3_model(
+    models: Sequence[Any],
+    *,
+    component_root: Path | None = None,
+) -> Any | None:
+    """Return the component entry point recorded by a healthy package."""
+    if component_root is None:
+        from .layout import get_model_layout
+
+        component_root = get_model_layout().dinov3_root
+    try:
+        root = Path(component_root).resolve()
+    except (OSError, RuntimeError):
+        return None
+    component_models: list[Any] = []
+    for model in models:
+        if (
+            getattr(model, "source", None) != "sync"
+            or getattr(model, "backend", None) != "dinov3"
+        ):
+            continue
+        raw_path = getattr(model, "path", None)
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        try:
+            parent = Path(raw_path).resolve().parent
+        except (OSError, RuntimeError):
+            continue
+        if _saved_path_matches(str(parent), str(root)):
+            component_models.append(model)
+    if not component_models:
+        return None
+
+    inventory = root / "package_inventory.json"
+    if inventory.is_file():
+        try:
+            receipt = json.loads(inventory.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        manifests = receipt.get("manifests") if isinstance(receipt, dict) else None
+        if (
+            not isinstance(manifests, list)
+            or not manifests
+            or not all(isinstance(name, str) and name.strip() for name in manifests)
+        ):
+            return None
+        try:
+            preferred_path = (root / manifests[0]).resolve()
+        except (OSError, RuntimeError):
+            return None
+        if not _saved_path_matches(str(preferred_path.parent), str(root)):
+            return None
+        for model in component_models:
+            if _saved_path_matches(str(getattr(model, "path", "")), str(preferred_path)):
+                return model
+        return None
+    return component_models[0] if len(component_models) == 1 else None
+
+
+def resolve_classification_model_selection(
+    saved: object,
+    models: Sequence[Any],
+    *,
+    component_root: Path | None = None,
+) -> str | None:
+    """Migrate only the legacy bundled preview default to an installed package."""
+    resolved = resolve_saved_model_path(saved, models)
+    if resolved is None:
+        if not _legacy_preview_value(saved):
+            return None
+    else:
+        resolved_model = next(
+            (
+                model
+                for model in models
+                if _saved_path_matches(resolved, str(getattr(model, "path", "")))
+            ),
+            None,
+        )
+        if resolved_model is None or not _is_legacy_preview_model(resolved_model):
+            return resolved
+
+    preferred = preferred_installed_dinov3_model(
+        models,
+        component_root=component_root,
+    )
+    return str(preferred.path) if preferred is not None else resolved

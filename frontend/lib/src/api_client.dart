@@ -32,6 +32,8 @@ class NeriApiClient extends core.NeriApiClient {
     : super(httpClient: _http, baseUrl: baseUrl);
 
   final http.Client _http;
+  Future<Map<String, dynamic>>? _tgefAdaptationRequest;
+  String? _tgefAdaptationRequestKey;
 
   Future<void> discardFalsePositiveReview(String id) async {
     await _http.delete(
@@ -137,6 +139,135 @@ class NeriApiClient extends core.NeriApiClient {
     return jsonDecode(response.body) as Map<String, dynamic>;
   }
 
+  Future<Map<String, dynamic>> applyDinoTgefAdaptation({
+    required String classificationModelPath,
+    required bool enabled,
+    required List<String> positiveSpecies,
+    required List<String> negativeSpecies,
+    required String profile,
+    required String revision,
+    required String source,
+  }) {
+    final body = <String, dynamic>{
+      'classification_model_path': classificationModelPath,
+      'enabled': enabled,
+      'positive_species': positiveSpecies,
+      'negative_species': negativeSpecies,
+      'profile': profile,
+      'revision': revision,
+      'source': source,
+    };
+    final requestKey = jsonEncode(body);
+    final pending = _tgefAdaptationRequest;
+    if (pending != null) {
+      if (_tgefAdaptationRequestKey == requestKey) return pending;
+      return Future<Map<String, dynamic>>.error(
+        http.ClientException('TGEF 本地增量正在应用中，请等待完成'),
+      );
+    }
+    late final Future<Map<String, dynamic>> guarded;
+    guarded = _sendDinoTgefAdaptation(body).whenComplete(() {
+      if (identical(_tgefAdaptationRequest, guarded)) {
+        _tgefAdaptationRequest = null;
+        _tgefAdaptationRequestKey = null;
+      }
+    });
+    _tgefAdaptationRequest = guarded;
+    _tgefAdaptationRequestKey = requestKey;
+    return guarded;
+  }
+
+  Future<Map<String, dynamic>> _sendDinoTgefAdaptation(
+    Map<String, dynamic> body,
+  ) async {
+    final response = await _http
+        .post(
+          _dinoUri('/api/dino/learning/tgef-adaptation'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode(body),
+        )
+        .timeout(
+          const Duration(minutes: 5),
+          onTimeout: () => throw TimeoutException('TGEF 本地增量应用超时，请稍后重试'),
+        );
+    _ensureSuccess(response);
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('TGEF 本地增量响应格式异常');
+    }
+    return decoded;
+  }
+
+  Future<List<String>> fetchDinoLearningHistoryRoots(String modelPath) async {
+    final data = await _postDinoLearningHistory('roots', {
+      'classification_model_path': modelPath,
+    });
+    final rawRoots = data['roots'];
+    if (rawRoots is! List) {
+      throw const FormatException('历史样本根目录响应格式异常');
+    }
+    final seen = <String>{};
+    final roots = <String>[];
+    for (final item in rawRoots) {
+      final path = item?.toString().trim() ?? '';
+      if (path.isNotEmpty && seen.add(path)) roots.add(path);
+    }
+    return List<String>.unmodifiable(roots);
+  }
+
+  Future<Map<String, dynamic>> scanDinoLearningHistory({
+    required String classificationModelPath,
+    required List<String> roots,
+  }) => _postDinoLearningHistory('scan', {
+    'classification_model_path': classificationModelPath,
+    'roots': roots,
+  });
+
+  Future<Map<String, dynamic>> importDinoLearningHistory({
+    required String jobId,
+    required List<String> groups,
+  }) => _postDinoLearningHistory('import', {'job_id': jobId, 'groups': groups});
+
+  Future<Map<String, dynamic>> fetchDinoLearningHistoryStatus(String jobId) =>
+      _postDinoLearningHistory('status', {'job_id': jobId});
+
+  Future<Map<String, dynamic>> cancelDinoLearningHistory(String jobId) =>
+      _postDinoLearningHistory('cancel', {'job_id': jobId});
+
+  Future<Map<String, dynamic>> _postDinoLearningHistory(
+    String action,
+    Map<String, dynamic> body,
+  ) async {
+    final response = await _http.post(
+      _dinoUri('/api/dino/learning/history/$action'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode(body),
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      String detail = '请求失败 (${response.statusCode})';
+      try {
+        final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+        if (decoded is Map) {
+          final rawDetail = decoded['detail'];
+          if (rawDetail is String && rawDetail.trim().isNotEmpty) {
+            detail = rawDetail.trim();
+          } else if (rawDetail is Map) {
+            final message = rawDetail['message']?.toString().trim();
+            if (message != null && message.isNotEmpty) detail = message;
+          }
+        }
+      } catch (_) {
+        // Keep the HTTP status fallback for non-JSON error responses.
+      }
+      throw http.ClientException(detail);
+    }
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('历史样本接口响应格式异常');
+    }
+    return decoded;
+  }
+
   Uri _dinoUri(String path, [Map<String, String>? query]) =>
       Uri.parse('$baseUrl$path').replace(queryParameters: query);
 
@@ -187,6 +318,24 @@ class NeriApiClient extends core.NeriApiClient {
     );
   }
 
+  Future<({bool available, int downloadBytes, String runtime})>
+  checkDinoUpdate(String runtimeChoice) async {
+    final response = await _http
+        .get(
+          _dinoUri('/api/environment/dinov3-update', {
+            'runtime_choice': runtimeChoice,
+          }),
+        )
+        .timeout(const Duration(seconds: 45));
+    _ensureSuccess(response);
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    return (
+      available: data['available'] as bool,
+      downloadBytes: data['download_bytes'] as int,
+      runtime: data['runtime'] as String,
+    );
+  }
+
   Future<core.MaintenanceStartResponse> installDinoV3({
     required String envChoice,
     String packageSource = 'auto',
@@ -228,7 +377,7 @@ class NeriApiClient extends core.NeriApiClient {
   Future<DinoBoxFeedbackResult> markDinoBoxFeedback({
     required String inputPath,
     required String filePath,
-    required String classificationModelPath,
+    String? classificationModelPath,
     required String observationId,
     required String action,
     String? speciesName,
@@ -242,7 +391,9 @@ class NeriApiClient extends core.NeriApiClient {
       body: jsonEncode({
         'input_path': inputPath,
         'file_path': filePath,
-        'classification_model_path': classificationModelPath,
+        if (classificationModelPath != null &&
+            classificationModelPath.trim().isNotEmpty)
+          'classification_model_path': classificationModelPath.trim(),
         'observation_id': observationId,
         'action': action,
         if (bbox != null) 'bbox': bbox,
@@ -252,10 +403,35 @@ class NeriApiClient extends core.NeriApiClient {
         'feedback_operation_id': feedbackOperationId,
       }),
     );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final detail = _feedbackErrorDetail(response);
+      if (detail != null) {
+        throw core.ApiException(detail, statusCode: response.statusCode);
+      }
+    }
     _ensureSuccess(response);
     return DinoBoxFeedbackResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
+      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
     );
+  }
+
+  String? _feedbackErrorDetail(http.Response response) {
+    try {
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is Map) {
+        final detail = decoded['detail'];
+        if (detail is String && detail.trim().isNotEmpty) {
+          return detail.trim();
+        }
+        if (detail is Map) {
+          final message = detail['message'];
+          if (message is String && message.trim().isNotEmpty) {
+            return message.trim();
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   @override
@@ -292,14 +468,16 @@ class NeriApiClient extends core.NeriApiClient {
 
   @override
   Future<DinoFeedbackRevertResult> revertDinoFeedback({
-    required String classificationModelPath,
+    String? classificationModelPath,
     required String feedbackOperationId,
   }) async {
     final response = await _http.post(
       _dinoUri('/api/dino/feedback/revert'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
-        'classification_model_path': classificationModelPath,
+        if (classificationModelPath != null &&
+            classificationModelPath.trim().isNotEmpty)
+          'classification_model_path': classificationModelPath.trim(),
         'feedback_operation_id': feedbackOperationId,
       }),
     );

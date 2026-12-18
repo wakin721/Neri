@@ -80,6 +80,15 @@ class LiteRtDinoV3Encoder:
                 raise ValueError("LiteRT DINOv3 encoder output must have shape [B,768]")
             if outputs[0]["dtype"] != np.float32:
                 raise ValueError("LiteRT DINOv3 encoder output must be float32")
+            self._patch_index = next(
+                (
+                    item["index"]
+                    for item in outputs[1:]
+                    if tuple(item["shape"]) == (1, 196, FEATURE_DIM)
+                    and item["dtype"] == np.float32
+                ),
+                None,
+            )
 
     @property
     def use_fp16(self) -> bool:
@@ -132,7 +141,13 @@ class LiteRtDinoV3Encoder:
     def encode_nhwc(self, nhwc_batch: np.ndarray) -> np.ndarray:
         return self._encode_nhwc(nhwc_batch)
 
-    def _encode_nhwc(self, nhwc_batch: np.ndarray) -> np.ndarray:
+    def encode_with_patches(self, nhwc_batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return unit CLS and LayerNorm patch tokens in row-major grid order."""
+        if self._patch_index is None:
+            raise ValueError("Part-Zoom requires a LiteRT encoder with [B,196,768] patch tokens")
+        return self._encode_nhwc(nhwc_batch, with_patches=True)
+
+    def _encode_nhwc(self, nhwc_batch: np.ndarray, *, with_patches=False):
         batch = np.asarray(nhwc_batch)
         if (
             batch.ndim != 4
@@ -144,6 +159,7 @@ class LiteRtDinoV3Encoder:
             raise ValueError("Expected finite float32 preprocessed crops [N,224,224,3]")
         batch = np.ascontiguousarray(batch, dtype=np.float32)
         output = []
+        patches = []
         with self._lock:
             for begin in range(0, len(batch), self.batch_size):
                 chunk = np.ascontiguousarray(batch[begin : begin + self.batch_size], dtype=np.float32)
@@ -166,4 +182,14 @@ class LiteRtDinoV3Encoder:
                     raise ValueError("DINOv3 LiteRT returned non-unit-norm CLS features")
                 # TFLite graph already includes L2_NORMALIZATION; preserve exact FP32 outputs.
                 output.append(values)
-        return np.concatenate(output, axis=0).astype(np.float32, copy=False)
+                if with_patches:
+                    grid = self.interpreter.get_tensor(self._patch_index)
+                    if (
+                        grid.dtype != np.float32
+                        or grid.shape != (len(chunk), 196, FEATURE_DIM)
+                        or not bool(np.isfinite(grid).all())
+                    ):
+                        raise ValueError("DINOv3 LiteRT returned invalid patch tokens")
+                    patches.append(grid.copy())
+        cls = np.concatenate(output, axis=0)
+        return (cls, np.concatenate(patches, axis=0)) if with_patches else cls

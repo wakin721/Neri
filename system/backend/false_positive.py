@@ -18,6 +18,29 @@ log = logging.getLogger(__name__)
 
 DEFAULTS = dict(enabled=True, min_events=3, position="high", appearance="high",
                 apply_history=True, apply_future=True, export_exclude=True, show_boxes=True)
+_PREVIEW_SCAN_SUPERSEDED = "Preview scan superseded"
+
+
+def _raise_if_cancelled(cancelled) -> None:
+    if cancelled is not None and cancelled():
+        raise RuntimeError(_PREVIEW_SCAN_SUPERSEDED)
+
+
+def strip_false_positive_markers(data: dict) -> dict:
+    """Copy-on-write removal of transient markers from one preview record."""
+    boxes = data.get("检测框")
+    if not isinstance(boxes, list):
+        return data
+    if not any(isinstance(box, dict) and "false_positive" in box for box in boxes):
+        return data
+    return {
+        **data,
+        "检测框": [
+            {key: value for key, value in box.items() if key != "false_positive"}
+            if isinstance(box, dict) else box
+            for box in boxes
+        ],
+    }
 
 
 def _state_file() -> Path:
@@ -38,7 +61,7 @@ def _load(camera: Path) -> dict:
     return {"settings": dict(DEFAULTS), "rules": [], "ignored": [], "next_number": 1}
 
 
-def _store(camera: Path, state: dict, *, expected: dict) -> bool:
+def _store(camera: Path, state: dict, *, expected: dict, check=None) -> bool:
     """A long-running preview must never undo a newer settings change."""
     db = _state_file()
     db.parent.mkdir(parents=True, exist_ok=True)
@@ -49,6 +72,8 @@ def _store(camera: Path, state: dict, *, expected: dict) -> bool:
         row = conn.execute("SELECT data FROM cameras WHERE path=?", (key,)).fetchone()
         if row and json.loads(row[0]) != expected:
             return False
+        if check is not None:
+            check()
         conn.execute("INSERT OR REPLACE INTO cameras VALUES (?,?)",
                      (key, json.dumps(state, ensure_ascii=False)))
     return True
@@ -68,10 +93,19 @@ def _record_time(path: Path, data: dict) -> float:
             return 0.0
 
 
-def _project(camera, records, validated, *, index_cache=None, check_current=None):
+def _project(camera, records, validated, *, index_cache=None, check_current=None,
+             cancelled=None, progress=None):
+    _raise_if_cancelled(cancelled)
+    total = len(records)
+    if progress is not None:
+        progress(0, total)
+    _raise_if_cancelled(cancelled)
     state = _load(camera)
+    _raise_if_cancelled(cancelled)
     settings = state["settings"]
     if not settings["enabled"]:
+        if progress is not None:
+            progress(total, total)
         return {}
     # An explicit keep is positive evidence even if its species is still unknown.
     protected = set(validated)
@@ -80,6 +114,7 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
     quarantined = set()
     from .false_positive_match import evidence_id
     for path, data in records.items():
+        _raise_if_cancelled(cancelled)
         if data.get("annotation_review"):
             quarantined.add(path.name.casefold())
             continue
@@ -90,6 +125,7 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
             continue
         updated = None
         for index, box in enumerate(boxes):
+            _raise_if_cancelled(cancelled)
             if not isinstance(box, dict):
                 continue
             if box.get("false_positive_protected"):
@@ -105,33 +141,82 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
     modes = [settings["position"], settings["appearance"]]
     # A later card may contain none of the original photos. Only reuse saved
     # descriptors when all source files are gone, never after a local undo.
-    archived = [
-        rule for rule in state["rules"]
-        if rule.get("prototype") and rule.get("source_names")
-        and not any(name.casefold() in quarantined for name in rule["source_names"])
-        and not any((camera / name).is_file() for name in rule["source_names"])
-    ]
-    reusable = [rule for rule in archived if rule.get("modes") == modes]
+    archived = []
+    for rule in state["rules"]:
+        _raise_if_cancelled(cancelled)
+        if not (rule.get("prototype") and rule.get("source_names")):
+            continue
+        if any(name.casefold() in quarantined for name in rule["source_names"]):
+            continue
+        source_present = False
+        for name in rule["source_names"]:
+            _raise_if_cancelled(cancelled)
+            if (camera / name).is_file():
+                source_present = True
+                break
+        if not source_present:
+            archived.append(rule)
+    reusable = []
+    for rule in archived:
+        _raise_if_cancelled(cancelled)
+        if rule.get("modes") == modes:
+            reusable.append(rule)
     if len(evidence_files) >= settings["min_events"] or reusable:
+        _raise_if_cancelled(cancelled)
         from .false_positive_match import evaluate_camera
-        matches = evaluate_camera(inputs, validated=protected, rules=rules,
-                                  index_cache=index_cache,
-                                  settings={**settings, "ignored_evidence": state["ignored"],
-                                            "archived_rules": reusable})
-    previous = {rule["rule_id"]: rule for rule in state["rules"]}
+        evaluate_kwargs = {}
+        if cancelled is not None:
+            evaluate_kwargs["cancelled"] = cancelled
+        if progress is not None:
+            forwarded_progress = progress
+            if len(inputs) != total:
+                def forwarded_progress(done, inner_total):
+                    mapped = 0 if inner_total <= 0 else min(
+                        total, int(done) * total // int(inner_total)
+                    )
+                    progress(mapped, total)
+            evaluate_kwargs["progress"] = forwarded_progress
+        matches = evaluate_camera(
+            inputs,
+            validated=protected,
+            rules=rules,
+            index_cache=index_cache,
+            settings={**settings, "ignored_evidence": state["ignored"],
+                      "archived_rules": reusable},
+            **evaluate_kwargs,
+        )
+        _raise_if_cancelled(cancelled)
+    previous = {}
+    for stored in state["rules"]:
+        _raise_if_cancelled(cancelled)
+        previous[stored["rule_id"]] = stored
     number = state["next_number"]
     now = time.time()
     active = {}
     assigned = set()
     for rule in rules:
-        rule["evidence"] = sorted(set(rule["evidence"]).union(rule.pop("related_evidence", [])))
+        _raise_if_cancelled(cancelled)
+        related = rule.pop("related_evidence", [])
+        combined = set(rule["evidence"])
+        for evidence in related:
+            _raise_if_cancelled(cancelled)
+            combined.add(evidence)
+        rule["evidence"] = sorted(combined)
         old = previous.get(rule["rule_id"])
         if old is None:
-            old = next((r for r in previous.values()
-                        if set(r["evidence"]).intersection(rule["evidence"])), None)
+            for stored in previous.values():
+                _raise_if_cancelled(cancelled)
+                if set(stored["evidence"]).intersection(rule["evidence"]):
+                    old = stored
+                    break
         if old and old["number"] in assigned:
             old = None
-        sources = sorted({evidence_files[eid] for eid in rule["evidence"] if eid in evidence_files})
+        source_set = set()
+        for evidence in rule["evidence"]:
+            _raise_if_cancelled(cancelled)
+            if evidence in evidence_files:
+                source_set.add(evidence_files[evidence])
+        sources = sorted(source_set)
         rule.update(number=old["number"] if old else number, modes=modes,
                     source_names=sources or (old or {}).get("source_names", []),
                     created=old["created"] if old else now, high_count=0, suspect_count=0)
@@ -141,6 +226,7 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
         active[rule["rule_id"]] = rule
     annotations = {}
     for (path, index), result in matches.items():
+        _raise_if_cancelled(cancelled)
         rule = active.get(result["rule_id"])
         if path in protected or not rule:
             continue
@@ -161,44 +247,73 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
             exclude=bool(high and settings["export_exclude"]), show=settings["show_boxes"],
         )
     # Do not discard dormant archived rules when the minimum or mode changes.
-    rules.extend({**rule, "high_count": 0, "suspect_count": 0} for rule in archived
-                 if rule["rule_id"] not in active)
+    for rule in archived:
+        _raise_if_cancelled(cancelled)
+        if rule["rule_id"] not in active:
+            rules.append({**rule, "high_count": 0, "suspect_count": 0})
     if rules != state["rules"]:
         if check_current is not None:
             check_current()
-        if not _store(camera, {**state, "rules": rules, "next_number": number}, expected=state):
+        _raise_if_cancelled(cancelled)
+        stored_state = {**state, "rules": rules, "next_number": number}
+        if cancelled is None:
+            stored = _store(camera, stored_state, expected=state)
+        else:
+            stored = _store(
+                camera,
+                stored_state,
+                expected=state,
+                check=lambda: _raise_if_cancelled(cancelled),
+            )
+        if not stored:
             if check_current is not None:
                 raise RuntimeError("机位规则已变更，请重新读取")
+            if progress is not None:
+                progress(total, total)
             return {}
+    _raise_if_cancelled(cancelled)
+    if progress is not None:
+        progress(total, total)
     return annotations
 
 
 def annotate_records(records: dict[Path, dict], validated: set[Path], *, for_export=False,
-                     index_cache=None, check_current=None):
+                     index_cache=None, check_current=None, cancelled=None, progress=None):
     """Return a copy-on-write projection for a complete directory scan or export."""
+    _raise_if_cancelled(cancelled)
     grouped = defaultdict(dict)
     output = {}
     history = review_snapshot()
     for path, data in records.items():
+        _raise_if_cancelled(cancelled)
         # Do not trust a stale projection serialized by another client.
-        boxes = data.get("检测框")
-        if isinstance(boxes, list) and any(isinstance(b, dict) and "false_positive" in b for b in boxes):
-            data = dict(data, 检测框=[{k: v for k, v in b.items() if k != "false_positive"}
-                                      if isinstance(b, dict) else b for b in boxes])
+        data = strip_false_positive_markers(data)
         data = with_annotation_review(path, data, path in validated, history=history)
+        _raise_if_cancelled(cancelled)
         output[path] = data
         grouped[path.parent][path] = data
     for camera, local in grouped.items():
+        _raise_if_cancelled(cancelled)
+        local_validated = validated.intersection(local)
+        _raise_if_cancelled(cancelled)
+        project_kwargs = {}
+        if cancelled is not None:
+            project_kwargs["cancelled"] = cancelled
+        if progress is not None:
+            project_kwargs["progress"] = progress
         try:
-            markers = _project(camera, local, validated.intersection(local),
-                               index_cache=index_cache, check_current=check_current)
+            markers = _project(camera, local, local_validated,
+                               index_cache=index_cache, check_current=check_current,
+                               **project_kwargs)
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
             if check_current is not None:
                 raise
+            _raise_if_cancelled(cancelled)
             # Missing, unreadable or incompatible evidence must never drop an animal.
             log.warning("Fixed false positive review unavailable for %s: %s", camera, error)
             continue
         for (path, index), marker in markers.items():
+            _raise_if_cancelled(cancelled)
             if output[path] is local[path]:
                 output[path] = dict(local[path], 检测框=list(local[path]["检测框"]))
             boxes = output[path]["检测框"]

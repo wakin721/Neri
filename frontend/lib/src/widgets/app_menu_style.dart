@@ -1,6 +1,9 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'rounded_scroll_viewport.dart';
 
 class AppMenuOption<T> {
   const AppMenuOption({required this.value, required this.label});
@@ -139,7 +142,7 @@ class AppFormMenu<T> extends StatelessWidget {
                 maxHeight: appMenuMaxHeight(context),
                 minWidth: width,
               ),
-              child: SingleChildScrollView(
+              child: RoundedScrollViewport.singleChild(
                 primary: false,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -155,7 +158,10 @@ class AppFormMenu<T> extends StatelessWidget {
                             ? const Icon(Icons.check_rounded)
                             : const SizedBox(width: 24),
                         onPressed: enabled && option.enabled
-                            ? () => onSelected(option.value)
+                            ? () {
+                                HapticFeedback.lightImpact();
+                                onSelected(option.value);
+                              }
                             : null,
                         child: SizedBox(
                           width: width - 60,
@@ -188,7 +194,14 @@ class AppFormMenu<T> extends StatelessWidget {
                   helperText: helperText,
                   enabled: enabled,
                   prefixIcon: leadingIcon,
-                  suffixIcon: const Icon(Icons.arrow_drop_down_rounded),
+                  suffixIcon: AnimatedRotation(
+                    turns: controller.isOpen ? 0.5 : 0,
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 240),
+                    curve: const Cubic(0.34, 1.56, 0.64, 1),
+                    child: const Icon(Icons.keyboard_arrow_down_rounded),
+                  ),
                 ),
                 child: Text(selectedLabel, overflow: TextOverflow.ellipsis),
               ),
@@ -224,27 +237,13 @@ MenuStyle appMenuStyle(
     minimumSize: WidgetStatePropertyAll(Size(minWidth, 0)),
     padding: WidgetStatePropertyAll(padding),
     shape: WidgetStatePropertyAll(
-      RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+      RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
     ),
   );
 }
 
-MenuStyle appDropdownMenuStyle(BuildContext context, {double minWidth = 180}) {
-  final scheme = Theme.of(context).colorScheme;
-  return MenuStyle(
-    elevation: const WidgetStatePropertyAll(8),
-    backgroundColor: WidgetStatePropertyAll(scheme.surfaceContainerHigh),
-    surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
-    shadowColor: WidgetStatePropertyAll(scheme.shadow.withValues(alpha: 0.20)),
-    minimumSize: WidgetStatePropertyAll(Size(minWidth, 0)),
-    padding: const WidgetStatePropertyAll(
-      EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-    ),
-    shape: WidgetStatePropertyAll(
-      RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
-    ),
-  );
-}
+MenuStyle appDropdownMenuStyle(BuildContext context, {double minWidth = 180}) =>
+    appMenuStyle(context, minWidth: minWidth);
 
 ButtonStyle appMenuItemStyle(
   BuildContext context, {
@@ -257,7 +256,11 @@ ButtonStyle appMenuItemStyle(
     padding: const EdgeInsets.symmetric(horizontal: 12),
     foregroundColor: selected ? scheme.onSecondaryContainer : scheme.onSurface,
     backgroundColor: selected ? scheme.secondaryContainer : Colors.transparent,
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-    textStyle: Theme.of(context).textTheme.bodyLarge,
+    shape: selected
+        ? const StadiumBorder()
+        : RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    textStyle: Theme.of(context).textTheme.bodyLarge?.copyWith(
+      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+    ),
   );
 }

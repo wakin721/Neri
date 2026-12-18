@@ -267,6 +267,14 @@ def select_track_detections(
         return counts, confidences
     total_frames = _numeric_confidence(info.get('total_frames_processed')) or 1
     required_frames = max(1, total_frames) * min_frame_ratio
+    if info.get('classification_scope') == 'video_track' and info.get('inference_recipe') == 'tgef':
+        # The TGEF gate has already made one decision per track. Preserve reviewed
+        # boxes and use the same per-species peak as the video preview.
+        eligible = {key for key, points in tracks.items()
+                    if isinstance(points, list) and len(points) >= required_frames}
+        boxes = [box for box in info.get('检测框', [])
+                 if isinstance(box, dict) and box.get('track_id') in eligible]
+        return select_image_detections({**info, '检测框': boxes}, confidence_settings)
     for points in tracks.values():
         if not isinstance(points, list) or len(points) < required_frames:
             continue

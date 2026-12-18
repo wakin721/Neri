@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import '../models/job.dart';
 import '../utils/dino_rejection.dart';
 import 'annotation_review.dart';
+import 'rounded_scroll_viewport.dart';
 
 class DinoRejectionScores extends StatelessWidget {
   const DinoRejectionScores({
@@ -60,7 +61,8 @@ class DinoRejectionScores extends StatelessWidget {
         behavior: ScrollConfiguration.of(
           context,
         ).copyWith(dragDevices: PointerDeviceKind.values.toSet()),
-        child: SingleChildScrollView(
+        child: RoundedScrollViewport.singleChild(
+          radius: 12,
           scrollDirection: Axis.horizontal,
           primary: false,
           child: Row(

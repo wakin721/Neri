@@ -238,6 +238,13 @@ def migrate_legacy_layout(resource_root: Path | None = None) -> MigrationReport:
     return MigrationReport(moved=moved, collisions=tuple(collisions))
 
 
-def resolve_tracker_config(resource_root: Path | None = None) -> str:
-    layout = get_model_layout(resource_root)
-    return str(layout.tracker) if layout.tracker.is_file() else "botsort.yaml"
+def resolve_tracker_config(
+    resource_root: Path | None = None, *, supports_ultralytics_tracker: bool = False,
+) -> str:
+    """Prefer the app's video profile when supported, keeping synced BoT-SORT for older runtimes."""
+    root = _resolved_resource_root(resource_root)
+    profile = root / "trackers" / "ultralytics-tracker.yaml"
+    if supports_ultralytics_tracker and profile.is_file():
+        return str(profile)
+    tracker = get_model_layout(root).tracker
+    return str(tracker) if tracker.is_file() else "botsort.yaml"

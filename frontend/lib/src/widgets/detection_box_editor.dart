@@ -319,6 +319,7 @@ class _DetectionOverlayState extends State<_DetectionOverlay> {
               CustomPaint(
                 painter: _DetectionOverlayPainter(
                   boxes: paintedBoxes,
+                  labelStyle: Theme.of(context).textTheme.labelMedium!,
                   mediaSize: widget.mediaSize,
                   selected: editable || _saving ? selected : null,
                   draft: _drag?.rect,

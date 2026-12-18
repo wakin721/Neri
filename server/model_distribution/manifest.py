@@ -154,7 +154,7 @@ class DinoV3ManifestBuilder(ManifestBuilder):
         for entry in self.store.list_dir(remote_dir):
             if not self._safe_name(entry.name):
                 raise ManifestError(f"invalid_{self.component.lower()}_path")
-            if self.component == 'DINOv3' and logical_dir == 'DINOv3' and entry.name == 'cpu':
+            if self.component == 'DINOv3' and logical_dir == 'DINOv3' and entry.name in {'cpu', 'current'}:
                 continue
             remote = f"{remote_dir}/{entry.name}"
             logical = f"{logical_dir}/{entry.name}"
@@ -186,3 +186,11 @@ class DinoV2ManifestBuilder(DinoV3ManifestBuilder):
 
 class DinoV3CpuManifestBuilder(DinoV3ManifestBuilder):
     component = "DINOv3/cpu"
+
+
+class CurrentClassifierManifestBuilder(DinoV3ManifestBuilder):
+    def __init__(self, state_dir, store, runtime):
+        if runtime not in ("cpu", "gpu"):
+            raise ManifestError("invalid_runtime")
+        super().__init__(state_dir, store)
+        self.component = f"DINOv3/current/{runtime}"

@@ -115,22 +115,59 @@ void main() {
     expect(find.text('已学习独立样本'), findsOneWidget);
     expect(find.text('12'), findsOneWidget);
     expect(find.text('更新识别模型'), findsNothing);
+    expect(find.textContaining('视频逐框确认可学习'), findsOneWidget);
+    expect(
+      find.textContaining('每视频同轨迹同物种最多取首、中、尾 3 帧'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('快速模式使用人工确认的已抽帧框'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  test('C1 and TGEF classifier metadata disables automatic learning', () {
-    ModelInfo model(String recipe) => ModelInfo.fromJson({
+  test('classifier metadata gates learning by frozen recipe and local mode', () {
+    ModelInfo model(
+      String recipe, {
+      String? localLearningMode,
+      String? encoderBackend,
+    }) => ModelInfo.fromJson({
       'name': 'frozen',
       'path': 'frozen.neri.json',
       'backend': 'dinov3',
       'kind': 'cls',
       'inference_recipe': recipe,
+      'encoder_backend': encoderBackend,
+      'local_learning_mode': localLearningMode,
     });
 
-    expect(model('dual_evidence_c1').usesFrozenClassifier, isTrue);
-    expect(model('dual_evidence_c1').supportsDinoLearning, isFalse);
-    expect(model('tgef').usesFrozenClassifier, isTrue);
-    expect(model('tgef').supportsDinoLearning, isFalse);
+    final c1 = model('dual_evidence_c1');
+    final c1Candidate = model(
+      'dual_evidence_c1',
+      localLearningMode: 'candidate_memory_v1',
+    );
+    final tgef = model('tgef');
+    final tgefCandidate = model(
+      'tgef',
+      localLearningMode: 'candidate_memory_v1',
+      encoderBackend: 'litert',
+    );
+    final partzoomCandidate = model(
+      'experiment_full',
+      localLearningMode: 'candidate_memory_v1',
+      encoderBackend: 'litert',
+    );
+
+    expect(c1.usesFrozenClassifier, isTrue);
+    expect(c1.supportsDinoLearning, isFalse);
+    expect(c1Candidate.supportsDinoLearning, isFalse);
+    expect(tgef.usesFrozenClassifier, isTrue);
+    expect(tgef.supportsDinoLearning, isFalse);
+    expect(tgefCandidate.localLearningMode, 'candidate_memory_v1');
+    expect(tgefCandidate.usesLocalCandidateLearning, isTrue);
+    expect(tgefCandidate.usesFrozenClassifier, isTrue);
+    expect(tgefCandidate.isLiteRt, isTrue);
+    expect(tgefCandidate.supportsDinoLearning, isTrue);
+    expect(partzoomCandidate.isLiteRt, isTrue);
+    expect(partzoomCandidate.supportsDinoLearning, isTrue);
     expect(model('production_dual').supportsDinoLearning, isTrue);
   });
 
@@ -196,6 +233,96 @@ void main() {
     expect(find.text('当前模型不支持自动学习'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'settings open local candidate learning for TGEF and LiteRT PartZoom',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1400, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var learningRequests = 0;
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/api/dino/learning/status') {
+            learningRequests++;
+            return response({
+              'state': 'ready',
+              'learned_count': 3,
+              'pending_count': 0,
+              'class_count': 48,
+              'calibration_available': true,
+              'message': '人工确认的相似样本用于本地候选提示。',
+              'rejection': {
+                'box_threshold': null,
+                'sequence_threshold': -0.3,
+                'gate_mode': 'sequence',
+              },
+            });
+          }
+          if (request.url.path.endsWith('/classes')) {
+            return http.Response('[]', 200);
+          }
+          return response({});
+        }),
+      );
+      addTearDown(api.close);
+      final theme = ValueNotifier(const ThemeSettings());
+      addTearDown(theme.dispose);
+
+      for (final model in <(String, String)>[
+        ('tgef', 'TGEF LiteRT'),
+        ('experiment_full', 'PartZoom LiteRT'),
+      ]) {
+        learningRequests = 0;
+        final path = '${model.$1}.neri.json';
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SettingsScreen(
+                settings: NeriSettings.fromJson({
+                  'selected_classification_model': path,
+                  'available_classification_models': [
+                    {
+                      'name': model.$2,
+                      'path': path,
+                      'backend': 'dinov3',
+                      'kind': 'cls',
+                      'inference_recipe': model.$1,
+                      'encoder_backend': 'litert',
+                      'local_learning_mode': 'candidate_memory_v1',
+                    },
+                  ],
+                }),
+                autoGroupInferredBurstSize: null,
+                apiClient: api,
+                themeNotifier: theme,
+                onUpdateTheme: (_) {},
+                closeBehavior: 'ask',
+                onCloseBehaviorChanged: (_) {},
+                onSaveSettings: (_) async {},
+                onCheckForUpdates:
+                    ({required channel, required downloadSource}) async {},
+                onShowMessage: (_) {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(learningRequests, greaterThan(0));
+        expect(find.byType(DinoLearningStatus), findsOneWidget);
+        expect(find.text('当前模型不支持自动学习'), findsNothing);
+        expect(
+          find.text(
+            model.$1 == 'tgef'
+                ? '查看学习记录，配置 TGEF 本地增量与正负样本'
+                : '在设备本地学习拒识候选，不改服务器阈值',
+          ),
+          findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    },
+  );
 
   testWidgets(
     'automatically refreshes running to completed and stops when inactive',

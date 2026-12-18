@@ -120,6 +120,10 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
         except ImportError:
             limits = nullcontext()
         extra = {}
+        from .evidence import track_completeness
+        completeness = track_completeness(records, [camera] * len(crops), sequences)
+        if completeness is not None:
+            extra["evidence_weights"] = completeness
         if dual_evidence:
             extra.update(sharpness=[crop.sharpness for crop in crops],
                          frame_order=[record["sample_order"] for record in records])

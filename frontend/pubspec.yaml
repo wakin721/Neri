@@ -33,6 +33,7 @@ flutter:
   uses-material-design: true
   assets:
     - assets/logo.png
+    - assets/onboarding/
     - assets/legal/user_agreement.md
 
 

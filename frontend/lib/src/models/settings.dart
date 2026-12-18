@@ -1,3 +1,5 @@
+const Object _unsetSettingsValue = Object();
+
 class NeriSettings {
   const NeriSettings({
     required this.appTitle,
@@ -15,6 +17,9 @@ class NeriSettings {
     this.pytorchAvailable = true,
     this.litertAvailable = false,
     this.detectionReady = true,
+    this.nvidiaGpuAvailable = false,
+    this.tensorrtAvailable = false,
+    this.tensorrtModelPath,
     this.selectedModel,
     this.selectedClassificationModel,
   });
@@ -63,6 +68,11 @@ class NeriSettings {
               .toList(),
       pytorchAvailable: json['pytorch_available'] as bool? ?? true,
       litertAvailable: json['litert_available'] as bool? ?? false,
+      nvidiaGpuAvailable: json['nvidia_gpu_available'] as bool? ?? false,
+      tensorrtAvailable: json['tensorrt_available'] as bool? ?? false,
+      tensorrtModelPath: _normalizedOptionalString(
+        json['tensorrt_model_path'],
+      ),
       detectionReady:
           json['detection_ready'] as bool? ??
           ((json['missing_yolo_dependencies'] as List<dynamic>? ??
@@ -88,6 +98,9 @@ class NeriSettings {
   final bool pytorchAvailable;
   final bool litertAvailable;
   final bool detectionReady;
+  final bool nvidiaGpuAvailable;
+  final bool tensorrtAvailable;
+  final String? tensorrtModelPath;
 
   NeriSettings copyWith({
     String? appTitle,
@@ -107,6 +120,9 @@ class NeriSettings {
     bool? pytorchAvailable,
     bool? litertAvailable,
     bool? detectionReady,
+    bool? nvidiaGpuAvailable,
+    bool? tensorrtAvailable,
+    Object? tensorrtModelPath = _unsetSettingsValue,
   }) {
     return NeriSettings(
       appTitle: appTitle ?? this.appTitle,
@@ -132,6 +148,11 @@ class NeriSettings {
       pytorchAvailable: pytorchAvailable ?? this.pytorchAvailable,
       litertAvailable: litertAvailable ?? this.litertAvailable,
       detectionReady: detectionReady ?? this.detectionReady,
+      nvidiaGpuAvailable: nvidiaGpuAvailable ?? this.nvidiaGpuAvailable,
+      tensorrtAvailable: tensorrtAvailable ?? this.tensorrtAvailable,
+      tensorrtModelPath: identical(tensorrtModelPath, _unsetSettingsValue)
+          ? this.tensorrtModelPath
+          : tensorrtModelPath as String?,
     );
   }
 }
@@ -153,6 +174,7 @@ class ModelInfo {
     this.encoderBackend,
     this.learningFamilyId,
     this.inferenceRecipe,
+    this.localLearningMode,
   }) : rawName = name,
        source = source ?? 'user',
        hasExplicitSource = source != null;
@@ -174,6 +196,7 @@ class ModelInfo {
       encoderBackend: json['encoder_backend'] as String?,
       learningFamilyId: _normalizedOptionalString(json['learning_family_id']),
       inferenceRecipe: _normalizedOptionalString(json['inference_recipe']),
+      localLearningMode: _normalizedOptionalString(json['local_learning_mode']),
     );
   }
 
@@ -193,6 +216,7 @@ class ModelInfo {
   final String? encoderBackend;
   final String? learningFamilyId;
   final String? inferenceRecipe;
+  final String? localLearningMode;
 
   bool get isDinoV3 => backend == 'dinov3';
   bool get isLiteRt => backend == 'litert' || encoderBackend == 'litert';
@@ -200,7 +224,12 @@ class ModelInfo {
   bool get isDinoClassifier => isDino && kind == 'cls';
   bool get usesFrozenClassifier =>
       inferenceRecipe == 'dual_evidence_c1' || inferenceRecipe == 'tgef';
-  bool get supportsDinoLearning => isDinoV3 && !usesFrozenClassifier;
+  bool get usesLocalCandidateLearning =>
+      localLearningMode == 'candidate_memory_v1';
+  bool get supportsDinoLearning =>
+      isDinoV3 &&
+      (!usesFrozenClassifier ||
+          (inferenceRecipe == 'tgef' && usesLocalCandidateLearning));
 
   String get sourceLabel => switch (source) {
     'bundled' => '内置模型',

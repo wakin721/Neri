@@ -2,8 +2,11 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from system.backend.preview_fast import (
     load_detection_index_for_filenames,
+    load_media_indexes,
     load_preview_indexes,
     load_validation_index_for_filenames,
 )
@@ -164,8 +167,9 @@ class _FakeServices:
         self.db_path = db_path
         self.detection_calls = 0
         self.validation_calls = 0
+        self.built_paths = []
 
-    def _resolve_supported_inputs(self, input_path):
+    def _resolve_supported_inputs(self, input_path, *, cancelled=None):
         return iter(self.files)
 
     def _preview_detection_db_roots(self, input_path, output_dir, files):
@@ -176,6 +180,7 @@ class _FakeServices:
         return [self.db_path]
 
     def _build_fast_metadata_item(self, path):
+        self.built_paths.append(path)
         return _FakeItem(path)
 
     def _apply_detection_data(self, item, data):
@@ -224,3 +229,306 @@ def test_fast_preview_uses_filtered_indexes_and_keeps_legacy_item_pipeline(tmp_p
     assert items[1].validated is None
     assert services.detection_calls == 1
     assert services.validation_calls == 2
+
+
+def test_deferred_false_positives_use_strip_markers_and_keep_validation(
+    tmp_path,
+    monkeypatch,
+):
+    from system.backend import false_positive
+    from system.backend.preview_fast import make_preview_media_items
+
+    input_dir = tmp_path / 'input'
+    input_dir.mkdir()
+    files = [input_dir / 'a.jpg', input_dir / 'b.jpg']
+    for path in files:
+        path.write_bytes(b'x')
+
+    stored_data = {
+        '物种名称': '豹猫',
+        '检测框': [
+            {
+                '类别': '豹猫',
+                'false_positive': {'rule_id': 'auto'},
+                '人工复核': '保留',
+            },
+        ],
+        'annotation_review': {'kind': 'reviewed', 'note': 'keep'},
+    }
+    db_path = input_dir / 'detections.db'
+    conn = _make_db(db_path)
+    conn.execute(
+        'INSERT INTO detections(base_name, image_filename, detection_json) VALUES(?,?,?)',
+        ('a', 'a.jpg', json.dumps(stored_data)),
+    )
+    conn.execute(
+        'INSERT INTO validation(image_filename, is_validated) VALUES(?,?)',
+        ('a.jpg', 1),
+    )
+    conn.commit()
+    conn.close()
+
+    def fail_annotate(*args, **kwargs):
+        raise AssertionError('annotate_records must not run when deferred')
+
+    stripped_inputs = []
+
+    def strip_false_positive_markers(data):
+        stripped_inputs.append(data)
+        stripped_boxes = [
+            {key: value for key, value in box.items() if key != 'false_positive'}
+            for box in data.get('检测框', [])
+        ]
+        return {**data, '检测框': stripped_boxes}
+
+    monkeypatch.setattr(false_positive, 'annotate_records', fail_annotate)
+    monkeypatch.setattr(
+        false_positive,
+        'strip_false_positive_markers',
+        strip_false_positive_markers,
+        raising=False,
+    )
+
+    services = _FakeServices(files, db_path)
+    preview = make_preview_media_items(services)
+    items = preview(
+        str(input_dir),
+        include_cached=True,
+        defer_false_positives=True,
+    )
+
+    assert stripped_inputs == [stored_data]
+    assert [Path(item.path).name for item in items] == ['a.jpg', 'b.jpg']
+    assert items[0].data['检测框'] == [
+        {'类别': '豹猫', '人工复核': '保留'},
+    ]
+    assert items[0].data['annotation_review'] == {
+        'kind': 'reviewed',
+        'note': 'keep',
+    }
+    assert items[0].validated is True
+    assert items[1].data is None
+    assert services.detection_calls == 1
+    assert services.validation_calls == 2
+
+
+def test_default_preview_still_annotates_records(tmp_path, monkeypatch):
+    from system.backend import false_positive
+    from system.backend.preview_fast import make_preview_media_items
+
+    input_dir = tmp_path / 'input'
+    input_dir.mkdir()
+    files = [input_dir / 'a.jpg']
+    files[0].write_bytes(b'x')
+
+    db_path = input_dir / 'detections.db'
+    conn = _make_db(db_path)
+    conn.execute(
+        'INSERT INTO detections(base_name, image_filename, detection_json) VALUES(?,?,?)',
+        ('a', 'a.jpg', json.dumps({'物种名称': '豹猫'})),
+    )
+    conn.execute(
+        'INSERT INTO validation(image_filename, is_validated) VALUES(?,?)',
+        ('a.jpg', 1),
+    )
+    conn.commit()
+    conn.close()
+
+    annotation_calls = []
+
+    def annotate_records(records, validated):
+        annotation_calls.append((records, validated))
+        return {
+            path: {**data, 'automatic': True}
+            for path, data in records.items()
+        }
+
+    def fail_strip(*args, **kwargs):
+        raise AssertionError(
+            'strip_false_positive_markers must not run by default'
+        )
+
+    monkeypatch.setattr(false_positive, 'annotate_records', annotate_records)
+    monkeypatch.setattr(
+        false_positive,
+        'strip_false_positive_markers',
+        fail_strip,
+        raising=False,
+    )
+
+    services = _FakeServices(files, db_path)
+    items = make_preview_media_items(services)(str(input_dir), include_cached=True)
+
+    assert len(annotation_calls) == 1
+    records, validated = annotation_calls[0]
+    assert set(records) == {files[0]}
+    assert validated == {files[0]}
+    assert items[0].data['automatic'] is True
+
+
+def test_preview_reports_listing_indexing_and_preparing_progress(tmp_path):
+    from system.backend.preview_fast import make_preview_media_items
+
+    input_dir = tmp_path / 'input'
+    input_dir.mkdir()
+    files = [input_dir / f'{name}.jpg' for name in ('a', 'b', 'c')]
+    for path in files:
+        path.write_bytes(b'x')
+
+    db_path = input_dir / 'detections.db'
+    conn = _make_db(db_path)
+    conn.execute(
+        'INSERT INTO validation(image_filename, is_validated) VALUES(?,?)',
+        ('a.jpg', 1),
+    )
+    conn.commit()
+    conn.close()
+
+    events = []
+    services = _FakeServices(files, db_path)
+    items = make_preview_media_items(services)(
+        str(input_dir),
+        include_cached=True,
+        progress=lambda stage, done, total: events.append((stage, done, total)),
+    )
+
+    assert len(items) == 3
+    stages = [stage for stage, _, _ in events]
+    listing = [event for event in events if event[0] == 'listing']
+    indexing = [event for event in events if event[0] == 'indexing']
+    preparing = [event for event in events if event[0] == 'preparing']
+
+    assert events[0] == ('listing', 0, 0)
+    assert listing[-1] == ('listing', 3, 0)
+    assert all(total == 0 for _, _, total in listing)
+    assert indexing[0] == ('indexing', 0, 3)
+    assert indexing[-1] == ('indexing', 3, 3)
+    assert all(total == 3 for _, _, total in indexing)
+    assert [done for _, done, _ in indexing] == sorted(
+        done for _, done, _ in indexing
+    )
+    assert preparing[0] == ('preparing', 0, 3)
+    assert preparing[-1] == ('preparing', 3, 3)
+    assert [done for _, done, _ in preparing] == [0, 1, 2, 3]
+
+    indexed_at = stages.index('indexing')
+    prepared_at = stages.index('preparing')
+    assert set(stages[:indexed_at]) == {'listing'}
+    assert set(stages[indexed_at:prepared_at]) == {'indexing'}
+    assert set(stages[prepared_at:]) == {'preparing'}
+
+
+def test_load_media_indexes_reports_batch_progress_and_honours_cancellation(
+    tmp_path,
+):
+    db_path = tmp_path / 'detections.db'
+    conn = _make_db(db_path)
+    conn.commit()
+    conn.close()
+    parent = tmp_path / 'camera'
+    parent.mkdir()
+    files = [parent / f'image{i}.jpg' for i in range(450)]
+
+    def candidate_dbs(roots, recursive=False):
+        assert roots == [parent]
+        assert recursive is False
+        return [db_path]
+
+    events = []
+    detections, validations = load_media_indexes(
+        files,
+        candidate_dbs,
+        progress=lambda done, total: events.append((done, total)),
+    )
+
+    assert detections == {}
+    assert validations == {}
+    assert events[0] == (0, 450)
+    assert events[-1] == (450, 450)
+    assert all(total == 450 for _, total in events)
+    assert [done for done, _ in events] == sorted(
+        done for done, _ in events
+    )
+    assert any(0 < done < 450 for done, _ in events)
+
+    state = {'cancel': False}
+    cancel_events = []
+
+    def cancel_after_first_batch(done, total):
+        cancel_events.append((done, total))
+        if done > 0:
+            state['cancel'] = True
+
+    with pytest.raises(RuntimeError, match='Preview scan superseded'):
+        load_media_indexes(
+            files,
+            candidate_dbs,
+            cancelled=lambda: state['cancel'],
+            progress=cancel_after_first_batch,
+        )
+
+    assert any(0 < done < 450 for done, _ in cancel_events)
+    assert cancel_events[-1][0] < 450
+
+
+@pytest.mark.parametrize('cancel_stage', ['listing', 'preparing'])
+def test_preview_cancellation_stops_each_stage(tmp_path, cancel_stage):
+    from system.backend.preview_fast import make_preview_media_items
+
+    input_dir = tmp_path / 'input'
+    input_dir.mkdir()
+    files = [input_dir / f'{name}.jpg' for name in ('a', 'b', 'c')]
+    for path in files:
+        path.write_bytes(b'x')
+
+    db_path = input_dir / 'detections.db'
+    conn = _make_db(db_path)
+    conn.commit()
+    conn.close()
+
+    state = {'cancel': False}
+
+    def progress(stage, done, total):
+        if stage == cancel_stage and done == 1:
+            state['cancel'] = True
+
+    services = _FakeServices(files, db_path)
+    with pytest.raises(RuntimeError, match='Preview scan superseded'):
+        make_preview_media_items(services)(
+            str(input_dir),
+            include_cached=True,
+            cancelled=lambda: state['cancel'],
+            progress=progress,
+        )
+
+    if cancel_stage == 'listing':
+        assert services.built_paths == []
+        assert services.validation_calls == 0
+    else:
+        assert services.built_paths == [files[0]]
+        assert services.detection_calls == 0
+
+
+def test_preview_normalizes_service_cancellation_error(tmp_path):
+    from system.backend.preview_fast import make_preview_media_items
+
+    input_dir = tmp_path / 'input'
+    input_dir.mkdir()
+    file_path = input_dir / 'a.jpg'
+    file_path.write_bytes(b'x')
+
+    class _CancellingServices(_FakeServices):
+        def _resolve_supported_inputs(self, input_path, *, cancelled=None):
+            if cancelled is not None and cancelled():
+                raise RuntimeError('用户取消任务')
+            yield file_path
+
+    state = {'checks': 0}
+
+    def cancelled():
+        state['checks'] += 1
+        return state['checks'] >= 2
+
+    services = _CancellingServices([file_path], tmp_path / 'detections.db')
+    with pytest.raises(RuntimeError, match='Preview scan superseded'):
+        make_preview_media_items(services)(str(input_dir), cancelled=cancelled)

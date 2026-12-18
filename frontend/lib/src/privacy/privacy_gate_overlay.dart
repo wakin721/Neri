@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../widgets/expressive_dialog.dart';
 import 'privacy_consent_dialog.dart';
 import 'privacy_status.dart';
 
@@ -37,44 +38,63 @@ class PrivacyGateOverlay extends StatelessWidget {
       );
     }
 
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return BlockSemantics(
       child: Material(
-        color: Colors.black54,
+        color: scheme.scrim.withValues(alpha: 0.46),
         child: SafeArea(
           minimum: const EdgeInsets.all(16),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 520),
-              child: Card(
-                elevation: 12,
-                child: Padding(
+              child: Material(
+                color: scheme.surfaceContainerHigh,
+                elevation: 6,
+                shadowColor: scheme.shadow.withValues(alpha: 0.28),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(28),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: SingleChildScrollView(
                   padding: const EdgeInsets.all(24),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (loading) ...[
-                        const CircularProgressIndicator(),
+                        const SizedBox.square(
+                          dimension: 36,
+                          child: CircularProgressIndicator(strokeWidth: 3),
+                        ),
                         const SizedBox(height: 18),
                         Text(
                           '程序启动中',
-                          style: Theme.of(context).textTheme.titleMedium,
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ] else ...[
-                        Icon(
+                        const NeriEmblem(
                           Icons.cloud_off_rounded,
-                          size: 42,
-                          color: scheme.error,
+                          danger: true,
+                          size: 52,
                         ),
-                        const SizedBox(height: 14),
+                        const SizedBox(height: 16),
                         Text(
                           '无法读取隐私设置',
-                          style: Theme.of(context).textTheme.titleLarge,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                         const SizedBox(height: 10),
                         Text(
                           '为避免在未完成选择时进入工作区，请重试连接本地服务。\n${loadError ?? '本地服务暂时不可用。'}',
                           textAlign: TextAlign.center,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            height: 1.5,
+                          ),
                         ),
                         const SizedBox(height: 20),
                         Wrap(

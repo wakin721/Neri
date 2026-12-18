@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 def _is_joint_model(classification_model_path) -> bool:
     """Identify a joint-model deployment for explicit reviewed supplements."""
+    from system.dinov3.runtime import CANDIDATE_MEMORY_MODE
+
     try:
         path = Path(classification_model_path)
         if not path.name.endswith(".neri.json"):
@@ -24,7 +26,23 @@ def _is_joint_model(classification_model_path) -> bool:
     return (
         isinstance(payload, dict)
         and payload.get("backend") == "dinov3"
-        and payload.get("head_type") in {"ridge_within", "ridge_within_experiment"}
+        and (
+            payload.get("head_type") in {"ridge_within", "ridge_within_experiment"}
+            or (
+                payload.get("head_type") in {"partzoom_hybrid_with_history", "tgef"}
+                and payload.get("local_learning_mode") == CANDIDATE_MEMORY_MODE
+            )
+        )
+    )
+
+
+def _has_joint_detection_boxes(data: dict[str, Any]) -> bool:
+    from system.dinov3.observation_support import is_dinov3_box_mapping
+
+    boxes = data.get("检测框")
+    return isinstance(boxes, list) and any(
+        isinstance(box, dict) and is_dinov3_box_mapping(box, data)
+        for box in boxes
     )
 
 
@@ -67,13 +85,11 @@ def make_mark_validation_items(services_module: Any):
                     target_globals[name] = value
 
     def mark_validation_items(request):
-        model_path = request.classification_model_path
-        if not model_path:
-            return call_original(request)
+        model_path = str(getattr(request, "classification_model_path", None) or "").strip()
         from .dinov3_learning import _is_fixed_dual_evidence
-        frozen_model = str(model_path).endswith(".neri.json") and _is_fixed_dual_evidence(model_path)
-        joint_model = not frozen_model and _is_joint_model(model_path)
-        if request.action == "unverified" and not (joint_model or frozen_model):
+        frozen_model = model_path.endswith(".neri.json") and _is_fixed_dual_evidence(model_path)
+        joint_model = bool(model_path) and not frozen_model and _is_joint_model(model_path)
+        if model_path and request.action == "unverified" and not (joint_model or frozen_model):
             return call_original(request)
 
         started = time.perf_counter()
@@ -123,7 +139,7 @@ def make_mark_validation_items(services_module: Any):
                 path,
                 detection_data_for(path),
             )
-            if joint_model or frozen_model:
+            if joint_model or frozen_model or (not model_path and _has_joint_detection_boxes(detection_data)):
                 from .dinov3_image_feedback import prepare_image_feedback
                 staged_boxes.extend((path, box, queue_action) for box, queue_action in
                                     prepare_image_feedback(detection_data, path, request.action, operation_id,

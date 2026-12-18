@@ -2,9 +2,57 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from typing import Any, Sequence, Tuple
 
 import numpy as np
+
+
+def track_completeness(records, cameras, sequences):
+    """Relative visible area for truncated views of the *same* target.
+
+    Coordinates use the 1000-unit image plane from video.normalized_box.
+    Never penalize a small animal because a different animal is larger.
+    """
+    groups = defaultdict(list)
+    for i, (record, camera, track) in enumerate(zip(records, cameras, sequences, strict=True)):
+        box = record.get("normalized_box")
+        if box is None:
+            continue
+        left, top, right, bottom = box
+        area = (right - left) * (bottom - top)
+        if not math.isfinite(area) or right <= left or bottom <= top:
+            continue
+        clipped = min(left, top, 1000 - right, 1000 - bottom) <= 15
+        groups[camera, track].append((i, area, clipped))
+    weights = np.ones(len(records), dtype=np.float32)
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        interior = [area for _, area, clipped in group if not clipped]
+        reference = max(interior) if interior else max(area for _, area, _ in group)
+        for i, area, clipped in group:
+            if clipped:
+                # When every frame touches the edge, the largest observed
+                # silhouette remains the reference. Keep some edge evidence.
+                fraction = min(1.0, area / reference)
+                # When even the largest view is clipped there is no reliable
+                # full-body reference. Use a modest preference, not an area vote.
+                weights[i] = max(0.15, fraction * 0.65) if interior else 0.75 + 0.25 * fraction
+    return weights if np.any(weights < 1) else None
+
+
+def representative_rows(rows, completeness, sharpness, median):
+    """Retain temporal coverage while preferring informative frames per third."""
+    rows = np.asarray(rows, dtype=np.intp)
+    if len(rows) <= 3:
+        return rows
+    if completeness is None or np.all(completeness[rows] == 1):
+        return rows[np.linspace(0, len(rows) - 1, 3).round().astype(int)]
+    quality = 0.5 + 0.5 * np.clip(np.abs(sharpness[rows]) / median, 0.25, 2.5)
+    score = quality * completeness[rows]
+    return np.asarray([rows[part[score[part].argmax()]]
+                       for part in np.array_split(np.arange(len(rows)), 3)])
 
 
 def _weighted_column_mean(rows_values: np.ndarray, row_weights: np.ndarray, total_weight: float) -> np.ndarray:

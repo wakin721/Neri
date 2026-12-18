@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from .acceleration import AccelerationMode
+
 
 class JobState(str, Enum):
     """Lifecycle states exposed to the Flutter frontend."""
@@ -42,6 +44,7 @@ class ModelInfo(BaseModel):
     encoder_backend: Literal["pytorch", "litert"] | None = None
     learning_family_id: str | None = None
     inference_recipe: str | None = None
+    local_learning_mode: str | None = None
 
 
 class ModelClassInfo(BaseModel):
@@ -124,7 +127,7 @@ class DinoV3BoxFeedbackRequest(BaseModel):
 
     input_path: str = Field(..., min_length=1)
     file_path: str = Field(..., min_length=1)
-    classification_model_path: str = Field(..., min_length=1)
+    classification_model_path: str | None = None
     observation_id: str = Field(..., min_length=1)
     action: Literal["correct", "update", "empty", "unverified", "geometry", "keep", "restore"]
     species_name: str | None = None
@@ -136,7 +139,7 @@ class DinoV3BoxFeedbackRequest(BaseModel):
 class DinoV3FeedbackRevertRequest(BaseModel):
     """Revert one previously recorded DINOv3 feedback operation."""
 
-    classification_model_path: str = Field(..., min_length=1)
+    classification_model_path: str | None = None
     feedback_operation_id: str = Field(..., min_length=1)
 
 
@@ -155,6 +158,9 @@ class SettingsResponse(BaseModel):
     selected_classification_model: str | None = None
     species_types: dict[str, str] = Field(default_factory=dict)
     gpu_available: bool = False
+    nvidia_gpu_available: bool = False
+    tensorrt_available: bool = False
+    tensorrt_model_path: str | None = None
     missing_yolo_dependencies: list[str] = Field(default_factory=list)
     pytorch_available: bool = True
     litert_available: bool = False
@@ -316,6 +322,7 @@ class ProcessingOptions(BaseModel):
     confidence: float = Field(default=0.25, ge=0.0, le=1.0)
     iou: float = Field(default=0.45, ge=0.0, le=1.0)
     use_fp16: bool = False
+    model_acceleration: AccelerationMode = "auto"
     use_augment: bool = True
     use_agnostic_nms: bool = True
     confidence_priority: Literal["detection", "classification"] = Field(

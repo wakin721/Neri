@@ -53,7 +53,7 @@ def _component_paths(root: Path | None = None) -> DinoV3ComponentPaths:
     )
 
 
-def _select_valid_manifest(root: Path) -> tuple[Path, dict]:
+def _component_manifests(root: Path) -> list[tuple[Path, dict]]:
     candidates = sorted(
         root.glob(f"*{_MANIFEST_SUFFIX}"),
         key=lambda path: path.name.casefold(),
@@ -77,9 +77,29 @@ def _select_valid_manifest(root: Path) -> tuple[Path, dict]:
         if legacy:
             raise ValueError("检测到旧版 DINOv3 多原型组件，需迁移为当前联合模型格式；独立安装的用户模型不受影响。")
         raise ValueError("未找到有效的联合模型清单。")
+    inventory = root / "package_inventory.json"
+    if inventory.is_file():
+        receipt = json.loads(inventory.read_text("utf8"))
+        if isinstance(receipt, dict) and "manifests" in receipt:
+            names = receipt["manifests"]
+            by_name = {path.name: (path, payload) for path, payload in valid}
+            if (
+                not isinstance(names, list)
+                or not all(isinstance(name, str) for name in names)
+                or len(names) != len(candidates)
+                or len(names) != len(by_name)
+                or set(names) != set(by_name)
+                or len({payload.get("encoder_backend", "pytorch") for _, payload in valid}) != 1
+            ):
+                raise ValueError("联合模型包清单缺失或运行时不一致。")
+            return [by_name[name] for name in names]
     if len(valid) > 1:
         raise ValueError("DINOv3 组件中包含多个模型清单。")
-    return valid[0]
+    return valid
+
+
+def _select_valid_manifest(root: Path) -> tuple[Path, dict]:
+    return _component_manifests(root)[0]
 
 
 def _model_manifest_summary(checkpoint: Path) -> tuple[int, int]:
@@ -104,40 +124,63 @@ def _model_manifest_summary(checkpoint: Path) -> tuple[int, int]:
     return len(classes), int(payload["dimension"])
 
 
+def _validate_assets(manifest_path, payload, checked):
+    from .dual_evidence import FROZEN_RECIPES
+
+    def verify(path, digest, message):
+        if path not in checked:
+            checked[path] = sha256(path)
+        if checked[path] != digest:
+            raise ValueError(message)
+
+    checkpoint = resolve_manifest_asset(manifest_path, payload["checkpoint"])
+    weights = resolve_manifest_asset(manifest_path, payload["encoder_weights"])
+    verify(checkpoint, payload["checkpoint_sha256"], "模型文件 SHA-256 不匹配。")
+    encoder_backend = payload.get("encoder_backend", "pytorch")
+    if encoder_backend == "litert":
+        if not weights.is_file() or weights.suffix.lower() not in {".tflite", ".litert"}:
+            raise ValueError("LiteRT 编码器权重文件无效。")
+        verify(weights, payload["encoder_litert_sha256"], "LiteRT 编码器权重 SHA-256 不匹配。")
+    else:
+        if not weights.is_file() or weights.suffix.lower() not in {".pth", ".pt"}:
+            raise ValueError("编码器权重文件无效。")
+        verify(weights, payload["encoder_sha256"], "编码器权重 SHA-256 不匹配。")
+        code = resolve_manifest_asset(manifest_path, payload["encoder_code"])
+        if not code.is_dir():
+            raise ValueError("编码器源码目录不存在。")
+        if not (code / "LICENSE.md").is_file():
+            raise ValueError("编码器源码缺少 LICENSE.md。")
+        if not (code / "dinov3" / "hub" / "backbones.py").is_file():
+            raise ValueError("编码器源码不完整。")
+    if "calibration" in payload:
+        calibration = resolve_manifest_asset(manifest_path, payload["calibration"])
+        if sha256(calibration) != payload["calibration_sha256"]:
+            raise ValueError("校准集 SHA-256 不匹配。")
+    for key, asset in payload.get("partzoom", {}).items():
+        verify(
+            resolve_manifest_asset(manifest_path, asset["path"]),
+            asset["sha256"],
+            f"Part-Zoom {key} SHA-256 不匹配。",
+        )
+    if payload.get("inference_recipe") in FROZEN_RECIPES:
+        from .runtime import load_manifest_checkpoint
+
+        model = load_manifest_checkpoint(manifest_path, payload)
+        return len(model.classes), model.dimension
+    return _model_manifest_summary(checkpoint)
+
+
 def _component_health(
     root: Path,
 ) -> tuple[bool, str, dict | None, int | None, int | None]:
     if not root.is_dir() or not any(root.iterdir()):
         return False, "联合模型组件未安装。", None, None, None
     try:
-        manifest_path, payload = _select_valid_manifest(root)
-        checkpoint = resolve_manifest_asset(manifest_path, payload["checkpoint"])
-        weights = resolve_manifest_asset(manifest_path, payload["encoder_weights"])
-        if sha256(checkpoint) != payload["checkpoint_sha256"]:
-            raise ValueError("模型文件 SHA-256 不匹配。")
-        encoder_backend = payload.get("encoder_backend", "pytorch")
-        if encoder_backend == "litert":
-            if not weights.is_file() or weights.suffix.lower() not in {".tflite", ".litert"}:
-                raise ValueError("LiteRT 编码器权重文件无效。")
-            if sha256(weights) != payload["encoder_litert_sha256"]:
-                raise ValueError("LiteRT 编码器权重 SHA-256 不匹配。")
-        else:
-            if not weights.is_file() or weights.suffix.lower() not in {".pth", ".pt"}:
-                raise ValueError("编码器权重文件无效。")
-            if sha256(weights) != payload["encoder_sha256"]:
-                raise ValueError("编码器权重 SHA-256 不匹配。")
-            code = resolve_manifest_asset(manifest_path, payload["encoder_code"])
-            if not code.is_dir():
-                raise ValueError("编码器源码目录不存在。")
-            if not (code / "LICENSE.md").is_file():
-                raise ValueError("编码器源码缺少 LICENSE.md。")
-            if not (code / "dinov3" / "hub" / "backbones.py").is_file():
-                raise ValueError("编码器源码不完整。")
-        if "calibration" in payload:
-            calibration = resolve_manifest_asset(manifest_path, payload["calibration"])
-            if sha256(calibration) != payload["calibration_sha256"]:
-                raise ValueError("校准集 SHA-256 不匹配。")
-        class_count, feature_dim = _model_manifest_summary(checkpoint)
+        manifests = _component_manifests(root)
+        checked = {}
+        summaries = [_validate_assets(path, item, checked) for path, item in manifests]
+        payload = manifests[0][1]
+        class_count, feature_dim = summaries[0]
     except Exception as exc:  # noqa: BLE001 - status boundary
         return False, str(exc), None, None, None
     return True, f"{payload.get('display_name') or DINO_COMPONENT_DISPLAY_NAME} 已安装。", payload, class_count, feature_dim
@@ -323,7 +366,10 @@ def install_dinov3_component(
                 distribution_client = DinoV3DistributionClient(
                     cache_dir=component_root.parent / '.dinov3-download-cache',
                     on_event=on_event,
-                    runtime=resolved_runtime)
+                    runtime=resolved_runtime,
+                    current=True,
+                    installed_dir=component_root,
+                )
             if resolved_runtime is None:
                 distribution_client.download_tree("", staging, on_progress=on_progress)
             else:

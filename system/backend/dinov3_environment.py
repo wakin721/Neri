@@ -7,6 +7,9 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
 from system.dinov3.component import dinov3_component_status
+from system.dinov3.distribution import DinoV3DistributionClient, DinoV3DistributionError
+from system.dinov3.runtime_selection import resolve_runtime_choice
+from system.model_sync.layout import get_model_layout
 
 from .dinov3_maintenance import start_dinov3_install, start_dinov3_remove
 from .maintenance import schedule_backend_shutdown
@@ -45,12 +48,34 @@ class DinoV3MaintenanceStartResponse(BaseModel):
     resolved_runtime_choice: str | None = None
 
 
+class DinoV3UpdateResponse(BaseModel):
+    available: bool
+    runtime: Literal["cpu", "gpu"]
+    download_bytes: int
+    manifest_id: str
+
+
 def dinov3_environment_router() -> APIRouter:
     router = APIRouter(prefix="/api/environment", tags=["environment", "dinov3"])
 
     @router.get("/dinov3-status", response_model=DinoV3ComponentStatusResponse)
     def status() -> DinoV3ComponentStatusResponse:
         return DinoV3ComponentStatusResponse(**dinov3_component_status())
+
+    @router.get("/dinov3-update", response_model=DinoV3UpdateResponse)
+    def check_update(runtime_choice: Literal["auto", "cpu", "gpu"] = "auto"):
+        runtime = resolve_runtime_choice(runtime_choice)
+        client = DinoV3DistributionClient(runtime=runtime, current=True,
+                                          installed_dir=get_model_layout().dinov3_root)
+        try:
+            manifest = client.fetch_manifest()
+        except DinoV3DistributionError as exc:
+            raise HTTPException(status_code=503, detail="无法获取最新的联合模型清单。") from exc
+        changed = [entry for entry in manifest.files if client.installed_file(entry) is None]
+        return DinoV3UpdateResponse(
+            available=bool(changed), runtime=runtime, manifest_id=manifest.manifest_id,
+            download_bytes=sum(item.size for item in changed),
+        )
 
     @router.post(
         "/install-dinov3",

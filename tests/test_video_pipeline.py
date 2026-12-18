@@ -1,5 +1,6 @@
 from contextlib import closing
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -161,6 +162,7 @@ def test_frame_preprocessing_uses_original_pixels_and_rgb_order():
 
 
 def test_decoder_falls_back_when_opencv_rejects_thread_option(video, monkeypatch):
+    monkeypatch.setattr(video_frames, "_pyav", lambda: None)
     original = cv2.VideoCapture
     unsupported = SimpleNamespace(isOpened=lambda: False, release=lambda: released.append(True))
     released = []
@@ -348,3 +350,57 @@ def test_fast_frame_budget_keeps_anchors_and_unique_indices():
             assert len(points)==min(total,max(3,requested))
             assert points==sorted(set(points))
             assert {0,total//2,total-1}<=set(points)
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_full_video_tracker_uses_supported_profile_and_resets_per_clip(video, tmp_path, monkeypatch, modern):
+    from system import image_processor_legacy
+    from system.detection_db import get_db_path, get_detection
+
+    monkeypatch.chdir(tmp_path)
+    profiles = tmp_path / "res" / "trackers"
+    profiles.mkdir(parents=True)
+    bundled = Path(__file__).resolve().parents[1] / "res" / "trackers" / "ultralytics-tracker.yaml"
+    current = profiles / bundled.name
+    current.write_bytes(bundled.read_bytes())
+    synced = tmp_path / "res" / "model" / "tracker.yaml"
+    synced.parent.mkdir()
+    synced.write_text("tracker_type: botsort\n", encoding="utf-8")
+    version = "8.4.244" if modern else "8.4.21"
+    trackers = {"botsort": object()}
+    if modern:
+        trackers["ultralytics-tracker"] = object()
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(__version__=version))
+    monkeypatch.setitem(sys.modules, "ultralytics.cfg", SimpleNamespace(
+        DEFAULT_CFG_DICT={"quantize": None} if modern else {"half": False},
+    ))
+    monkeypatch.setitem(sys.modules, "ultralytics.trackers.track", SimpleNamespace(TRACKER_MAP=trackers))
+    monkeypatch.setattr(image_processor_legacy, "_runtime_logs_dir", lambda *_: str(tmp_path))
+    processor = image_processor_legacy.ImageProcessor.__new__(image_processor_legacy.ImageProcessor)
+    processor._determine_device = lambda _fp16: ("cuda", True)
+    calls = []
+
+    def track(**kwargs):
+        calls.append(kwargs)
+        return iter([SimpleNamespace(boxes=None)])
+
+    processor.model = SimpleNamespace(track=track)
+    output = str(tmp_path / "result")
+    for _ in range(2):
+        result = processor.detect_video_species(str(video), output, vid_stride=3, conf=0.32, use_fp16=True)
+        assert result["status"] == "success", result
+    expected = str(current if modern else synced)
+    assert len(calls) == 2
+    for call in calls:
+        assert call["tracker"] == expected
+        assert call["persist"] is False and call["stream"] is True
+        assert call["vid_stride"] == 3 and call["conf"] == 0.32
+        if modern:
+            assert call["quantize"] == 16 and "half" not in call
+        else:
+            assert call["half"] is True and "quantize" not in call
+    saved = get_detection(get_db_path(output), video.stem)
+    assert saved["tracker_config"] == expected
+    assert saved["ultralytics_version"] == version
+    assert saved["tracks"] == {}
+    assert synced.read_text(encoding="utf-8") == "tracker_type: botsort\n"

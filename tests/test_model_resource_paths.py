@@ -3,11 +3,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from system.model_sync.layout import get_model_layout
+from system.model_sync.layout import get_model_layout, resolve_tracker_config
 from system.utils import _canonical_resource_alias
 
 
 class ModelResourcePathTests(unittest.TestCase):
+    def test_missing_video_profile_uses_synced_or_builtin_botsort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.assertEqual(resolve_tracker_config(root, supports_ultralytics_tracker=True), "botsort.yaml")
+            synced = root / "model" / "tracker.yaml"
+            synced.write_text("tracker_type: botsort\n", encoding="utf-8")
+            self.assertEqual(resolve_tracker_config(root, supports_ultralytics_tracker=True), str(synced))
+
     def test_legacy_model_resource_paths_redirect_to_lowercase_canonical_layout(self) -> None:
         self.assertEqual(
             os.path.normpath(_canonical_resource_alias("res/model/legacy.pt")),

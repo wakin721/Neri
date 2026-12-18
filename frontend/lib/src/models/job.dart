@@ -27,7 +27,9 @@ class DetectionBox {
       frameIndex: _intFromJson(json['frame_index']),
       timestamp: _doubleFromJson(json['timestamp']),
       trackId: _stringFromJson(json['track_id'] ?? json['trackId']),
-      observationId: _stringFromJson(json['observation_id']),
+      observationId:
+          _stringFromJson(json['observation_id']) ??
+          _stringFromJson(json['edit_id']),
       registryId: _intFromJson(json['registry_id']),
       predictedSpecies: _stringFromJson(json['predicted_species']),
       feedbackStatus: _stringFromJson(json['feedback_status']),
@@ -93,6 +95,24 @@ class DetectionBox {
         candidates: candidates,
         rejectionCluster: metadata,
       );
+
+  DetectionBox withFalsePositive(Map<String, dynamic> marker) => DetectionBox(
+    species: species,
+    bbox: bbox,
+    confidence: confidence,
+    frameIndex: frameIndex,
+    timestamp: timestamp,
+    trackId: trackId,
+    observationId: observationId,
+    registryId: registryId,
+    predictedSpecies: predictedSpecies,
+    feedbackStatus: feedbackStatus,
+    photoBoxNumber: photoBoxNumber,
+    falsePositive: marker,
+    rejectionCluster: rejectionCluster,
+    candidates: candidates,
+  );
+
   final List<double> bbox;
   final List<Map<String, dynamic>> candidates;
 

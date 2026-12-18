@@ -17,6 +17,7 @@ class _InputFolderFieldState extends State<InputFolderField> {
 
   Future<void> _selectInputFolder() async {
     if (_selecting) return;
+    HapticFeedback.lightImpact();
     setState(() => _selecting = true);
     try {
       final selected = await _dialogsChannel.invokeMethod<String>(
@@ -42,21 +43,43 @@ class _InputFolderFieldState extends State<InputFolderField> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final buttonShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(12),
+    );
     return TextField(
       controller: widget.controller,
+      textInputAction: TextInputAction.done,
+      autocorrect: false,
+      enableSuggestions: false,
+      style: theme.textTheme.bodyLarge,
       decoration: InputDecoration(
         labelText: '输入文件夹',
-        hintText: '选择根目录或单个子目录（包含所选目录的所有子目录）',
-        border: const OutlineInputBorder(),
-        suffixIcon: IconButton(
-          tooltip: '选择文件夹',
-          onPressed: _selecting ? null : _selectInputFolder,
-          icon: _selecting
-              ? const SizedBox.square(
-                  dimension: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.folder_open_rounded),
+        hintText: '输入路径或选择文件夹',
+        floatingLabelBehavior: FloatingLabelBehavior.always,
+        prefixIcon: const Icon(Icons.folder_copy_outlined),
+        suffixIconConstraints: const BoxConstraints(
+          minWidth: 56,
+          minHeight: 56,
+        ),
+        suffixIcon: Padding(
+          padding: const EdgeInsets.all(4),
+          child: IconButton.filledTonal(
+            tooltip: '选择文件夹',
+            onPressed: _selecting ? null : _selectInputFolder,
+            style: IconButton.styleFrom(
+              minimumSize: const Size.square(48),
+              fixedSize: const Size.square(48),
+              padding: EdgeInsets.zero,
+              shape: buttonShape,
+            ),
+            icon: _selecting
+                ? const SizedBox.square(
+                    dimension: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.folder_open_rounded),
+          ),
         ),
       ),
     );

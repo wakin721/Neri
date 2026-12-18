@@ -39,10 +39,46 @@ def _original(box):
     return deepcopy(original if isinstance(original, dict) else box)
 
 
+def _without_stale_unknown(data: dict) -> dict:
+    """Repair only unmatched Unknown slots in legacy manual summaries.
+
+    A confirmed empty box is retained for review and undo. It may still have
+    a count in a 3.1.1 summary. Never infer a human count from the box count.
+    """
+    raw = str(data.get("物种名称") or "")
+    if "unknown" not in raw.casefold():
+        return data
+    names = [s.strip() for s in re.split(r"[,，、]", raw)]
+    counts = [s.strip() for s in re.split(r"[,，、]", str(data.get("物种数量") or ""))]
+    if len(names) != len(counts) or not all(s.isdecimal() for s in counts):
+        return data
+    kept = [(s, n) for s, n in zip(names, counts) if s.casefold() not in {"unknown", "拒识/unknown"}]
+    if not kept or len(kept) == len(names):
+        return data
+    boxes = data.get("检测框")
+    if not isinstance(boxes, list) or not all(isinstance(b, dict) for b in boxes):
+        return data
+    remaining = set()
+    excluded = 0
+    for box in boxes:
+        species = str(box.get("物种") or box.get("species") or "").strip()
+        if species == "空" and box.get("feedback_status") == "confirmed":
+            excluded += 1
+        else:
+            remaining.add(species)
+    if not excluded or remaining != {s for s, _ in kept}:
+        return data
+    removed = sum(int(n) for s, n in zip(names, counts) if s.casefold() in {"unknown", "拒识/unknown"})
+    if removed > excluded:
+        return data
+    return dict(data, 物种名称=",".join(s for s, _ in kept), 物种数量=",".join(n for _, n in kept))
+
+
 def restore_frozen_image_labels(data: dict, path: Path) -> dict:
     """Project older summary-only TGEF/C1 labels without rewriting the source DB."""
     if data.get("最低置信度") != "人工校验" or isinstance(data.get("image_annotation"), dict):
         return data
+    data = _without_stale_unknown(data)
     from system.dinov3.dual_evidence import FROZEN_RECIPES
 
     boxes = data.get("检测框")

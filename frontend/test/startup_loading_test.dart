@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,11 +10,18 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:neri_flutter/src/api_client.dart';
 import 'package:neri_flutter/src/main_window.dart';
+import 'package:neri_flutter/src/models/model_acceleration.dart';
 import 'package:neri_flutter/src/frontend_version.dart';
 import 'package:neri_flutter/src/models/theme_settings.dart';
+import 'package:neri_flutter/src/privacy/privacy_consent_dialog.dart';
 import 'package:neri_flutter/src/privacy/privacy_status.dart';
+import 'package:neri_flutter/src/screens/preview_screen.dart';
+import 'package:neri_flutter/src/screens/species_validation_screen.dart';
 import 'package:neri_flutter/src/screens/start_screen.dart';
 import 'package:neri_flutter/src/screens/settings_screen.dart';
+import 'package:neri_flutter/src/widgets/summary_dialog_button.dart';
+import 'package:neri_flutter/src/widgets/detection_media_viewer.dart';
+import 'package:neri_flutter/src/widgets/expressive_loading_indicator.dart';
 import 'package:neri_flutter/src/utils/preview_snapshot_cache.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -33,7 +41,13 @@ class StartupBackend {
   Completer<http.Response>? refreshedPreview;
   final scopedPreviews = <String, Completer<http.Response>>{};
   final previewPaths = <String>[];
+  final cancelledScans = <String>[];
+  final previewScans = <String>[];
+  final memoryRequests = <Map<String, dynamic>>[];
+  Future<http.Response> Function(Map<String, dynamic>)? memoryHandler;
   final savedSettings = <String, dynamic>{};
+  final submittedOptions = <Map<String, dynamic>>[];
+  int accelerationWrites = 0;
   final backgroundPreviewPaths = <String>[];
   final previewChangesBodies = <Map<String, dynamic>>[];
   Future<http.Response> Function(Map<String, dynamic> body)?
@@ -47,6 +61,8 @@ class StartupBackend {
   int summaryRequests = 0;
   int previewRequests = 0;
   bool consent = true;
+  bool hasJobs = true;
+  final installs = <String>[];
   bool stopped = false;
   bool offline = false;
   bool failDetails = false;
@@ -55,6 +71,7 @@ class StartupBackend {
   List<Map<String, dynamic>> jobResults = const [];
   bool pytorchAvailable = false;
   bool gpuAvailable = false;
+  String? acceleratorModel;
   Completer<void>? settingsWriteGate;
   List<Map<String, dynamic>> availableModels = const <Map<String, dynamic>>[];
   List<Map<String, dynamic>> availableClassificationModels =
@@ -87,6 +104,9 @@ class StartupBackend {
         return http.Response('{}', 200);
       }
       if (path == '/api/privacy') {
+        if (request.method == 'PUT') {
+          consent = true;
+        }
         return http.Response(
           jsonEncode({
             'agreement_version': privacyAgreementVersion,
@@ -95,6 +115,30 @@ class StartupBackend {
           }),
           200,
         );
+      }
+      if (path == '/api/environment/package-source') {
+        return http.Response('{"source":"official"}', 200);
+      }
+      if (acceleratorModel != null && path == '/api/models/classes') {
+        return http.Response('[]', 200);
+      }
+      if (acceleratorModel != null && path == '/api/model-sync/status') {
+        return http.Response(
+          '{"state":"completed","run_id":"models-ready"}',
+          200,
+        );
+      }
+      if (path == '/api/environment/install-dinov3') {
+        final choice = jsonDecode(request.body)['runtime_choice'] as String;
+        expectSync(savedSettings['dino_runtime_choice'], choice);
+        installs.add(choice);
+        return http.Response(
+          '{"operation":"install_dinov3","message":"started"}',
+          202,
+        );
+      }
+      if (path == '/api/environment/maintenance-status') {
+        return http.Response('{"state":"idle"}', 200);
       }
       if (path == '/api/environment/dinov3-status') {
         if (offline) throw http.ClientException('Backend offline');
@@ -117,10 +161,12 @@ class StartupBackend {
         }
         if (request.method == 'PUT') {
           await settingsWriteGate?.future;
-          savedSettings.addAll(
-            (jsonDecode(request.body) as Map<String, dynamic>)['settings']
-                as Map<String, dynamic>,
-          );
+          final patch =
+              jsonDecode(request.body)['settings'] as Map<String, dynamic>;
+          if (patch.containsKey(modelAccelerationSettingKey)) {
+            accelerationWrites++;
+          }
+          savedSettings.addAll(patch);
         }
         return http.Response(
           jsonEncode({
@@ -128,6 +174,14 @@ class StartupBackend {
             'gpu_available':
                 gpuAvailable &&
                 request.url.queryParameters['probe_gpu'] != 'false',
+            if (acceleratorModel != null) ...{
+              'litert_available': true,
+              if (request.url.queryParameters['probe_gpu'] != 'false') ...{
+                'nvidia_gpu_available': true,
+                'tensorrt_available': true,
+                'tensorrt_model_path': acceleratorModel,
+              },
+            },
             'pytorch_available': pytorchAvailable,
             'available_models': availableModels,
             'available_classification_models': availableClassificationModels,
@@ -138,9 +192,19 @@ class StartupBackend {
       }
       if (path == '/api/jobs') {
         if (offline) throw http.ClientException('Backend offline');
+        if (request.method == 'POST') {
+          final body =
+              jsonDecode(utf8.decode(request.bodyBytes))
+                  as Map<String, dynamic>;
+          submittedOptions.add(body['options'] as Map<String, dynamic>);
+          return http.Response(jsonEncode(job('running')), 200);
+        }
         summaryRequests++;
         expectSync(request.url.queryParameters['include_results'], 'false');
-        return http.Response(jsonEncode([job('history'), job('running')]), 200);
+        return http.Response(
+          jsonEncode(hasJobs ? [job('history'), job('running')] : []),
+          200,
+        );
       }
       if (path.startsWith('/api/jobs/')) {
         final id = path.split('/').last;
@@ -153,7 +217,26 @@ class StartupBackend {
           headers: const {'content-type': 'application/json; charset=utf-8'},
         );
       }
+      if (path == '/api/preview/progress') {
+        if (request.method == 'DELETE') {
+          cancelledScans.add(request.url.queryParameters['scan_id']!);
+          return http.Response('', 204);
+        }
+        return http.Response(
+          '{"stage":"matching","processed":2,"total":9}',
+          200,
+        );
+      }
+      if (path == '/api/preview/memory') {
+        final body =
+            jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, dynamic>;
+        memoryRequests.add(body);
+        return memoryHandler!(body);
+      }
       if (path == '/api/preview') {
+        if (request.url.queryParameters['scan_id'] case final token?) {
+          previewScans.add(token);
+        }
         previewRequests++;
         final inputPath = request.url.queryParameters['input_path']!;
         previewPaths.add(inputPath);
@@ -207,10 +290,15 @@ Future<void> mount(
   WidgetTester tester,
   StartupBackend backend, {
   Map<String, Object>? preferences,
+  bool legacyUser = true,
 }) async {
-  SharedPreferences.setMockInitialValues(
-    preferences ?? {'last_input_path': 'startup-test-input'},
+  final initialPreferences = Map<String, Object>.from(
+    preferences ?? const {'last_input_path': 'startup-test-input'},
   );
+  if (legacyUser) {
+    initialPreferences.putIfAbsent('onboarding_seen', () => true);
+  }
+  SharedPreferences.setMockInitialValues(initialPreferences);
   tester.view.physicalSize = const Size(1400, 1100);
   tester.view.devicePixelRatio = 1;
   await tester.pumpWidget(
@@ -280,6 +368,16 @@ Future<void> cleanup(WidgetTester tester, StartupBackend backend) async {
   tester.view.resetDevicePixelRatio();
 }
 
+Future<void> openGuideFromSettings(WidgetTester tester) async {
+  await tester.tap(find.text('设置').first);
+  await tester.pump();
+  final entry = find.text('新手指引');
+  expect(entry, findsOneWidget);
+  await tester.tap(entry);
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.pump();
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() {
@@ -294,6 +392,349 @@ void main() {
           (_) async => null,
         );
   });
+
+  testWidgets(
+    'window close choices can be changed and dismissed without exiting',
+    (tester) async {
+      final backend = StartupBackend()..hasJobs = false;
+      await mount(tester, backend, preferences: {'onboarding_seen': true});
+      await tester.tap(find.byTooltip('关闭').first);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(find.text('关闭主窗口？'), findsOneWidget);
+      await tester.tap(find.text('隐藏到任务托盘'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('不再提醒'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭').last);
+      await tester.pump();
+      expect(find.text('关闭主窗口？'), findsNothing);
+      expect(backend.stopped, isFalse);
+      await cleanup(tester, backend);
+    },
+  );
+
+  testWidgets(
+    'title bar keeps restart and window controls without guide entry',
+    (tester) async {
+      final backend = StartupBackend()..hasJobs = false;
+      backend.preview.complete(http.Response('[]', 200));
+      await mount(tester, backend);
+      final appBar = find.byType(AppBar);
+      expect(find.byTooltip('新手指引'), findsNothing);
+      expect(find.text('新手指引'), findsNothing);
+      expect(
+        find.descendant(
+          of: appBar,
+          matching: find.byTooltip('重启 Python 后端并刷新'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: appBar, matching: find.byType(VerticalDivider)),
+        findsNothing,
+      );
+      for (final tooltip in ['最小化', '最大化', '关闭']) {
+        expect(
+          find.descendant(of: appBar, matching: find.byTooltip(tooltip)),
+          findsOneWidget,
+        );
+      }
+      await cleanup(tester, backend);
+    },
+  );
+
+  testWidgets(
+    'first launch with a saved directory opens guide and does not repeat',
+    (tester) async {
+      final backend = StartupBackend()..hasJobs = false;
+      backend.preview.complete(http.Response('[]', 200));
+      await mount(
+        tester,
+        backend,
+        preferences: const {'last_input_path': 'startup-test-input'},
+        legacyUser: false,
+      );
+      expect(find.text('开始体验'), findsOneWidget);
+      await tester.tap(find.text('跳过指引'));
+      await tester.pump();
+      await settleStartup(tester);
+      expect(
+        (await SharedPreferences.getInstance()).getBool('onboarding_seen'),
+        isTrue,
+      );
+      expect(find.text('开始体验'), findsNothing);
+
+      final summariesBefore = backend.summaryRequests;
+      await tester.pump(const Duration(seconds: 2));
+      await settleStartup(tester);
+      expect(backend.summaryRequests, greaterThan(summariesBefore));
+      expect(find.text('开始体验'), findsNothing);
+      await cleanup(tester, backend);
+
+      final restarted = StartupBackend()..hasJobs = false;
+      restarted.preview.complete(http.Response('[]', 200));
+      await mount(
+        tester,
+        restarted,
+        preferences: const {
+          'last_input_path': 'startup-test-input',
+          'onboarding_seen': true,
+        },
+        legacyUser: false,
+      );
+      expect(find.text('开始体验'), findsNothing);
+      await cleanup(tester, restarted);
+    },
+  );
+
+  testWidgets(
+    'privacy consent completion opens guide once settings are ready',
+    (tester) async {
+      final backend = StartupBackend()
+        ..hasJobs = false
+        ..consent = false;
+      backend.preview.complete(http.Response('[]', 200));
+      await mount(
+        tester,
+        backend,
+        preferences: const {'last_input_path': 'startup-test-input'},
+        legacyUser: false,
+      );
+      expect(find.text('开始体验'), findsNothing);
+      expect(backend.settingsRequests, 0);
+
+      final checkbox = find.byKey(privacyAgreementCheckboxKey);
+      for (var i = 0; i < 20; i++) {
+        if (checkbox.evaluate().isNotEmpty &&
+            tester.widget<CheckboxListTile>(checkbox).enabled == true) {
+          break;
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(checkbox, findsOneWidget);
+      expect(tester.widget<CheckboxListTile>(checkbox).enabled, isTrue);
+      await tester.ensureVisible(checkbox);
+      await tester.pump();
+      await tester.tap(checkbox);
+      await tester.pump();
+      final decline = find.byKey(privacyDeclineOptionKey);
+      await tester.ensureVisible(decline);
+      await tester.pump();
+      await tester.tap(decline);
+      await tester.pump();
+      final save = find.byKey(privacySaveButtonKey);
+      await tester.ensureVisible(save);
+      await tester.pump();
+      expect(tester.widget<FilledButton>(save).onPressed, isNotNull);
+      await tester.tap(save);
+      await settleStartup(tester);
+      expect(backend.settingsRequests, greaterThan(0));
+      expect(find.text('开始体验'), findsOneWidget);
+      await cleanup(tester, backend);
+    },
+  );
+
+  testWidgets('settings guide entry opens in the compact layout', (
+    tester,
+  ) async {
+    final backend = StartupBackend()..hasJobs = false;
+    backend.preview.complete(http.Response('[]', 200));
+    await mount(tester, backend);
+    tester.view.physicalSize = const Size(640, 700);
+    await tester.pump();
+    await tester.tap(find.text('设置').first);
+    await tester.pump();
+    expect(find.byType(TabBar), findsOneWidget);
+    await openGuideFromSettings(tester);
+    expect(find.text('开始体验'), findsOneWidget);
+    await tester.tap(find.text('跳过指引'));
+    await tester.pump();
+    await settleStartup(tester);
+    expect(find.text('开始体验'), findsNothing);
+    await cleanup(tester, backend);
+  });
+
+  testWidgets('new users can skip setup, finish the tour and reopen it', (
+    tester,
+  ) async {
+    final backend = StartupBackend()..hasJobs = false;
+    await mount(tester, backend, preferences: {}, legacyUser: false);
+    Future<void> tap(String name) async {
+      await tester.tap(find.text(name).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 550));
+    }
+
+    await tap('开始体验');
+    await tap('稍后下载');
+    expect(find.text('选择相机文件夹'), findsOneWidget);
+    tester.view.physicalSize = const Size(930, 680);
+    await tester.pump();
+    await tester.pump();
+    void expectPage(int index, Type screen) {
+      expect(
+        tester
+            .widget<NavigationRail>(find.byType(NavigationRail))
+            .selectedIndex,
+        index,
+      );
+      expect(find.byType(screen), findsOneWidget);
+    }
+
+    await tap('下一步');
+    await tap('下一步');
+    expectPage(0, StartScreen);
+    await tap('下一步');
+    expectPage(1, PreviewScreen);
+    expect(find.text('看看相机拍到了什么'), findsOneWidget);
+    await tap('下一步');
+    expectPage(2, SpeciesValidationScreen);
+    expect(find.text('核对识别出的物种'), findsOneWidget);
+    final filter = find.byKey(const ValueKey('validation-group-filter'));
+    expect(tester.widget<FilledButton>(filter).onPressed, isNull);
+
+    await tester.tap(find.byTooltip('上一步'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+    expectPage(1, PreviewScreen);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+    expectPage(0, StartScreen);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+    expectPage(1, PreviewScreen);
+    await tester.tapAt(tester.getCenter(find.text('预览').first));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+    expectPage(2, SpeciesValidationScreen);
+    await tap('了解按簇标注');
+    expectPage(2, SpeciesValidationScreen);
+    await tap('开始练习');
+    expectPage(2, SpeciesValidationScreen);
+    final photo = tester.getRect(find.byType(DetectionImageViewport));
+    await tester.tapAt(
+      Offset(photo.left + photo.width * .86, photo.center.dy),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+    await tap('联动标空');
+    await tap('连拍组对应框');
+    await tap('全选');
+    await tap('保留单个框');
+    await tap('批量标空（3 框）');
+    await tap('确认标空（3 框）');
+    expect(find.textContaining('3 个示例误检框标空'), findsOneWidget);
+    expect(
+      tester
+          .widget<DetectionImageViewport>(find.byType(DetectionImageViewport))
+          .visibleBoxes,
+      hasLength(1),
+    );
+    expect(
+      find.byKey(const ValueKey('guide-practice-cluster')),
+      findsOneWidget,
+    );
+    await tester.tapAt(
+      tester.getCenter(find.byType(DetectionImageViewport)),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+    await tap('按簇批量标注（簇3）');
+    await tester.tap(find.byKey(const ValueKey('cr-exclude-fox')));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('cr-species-input')),
+      '梅花鹿',
+    );
+    await tester.pump();
+    await tap('批量赋标（4 框）');
+    await tap('确认赋标（4 框）');
+    expect(find.byKey(const ValueKey('guide-practice-finish')), findsOneWidget);
+    await tap('完成');
+    expectPage(2, SpeciesValidationScreen);
+    expect(tester.widget<FilledButton>(filter).onPressed, isNotNull);
+    expect(
+      (await SharedPreferences.getInstance()).getBool('onboarding_seen'),
+      isTrue,
+    );
+    expect(backend.installs, isEmpty);
+    expect(backend.savedSettings.containsKey('dino_runtime_choice'), isFalse);
+    await openGuideFromSettings(tester);
+    expect(find.text('开始体验'), findsOneWidget);
+    await tap('跳过指引');
+    expect(find.text('开始体验'), findsNothing);
+    await cleanup(tester, backend);
+  });
+
+  for (final (label, choice) in [
+    ('自动', 'auto'),
+    ('LiteRT', 'cpu'),
+    ('PyTorch', 'gpu'),
+  ]) {
+    testWidgets(
+      'onboarding confirms and persists $choice before installation',
+      (tester) async {
+        final backend = StartupBackend()..hasJobs = false;
+        await mount(tester, backend, preferences: {}, legacyUser: false);
+        Future<void> tap(String text) async {
+          await tester.tap(find.text(text).last);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+
+        await tap('开始体验');
+        if (choice != 'auto') await tap(label);
+        await tap('下载并安装');
+        await tap('取消');
+        expect(backend.installs, isEmpty);
+        expect(
+          backend.savedSettings.containsKey('dino_runtime_choice'),
+          isFalse,
+        );
+        await tap('下载并安装');
+        await tap('开始安装');
+        await settleStartup(tester);
+        expect(backend.installs, [choice]);
+        expect(find.text('继续体验'), findsOneWidget);
+        await cleanup(tester, backend);
+      },
+    );
+  }
+
+  testWidgets(
+    'onboarding skips a matching healthy component and respects dismissal',
+    (tester) async {
+      final backend = StartupBackend()
+        ..hasJobs = false
+        ..dinoStatusPayload = {
+          'installed': true,
+          'healthy': true,
+          'encoder_backend': 'litert',
+          'resolved_runtime_choice': 'cpu',
+        };
+      await mount(tester, backend, preferences: {'onboarding_seen': true});
+      expect(find.text('开始体验'), findsNothing);
+      await openGuideFromSettings(tester);
+      for (final label in ['开始体验', 'LiteRT', '下载并安装']) {
+        await tester.tap(find.text(label).last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+      }
+      expect(find.textContaining('无需重复下载'), findsOneWidget);
+      expect(backend.installs, isEmpty);
+      await cleanup(tester, backend);
+    },
+  );
 
   testWidgets(
     'cleanup drains queued preview cache writes',
@@ -393,6 +834,158 @@ void main() {
     await cleanup(tester, backend);
   });
 
+  testWidgets('NVIDIA probe promotes Larch and respects saved manual modes', (
+    tester,
+  ) async {
+    const lite = 'res/model/detect/bundled/MDV6.tflite';
+    const pt = 'res/model/detect/user/MDV6.pt';
+    const larch = 'res/model/detect/user/larch.pt';
+    final backend = StartupBackend()
+      ..gpuAvailable = true
+      ..pytorchAvailable = true
+      ..acceleratorModel = larch
+      ..availableModels = [
+        {
+          'name': 'MDV6',
+          'path': lite,
+          'backend': 'litert',
+          'supports_video_all': false,
+        },
+        {'name': 'MDV6', 'path': pt, 'backend': 'yolo'},
+        {'name': 'Larch', 'path': larch, 'backend': 'yolo'},
+      ];
+    backend.savedSettings.addAll({
+      'selected_model': lite,
+      'imgsz': 1920,
+      'use_fp16': false,
+      'video_mode': 'fast',
+    });
+    await mount(tester, backend);
+    StartScreen start() => tester.widget<StartScreen>(find.byType(StartScreen));
+    expect(modelAccelerationModeFromSettings(start().settings), 'auto');
+    expect(start().selectedModelPath, larch);
+    expect(start().useFp16, isTrue);
+    final status = find.byKey(const ValueKey('model-acceleration-status'));
+    final selector = find.byKey(const ValueKey('model-acceleration-selector'));
+    expect(find.text('模型加速选项'), findsNothing);
+    expect(status, findsNothing);
+    expect(find.text('仅影响探测后端'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('current-detection-backend')),
+        matching: find.textContaining('TensorRT FP16'),
+      ),
+      findsOneWidget,
+    );
+    Future<void> choose(String label) async {
+      await tester.tap(find.text('设置').first);
+      await tester.pump();
+      await settleStartup(tester);
+      expect(find.text('模型加速选项'), findsOneWidget);
+      expect(status, findsOneWidget);
+      await tester.ensureVisible(selector);
+      await tester.pump();
+      await tester.tap(selector);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final option = find.widgetWithText(MenuItemButton, label);
+      await tester.ensureVisible(option);
+      await tester.pump();
+      await tester.tap(option);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('开始').first);
+      await tester.pump();
+      expect(status, findsNothing);
+      expect(selector, findsNothing);
+    }
+
+    for (final entry in [
+      ('litert', lite, 'LiteRT'),
+      ('pytorch', pt, 'PyTorch'),
+      ('tensorrt_fp16', larch, 'TensorRT FP16'),
+      ('auto', larch, '自动'),
+    ]) {
+      await choose(entry.$3);
+      await settleStartup(tester);
+      expect(modelAccelerationModeFromSettings(start().settings), entry.$1);
+      expect(start().selectedModelPath, entry.$2);
+      expect(backend.savedSettings['selected_model'], entry.$2);
+      expect(backend.savedSettings['model_acceleration'], entry.$1);
+      expect(backend.savedSettings['use_fp16'], isFalse);
+      expect(backend.savedSettings['imgsz'], 1920);
+    }
+    // Submitting immediately after switching pages must use the new choice,
+    // even when the settings response has not arrived yet.
+    backend.settingsWriteGate = Completer<void>();
+    await choose('LiteRT');
+    start().onCreateJob();
+    await tester.pump();
+    expect(backend.submittedOptions, isEmpty);
+    backend.settingsWriteGate!.complete();
+    await settleStartup(tester);
+    expect(backend.submittedOptions.single['model_acceleration'], 'litert');
+    expect(backend.submittedOptions.single['model_path'], lite);
+    expect(backend.submittedOptions.single['use_fp16'], isFalse);
+    await cleanup(tester, backend);
+
+    final reopened = StartupBackend()
+      ..gpuAvailable = true
+      ..pytorchAvailable = true
+      ..acceleratorModel = larch
+      ..availableModels = backend.availableModels;
+    reopened.savedSettings.addAll(backend.savedSettings);
+    await mount(tester, reopened);
+    expect(modelAccelerationModeFromSettings(start().settings), 'litert');
+    expect(start().selectedModelPath, lite);
+    expect(start().useFp16, isFalse);
+    expect(status, findsNothing);
+    start().onVidStrideChanged(8);
+    await tester.pump(const Duration(milliseconds: 350));
+    await settleStartup(tester);
+    expect(reopened.savedSettings['vid_stride'], 8);
+    expect(reopened.accelerationWrites, 0);
+    expect(modelAccelerationModeFromSettings(start().settings), 'litert');
+    await cleanup(tester, reopened);
+  });
+
+  for (final entry in [
+    ('auto', 'larch.pt', 'TensorRT FP16'),
+    ('litert', 'MDV6.tflite', 'LiteRT'),
+    ('pytorch', 'MDV6.pt', 'PyTorch'),
+    ('tensorrt_fp16', 'larch.pt', 'TensorRT FP16'),
+  ]) {
+    testWidgets('NVIDIA probe respects the saved acceleration preference $entry', (tester) async {
+      const lite = 'MDV6.tflite';
+      const pt = 'MDV6.pt';
+      const larch = 'larch.pt';
+      final backend = StartupBackend()
+        ..gpuAvailable = true
+        ..pytorchAvailable = true
+        ..acceleratorModel = larch
+        ..availableModels = [
+          {'name': 'MDV6', 'path': lite, 'backend': 'litert', 'supports_video_all': false},
+          {'name': 'MDV6', 'path': pt, 'backend': 'yolo'},
+          {'name': 'Larch', 'path': larch, 'backend': 'yolo'},
+        ];
+      backend.savedSettings.addAll({
+        'selected_model': lite,
+        'model_acceleration': entry.$1,
+        'imgsz': 1920,
+        'use_fp16': false,
+        'video_mode': 'fast',
+      });
+      await mount(tester, backend);
+      final start = tester.widget<StartScreen>(find.byType(StartScreen));
+      expect(start.selectedModelPath, entry.$2);
+      expect(find.text('当前后端 · ${entry.$3}'), findsOneWidget);
+      expect(find.byKey(const ValueKey('model-acceleration-selector')), findsNothing);
+      expect(backend.savedSettings['use_fp16'], isFalse);
+      expect(backend.savedSettings['imgsz'], 1920);
+      await cleanup(tester, backend);
+    });
+  }
+
   testWidgets(
     'FP16 persists the last start-page choice and restores it after the GPU probe',
     (tester) async {
@@ -430,6 +1023,59 @@ void main() {
     },
   );
 
+  testWidgets('start screen persists video mode and stride changes', (
+    tester,
+  ) async {
+    const detectorPath = 'res/model/detect/sync/MDV6-yolov10-c.pt';
+    const classifierPath = 'res/model/cls/user/Neri-TGEF-48.neri.json';
+    final backend = StartupBackend()
+      ..pytorchAvailable = true
+      ..availableModels = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'name': 'MDV6-yolov10-c',
+          'path': detectorPath,
+          'kind': 'detect',
+          'supports_video_fast': true,
+          'supports_video_all': true,
+        },
+      ]
+      ..availableClassificationModels = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'name': 'Neri-TGEF-48',
+          'path': classifierPath,
+          'kind': 'cls',
+          'backend': 'dinov3',
+          'encoder_backend': 'pytorch',
+          'inference_recipe': 'tgef',
+          'requires_detector': true,
+          'supports_video_fast': true,
+          'supports_video_all': true,
+        },
+      ];
+    backend.savedSettings.addAll(<String, dynamic>{
+      'selected_model': detectorPath,
+      'selected_classification_model': classifierPath,
+      'video_mode': 'fast',
+      'vid_stride': 3,
+    });
+
+    await mount(tester, backend);
+    StartScreen start() => tester.widget<StartScreen>(find.byType(StartScreen));
+    expect(start().videoMode, 'fast');
+
+    start().onVideoModeChanged('all');
+    await tester.pump();
+    expect(start().videoMode, 'all');
+
+    start().onVidStrideChanged(1);
+    await tester.pump(const Duration(milliseconds: 350));
+    await settleStartup(tester);
+
+    expect(backend.savedSettings['video_mode'], 'all');
+    expect(backend.savedSettings['vid_stride'], 1);
+    await cleanup(tester, backend);
+  });
+
   testWidgets(
     'running detail advancing during request succeeds and retry recovers',
     (tester) async {
@@ -455,6 +1101,65 @@ void main() {
       await cleanup(tester, backend);
     },
   );
+
+  testWidgets('auto group rules remain interactive in a short dialog', (
+    tester,
+  ) async {
+    final backend = StartupBackend()..savedSettings['auto_group'] = true;
+    await mount(tester, backend);
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('基础设置').first);
+    await tester.pumpAndSettle();
+    final rules = find.byType(SummaryDialogButton).first;
+    await tester.ensureVisible(rules);
+    await tester.pumpAndSettle();
+    await tester.tap(rules);
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(600, 450);
+    await tester.pumpAndSettle();
+    expect(find.text('自动识别连拍张数'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(Slider),
+      ),
+      findsNWidgets(2),
+    );
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    await cleanup(tester, backend);
+  });
+
+  testWidgets('compact settings menu keeps the selected section on resize', (
+    tester,
+  ) async {
+    final backend = StartupBackend();
+    await mount(tester, backend);
+    tester.view.physicalSize = const Size(640, 700);
+    await tester.pump();
+    await tester.tap(find.text('设置').first);
+    await settleStartup(tester);
+    await tester.tap(find.byTooltip('切换设置分区'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.widgetWithText(CheckedPopupMenuItem<int>, '外观主题'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await settleStartup(tester);
+    expect(find.text('外观与主题'), findsOneWidget);
+    expect(find.text('新手指引'), findsOneWidget);
+    expect(find.byType(TabBar), findsOneWidget);
+    tester.view.physicalSize = const Size(1280, 800);
+    await tester.pump();
+    expect(find.byType(NavigationDrawer), findsOneWidget);
+    expect(find.text('外观与主题'), findsOneWidget);
+    expect(find.text('新手指引'), findsOneWidget);
+    expect(find.byTooltip('切换设置分区'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await cleanup(tester, backend);
+  });
 
   testWidgets('opening preview then validation loads current job details', (
     tester,
@@ -485,8 +1190,10 @@ void main() {
       await settleStartup(tester);
       if (page == '预览') {
         expect(find.byType(LinearProgressIndicator), findsNothing);
+        expect(find.byType(ExpressiveLoadingIndicator), findsOneWidget);
         expect(find.byIcon(Icons.image_search_rounded), findsOneWidget);
-        expect(find.text('暂无预览图像。'), findsOneWidget);
+        expect(find.text('正在读取预览图像…'), findsOneWidget);
+        expect(find.text('暂无预览图像。'), findsNothing);
         final refresh = find.widgetWithText(FilledButton, '重新获取');
         expect(tester.widget<FilledButton>(refresh).onPressed, isNull);
         expect(
@@ -498,6 +1205,7 @@ void main() {
         );
       } else {
         expect(find.byType(LinearProgressIndicator), findsNothing);
+        expect(find.byType(ExpressiveLoadingIndicator), findsOneWidget);
         expect(find.byIcon(Icons.fact_check_outlined), findsOneWidget);
         expect(find.text('正在读取待校验图像…'), findsOneWidget);
         expect(find.text('暂无待校验图像。'), findsNothing);
@@ -536,7 +1244,8 @@ void main() {
     tester,
   ) async {
     final backend = StartupBackend()..consent = false;
-    await mount(tester, backend);
+    await mount(tester, backend, preferences: {}, legacyUser: false);
+    expect(find.text('开始体验'), findsNothing);
     expect(backend.settingsRequests, 0);
     expect(backend.summaryRequests, 0);
     expect(backend.previewRequests, 0);

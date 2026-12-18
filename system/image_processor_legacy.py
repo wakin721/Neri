@@ -18,6 +18,7 @@ from system.confidence import (
     combined_confidence_weights,
 )
 from system.utils import resource_path
+from system.dinov3.tensorrt_video import EngineError, backend_metadata, disable_engine, predict_images
 from system.host_memory import is_host_memory_error
 import cv2
 
@@ -120,7 +121,8 @@ class ImageProcessor:
 
     def release_batch_images(self) -> None:
         """Drop predictor-owned full images after their metadata is persisted."""
-        for model in (self.model, self.cls_model):
+        engine = getattr(self, "_neri_video_engine", None)
+        for model in (self.model, self.cls_model, getattr(engine, "yolo", None)):
             predictor = getattr(model, "predictor", None)
             if predictor is not None:
                 predictor.results = []
@@ -281,8 +283,12 @@ class ImageProcessor:
                 return None
             # 预处理 (LAB增强等)
             proc_img = self._preprocess_image(img)
-            # 转换副本用于后续裁剪 (RGB)
-            orig_rgb = cv2.cvtColor(proc_img, cv2.COLOR_BGR2RGB)
+            # DINO 照片只在裁剪后转换 RGB，其他调用者仍接收整图副本。
+            orig_rgb = (
+                None
+                if getattr(self, "_defer_photo_rgb", False) is True
+                else cv2.cvtColor(proc_img, cv2.COLOR_BGR2RGB)
+            )
             return (idx, proc_img, orig_rgb)
         except Exception as e:
             if is_host_memory_error(e):
@@ -591,7 +597,8 @@ class ImageProcessor:
                 # 2. 批量运行检测模型
                 self._sync_device(device_name)
                 detect_start = time.perf_counter()
-                det_results = self.model(
+                det_results = predict_images(
+                    self,
                     processed_imgs,
                     augment=augment,
                     agnostic_nms=agnostic_nms,
@@ -836,6 +843,44 @@ class ImageProcessor:
         stride = max(1, int(stride))
         return (total_frames + stride - 1) // stride if total_frames else 0
 
+    def video_track_stream(
+        self, video_source, *, use_fp16, iou, conf, augment, agnostic_nms, vid_stride,
+        imgsz, classes=None, require_ultralytics_tracker=False, batch_size=1, video_engine=None,
+    ):
+        """Open a fresh tracking session. Callers decide how to classify and persist the results."""
+        from ultralytics import __version__ as yolo_version
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+        from ultralytics.trackers.track import TRACKER_MAP
+        from system.model_sync.layout import resolve_tracker_config
+
+        supported = "ultralytics-tracker" in TRACKER_MAP
+        tracker_config = resolve_tracker_config(supports_ultralytics_tracker=supported)
+        if require_ultralytics_tracker:
+            if not supported:
+                raise RuntimeError("TGEF 全部识别需要 Ultralytics 8.4.244，请在环境维护中更新 YOLO 依赖。")
+            from ultralytics.utils import YAML
+            if not os.path.isfile(tracker_config) or YAML.load(tracker_config).get("tracker_type") != "ultralytics-tracker":
+                raise RuntimeError("TGEF 全部识别需要启用 res/trackers/ultralytics-tracker.yaml。")
+
+        device_name, use_fp16 = self._determine_device(use_fp16)
+        precision = (
+            {"quantize": 16 if use_fp16 else None}
+            if "quantize" in DEFAULT_CFG_DICT else {"half": use_fp16}
+        )
+        logger.info(
+            "开始直接追踪视频: source=%s stride=%d batch=%d device=%s ultralytics=%s tracker=%s",
+            video_source, vid_stride, batch_size, device_name, yolo_version, tracker_config,
+        )
+        tracker_model = self.model if video_engine is None else video_engine
+        results = tracker_model.track(
+            source=video_source, tracker=tracker_config, augment=augment, agnostic_nms=agnostic_nms,
+            imgsz=imgsz, **precision, device=device_name, iou=iou, conf=conf, classes=classes,
+            # Keep identities within one clip only, even when the detector is reused.
+            persist=False, save=False, project=_runtime_logs_dir("yolo"), name="track_log",
+            exist_ok=True, stream=True, vid_stride=vid_stride, batch=batch_size,
+        )
+        return results, tracker_config, yolo_version
+
     def detect_video_species(self, video_source: str, output_dir: str,
                              use_fp16: bool = False, iou: float = 0.3,
                              conf: float = 0.25, augment: bool = True,
@@ -851,27 +896,12 @@ class ImageProcessor:
         直接从原视频按 vid_stride 解码并追踪，避免重复转码阻塞 GPU。
         """
         if not self.model: return {'error': 'Model not loaded'}
-        device_name, use_fp16 = self._determine_device(use_fp16)
         vid_stride = max(1, int(vid_stride))
 
         # 准备路径
         output_dir = os.path.normpath(output_dir)
         video_name = os.path.splitext(os.path.basename(video_source))[0]
         if "http" in video_source: video_name = "stream_result"
-
-        # YOLO 日志路径
-        temp_run_project = _runtime_logs_dir("yolo")
-
-        # 追踪器配置
-        tracker_config = resource_path(os.path.join("res", "model_cls", "tracker.yaml"))
-        if not os.path.exists(tracker_config): tracker_config = "botsort.yaml"
-
-        logger.info(
-            "开始直接追踪视频: source=%s stride=%d device=%s",
-            video_source,
-            vid_stride,
-            device_name,
-        )
 
         try:
             # 只读取容器元数据用于进度估算，不再先解码并重新编码整段视频。
@@ -880,26 +910,10 @@ class ImageProcessor:
                 vid_stride,
             )
 
-            results = self.model.track(
-                source=video_source,
-                tracker=tracker_config,
-                augment=augment,
-                agnostic_nms=agnostic_nms,
-                imgsz=imgsz,
-                half=use_fp16,
-                device=device_name,
-                iou=iou,
-                conf=conf,
-                classes=classes,
-                # 视频调用之间必须重置追踪器，但同一视频内仍会持续追踪。
-                # 这既避免重新加载模型，也防止不同视频之间串用 track ID。
-                persist=False,
-                save=False,
-                project=temp_run_project,
-                name="track_log",
-                exist_ok=True,
-                stream=True,
-                vid_stride=vid_stride
+            results, tracker_config, yolo_version = self.video_track_stream(
+                video_source, use_fp16=use_fp16, iou=iou, conf=conf, augment=augment,
+                agnostic_nms=agnostic_nms, vid_stride=vid_stride, classes=classes, imgsz=imgsz,
+                video_engine=getattr(self, "_neri_video_engine", None),
             )
 
             tracks_data = defaultdict(list)
@@ -969,10 +983,12 @@ class ImageProcessor:
             json_output_path = os.path.join(target_json_dir, f"{video_name}.json")
 
             final_json_data = {
+                **backend_metadata(self),
                 "video_source": video_source,
                 "total_frames_processed": current_track_frame,
                 "vid_stride": vid_stride,
                 "tracker_config": tracker_config,
+                "ultralytics_version": yolo_version,
                 "tracks": dict(tracks_data)
             }
 
@@ -1002,6 +1018,16 @@ class ImageProcessor:
 
             return {"json_path": json_output_path, "frame_count": current_track_frame, "status": "success"}
 
+        except EngineError:
+            if getattr(self, "_neri_video_engine", None) is None:
+                raise
+            disable_engine(self)
+            logger.warning("TensorRT 视频追踪失败，改用 PyTorch 从首帧重试", exc_info=True)
+            return self.detect_video_species(
+                video_source, output_dir, use_fp16=use_fp16, iou=iou, conf=conf, augment=augment,
+                agnostic_nms=agnostic_nms, status_callback=status_callback, vid_stride=vid_stride,
+                temp_video_dir=temp_video_dir, classes=classes, imgsz=imgsz, extra_db_dir=extra_db_dir,
+            )
         except Exception as e:
             logger.error(f"视频追踪失败: {e}")
             return {"error": str(e), "status": "failed"}

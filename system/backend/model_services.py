@@ -34,6 +34,7 @@ def _to_model_info(item) -> ModelInfo:
         encoder_backend=item.encoder_backend,
         learning_family_id=item.learning_family_id,
         inference_recipe=item.inference_recipe,
+        local_learning_mode=item.local_learning_mode,
     )
 
 
@@ -79,6 +80,9 @@ def _load_dinov3_model_classes(
         manifest_path,manifest=resolve_learning_snapshot(manifest_path,manifest)
 
     model = load_manifest_checkpoint(manifest_path, manifest)
+    if manifest.get("inference_recipe") == "tgef":
+        from .tgef_adaptation import resolve
+        model, _ = resolve(model, manifest)
     return [
         ModelClassInfo(id=index, name=str(name), display_name=str(name))
         for index, name in enumerate(model.classes)

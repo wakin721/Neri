@@ -190,9 +190,11 @@ class DinoV3DownloadCapability:
     proxy_token: str
 
 
-def _relative_component_path(path: Any, *, runtime: str = "gpu") -> str:
+def _relative_component_path(path: Any, *, runtime: str = "gpu", current: bool = False) -> str:
     resolved_runtime = validate_resolved_runtime(runtime)
     expected_prefix = "DINOv3/cpu/" if resolved_runtime == "cpu" else "DINOv3/"
+    if current:
+        expected_prefix = f"DINOv3/current/{resolved_runtime}/"
     if not isinstance(path, str) or not path.startswith(expected_prefix):
         raise DinoV3DistributionError("invalid_dinov3_distribution_path")
     relative = path[len(expected_prefix) :]
@@ -209,7 +211,8 @@ def _relative_component_path(path: Any, *, runtime: str = "gpu") -> str:
 
 class DinoV3DistributionClient:
     def __init__(self, origin: str | None = None, *, opener=None,
-                 cache_dir: Path | None = None, on_event=None, runtime: str | None = None):
+                 cache_dir: Path | None = None, on_event=None, runtime: str | None = None,
+                 current: bool = False, installed_dir: Path | None = None):
         configured = (
             origin
             or os.environ.get(DINO_DISTRIBUTION_URL_ENV)
@@ -236,6 +239,8 @@ class DinoV3DistributionClient:
         self.cache_dir = Path(cache_dir).resolve() if cache_dir is not None else None
         self.on_event = on_event
         self.runtime = validate_resolved_runtime(runtime) if runtime is not None else None
+        self.current = current
+        self.installed_dir = Path(installed_dir).resolve() if installed_dir is not None else None
 
     def _open_direct_url(self, request: urllib.request.Request, timeout: int):
         if self.opener is not self._default_opener:
@@ -391,6 +396,8 @@ class DinoV3DistributionClient:
         endpoint = (
             "/dinov3/manifest?runtime=cpu" if effective_runtime == "cpu" else "/dinov3/manifest"
         )
+        if self.current:
+            endpoint = f"/dinov3/current/manifest?runtime={effective_runtime}"
         value = self._json_request("GET", endpoint)
         if value.get("schema_version") != 1:
             raise DinoV3DistributionError(
@@ -408,7 +415,7 @@ class DinoV3DistributionClient:
             if not isinstance(item, dict):
                 raise DinoV3DistributionError("invalid_dinov3_distribution_entry")
             path = item.get("path")
-            relative = _relative_component_path(path, runtime=effective_runtime)
+            relative = _relative_component_path(path, runtime=effective_runtime, current=self.current)
             size = item.get("size")
             sha256 = item.get("sha256")
             if isinstance(size, bool) or not isinstance(size, int) or size < 0:
@@ -421,6 +428,21 @@ class DinoV3DistributionClient:
             seen.add(key)
             files.append(DinoV3DistributionEntry(path, relative, size, sha256))
         return DinoV3DistributionManifest(manifest_id, tuple(files))
+
+    def installed_file(self, entry: DinoV3DistributionEntry) -> Path | None:
+        """Only reuse bytes covered by the new server manifest."""
+        if self.installed_dir is None:
+            return None
+        path = self.installed_dir.joinpath(*PurePosixPath(entry.relative_path).parts)
+        try:
+            path.resolve(strict=True).relative_to(self.installed_dir)
+            if path.is_file() and path.stat().st_size == entry.size:
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() == entry.sha256:
+                        return path
+        except (OSError, ValueError):
+            pass
+        return None
 
     def _capability(
         self,
@@ -729,8 +751,11 @@ class DinoV3DistributionClient:
         try:
             with temp.open('r+b' if offset else 'wb') as output:
                 output.seek(offset)
-                for start in range(offset, entry.size, PROXY_SEGMENT_BYTES):
-                    end = min(start + PROXY_SEGMENT_BYTES, entry.size) - 1
+                # Keep the existing resume granularity and reduce round trips for
+                # the larger multi-model packages served from local storage.
+                request_size = PROXY_SEGMENT_BYTES * (8 if self.current else 1)
+                for start in range(offset, entry.size, request_size):
+                    end = min(start + request_size, entry.size) - 1
                     length = end - start + 1
                     for attempt in range(PROXY_SEGMENT_ATTEMPTS):
                         # Capabilities have a small, bounded use count and TTL.
@@ -1116,7 +1141,16 @@ class DinoV3DistributionClient:
                     )
 
                 destination = target.joinpath(*local_parts)
-                if self.cache_dir is None:
+                installed = self.installed_file(entry)
+                if installed is not None:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(installed, destination)
+                    with destination.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != entry.sha256:
+                            raise DinoV3DistributionError("dinov3_download_sha256_mismatch")
+                    self._event(phase='cache', file=entry.relative_path, state='verified')
+                    report_bytes(entry.size, entry.size)
+                elif self.cache_dir is None:
                     self._download_entry(manifest, entry, destination, on_progress=report_bytes)
                 else:
                     cache_root = self.cache_dir / manifest.manifest_id

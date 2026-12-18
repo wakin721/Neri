@@ -184,6 +184,11 @@ def _load_model(model_path: Any) -> _ModelInfo:
     if not isinstance(payload, Mapping) or payload.get("backend") != "dinov3":
         raise ValueError("该分类模型不是 DINOv3 联合模型")
     direct_fingerprints = _model_fingerprints(payload)
+    if payload.get("inference_recipe") == "tgef":
+        from .tgef_adaptation import snapshot_id
+        digest = snapshot_id(payload)
+        if digest:
+            direct_fingerprints = {fp + ":local:" + digest for fp in direct_fingerprints}
     family_fingerprints: set[str] = set()
     try:
         from system.dino.state import default_state_root
@@ -231,13 +236,15 @@ def _box_recipe(box: Mapping[str, Any]) -> str:
 
 
 def _model_matches_cluster(
-    model: _ModelInfo,
+    model: _ModelInfo | None,
     cluster: Mapping[str, Any],
     box: Mapping[str, Any],
 ) -> str:
     fingerprint = str(cluster.get("model_fingerprint") or "").strip()
     if not fingerprint:
         raise ValueError("拒识簇缺少模型标识，请重新识别")
+    if model is None:
+        return fingerprint
     if model.fingerprints:
         if fingerprint not in model.fingerprints:
             raise ValueError("拒识簇不属于所选分类模型，请刷新后重试")
@@ -262,7 +269,7 @@ def _model_matches_cluster(
 def _validate_cluster_box(
     box: Mapping[str, Any],
     cluster_id: str,
-    model: _ModelInfo,
+    model: _ModelInfo | None,
 ) -> tuple[str, str]:
     cluster = box.get("rejection_cluster")
     if not isinstance(cluster, Mapping):
@@ -494,7 +501,10 @@ def apply_cluster_review(request: Any) -> dict[str, Any]:
     root = Path(str(getattr(request, "input_path", "") or "")).expanduser().resolve()
     if not root.exists():
         raise ValueError(f"输入路径不存在: {root}")
-    model = _load_model(getattr(request, "classification_model_path", None))
+    model_path = str(
+        getattr(request, "classification_model_path", None) or ""
+    ).strip()
+    model = _load_model(model_path) if model_path else None
 
     raw_ids = list(getattr(request, "observation_ids", None) or [])
     if not raw_ids:
@@ -688,7 +698,7 @@ def apply_cluster_review(request: Any) -> dict[str, Any]:
                 ") VALUES(?,?,?,?,?,?)",
                 (
                     operation_id,
-                    model.identity,
+                    model.identity if model is not None else "",
                     sorted(seen_model_fingerprints)[0],
                     str(root),
                     json.dumps(changes, ensure_ascii=False),
@@ -752,8 +762,9 @@ def revert_cluster_review(request: Any) -> dict[str, Any]:
         if row is None:
             raise ValueError("该簇标注记录不存在或已撤销")
         stored_model, changes_json = row[0], row[1]
-        if model_request is not None and not _model_matches_request(
-            model_request,
+        requested_model = str(model_request or "").strip()
+        if requested_model and not _model_matches_request(
+            requested_model,
             stored_model,
         ):
             raise ValueError("分类模型与本次簇标注不匹配")

@@ -1,9 +1,28 @@
-"""Frozen TGEF event score from the fixed01 calibration."""
+"""TGEF event score, with optional screened and local decision gates."""
 from __future__ import annotations
 
 import numpy as np
 
 from .dual_evidence import FrozenEventModel, TGEF_RECIPE, _standard
+
+
+def density_mask(bank, labels):
+    """Keep the densest 90% per class, including ties and all small classes."""
+    keep = np.ones(len(bank), dtype=bool)
+    for label in np.unique(labels):
+        ix = np.flatnonzero(labels == label)
+        if len(ix) < 10:
+            continue
+        x = bank[ix]
+        # Bound temporary storage even for a very common local species.
+        radius = np.empty(len(ix))
+        for start in range(0, len(ix), 256):
+            block = slice(start, start + 256)
+            distance = np.sqrt(np.maximum(2.0 - 2.0 * (x[block] @ x.T), 0.0))
+            np.fill_diagonal(distance[:, start:], 0.0)
+            radius[block] = np.partition(distance, 9, axis=1)[:, 9]
+        keep[ix] = radius <= np.sort(radius)[int(np.ceil(0.9 * len(ix))) - 1]
+    return keep
 
 
 class TGEFModel(FrozenEventModel):
@@ -13,6 +32,7 @@ class TGEFModel(FrozenEventModel):
 
     def __init__(self, arrays):
         super().__init__(arrays)
+        self.bank_y = np.asarray(arrays["bank_y"], dtype=np.int64)
         keep = np.asarray(arrays["trust_keep"])
         if keep.dtype.kind != "b" or keep.shape != (len(self.bank_x),) or len(keep) < 3:
             raise ValueError("Invalid TGEF density mask")
@@ -23,6 +43,24 @@ class TGEFModel(FrozenEventModel):
         if (self.scales.shape != (3, 2) or not np.isfinite(self.scales).all()
                 or np.any(self.scales[:, 1] < 1e-6)):
             raise ValueError("Invalid TGEF calibration")
+        self.screened_policy = self.screened = self.local_gate = None
+        if "screened_version" in arrays:
+            from .tgef_screened import ScreenedPolicy
+            self.screened_policy = ScreenedPolicy(arrays)
+            self.screened = self.screened_policy.bind(self, [])
+
+    def accept_events(self, events, logits, score, evidence):
+        # Work on pooled events, before broadcasting one decision to all frames.
+        accepted = score >= self.threshold
+        if self.screened is not None:
+            accepted = self.screened.accept(events, logits, evidence)
+            evidence["screened_accepted"] = accepted
+        if self.local_gate is not None:
+            local = self.local_gate.accept(events, self.classes[logits.argmax(1)],
+                                           evidence["discrimination_evidence"])
+            evidence["local_accepted"] = local
+            accepted = accepted & local
+        return accepted
 
     def event_scores(self, events):
         from scipy.special import logit, logsumexp

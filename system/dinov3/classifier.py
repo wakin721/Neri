@@ -45,6 +45,8 @@ class DinoV3Prediction:
     discrimination_evidence: float | None = None
     trust_score: float | None = None
     top3_cosine: float | None = None
+    screened_accepted: bool | None = None
+    local_accepted: bool | None = None
 
     @property
     def confidence_kind(self):
@@ -107,6 +109,10 @@ class DinoV3Prediction:
         if self.trust_score is not None:
             candidate.update(trust_score=self.trust_score, top3_cosine=self.top3_cosine,
                              discrimination_evidence=self.discrimination_evidence)
+            if self.screened_accepted is not None:
+                candidate["screened_accepted"] = self.screened_accepted
+            if self.local_accepted is not None:
+                candidate["local_accepted"] = self.local_accepted
         elif self.compatibility_evidence is not None:
             candidate.update(compatibility_evidence=self.compatibility_evidence,
                              discrimination_evidence=self.discrimination_evidence)
@@ -182,7 +188,8 @@ class DinoV3Classifier:
             result = self.model.predict(raw, cameras, sequences, contents=content_ids,
                                         sharpness=sharpness, capture_times=capture_times,
                                         event_ids=event_ids, frame_order=frame_order,
-                                        history_eligible=history_eligible)
+                                        history_eligible=history_eligible,
+                                        **({"evidence_weights": weights} if weights is not None else {}))
         elif weights is None:
             result = self.model.predict(raw, cameras, sequences, contents=content_ids,
                                         sites=site_ids, adapted_features=adapted_features)
@@ -193,7 +200,8 @@ class DinoV3Classifier:
         if getattr(self, "partzoom", None) is not None:
             if part_views is None:
                 raise ValueError("Part-Zoom classification requires crop views")
-            result = self.partzoom.apply(result, part_views, cameras, sequences, photo_links)
+            result = self.partzoom.apply(result, part_views, cameras, sequences, photo_links,
+                                         **({"evidence_weights": weights} if weights is not None else {}))
         classes = np.asarray(self.model.classes)
         box_scores = result.get("box_known_score", result["known_score"])
         box_thresh = float(result.get("box_threshold", result["threshold"]))
@@ -271,6 +279,8 @@ class DinoV3Classifier:
                 compatibility_evidence=float(compatibility[i]) if compatibility is not None else None,
                 trust_score=float(trust[i]) if trust is not None else None,
                 top3_cosine=float(near[i]) if near is not None else None,
+                screened_accepted=bool(result["screened_accepted"][i]) if "screened_accepted" in result else None,
+                local_accepted=bool(result["local_accepted"][i]) if "local_accepted" in result else None,
                 discrimination_evidence=float(discrimination[i]) if discrimination is not None else None))
         return output
 

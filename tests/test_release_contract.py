@@ -6,6 +6,18 @@ from system.version import BASE_VERSION, DEFAULT_BUILD_NUMBER, format_app_versio
 
 
 class ReleaseContractTests(unittest.TestCase):
+    def test_local_windows_release_and_package_guard_the_app_engine(self):
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        configure = (scripts / "configure_windows_product.ps1").read_text(encoding="utf-8")
+        hook = scripts / "neri_windows_engine.cmake"
+        self.assertIn(hook.name, configure)
+        cmake = hook.read_text(encoding="utf-8")
+        self.assertIn('CMAKE_INSTALL_CONFIG_NAME STREQUAL \\"Release\\"', cmake)
+        self.assertIn('${INSTALL_BUNDLE_LIB_DIR}/flutter_windows.dll', cmake)
+        self.assertNotIn('${FLUTTER_LIBRARY}', cmake)
+        for source in (cmake, (scripts / "package_windows.ps1").read_text(encoding="utf-8")):
+            self.assertIn("flutter_accessibility_hotfix.py", source)
+
     def test_nightly_version_is_3_1_2_alpha1_with_valid_build_number(self):
         self.assertEqual(BASE_VERSION, "3.1.2-alpha1")
         self.assertEqual(format_app_version("abc123"), "3.1.2_alpha1(abc123)")

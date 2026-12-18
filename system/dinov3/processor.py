@@ -59,6 +59,26 @@ class DinoV3CropRecord:
     detector_category: str | None = None
     partzoom_data: str | None = None
     sharpness: float | None = None
+    image_size: tuple[int, int] | None = None
+
+
+def _source_size(item, crop, frame_meta):
+    """Prefer the decoded dimensions, including when resuming a photo job."""
+    width = frame_meta.get("width") or getattr(item, "width", None)
+    height = frame_meta.get("height") or getattr(item, "height", None)
+    if width and height:
+        return width, height
+    if getattr(crop, "image_size", None):
+        return crop.image_size
+    if not frame_meta:
+        # Older checkpoints predate image_size. Read only the image header.
+        from PIL import Image
+        try:
+            with Image.open(item.path) as image:
+                return image.size
+        except (OSError, ValueError):
+            pass
+    return None, None
 
 
 def _image_file_digest(path: str | Path) -> str:
@@ -77,15 +97,26 @@ def _image_file_digest(path: str | Path) -> str:
             return hashlib.sha256(os.path.normcase(os.path.abspath(str(path))).encode("utf-8")).hexdigest()
 
 
-def read_image_with_digest(path: str | Path, collector: DinoV3CropCollector):
+def read_image_with_digest(
+    path: str | Path,
+    collector: DinoV3CropCollector,
+    *,
+    color: str = "bgr",
+):
     """Decode and fingerprint the same file bytes during the initial read."""
     import cv2
 
+    if color not in {"bgr", "rgb"}:
+        raise ValueError(f"Unsupported image color order: {color}")
     with open(path, "rb") as source:
         before = os.fstat(source.fileno())
         encoded = source.read()
         after = os.fstat(source.fileno())
-    image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+    rgb_flag = getattr(cv2, "IMREAD_COLOR_RGB", None)
+    flag = rgb_flag if color == "rgb" and rgb_flag is not None else cv2.IMREAD_COLOR
+    image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), flag)
+    if image is not None and color == "rgb" and rgb_flag is None:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     if image is not None and (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
         collector.record_image_digest(
             path, hashlib.sha256(encoded).hexdigest(), (after.st_size, after.st_mtime_ns),
@@ -610,6 +641,7 @@ def finalize_photo_job(
         # Prepare metadata for event grouping
         event_input_records: list[dict[str, Any]] = []
         photo_context: dict[str, tuple[str, Any]] = {}
+        source_sizes = {}
         for crop_idx, (item, crop) in enumerate(crop_items):
             path_str = str(item.path)
             if path_str not in photo_context:
@@ -623,16 +655,20 @@ def finalize_photo_job(
             cam_id, date_taken = photo_context[path_str]
             content_hash = f"{image_digests[path_str]}:{crop.box_index}"
             frame_meta = (media_metadata or {}).get(path_str, {})
-            width = frame_meta.get("width") or getattr(item, "width", None)
-            height = frame_meta.get("height") or getattr(item, "height", None)
+            if path_str not in source_sizes:
+                source_sizes[path_str] = _source_size(item, crop, frame_meta)
+            width, height = source_sizes[path_str]
+            photo_data = getattr(item, "detection_data", None) or {}
             # Compare positions across native still-photo and movie resolutions.
-            boundary_box = (normalized_box(crop.bbox,width,height)
-                            if media_metadata and (dual_evidence or getattr(classifier, "uses_partzoom", False) is True) else None)
+            boundary_box = normalized_box(crop.bbox, width, height)
             event_input_records.append(
                 {
                     "crop_idx": crop_idx,
                     "box_index": int(crop.box_index),
                     "bbox": list(crop.bbox),
+                    "width": width,
+                    "height": height,
+                    "burst_id": photo_data.get("burst_id") or photo_data.get("burst_group_id"),
                     "normalized_box": boundary_box,
                     "sample_order": frame_meta.get("sample_order",0),
                     "raw_embedding": crop.raw_embedding,
@@ -749,6 +785,10 @@ def finalize_photo_job(
 
         report("全序列分类")
         extra = {}
+        from .evidence import track_completeness
+        completeness = track_completeness(event_input_records, camera_ids, sequence_ids)
+        if completeness is not None:
+            extra["evidence_weights"] = completeness
         if dual_evidence:
             extra.update(
                 sharpness=[crop.sharpness for _, crop in crop_items],

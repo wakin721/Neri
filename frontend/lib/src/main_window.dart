@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'widgets/notification_card.dart';
+import 'widgets/rounded_scroll_viewport.dart';
 import 'widgets/false_positive_dialogs.dart';
 import 'api_client.dart';
 import 'app_updater.dart';
@@ -21,6 +22,7 @@ import 'local_maintenance_status.dart';
 import 'models/close_behavior.dart';
 import 'models/export_result.dart';
 import 'models/job.dart';
+import 'models/model_acceleration.dart';
 import 'models/settings.dart';
 import 'models/theme_settings.dart';
 import 'models/video_processing_mode.dart';
@@ -38,8 +40,12 @@ import 'utils/media_display_order.dart';
 import 'utils/directory_browsing_scope.dart';
 import 'utils/preview_snapshot_cache.dart';
 import 'utils/preview_change_refresh.dart';
+import 'utils/preview_work.dart';
+import 'widgets/preview_progress.dart';
 import 'utils/species_search.dart';
 import 'widgets/retained_tab.dart';
+import 'widgets/onboarding.dart';
+import 'widgets/expressive_dialog.dart';
 import 'widgets/app_menu_style.dart';
 import 'widgets/validation_group_menu.dart';
 
@@ -134,6 +140,11 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   List<DetectionItem> _previewItems = const <DetectionItem>[];
   final _validationItemsCache = ValidationItemsCache();
   final _validationScreenKey = GlobalKey<SpeciesValidationScreenState>();
+  final _settingsKey = GlobalKey<SettingsScreenState>();
+  final _guideTargets = OnboardingTargets();
+  static const _guideSeenKey = 'onboarding_seen';
+  bool _guideChecked = false;
+  bool _guideOpen = false;
   final _availableGroupTargets = ValueNotifier<ValidationTargets?>(null);
   final _directoryScope = DirectoryBrowsingScope();
   ValidationGroupView _validationGroupView = defaultValidationGroupView;
@@ -160,8 +171,18 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   int _previewRefreshRequestId = 0;
   int _rootPreviewRequestId = 0;
   int _scopedPreviewVersion = 0;
-  String? _rootPreviewLoadingPath;
-  Future<void>? _rootPreviewTask;
+  bool _deferredMemory = false;
+  late final _previewWork = PreviewWork(widget.apiClient)
+    ..onMemory = _applyCameraMemory
+    ..canPublish = (() =>
+        mounted &&
+        !_validationBusy &&
+        !_directorySwitching &&
+        (_selectedIndex != 2 ||
+            _validationScreenKey.currentState?.acceptsMemoryUpdates != false))
+    ..onFailure = () {
+      if (mounted) _showSnackBar('部分机位的误检比对未完成，仍可正常校验。');
+    };
   // A directory read can finish after a later annotation has already saved.
   // Track only edits made during each in-flight scan, never across scans.
   final _editsDuringScans = <Map<String, DetectionItem>>{};
@@ -184,7 +205,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   bool _submitting = false;
   bool _previewLoading = false;
   bool _directorySwitching = false;
-  bool _settingsSaving = false;
+  Future<void>? _settingsWrite;
+  bool get _settingsSaving => _settingsWrite != null;
   Future<void>? _startSettingsWrite;
   bool _validationBusy = false;
   int _validationBusyRequests = 0;
@@ -272,6 +294,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   @override
   void dispose() {
     windowManager.removeListener(this);
+    _previewWork.dispose();
     _availableGroupTargets.dispose();
     if (Platform.isWindows) {
       _windowsShellChannel.setMethodCallHandler(null);
@@ -351,8 +374,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
-          icon: const Icon(Icons.info_outline_rounded),
-          title: const Text('Neri 已经打开'),
+          title: const NeriDialogTitle(
+            icon: Icons.desktop_windows_rounded,
+            title: 'Neri 已经打开',
+          ),
           content: const Text('已切换到正在运行的 Neri 窗口，无需重复启动。'),
           actions: [
             FilledButton(
@@ -562,6 +587,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     _previewRefreshTimer?.cancel();
     _previewRefreshTimer = null;
     _previewRefreshRequestId++;
+    _previewWork.changeScope(cancelRoot: true);
     if (mounted) {
       setState(() {
         _closeDialogPhase = _CloseDialogPhase.shuttingDown;
@@ -938,6 +964,59 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     );
   }
 
+  Future<void> _offerGuide() async {
+    if (_guideChecked ||
+        _settings == null ||
+        _privacyStatus?.isConsentComplete != true) {
+      return;
+    }
+    _guideChecked = true;
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted ||
+        _closeFlowBlocksBackendStartup ||
+        prefs.getBool(_guideSeenKey) == true) {
+      return;
+    }
+    _openGuide();
+  }
+
+  void _openGuide() {
+    if (_guideOpen || _privacyStatus?.isConsentComplete != true) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _selectedIndex = 0;
+      _guideOpen = true;
+    });
+  }
+
+  void _showGuidePage(OnboardingPage page) {
+    // Reuse the current workspace while stepping through the guide. Forcing a
+    // fresh scan on every back/next click can interrupt a large directory load.
+    final index = switch (page) {
+      OnboardingPage.start => 0,
+      OnboardingPage.preview => 1,
+      OnboardingPage.validation => 2,
+    };
+    if (_selectedIndex != index) setState(() => _selectedIndex = index);
+  }
+
+  Future<void> _dismissGuide() async {
+    setState(() => _guideOpen = false);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_guideSeenKey, true);
+  }
+
+  Future<GuideInstallResult> _installGuideModel(String runtime) async {
+    final settings = _settingsKey.currentState;
+    if (settings == null || !_backendReady || _settingsSaving) {
+      return (accepted: false, message: '本地服务还未就绪，请稍后重试。');
+    }
+    if (_submitting || _jobs.any((job) => job.isWorkerActive)) {
+      return (accepted: false, message: '正在处理任务，请等任务结束后再安装。');
+    }
+    return settings.installFromGuide(runtime);
+  }
+
   Future<void> _loadStartupGpuStatus() async {
     final generation = _backendStartupGeneration;
     try {
@@ -952,9 +1031,21 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         return;
       }
       setState(() {
-        // Only merge capability information: settings may have been edited
-        // while the optional GPU probe was running.
-        _settings = _settings!.copyWith(gpuAvailable: probed.gpuAvailable);
+        final current = _settings!;
+        final next = current.copyWith(
+          gpuAvailable: probed.gpuAvailable,
+          nvidiaGpuAvailable: probed.nvidiaGpuAvailable,
+          tensorrtAvailable: probed.tensorrtAvailable,
+          tensorrtModelPath: probed.tensorrtModelPath,
+        );
+        final selectedModelPath = preferredDetectionModelPath(
+          settings: next,
+          currentPath: _selectedModelPath,
+          requestedMode: modelAccelerationModeFromSettings(next),
+        );
+        _selectedModelPath = selectedModelPath;
+        _settings = _withDetectionModelSelection(next, selectedModelPath);
+        _videoMode = _effectiveVideoMode();
       });
     } catch (_) {
       // Opening settings or starting inference can retry runtime detection.
@@ -1254,6 +1345,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   Future<void> _restartBackendAndRefresh() async {
     if (_closeFlowBlocksBackendStartup || _backendStarting) return;
+    _previewWork.changeScope(cancelRoot: true);
+    _deferredMemory = false;
     _timer?.cancel();
     _timer = null;
     _previewRefreshTimer?.cancel();
@@ -1760,11 +1853,13 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     _previewRefreshTimer?.cancel();
     if (_closeFlowBlocksBackendStartup) return;
     final inputPath = _inputController.text.trim();
+    if (_previewLoadedPath != inputPath) {
+      _previewWork.changeScope(cancelRoot: true);
+      _deferredMemory = false;
+    }
     if (inputPath.isEmpty) {
       _previewRefreshRequestId++;
       _rootPreviewRequestId++;
-      _rootPreviewLoadingPath = null;
-      _rootPreviewTask = null;
       _scopedPreviewSnapshots.clear();
       _previewChangeVersions.reset();
       _previewChangesContextVersion++;
@@ -1832,6 +1927,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Future<void> _refreshVisibleResultsPage() async {
     await _refresh(silent: true);
     if (!mounted || (_selectedIndex != 1 && _selectedIndex != 2)) return;
+    if (_previewWork.comparing || _directorySwitching) return;
     // Re-scan the input directory whenever a results page is opened. Reusing
     // the list cached for the same path would keep files that were deleted
     // outside Neri visible in both preview and validation.
@@ -1935,6 +2031,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         }
       });
       if (selectionRemoved) {
+        _previewWork.changeScope();
         _applyDirectorySelection(null);
         // A cached directory may have been deleted since the previous session.
         unawaited(_refreshPreviewItems(force: true));
@@ -1976,6 +2073,28 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       return;
     }
 
+    // Refresh the directory index even when joining an existing scan. A
+    // cached subdirectory may have disappeared since that scan started.
+    unawaited(_refreshDirectoryChoices(inputPath));
+    // Share the entire operation, including decode, sort and cache publication.
+    // A second tab joining it must not advance the request id.
+    if (!_previewLoading) setState(() => _previewLoading = true);
+    try {
+      await _previewWork.read(
+        scanPath,
+        root: scanPath == inputPath,
+        load: (operation) => _readPreview(inputPath, operation),
+      );
+    } finally {
+      if (finishGlobalLoading) _stopGlobalLoading();
+    }
+  }
+
+  Future<void> _readPreview(
+    String inputPath,
+    PreviewOperation operation,
+  ) async {
+    final scanPath = operation.path;
     final startupGeneration = _backendStartupGeneration;
     final requestId = ++_previewRefreshRequestId;
     if (!mounted) return;
@@ -2001,19 +2120,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       }
     });
 
-    unawaited(_refreshDirectoryChoices(inputPath));
     if (scanPath == inputPath) {
-      // Reuse the root scan when opening results or returning from a child.
-      // It keeps running even while the visible child has its own request.
-      if (_rootPreviewLoadingPath != inputPath || _rootPreviewTask == null) {
-        _rootPreviewLoadingPath = inputPath;
-        _rootPreviewTask = _refreshRootPreviewItems(
-          inputPath,
-          startupGeneration,
-        );
-      }
-      await _rootPreviewTask;
-      if (finishGlobalLoading) _stopGlobalLoading();
+      await _refreshRootPreviewItems(inputPath, startupGeneration, operation);
       return;
     }
     if (_directoryScope.items.isEmpty) {
@@ -2032,14 +2140,17 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       final fetchedItems = await widget.apiClient.fetchPreviewItems(
         inputPath: scanPath,
         includeCached: true,
+        scanId: operation.id,
+        abort: operation.abort,
+        onDeferred: () => operation.deferred = true,
       );
       // Drop superseded child responses before sorting large snapshots.
-      if (!mounted ||
+      if (operation.cancelled ||
+          !mounted ||
           _inputController.text.trim() != inputPath ||
           requestId != _previewRefreshRequestId ||
           startupGeneration != _backendStartupGeneration ||
           _closeFlowBlocksBackendStartup) {
-        if (finishGlobalLoading) _stopGlobalLoading();
         return;
       }
       List<DetectionItem> sortedItems;
@@ -2050,16 +2161,17 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         );
         // The background root may have completed while this child was sorted.
         // Rebase on its snapshot so the child cannot discard loaded siblings.
-        if (identical(previous, _previewItems) ||
+        if (operation.cancelled ||
+            identical(previous, _previewItems) ||
             requestId != _previewRefreshRequestId)
           break;
       }
-      if (!mounted ||
+      if (operation.cancelled ||
+          !mounted ||
           _inputController.text.trim() != inputPath ||
           requestId != _previewRefreshRequestId ||
           startupGeneration != _backendStartupGeneration ||
           _closeFlowBlocksBackendStartup) {
-        if (finishGlobalLoading) _stopGlobalLoading();
         return;
       }
       final selectedPath = _directoryScope.items.isEmpty
@@ -2083,15 +2195,13 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         _scopedPreviewVersion++;
         _previewLoading = false;
         _previewContentVersion++;
-        if (finishGlobalLoading) {
-          _loading = false;
-        }
         _directoryScope.update(_previewItems, inputPath);
         final selected = _directoryScope.items.indexWhere(
           (item) => item.path == selectedPath,
         );
         _selectedPreviewIndex = selected < 0 ? 0 : selected;
       });
+      _startPreviewMemory(operation);
       unawaited(
         _previewCache.write(scanPath, _scopedPreviewSnapshots[scanPath]!),
       );
@@ -2110,20 +2220,17 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         );
       }
     } catch (error) {
-      if (!mounted ||
+      if (operation.cancelled ||
+          !mounted ||
           _inputController.text.trim() != inputPath ||
           requestId != _previewRefreshRequestId ||
           startupGeneration != _backendStartupGeneration ||
           _closeFlowBlocksBackendStartup) {
-        if (finishGlobalLoading) _stopGlobalLoading();
         return;
       }
       _showSnackBar('无法读取输入文件夹预览：$error');
       setState(() {
         _previewLoading = false;
-        if (finishGlobalLoading) {
-          _loading = false;
-        }
       });
     } finally {
       _editsDuringScans.remove(edits);
@@ -2133,12 +2240,14 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Future<void> _refreshRootPreviewItems(
     String root,
     int startupGeneration,
+    PreviewOperation operation,
   ) async {
     final requestId = ++_rootPreviewRequestId;
     _scopedPreviewSnapshots.clear();
     _scopedPreviewVersion++;
     bool current() =>
         mounted &&
+        !operation.cancelled &&
         _inputController.text.trim() == root &&
         requestId == _rootPreviewRequestId &&
         startupGeneration == _backendStartupGeneration &&
@@ -2161,6 +2270,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         inputPath: root,
         includeCached: true,
         background: true,
+        scanId: operation.id,
+        abort: operation.abort,
+        onDeferred: () => operation.deferred = true,
       );
       while (current()) {
         final version = _scopedPreviewVersion;
@@ -2187,13 +2299,14 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           _previewLoadedScopePath = root;
           if (_directoryScope.selected == null) _previewLoading = false;
           _previewMetadataCache.clear();
-          _previewContentVersion++;
+          if (_directoryScope.selected == null) _previewContentVersion++;
           _directoryScope.update(_previewItems, root);
           final selected = _directoryScope.items.indexWhere(
             (item) => item.path == selectedPath,
           );
           _selectedPreviewIndex = selected < 0 ? 0 : selected;
         });
+        if (_directoryScope.selected == null) _startPreviewMemory(operation);
         _restoreBrowseDirectory(root);
         unawaited(
           _previewCache.write(
@@ -2218,11 +2331,50 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       }
     } finally {
       _editsDuringScans.remove(edits);
-      if (requestId == _rootPreviewRequestId) {
-        _rootPreviewLoadingPath = null;
-        _rootPreviewTask = null;
-      }
     }
+  }
+
+  void _startPreviewMemory(PreviewOperation operation) {
+    _deferredMemory = operation.deferred;
+    if (!_deferredMemory || operation.cancelled) return;
+    _previewWork.startMemory(operation.path, _directoryScope.items);
+  }
+
+  // Reconcile a single camera without replacing recognition data or
+  // invalidating the selection, pending quick marks, or undo history.
+  void _applyCameraMemory(String camera, List<DetectionItem> marked) {
+    if (!mounted || _closeFlowBlocksBackendStartup || !_backendReady) return;
+    final directory = previewPathKey(camera);
+    final byPath = {for (final item in marked) previewPathKey(item.path): item};
+    final updates = <DetectionItem>[];
+    final indexes = <String, int>{};
+    for (var index = 0; index < _previewItems.length; index++) {
+      final current = _previewItems[index];
+      final key = previewPathKey(current.path);
+      final marker = byPath[key];
+      if (marker == null && !detectionItemHasFalsePositiveMark(current))
+        continue;
+      if (previewDirectoryKey(current.path) != directory) continue;
+      final updated = mergePreviewMemory(current, marker);
+      if (identical(current, updated)) continue;
+      updates.add(updated);
+      indexes[key] = index;
+    }
+    if (updates.isEmpty) return;
+    setState(() {
+      _previewItems = _replacePreviewItemsLocally(
+        _previewItems,
+        updates,
+        indexesByKey: indexes,
+      );
+      for (final item in updates) {
+        if (_previewMetadataCache.containsKey(item.path))
+          _previewMetadataCache[item.path] = item;
+      }
+      _updateScopedPreviewSnapshots(updates);
+      _directoryScope.update(_previewItems, _inputController.text.trim());
+      _patchPreviewCache(updates, memoryOnly: true);
+    });
   }
 
   Future<void> _loadCachedPreviewItems(
@@ -2397,6 +2549,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       return Future<void>.value();
     }
     _pendingPreviewChangesByRoot.removeWhere((key, _) => key != root);
+    _previewWork.edited(changed);
     _previewChangeVersions.recordChangedPaths(changed);
     _pendingPreviewChangesByRoot
         .putIfAbsent(root, () => <String>{})
@@ -2454,6 +2607,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
             inputPath: root,
             paths: paths,
             markedPaths: markedPaths,
+            deferFalsePositives: _deferredMemory,
           );
           if (!_previewChangeContextMatches(
             root: root,
@@ -2566,8 +2720,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
   }
 
-  void _patchPreviewCache(List<DetectionItem> updates) {
+  void _patchPreviewCache(
+    List<DetectionItem> updates, {
+    bool memoryOnly = false,
+  }) {
     if (updates.isEmpty) return;
+    if (!memoryOnly) _previewWork.edited(updates.map((item) => item.path));
     // Cancel stale disk reads without invalidating every validation group.
     _previewEditVersion++;
     final root = _inputController.text.trim();
@@ -2694,11 +2852,16 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     try {
       final shouldFetchSettings =
           reloadSettings || !silent || _settings == null || !_backendReady;
-      final settings = shouldFetchSettings
+      final fetchedSettings = shouldFetchSettings
           ? await widget.apiClient
                 .fetchSettings(probeGpu: probeGpu)
                 .timeout(const Duration(seconds: 15))
           : _settings;
+      final settings = fetchedSettings == null
+          ? null
+          : (probeGpu
+                ? fetchedSettings
+                : _retainGpuProbe(fetchedSettings, _settings));
       final mayFetchCompleteJobResults = shouldFetchCompleteJobResults(
         includeJobResults: includeJobResults,
         silent: silent,
@@ -2813,9 +2976,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           if (settingsChanged) {
             _settings = settings;
           }
-          final modelPaths = settings.availableModels
-              .map((model) => model.path)
-              .toSet();
+          final modelPaths = selectableDetectionModelPaths(settings);
           if (_selectedModelPath == null ||
               (_selectedModelPath!.isNotEmpty &&
                   !modelPaths.contains(_selectedModelPath))) {
@@ -2826,6 +2987,15 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
               modelPaths,
             );
           }
+          _selectedModelPath = preferredDetectionModelPath(
+            settings: settings,
+            currentPath: _selectedModelPath,
+            requestedMode: modelAccelerationModeFromSettings(settings),
+          );
+          _settings = _withDetectionModelSelection(
+            _settings ?? settings,
+            _selectedModelPath ?? '',
+          );
           final classificationModelPaths = settings
               .availableClassificationModels
               .map((model) => model.path)
@@ -2903,6 +3073,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (settingsChanged) {
         unawaited(_applyPreviewCacheSettings(settings));
         _warmSpeciesSearch(settings);
+        // A retry can deliver the first usable settings after startup.
+        if (firstLoad) unawaited(_offerGuide());
       }
 
       // 清理加载状态
@@ -2959,7 +3131,22 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   Future<void> _saveAdvancedSettings(Map<String, dynamic> settings) async {
-    if (mounted) setState(() => _settingsSaving = true);
+    final write = _writeAdvancedSettings(settings);
+    if (mounted) {
+      setState(() {
+        _settingsWrite = write;
+      });
+    }
+    try {
+      await write;
+    } finally {
+      if (mounted && identical(_settingsWrite, write)) {
+        setState(() => _settingsWrite = null);
+      }
+    }
+  }
+
+  Future<void> _writeAdvancedSettings(Map<String, dynamic> settings) async {
     try {
       if (_startSettingsSaveTimer?.isActive == true ||
           _startSettingsWrite != null) {
@@ -2970,13 +3157,19 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       await _applyPreviewCacheSettings(saved);
       if (!mounted) return;
       setState(() {
-        _settings = saved;
-        _selectedModelPath = _savedModelSelection(
+        final savedSelection = _savedModelSelection(
           saved,
           'selected_model',
           saved.selectedModel ?? '',
-          saved.availableModels.map((model) => model.path).toSet(),
+          selectableDetectionModelPaths(saved),
         );
+        final selectedModelPath = preferredDetectionModelPath(
+          settings: saved,
+          currentPath: savedSelection,
+          requestedMode: modelAccelerationModeFromSettings(saved),
+        );
+        _selectedModelPath = selectedModelPath;
+        _settings = _withDetectionModelSelection(saved, selectedModelPath);
         _selectedClassificationModelPath = _savedModelSelection(
           saved,
           'selected_classification_model',
@@ -3001,13 +3194,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           'vid_stride',
           _vidStride,
         ).clamp(1, 120).toInt();
+        _videoMode = _effectiveVideoMode();
       });
       _showSnackBar('设置已保存');
     } catch (error) {
       if (mounted) _showSnackBar('保存设置失败：$error');
       rethrow;
-    } finally {
-      if (mounted) setState(() => _settingsSaving = false);
     }
   }
 
@@ -3063,6 +3255,46 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     return fallback;
   }
 
+  String _configuredModelAcceleration() {
+    return modelAccelerationModeFromSettings(_settings);
+  }
+
+  ResolvedModelAcceleration _modelAccelerationPreview() {
+    return resolveModelAccelerationPreview(
+      settings: _settings,
+      configuredMode: _configuredModelAcceleration(),
+      selectedModelPath: _selectedModelPath,
+    );
+  }
+
+  // The startup response explicitly skips hardware probing. All normal
+  // settings responses are authoritative, including lost devices or engines.
+  NeriSettings _retainGpuProbe(NeriSettings incoming, NeriSettings? previous) {
+    if (previous == null) return incoming;
+    return incoming.copyWith(
+      gpuAvailable: previous.gpuAvailable,
+      nvidiaGpuAvailable: previous.nvidiaGpuAvailable,
+      tensorrtAvailable: previous.tensorrtAvailable,
+      tensorrtModelPath: previous.tensorrtModelPath,
+    );
+  }
+
+  NeriSettings _withDetectionModelSelection(
+    NeriSettings settings,
+    String selectedModelPath,
+  ) {
+    final normalized = selectedModelPath.trim();
+    final current = settings.settings['selected_model'] is String
+        ? (settings.settings['selected_model'] as String).trim()
+        : (settings.selectedModel ?? '').trim();
+    if (current == normalized && (settings.selectedModel ?? '') == normalized) {
+      return settings;
+    }
+    final nextSettings = Map<String, dynamic>.from(settings.settings)
+      ..['selected_model'] = normalized;
+    return settings.copyWith(settings: nextSettings, selectedModel: normalized);
+  }
+
   String _savedModelSelection(
     NeriSettings settings,
     String key,
@@ -3092,7 +3324,16 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     ).clamp(320, 4096).toInt();
   }
 
+  int _effectiveImageSize() {
+    return _modelAccelerationPreview().tensorRtActive
+        ? tensorRtInputSize
+        : _imageSizeSetting();
+  }
+
   bool _effectiveUseFp16() {
+    final backend = _modelAccelerationPreview().effectiveBackend;
+    if (backend == 'tensorrt') return true;
+    if (backend == 'litert') return false;
     return _settings?.gpuAvailable == true && _useFp16;
   }
 
@@ -3104,18 +3345,30 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   String _effectiveVideoMode() {
     final normalized = normalizeVideoProcessingMode(_videoMode);
+    final detection = _selectedDetectionModelInfo();
     final classification = _selectedClassificationModelInfo();
-    if (classification?.supportsVideoFast == false &&
-        normalized == videoProcessingModeFast) {
+    final tensorRtActive = _modelAccelerationPreview().tensorRtActive;
+    final supportsVideoFast =
+        (tensorRtActive || (detection?.supportsVideoFast ?? true)) &&
+        (classification?.supportsVideoFast ?? true);
+    final supportsVideoAll =
+        (tensorRtActive || (detection?.supportsVideoAll ?? true)) &&
+        (classification?.supportsVideoAll ?? true);
+    if (!supportsVideoFast && normalized == videoProcessingModeFast) {
       return videoProcessingModeSkip;
     }
-    if (classification?.supportsVideoAll == false &&
-        normalized == videoProcessingModeAll) {
-      return classification?.supportsVideoFast == false
-          ? videoProcessingModeSkip
-          : videoProcessingModeFast;
+    if (!supportsVideoAll && normalized == videoProcessingModeAll) {
+      return supportsVideoFast
+          ? videoProcessingModeFast
+          : videoProcessingModeSkip;
     }
     return normalized;
+  }
+
+  ModelInfo? _selectedDetectionModelInfo() {
+    final selected = _selectedModelPath?.trim();
+    if (selected == null || selected.isEmpty) return null;
+    return detectionModelForPath(_settings, selected);
   }
 
   ModelInfo? _selectedClassificationModelInfo() {
@@ -3228,7 +3481,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         setState(() => _settings = current.copyWith(settings: nextSettings));
       }
       final saved = await widget.apiClient.saveSettings(nextSettings);
-      if (mounted) setState(() => _settings = saved);
+      if (mounted) {
+        setState(() => _settings = saved);
+      }
     } catch (_) {
       // Quick-mark preferences should never make the mark action fail.
     }
@@ -3273,13 +3528,27 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         setState(() => _settings = current.copyWith(settings: nextSettings));
       }
       final saved = await widget.apiClient.saveSettings(nextSettings);
-      if (mounted) setState(() => _settings = saved);
+      if (mounted) {
+        setState(() => _settings = saved);
+      }
     } catch (_) {
       // Undoing mark history must not make the undo action fail.
     }
   }
 
   Future<bool> _ensureDetectionModelSelected() async {
+    // The selected backend and its compatible detector are applied together
+    // when the settings response arrives.
+    final write = _settingsWrite;
+    if (write != null) {
+      try {
+        await write;
+      } catch (_) {
+        // The save operation already reported the error.
+        return false;
+      }
+      if (!mounted) return false;
+    }
     final hasDetectionModel = _selectedModelPath?.trim().isNotEmpty == true;
     final hasClassificationModel =
         _selectedClassificationModelPath?.trim().isNotEmpty == true;
@@ -3289,7 +3558,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('分类模型需要探测模型'),
+          title: const NeriDialogTitle(
+            icon: Icons.center_focus_strong_rounded,
+            title: '分类模型需要探测模型',
+          ),
           content: const Text('请先选择 YOLO 探测模型，再使用所选的二阶段分类模型开始识别。'),
           actions: [
             FilledButton(
@@ -3307,7 +3579,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('请选择检测模型'),
+        title: const NeriDialogTitle(
+          icon: Icons.view_in_ar_rounded,
+          title: '请选择检测模型',
+        ),
         content: const Text('探测模型和分类模型不能同时设为“不使用”。请至少选择一个模型后再开始检测。'),
         actions: [
           FilledButton(
@@ -3336,6 +3611,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         inputDir: inputPath,
         modelPath: _selectedModelPath,
         classificationModelPath: _selectedClassificationModelPath,
+        modelAcceleration: _configuredModelAcceleration(),
         confidence: _confidence,
         iou: _iou,
         useFp16: _effectiveUseFp16(),
@@ -3343,7 +3619,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         useAgnosticNms: _useAgnosticNms(),
         confidencePriority: _confidencePriority(),
         batchSize: _processingBatchSize(),
-        imageSize: _imageSizeSetting(),
+        imageSize: _effectiveImageSize(),
         vidStride: _videoStride(),
         videoMode: _effectiveVideoMode(),
         enableDetection: true,
@@ -3462,7 +3738,11 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('需要安装 YOLO 依赖'),
+        scrollable: true,
+        title: const NeriDialogTitle(
+          icon: Icons.download_rounded,
+          title: '需要安装 YOLO 依赖',
+        ),
         content: Text(
           '当前缺少：$missingText。\n\n'
           '$driverStep'
@@ -3509,7 +3789,11 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('需要安装 Intel 显卡驱动'),
+          scrollable: true,
+          title: const NeriDialogTitle(
+            icon: Icons.memory_rounded,
+            title: '需要安装 Intel 显卡驱动',
+          ),
           content: Text(
             '将安装 Intel XPU 版本 PyTorch，但当前检测到 $deviceText 尚未安装可用的 Intel 官方显卡驱动。\n\n'
             '是否先从 Intel 官网下载并运行显卡驱动安装程序？安装过程中可能出现 Windows 权限确认，完成后可能需要重启。',
@@ -3542,6 +3826,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         inputDir: item.path,
         modelPath: _selectedModelPath,
         classificationModelPath: _selectedClassificationModelPath,
+        modelAcceleration: _configuredModelAcceleration(),
         confidence: _selectedDinoValidationModelPath() != null
             ? _doubleSetting(_settingsOrEmpty(), 'confidence', 0.25)
             : _previewConfidenceThreshold,
@@ -3551,7 +3836,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         useAgnosticNms: _useAgnosticNms(),
         confidencePriority: _confidencePriority(),
         batchSize: _processingBatchSize(),
-        imageSize: _imageSizeSetting(),
+        imageSize: _effectiveImageSize(),
         vidStride: _videoStride(),
         videoMode: _effectiveVideoMode(),
         enableDetection: true,
@@ -3588,6 +3873,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         inputPaths: inputPaths,
         modelPath: _selectedModelPath,
         classificationModelPath: _selectedClassificationModelPath,
+        modelAcceleration: _configuredModelAcceleration(),
         confidence: confidence,
         iou: _iou,
         useFp16: _effectiveUseFp16(),
@@ -3595,7 +3881,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         useAgnosticNms: _useAgnosticNms(),
         confidencePriority: _confidencePriority(),
         batchSize: _processingBatchSize(),
-        imageSize: _imageSizeSetting(),
+        imageSize: _effectiveImageSize(),
         vidStride: _videoStride(),
         videoMode: _effectiveVideoMode(),
         enableDetection: true,
@@ -3683,7 +3969,11 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         speciesCount: speciesCount,
         speciesType: speciesType,
         remark: remark,
-        classificationModelPath: _selectedDinoValidationModelPath(),
+        // Undo restores the annotation here. Its original learning operation
+        // is reverted separately, never against a newly selected model.
+        classificationModelPath: action == 'unverified'
+            ? null
+            : _selectedDinoValidationModelPath(),
         feedbackOperationId: feedbackOperationId,
         confidenceSettings: confidenceSettings,
         minFrameRatio: minFrameRatio ?? 0,
@@ -3840,7 +4130,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       setState(() => _settings = current.copyWith(settings: nextSettings));
     }
     final saved = await widget.apiClient.saveSettings(nextSettings);
-    if (mounted) setState(() => _settings = saved);
+    if (mounted) {
+      setState(() => _settings = saved);
+    }
   }
 
   Future<void> _updateFavoritePhotoPaths(List<String> paths) {
@@ -3911,6 +4203,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     _directoryScope.update(_previewItems, _inputController.text.trim());
     final colorScheme = Theme.of(context).colorScheme;
     final shellColor = colorScheme.surfaceContainer;
+    final showingResults = _selectedIndex == 1 || _selectedIndex == 2;
     final showGlobalProgress =
         _loading ||
         _directorySwitching ||
@@ -3931,52 +4224,47 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
                 backgroundColor: shellColor,
                 surfaceTintColor: Colors.transparent,
                 scrolledUnderElevation: 0,
-                titleSpacing: 12,
+                titleSpacing: 20,
                 title: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    _buildTitleLogo(size: 28),
+                    _buildTitleLogo(size: 34),
                     const SizedBox(width: 10),
-                    Text(
-                      'Neri ${frontendVersion.split(RegExp(r'[-_+(]')).first}',
+                    Text.rich(
+                      TextSpan(
+                        text: 'Neri ',
+                        children: [
+                          if (_selectedIndex != 2 ||
+                              MediaQuery.sizeOf(context).width >= 680)
+                            TextSpan(
+                              text: frontendVersion
+                                  .split(RegExp(r'[-_+(]'))
+                                  .first,
+                              style: Theme.of(context).textTheme.labelLarge
+                                  ?.copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                            ),
+                        ],
+                      ),
+                      style: Theme.of(context).textTheme.headlineSmall
+                          ?.copyWith(
+                            letterSpacing: -.8,
+                            fontWeight: FontWeight.w800,
+                          ),
                     ),
-                    if ((_selectedIndex == 1 || _selectedIndex == 2) &&
-                        _directoryScope.directories.isNotEmpty) ...[
-                      const SizedBox(width: 16),
-                      Flexible(
-                        child: LayoutBuilder(
-                          builder: (context, constraints) =>
-                              _buildDirectorySelector(
-                                compact: constraints.maxWidth < 140,
-                              ),
-                        ),
-                      ),
-                    ],
-                    if (_selectedIndex == 2) ...[
-                      const SizedBox(width: 8),
-                      ValidationGroupMenu(
-                        view: _validationGroupView,
-                        availableTargets: _availableGroupTargets,
-                        onChanged:
-                            _validationBusy ||
-                                _previewDetecting ||
-                                _directorySwitching
-                            ? null
-                            : _changeValidationGroupView,
-                      ),
-                    ],
+                    if (showingResults) Expanded(child: _buildResultsToolbar()),
                   ],
                 ),
                 actions: [
                   IconButton(
                     tooltip: '重启 Python 后端并刷新',
-                    onPressed: _loading || _previewLoading
+                    onPressed: _loading || _previewLoading || _guideOpen
                         ? null
                         : _restartBackendAndRefresh,
-                    icon: const Icon(Icons.refresh_rounded),
+                    icon: const Icon(Icons.refresh_rounded, size: 22),
                   ),
-                  const SizedBox(width: 8),
-                  const VerticalDivider(indent: 14, endIndent: 14),
                   const SizedBox(width: 8),
                   IconButton(
                     tooltip: '最小化',
@@ -4035,74 +4323,90 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           ),
           body: Stack(
             children: [
-              Column(
-                children: [
-                  // 原有的主体内容区域
-                  Expanded(
-                    child: Row(
-                      children: [
-                        _NativeNavigationRail(
-                          selectedIndex: _selectedIndex,
-                          entries: _navigationItems,
-                          onDestinationSelected: (index) {
-                            setState(() => _selectedIndex = index);
-                            if (index == 1 || index == 2) {
-                              unawaited(_refreshVisibleResultsPage());
-                            }
-                          },
-                        ),
-                        Expanded(
-                          child: ClipRRect(
-                            borderRadius: const BorderRadius.only(
-                              topLeft: Radius.circular(18),
-                              bottomLeft: Radius.circular(18),
-                            ),
-                            child: ColoredBox(
-                              color: colorScheme.surface,
-                              child: Column(
-                                children: [
-                                  // Keep progress inside the rounded content
-                                  // surface, clear of the title/rail junction.
-                                  SizedBox(
-                                    height: 4,
-                                    child: showGlobalProgress
-                                        ? ExcludeSemantics(
-                                            child: LinearProgressIndicator(
-                                              key: _directorySwitching
-                                                  ? const ValueKey(
-                                                      'directory-switch-progress',
-                                                    )
-                                                  : null,
+              ExcludeFocus(
+                excluding: _guideOpen,
+                child: Column(
+                  children: [
+                    // 原有的主体内容区域
+                    Expanded(
+                      child: Row(
+                        children: [
+                          _NativeNavigationRail(
+                            guideTargets: _guideTargets,
+                            selectedIndex: _selectedIndex,
+                            entries: _navigationItems,
+                            onDestinationSelected: (index) {
+                              if (_selectedIndex != index) {
+                                HapticFeedback.lightImpact();
+                              }
+                              setState(() => _selectedIndex = index);
+                              if (index == 1 || index == 2) {
+                                unawaited(_refreshVisibleResultsPage());
+                              }
+                            },
+                          ),
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.only(
+                                right: 12,
+                                bottom: 12,
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(32),
+                                child: ColoredBox(
+                                  color: colorScheme.surface,
+                                  child: Column(
+                                    children: [
+                                      // Keep progress inside the rounded content
+                                      // surface, clear of the title/rail junction.
+                                      SizedBox(
+                                        height: 4,
+                                        child: showGlobalProgress
+                                            ? ExcludeSemantics(
+                                                child: LinearProgressIndicator(
+                                                  key: _directorySwitching
+                                                      ? const ValueKey(
+                                                          'directory-switch-progress',
+                                                        )
+                                                      : null,
+                                                ),
+                                              )
+                                            : null,
+                                      ),
+                                      Expanded(
+                                        child: IndexedStack(
+                                          index: _selectedIndex,
+                                          children: [
+                                            _buildTabWrapper(
+                                              0,
+                                              _buildStartScreen,
                                             ),
-                                          )
-                                        : null,
-                                  ),
-                                  Expanded(
-                                    child: IndexedStack(
-                                      index: _selectedIndex,
-                                      children: [
-                                        _buildTabWrapper(0, _buildStartScreen),
-                                        _buildTabWrapper(1, _buildPreviewPage),
-                                        _buildTabWrapper(
-                                          2,
-                                          _buildValidationPage,
+                                            _buildTabWrapper(
+                                              1,
+                                              _buildPreviewPage,
+                                            ),
+                                            _buildTabWrapper(
+                                              2,
+                                              _buildValidationPage,
+                                            ),
+                                            _buildTabWrapper(
+                                              3,
+                                              _buildSettingsScreen,
+                                            ),
+                                          ],
                                         ),
-                                        _buildTabWrapper(
-                                          3,
-                                          _buildSettingsScreen,
-                                        ),
-                                      ],
-                                    ),
+                                      ),
+                                    ],
                                   ),
-                                ],
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ],
           ),
@@ -4131,6 +4435,16 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
               onClose: _dismissSoftwareUpdateCard,
               onInstall: () => unawaited(_installDownloadedAppUpdate()),
             ),
+        if (_guideOpen && _privacyStatus?.isConsentComplete == true)
+          Positioned.fill(
+            top: kToolbarHeight,
+            child: Onboarding(
+              targets: _guideTargets,
+              onPageChanged: _showGuidePage,
+              onInstall: _installGuideModel,
+              onClose: _dismissGuide,
+            ),
+          ),
         if (_privacyStatus?.isConsentComplete != true)
           PrivacyGateOverlay(
             status: _privacyStatus,
@@ -4159,14 +4473,20 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           ),
       ],
     );
-    return Platform.isWindows ? ExcludeSemantics(child: content) : content;
+    return NotificationPause(
+      paused:
+          _guideOpen ||
+          _showClosingOverlay ||
+          _privacyStatus?.isConsentComplete != true ||
+          _startupMaintenanceStatus != null,
+      child: Platform.isWindows ? ExcludeSemantics(child: content) : content,
+    );
   }
 
   Widget _buildTitleLogo({double size = 26}) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 2),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(4),
+      child: ClipOval(
         child: Image.asset(
           'assets/logo.png',
           width: size,
@@ -4211,7 +4531,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (classification) {
         _selectedClassificationModelPath = normalizedValue;
       } else {
-        _selectedModelPath = normalizedValue;
+        final current = _settings;
+        _selectedModelPath = preferredDetectionModelPath(
+          settings: current,
+          currentPath: normalizedValue,
+          requestedMode: modelAccelerationModeFromSettings(current),
+        );
       }
       _videoMode = _effectiveVideoMode();
       final current = _settings;
@@ -4242,7 +4567,11 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   void _updateStartFp16(bool value) {
     final current = _settings;
-    if (current == null || value == _useFp16) return;
+    if (current == null ||
+        value == _useFp16 ||
+        _modelAccelerationPreview().tensorRtActive) {
+      return;
+    }
     setState(() {
       _useFp16 = value;
       _settings = current.copyWith(
@@ -4251,6 +4580,39 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       _startSettingsRevision++;
     });
     unawaited(_persistStartSettings());
+  }
+
+  void _updateStartVideoMode(String value) {
+    final current = _settings;
+    setState(() {
+      _videoMode = normalizeVideoProcessingMode(value);
+      _videoMode = _effectiveVideoMode();
+      if (current != null) {
+        _settings = current.copyWith(
+          settings: {
+            ...current.settings,
+            'video_mode': _videoMode,
+            'vid_stride': _videoStride(),
+          },
+        );
+      }
+      _startSettingsRevision++;
+    });
+    _scheduleStartSettingsSave();
+  }
+
+  void _updateStartVidStride(int value) {
+    final current = _settings;
+    setState(() {
+      _vidStride = value.clamp(1, 120).toInt();
+      if (current != null) {
+        _settings = current.copyWith(
+          settings: {...current.settings, 'vid_stride': _videoStride()},
+        );
+      }
+      _startSettingsRevision++;
+    });
+    _scheduleStartSettingsSave();
   }
 
   Future<void> _persistStartSettings() {
@@ -4271,16 +4633,27 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       final detectionModel = _selectedModelPath ?? '';
       final classificationModel = _selectedClassificationModelPath ?? '';
       final nextSettings = Map<String, dynamic>.from(current.settings)
+        // Only Detection Settings owns the backend preference. A delayed
+        // start-page save must not send an older value back to the server.
+        ..remove(modelAccelerationSettingKey)
         ..['selected_model'] = detectionModel
         ..['selected_classification_model'] = classificationModel
         ..['video_mode'] = _effectiveVideoMode()
+        ..['vid_stride'] = _videoStride()
         ..['use_fp16'] = _useFp16;
       try {
         final saved = await widget.apiClient.saveSettings(nextSettings);
         if (!mounted) return;
         setState(() {
           if (saveRevision == _startSettingsRevision) {
-            _settings = saved;
+            final selectedModelPath = preferredDetectionModelPath(
+              settings: saved,
+              currentPath: _selectedModelPath,
+              requestedMode: modelAccelerationModeFromSettings(saved),
+            );
+            _selectedModelPath = selectedModelPath;
+            _settings = _withDetectionModelSelection(saved, selectedModelPath);
+            _videoMode = _effectiveVideoMode();
             return;
           }
           final latestSettings = Map<String, dynamic>.from(saved.settings)
@@ -4288,6 +4661,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
             ..['selected_classification_model'] =
                 _selectedClassificationModelPath ?? ''
             ..['video_mode'] = _effectiveVideoMode()
+            ..['vid_stride'] = _videoStride()
             ..['use_fp16'] = _useFp16;
           _settings = saved.copyWith(
             settings: latestSettings,
@@ -4305,6 +4679,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   Widget _buildStartScreen() {
     return StartScreen(
+      guideTargets: _guideTargets,
       settings: _settings,
       inputController: _inputController,
       selectedModelPath: _selectedModelPath,
@@ -4314,14 +4689,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       onClassificationModelChanged: (value) =>
           _updateStartModelSelection(value, classification: true),
       videoMode: _effectiveVideoMode(),
-      onVideoModeChanged: (value) {
-        setState(() {
-          _videoMode = value;
-          _videoMode = _effectiveVideoMode();
-        });
-      },
+      onVideoModeChanged: _updateStartVideoMode,
       vidStride: _vidStride,
-      onVidStrideChanged: (value) => setState(() => _vidStride = value),
+      onVidStrideChanged: _updateStartVidStride,
       useFp16: _effectiveUseFp16(),
       onUseFp16Changed: _updateStartFp16,
       confidence: _confidence,
@@ -4411,6 +4781,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   Widget _buildSettingsScreen() {
     return SettingsScreen(
+      key: _settingsKey,
       isActive: _selectedIndex == 3,
       backendReady: _backendReady,
       backendGeneration: _backendStartupGeneration,
@@ -4433,6 +4804,13 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       onShowMessage: _showSnackBar,
       onOpenDinoCandidateValidation: _openDinoCandidateValidation,
       onManageCameraMemory: _manageCameraMemory,
+      onOpenGuide:
+          !_guideOpen &&
+              !_loading &&
+              _settings != null &&
+              _privacyStatus?.isConsentComplete == true
+          ? _openGuide
+          : null,
     );
   }
 
@@ -4472,9 +4850,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
     final saved = _pendingBrowseDirectory;
     final path = _directoryScope.directories.contains(saved) ? saved : null;
+    if (_directoryScope.selected != path) _previewWork.changeScope();
     _applyDirectorySelection(path);
     if (path != null && (_previewLoading || _previewLoadedScopePath != root)) {
       unawaited(_refreshPreviewItems(force: true));
+    } else if (path != null && _deferredMemory) {
+      _previewWork.startMemory(path, _directoryScope.items);
     }
   }
 
@@ -4499,6 +4880,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     final root = _inputController.text.trim();
     final messenger = ScaffoldMessenger.maybeOf(context);
     _snackBarCloseTimer?.cancel();
+    _previewWork.changeScope();
+    _previewRefreshRequestId++;
     setState(() => _directorySwitching = true);
     messenger?.clearSnackBars();
     messenger?.removeCurrentSnackBar();
@@ -4549,6 +4932,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           // Keep child selection usable independently of the background root.
           unawaited(refresh);
         }
+      } else if (_deferredMemory) {
+        _previewWork.startMemory(path ?? root, _directoryScope.items);
       }
       if (!mounted ||
           _closeFlowBlocksBackendStartup ||
@@ -4571,12 +4956,69 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
   }
 
+  Widget _buildResultsToolbar() {
+    final controls = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_directoryScope.directories.isNotEmpty) ...[
+          const SizedBox(width: 16),
+          Flexible(
+            child: LayoutBuilder(
+              builder: (context, constraints) =>
+                  _buildDirectorySelector(compact: constraints.maxWidth < 152),
+            ),
+          ),
+        ],
+        if (_selectedIndex == 2) ...[
+          const SizedBox(width: 8),
+          ValidationGroupMenu(
+            view: _validationGroupView,
+            availableTargets: _availableGroupTargets,
+            onChanged:
+                _guideOpen ||
+                    _validationBusy ||
+                    _previewDetecting ||
+                    _directorySwitching
+                ? null
+                : _changeValidationGroupView,
+          ),
+        ],
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        // Reserve just the compact indicator, even between progress updates.
+        // Short directory names leave the rest of the row for the full label.
+        final controlWidth =
+            (bounds.maxWidth - PreviewProgressStrip.compactWidth).clamp(
+              0.0,
+              bounds.maxWidth,
+            );
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: controlWidth),
+              child: controls,
+            ),
+            Flexible(
+              child: PreviewProgressStrip(progress: _previewWork.progress),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _buildDirectorySelector({required bool compact}) {
     final label = _directoryScope.selected == null
         ? '全部目录'
         : _directoryScope.label(_directoryScope.selected!);
     final enabled =
-        !_validationBusy && !_previewDetecting && !_directorySwitching;
+        !_guideOpen &&
+        !_validationBusy &&
+        !_previewDetecting &&
+        !_directorySwitching;
     final mediaQuery = MediaQuery.of(context);
     // Leave room below the AppBar so long menus scroll instead of covering it.
     final maxMenuHeight =
@@ -4881,59 +5323,59 @@ class _StartupMaintenanceOverlay extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Positioned(
-      left: 0,
-      right: 0,
-      top: kToolbarHeight + 4,
-      bottom: 0,
-      child: ColoredBox(
-        color: scheme.scrim.withValues(alpha: 0.36),
-        child: Center(
-          child: Card(
-            elevation: 6,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 460),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox.square(
-                      dimension: 24,
-                      child: CircularProgressIndicator(
-                        value: status.progress / 100,
-                        strokeWidth: 2.8,
-                        color: scheme.primary,
-                        backgroundColor: scheme.surfaceContainerHighest,
-                      ),
-                    ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
+    final progress = status.progress.clamp(0, 100);
+    return Positioned.fill(
+      top: kToolbarHeight,
+      child: Stack(
+        children: [
+          ModalBarrier(
+            dismissible: false,
+            color: scheme.scrim.withValues(alpha: .42),
+          ),
+          Center(
+            child: NeriEntrance(
+              child: Dialog(
+                constraints: const BoxConstraints(maxWidth: 460),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
                         children: [
-                          Text(
-                            '环境维护中',
-                            style: Theme.of(context).textTheme.titleMedium,
+                          const Expanded(
+                            child: NeriDialogTitle(
+                              icon: Icons.construction_rounded,
+                              title: '环境维护中',
+                            ),
                           ),
-                          const SizedBox(height: 8),
+                          const SizedBox(width: 12),
                           Text(
-                            status.message.isEmpty
-                                ? '正在继续之前的依赖安装，请稍候。'
-                                : status.message,
-                            style: Theme.of(context).textTheme.bodyMedium
-                                ?.copyWith(color: scheme.onSurfaceVariant),
+                            '$progress%',
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(color: scheme.primary),
                           ),
                         ],
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 18),
+                      LinearProgressIndicator(value: progress / 100),
+                      const SizedBox(height: 14),
+                      Text(
+                        status.message.isEmpty
+                            ? '正在继续之前的依赖安装，请稍候。'
+                            : status.message,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -4978,7 +5420,9 @@ class _SoftwareUpdateProgressCard extends StatelessWidget {
     final scheme = theme.colorScheme;
     return NotificationCard(
       child: Card(
-        elevation: 6,
+        color: scheme.surfaceContainerHigh,
+        shadowColor: scheme.shadow.withValues(alpha: .28),
+        elevation: 5,
         child: SizedBox(
           width: 360,
           child: Padding(
@@ -4989,7 +5433,7 @@ class _SoftwareUpdateProgressCard extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    Icon(Icons.download_rounded, color: scheme.primary),
+                    const NeriEmblem(Icons.download_rounded, size: 40),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
@@ -5046,7 +5490,9 @@ class _AvailableSoftwareUpdateCard extends StatelessWidget {
     final notes = release.notes.trim();
     return NotificationCard(
       child: Card(
-        elevation: 7,
+        color: scheme.surfaceContainerHigh,
+        shadowColor: scheme.shadow.withValues(alpha: .28),
+        elevation: 5,
         child: SizedBox(
           width: 400,
           child: Padding(
@@ -5058,10 +5504,7 @@ class _AvailableSoftwareUpdateCard extends StatelessWidget {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(
-                      Icons.system_update_alt_rounded,
-                      color: scheme.primary,
-                    ),
+                    const NeriEmblem(Icons.system_update_alt_rounded, size: 44),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(
@@ -5138,7 +5581,9 @@ class _DownloadedSoftwareUpdateCard extends StatelessWidget {
     final scheme = theme.colorScheme;
     return NotificationCard(
       child: Card(
-        elevation: 7,
+        color: scheme.surfaceContainerHigh,
+        shadowColor: scheme.shadow.withValues(alpha: .28),
+        elevation: 5,
         child: SizedBox(
           width: 400,
           child: Padding(
@@ -5150,7 +5595,11 @@ class _DownloadedSoftwareUpdateCard extends StatelessWidget {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(Icons.download_done_rounded, color: scheme.primary),
+                    const NeriEmblem(
+                      Icons.download_done_rounded,
+                      size: 44,
+                      emphasized: true,
+                    ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(
@@ -5245,66 +5694,54 @@ class _ClosingOverlay extends StatelessWidget {
       _CloseDialogPhase.restoring => '正在重新启动 Python 后端，请稍候。',
     };
 
+    final choosing = phase == _CloseDialogPhase.choosing;
+    final dismissible = choosing && !selectionSaving;
     return Positioned.fill(
       child: Stack(
         children: [
           ModalBarrier(
-            dismissible:
-                phase == _CloseDialogPhase.choosing && !selectionSaving,
-            onDismiss: phase == _CloseDialogPhase.choosing && !selectionSaving
-                ? onDismiss
-                : null,
-            color: scheme.scrim.withValues(alpha: 0.36),
+            dismissible: dismissible,
+            onDismiss: dismissible ? onDismiss : null,
+            color: scheme.scrim.withValues(alpha: .42),
           ),
           Center(
-            child: Card(
-              elevation: 6,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 420),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 20, 24, 18),
+            child: NeriEntrance(
+              initialScale: .97,
+              child: Dialog(
+                constraints: const BoxConstraints(maxWidth: 462),
+                child: RoundedScrollViewport.singleChild(
+                  inset: const EdgeInsets.fromLTRB(24, 22, 24, 20),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          if (phase != _CloseDialogPhase.choosing) ...[
-                            SizedBox(
-                              width: 22,
-                              height: 22,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2.6,
-                                color: scheme.primary,
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                          ],
                           Expanded(
-                            child: Text(
-                              title,
-                              style: Theme.of(context).textTheme.titleMedium,
+                            child: NeriDialogTitle(
+                              title: title,
+                              icon: choosing
+                                  ? Icons.power_settings_new_rounded
+                                  : Icons.sync_rounded,
                             ),
                           ),
-                          if (phase == _CloseDialogPhase.choosing)
+                          if (choosing)
                             IconButton(
                               tooltip: '关闭',
-                              onPressed: selectionSaving ? null : onDismiss,
-                              visualDensity: VisualDensity.compact,
+                              onPressed: dismissible ? onDismiss : null,
                               icon: const Icon(Icons.close_rounded, size: 20),
                             ),
                         ],
                       ),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: 16),
                       Text(
                         message,
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                           color: scheme.onSurfaceVariant,
                         ),
                       ),
-                      if (phase == _CloseDialogPhase.choosing) ...[
-                        const SizedBox(height: 12),
+                      const SizedBox(height: 16),
+                      if (choosing) ...[
                         RadioGroup<_CloseAction>(
                           groupValue: selectedAction,
                           onChanged: (value) {
@@ -5314,26 +5751,54 @@ class _ClosingOverlay extends StatelessWidget {
                           },
                           child: Column(
                             children: [
-                              RadioListTile<_CloseAction>(
-                                contentPadding: EdgeInsets.zero,
-                                value: _CloseAction.hideToTray,
-                                enabled: !selectionSaving,
-                                title: const Text('隐藏到任务托盘'),
-                                subtitle: const Text('主程序和 Python 后端继续在后台运行'),
-                              ),
-                              RadioListTile<_CloseAction>(
-                                contentPadding: EdgeInsets.zero,
-                                value: _CloseAction.exit,
-                                enabled: !selectionSaving,
-                                title: const Text('退出主程序'),
-                                subtitle: const Text('关闭 Python 后端并退出 Neri'),
-                              ),
+                              for (final (action, icon, label, hint) in const [
+                                (
+                                  _CloseAction.hideToTray,
+                                  Icons.picture_in_picture_alt_rounded,
+                                  '隐藏到任务托盘',
+                                  '主程序和 Python 后端继续在后台运行',
+                                ),
+                                (
+                                  _CloseAction.exit,
+                                  Icons.logout_rounded,
+                                  '退出主程序',
+                                  '关闭 Python 后端并退出 Neri',
+                                ),
+                              ])
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 5),
+                                  child: Material(
+                                    color: selectedAction == action
+                                        ? scheme.secondaryContainer
+                                        : scheme.surface,
+                                    borderRadius: BorderRadius.circular(
+                                      selectedAction == action ? 24 : 16,
+                                    ),
+                                    clipBehavior: Clip.antiAlias,
+                                    child: RadioListTile<_CloseAction>(
+                                      controlAffinity:
+                                          ListTileControlAffinity.trailing,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                            horizontal: 14,
+                                            vertical: 5,
+                                          ),
+                                      secondary: Icon(
+                                        icon,
+                                        color: scheme.onSurface,
+                                      ),
+                                      value: action,
+                                      enabled: !selectionSaving,
+                                      title: Text(label),
+                                      subtitle: Text(hint),
+                                    ),
+                                  ),
+                                ),
                             ],
                           ),
                         ),
                         const SizedBox(height: 8),
                         Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
                             Expanded(
                               child: CheckboxListTile(
@@ -5354,9 +5819,10 @@ class _ClosingOverlay extends StatelessWidget {
                             FilledButton(
                               onPressed: selectionSaving ? null : onConfirm,
                               child: selectionSaving
-                                  ? const SizedBox.square(
+                                  ? SizedBox.square(
                                       dimension: 18,
                                       child: CircularProgressIndicator(
+                                        color: scheme.onPrimary,
                                         strokeWidth: 2,
                                       ),
                                     )
@@ -5364,17 +5830,19 @@ class _ClosingOverlay extends StatelessWidget {
                             ),
                           ],
                         ),
-                      ] else if (phase == _CloseDialogPhase.shuttingDown) ...[
-                        const SizedBox(height: 18),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            TextButton(
-                              onPressed: onCancel,
-                              child: const Text('取消'),
+                      ] else ...[
+                        const LinearProgressIndicator(),
+                        if (phase == _CloseDialogPhase.shuttingDown)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 16),
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton(
+                                onPressed: onCancel,
+                                child: const Text('取消'),
+                              ),
                             ),
-                          ],
-                        ),
+                          ),
                       ],
                     ],
                   ),
@@ -5411,18 +5879,20 @@ class _NavigationToggleButton extends StatelessWidget {
 
 class _NativeNavigationRail extends StatelessWidget {
   const _NativeNavigationRail({
+    required this.guideTargets,
     required this.selectedIndex,
     required this.entries,
     required this.onDestinationSelected,
   });
 
   final int selectedIndex;
+  final OnboardingTargets guideTargets;
   final List<_NavigationRailEntry> entries;
   final ValueChanged<int> onDestinationSelected;
 
   // Include the former rail/content gutter so destinations are centered in
   // the entire visible sidebar while the content boundary stays in place.
-  static const _width = 80.0;
+  static const _width = 88.0;
 
   @override
   Widget build(BuildContext context) {
@@ -5432,15 +5902,32 @@ class _NativeNavigationRail extends StatelessWidget {
       labelType: NavigationRailLabelType.all,
       minWidth: _width,
       selectedIndex: selectedIndex,
-      groupAlignment: -0.85,
+      groupAlignment: -1,
+      scrollable: true,
+      leading: const SizedBox(height: 16),
       useIndicator: true,
       onDestinationSelected: onDestinationSelected,
       destinations: [
-        for (final entry in entries)
+        for (final (index, entry) in entries.indexed)
           NavigationRailDestination(
             icon: Icon(entry.icon),
-            selectedIcon: Icon(entry.selectedIcon),
-            label: Text(entry.label),
+            selectedIcon: NeriEntrance(
+              key: ValueKey(selectedIndex == index),
+              initialScale: .78,
+              offset: 0,
+              child: Icon(entry.selectedIcon),
+            ),
+            label: Padding(
+              padding: const EdgeInsets.only(top: 2, bottom: 6),
+              child: Text(
+                entry.label,
+                key: switch (entry.label) {
+                  '预览' => guideTargets.preview,
+                  '校验' => guideTargets.validation,
+                  _ => null,
+                },
+              ),
+            ),
           ),
       ],
     );

@@ -49,6 +49,89 @@ void main() {
   };
 
   test(
+    'box feedback surfaces UTF-8 detail and keeps the HTTP fallback',
+    () async {
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          final body =
+              jsonDecode(utf8.decode(request.bodyBytes))
+                  as Map<String, dynamic>;
+          if (body['action'] == 'update') {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({'detail': '该视频检测框暂不支持增量学习'}),
+              ),
+              400,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('not-json', 400);
+        }),
+      );
+      addTearDown(api.close);
+      Future<DinoBoxFeedbackResult> submit(String action) =>
+          api.markDinoBoxFeedback(
+            inputPath: directory.path,
+            filePath: imagePath,
+            observationId: 'bird-1',
+            action: action,
+            feedbackOperationId: 'op-$action',
+          );
+
+      await expectLater(
+        submit('update'),
+        throwsA(
+          isA<ApiException>().having(
+            (error) => error.message,
+            'message',
+            '该视频检测框暂不支持增量学习',
+          ),
+        ),
+      );
+      await expectLater(
+        submit('empty'),
+        throwsA(
+          isA<http.ClientException>().having(
+            (error) => error.message,
+            'message',
+            'Neri API 请求失败 (400)',
+          ),
+        ),
+      );
+    },
+  );
+
+  test('box feedback reads the optional video learning message', () {
+    Map<String, dynamic> payload({Object? message}) => {
+      'operation_id': 'op-1',
+      'item': {
+        'path': imagePath,
+        'filename': 'bird.png',
+        'file_type': 'png',
+        'species': const ['中亚兔'],
+        'detection_boxes': const <Map<String, dynamic>>[],
+      },
+      if (message != null) 'video_learning_message': message,
+    };
+    expect(
+      DinoBoxFeedbackResult.fromJson(payload()).videoLearningMessage,
+      isNull,
+    );
+    expect(
+      DinoBoxFeedbackResult.fromJson(
+        payload(message: '   '),
+      ).videoLearningMessage,
+      isNull,
+    );
+    expect(
+      DinoBoxFeedbackResult.fromJson(
+        payload(message: ' 已保存，但本次未参与学习。 '),
+      ).videoLearningMessage,
+      '已保存，但本次未参与学习。',
+    );
+  });
+
+  test(
     'legacy feedback reconciles all original boxes without setting validated',
     () {
       DetectionItem legacy(
@@ -747,6 +830,131 @@ void main() {
   );
 
   testWidgets(
+    'offline TGEF boxes support geometry, relabelling, empty and undo without learning',
+    (tester) async {
+      _setSize(tester, 1280);
+      final writes = <Map<String, dynamic>>[];
+      final previous = <Map<String, dynamic>>[];
+      var saved = <String, dynamic>{
+        'species': '中亚兔',
+        'bbox': [.2, .2, .8, .8],
+        'candidates': [
+          {
+            'name': '中亚兔',
+            'inference_recipe': 'tgef',
+            'known_score': 1.4,
+            'accepted': true,
+          },
+        ],
+      };
+      Map<String, dynamic> record() => {
+        'filename': 'bird.png',
+        'path': imagePath,
+        'file_type': 'png',
+        'width': 10,
+        'height': 10,
+        'species': [saved['species']],
+        'detection_boxes': [saved],
+      };
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          expect(request.method, 'POST');
+          final body =
+              jsonDecode(utf8.decode(request.bodyBytes))
+                  as Map<String, dynamic>;
+          expect(body, isNot(contains('classification_model_path')));
+          writes.add(body);
+          if (request.url.path.endsWith('/revert')) {
+            saved = previous.removeLast();
+          } else {
+            expect(request.url.path, endsWith('/feedback/box'));
+            expect(body['observation_id'], startsWith('dinov3:'));
+            previous.add(saved);
+            saved = {
+              ...saved,
+              'observation_id': body['observation_id'],
+              if (body['bbox'] != null) 'bbox': body['bbox'],
+              if (body['action'] == 'update') 'species': body['species_name'],
+              if (body['action'] == 'empty') 'species': '空',
+              if (body['action'] != 'geometry') 'feedback_status': 'confirmed',
+            };
+          }
+          return _jsonResponse({
+            'operation_id': body['feedback_operation_id'],
+            'item': record(),
+          });
+        }),
+      );
+      addTearDown(api.close);
+      final original = DetectionItem.fromJson(record());
+      await tester.pumpWidget(
+        _screen(api, directory.path, original, classificationModelPath: null),
+      );
+      await _waitForImage(tester);
+      await _openBoxDetails(tester);
+      expect(find.text('检测框详情'), findsOneWidget);
+      expect(find.byType(DinoFeatureExplanationPanel), findsNothing);
+      expect(
+        tester
+            .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '修改物种'))
+            .onPressed,
+        isNotNull,
+      );
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      expect(writes, isEmpty);
+      final center = tester.getCenter(find.byType(Image));
+      await tester.tapAt(center, kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      await tester.dragFrom(
+        center,
+        const Offset(32, 0),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(writes.single['action'], 'geometry');
+      expect(writes.single['previous_bbox'], [.2, .2, .8, .8]);
+      await _openBoxMenu(tester);
+      expect(find.text('联动标空'), findsOneWidget);
+      await tester.tap(find.widgetWithText(MenuItemButton, '修改物种'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        '赤狐',
+      );
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      expect(writes.last['species_name'], '赤狐');
+      await _openBoxMenu(tester);
+      expect(find.text('联动标空'), findsNothing);
+      await tester.tap(find.widgetWithText(MenuItemButton, '空'));
+      await tester.pumpAndSettle();
+      expect(writes.last['action'], 'empty');
+      expect(saved['species'], '空');
+      // Selecting a model later must not associate earlier local edits with it.
+      await tester.pumpWidget(
+        _screen(
+          api,
+          directory.path,
+          DetectionItem.fromJson(record()),
+          classificationModelPath: 'another.neri.json',
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final expected in ['赤狐', '中亚兔', '中亚兔']) {
+        await tester.tap(find.byTooltip('撤回上一步校验'));
+        await tester.pumpAndSettle();
+        expect(saved['species'], expected);
+      }
+      expect(saved['bbox'], [.2, .2, .8, .8]);
+      expect(writes, hasLength(6));
+    },
+  );
+
+  testWidgets(
     'select, move, resize and undo one box without changing the photo label',
     (tester) async {
       _setSize(tester, 1280);
@@ -884,12 +1092,64 @@ void main() {
       find.byType(DetectionMediaViewer),
     );
     expect(viewer.visibleBoxes.single.bbox, [.2, .2, .8, .8]);
-    expect(find.textContaining('检测框反馈失败'), findsOneWidget);
+    expect(find.text('检测框反馈失败：stale box'), findsOneWidget);
     final undo = tester.widget<IconButton>(
       find.widgetWithIcon(IconButton, Icons.undo_rounded),
     );
     expect(undo.onPressed, isNull);
   });
+
+  testWidgets(
+    'box feedback shows the backend video learning notice after saving',
+    (tester) async {
+      _setSize(tester, 1280);
+      const notice = '该视频帧已保存为人工确认，但同轨迹同物种已满足取帧上限，本次未参与学习。';
+      final requests = <Map<String, dynamic>>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          final body =
+              jsonDecode(utf8.decode(request.bodyBytes))
+                  as Map<String, dynamic>;
+          requests.add(body);
+          return _jsonResponse({
+            'operation_id': body['feedback_operation_id'],
+            'video_learning_message': notice,
+            'item': {
+              'path': imagePath,
+              'filename': 'bird.png',
+              'file_type': 'png',
+              'species': const ['空'],
+              'detection_boxes': [
+                {
+                  'observation_id': 'bird-1',
+                  'species': '空',
+                  'feedback_status': 'confirmed',
+                  'bbox': [.2, .2, .8, .8],
+                },
+              ],
+            },
+          });
+        }),
+      );
+      addTearDown(api.close);
+      await tester.pumpWidget(_screen(api, directory.path, item()));
+      await _waitForImage(tester);
+      await _openBoxMenu(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(MenuItemButton),
+          matching: find.text('空'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(requests.single['action'], 'empty');
+      expect(find.text(notice), findsOneWidget);
+      expect(find.textContaining('检测框反馈失败'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets(
     'score click shows a hidden rejection and can inspect a discarded box without restoring it',
@@ -1056,176 +1316,185 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets(
-    'linked empty previews the current burst and undoes one operation',
-    (tester) async {
-      _setSize(tester, 1280);
-      final secondPath = '${directory.path}/other.png';
-      File(imagePath).copySync(secondPath);
-      final calls = <String>[];
-      final refreshedPaths = <String>[];
-      var fullRefreshCount = 0;
-      final pending = Completer<void>();
-      List<Map<String, dynamic>> batchRows(bool empty) => [
-        for (final (i, name) in ['bird.png', 'other.png'].indexed)
-          {
-            'filename': name,
-            'path': i == 0 ? imagePath : secondPath,
-            'file_type': 'png',
-            'species': [empty ? '空' : '中亚兔'],
-            'detection_data': {
-              '物种名称': empty ? '空' : '中亚兔',
-              'sequence_completed': true,
-            },
-            'detection_boxes': [
-              {
-                'species': empty ? '空' : '中亚兔',
-                'observation_id': 'bird-${i + 1}',
-                'bbox': [.2, .2, .8, .8],
-                if (empty) 'feedback_status': 'confirmed',
-                'candidates': [
-                  {
-                    'source': 'dinov3_ridge_within',
-                    'name': 'Unknown',
-                    'accepted': false,
-                  },
-                ],
+  for (final model in <String?>['model.dino', null]) {
+    testWidgets(
+      'linked empty previews the current burst and undoes one operation ($model)',
+      (tester) async {
+        _setSize(tester, 1280);
+        final secondPath = '${directory.path}/other.png';
+        File(imagePath).copySync(secondPath);
+        final calls = <String>[];
+        final refreshedPaths = <String>[];
+        var fullRefreshCount = 0;
+        final pending = Completer<void>();
+        List<Map<String, dynamic>> batchRows(bool empty) => [
+          for (final (i, name) in ['bird.png', 'other.png'].indexed)
+            {
+              'filename': name,
+              'path': i == 0 ? imagePath : secondPath,
+              'file_type': 'png',
+              'species': [empty ? '空' : '中亚兔'],
+              'detection_data': {
+                '物种名称': empty ? '空' : '中亚兔',
+                'sequence_completed': true,
               },
-            ],
-          },
-      ];
-      final second = DetectionItem(
-        path: secondPath,
-        filename: 'other.png',
-        fileType: 'png',
-        species: const ['中亚兔'],
-        detectionBoxes: item(observationId: 'bird-2').detectionBoxes,
-      );
-      final api = NeriApiClient(
-        httpClient: MockClient((request) async {
-          final endpoint = request.url.pathSegments.last;
-          calls.add(endpoint);
-          final body = jsonDecode(request.body) as Map<String, dynamic>;
-          if (endpoint == 'review') {
-            expect(body['scope'], 'burst');
-            expect(
-              body['burst_paths'],
-              unorderedEquals([imagePath, secondPath]),
-            );
-            expect(body['observation_id'], 'bird-1');
-            return _jsonResponse({
-              'review_id': 'session',
-              'candidates': [
-                for (var i = 0; i < 2; i++)
-                  {
-                    'path': i == 0 ? imagePath : secondPath,
-                    'bbox': [.2, .2, .8, .8],
-                    'seed': i == 0,
-                    'score': i == 0 ? 1 : .87,
-                    'species': '中亚兔',
-                    'observation_id': 'bird-${i + 1}',
-                    'reason': '轨迹相同',
-                  },
+              'detection_boxes': [
+                {
+                  'species': empty ? '空' : '中亚兔',
+                  'observation_id': 'bird-${i + 1}',
+                  'bbox': [.2, .2, .8, .8],
+                  if (empty) 'feedback_status': 'confirmed',
+                  'candidates': [
+                    {
+                      'source': 'dinov3_ridge_within',
+                      'name': 'Unknown',
+                      'accepted': false,
+                    },
+                  ],
+                },
               ],
-            });
-          }
-          if (endpoint == 'apply') {
-            expect(body['review_id'], 'session');
-            expect(body['observation_ids'], ['bird-1', 'bird-2']);
+            },
+        ];
+        final second = DetectionItem(
+          path: secondPath,
+          filename: 'other.png',
+          fileType: 'png',
+          species: const ['中亚兔'],
+          detectionBoxes: item(observationId: 'bird-2').detectionBoxes,
+        );
+        final api = NeriApiClient(
+          httpClient: MockClient((request) async {
+            final endpoint = request.url.pathSegments.last;
+            calls.add(endpoint);
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            if (endpoint == 'review' || endpoint == 'revert') {
+              expect(body['classification_model_path'], model);
+              if (model == null) {
+                expect(body.containsKey('classification_model_path'), isFalse);
+              }
+            }
+            if (endpoint == 'review') {
+              expect(body['scope'], 'burst');
+              expect(
+                body['burst_paths'],
+                unorderedEquals([imagePath, secondPath]),
+              );
+              expect(body['observation_id'], 'bird-1');
+              return _jsonResponse({
+                'review_id': 'session',
+                'candidates': [
+                  for (var i = 0; i < 2; i++)
+                    {
+                      'path': i == 0 ? imagePath : secondPath,
+                      'bbox': [.2, .2, .8, .8],
+                      'seed': i == 0,
+                      'score': i == 0 ? 1 : .87,
+                      'species': '中亚兔',
+                      'observation_id': 'bird-${i + 1}',
+                      'reason': '轨迹相同',
+                    },
+                ],
+              });
+            }
+            if (endpoint == 'apply') {
+              expect(body['review_id'], 'session');
+              expect(body['observation_ids'], ['bird-1', 'bird-2']);
+              return _jsonResponse({
+                'operation_id': 'fp:batch',
+                'paths': [imagePath, secondPath],
+                'items': batchRows(true),
+                'count': 2,
+              });
+            }
+            expect(endpoint, 'revert');
+            expect(body['feedback_operation_id'], 'fp:batch');
             return _jsonResponse({
               'operation_id': 'fp:batch',
               'paths': [imagePath, secondPath],
-              'items': batchRows(true),
-              'count': 2,
+              'items': batchRows(false),
+              'restored_count': 2,
             });
-          }
-          expect(endpoint, 'revert');
-          expect(body['feedback_operation_id'], 'fp:batch');
-          return _jsonResponse({
-            'operation_id': 'fp:batch',
-            'paths': [imagePath, secondPath],
-            'items': batchRows(false),
-            'restored_count': 2,
-          });
-        }),
-      );
-      addTearDown(api.close);
-      final first = item();
-      await tester.pumpWidget(
-        _screen(
-          api,
-          directory.path,
-          first,
-          itemsOverride: [first, second],
-          autoGroup: true,
-          onRefresh: () async => fullRefreshCount++,
-          onRefreshChangedPaths: (paths) async {
-            refreshedPaths.addAll(paths);
-            await pending.future;
-          },
-        ),
-      );
-      await _waitForImage(tester);
-      await _openBoxMenu(tester);
-      await tester.tap(find.text('联动标空'));
-      await tester.pumpAndSettle();
-      expect(find.text('同机位相似框'), findsOneWidget);
-      await tester.tap(find.text('连拍组对应框'));
-      await tester.pumpAndSettle();
-      expect(calls, ['review']);
-      expect(
-        find.byKey(const ValueKey('fp-review-dialog')),
-        findsOneWidget,
-        reason: tester
-            .widgetList<Text>(find.byType(Text))
-            .map((e) => e.data)
-            .whereType<String>()
-            .where((s) => s.contains('失败'))
-            .join(' '),
-      );
-      for (var i = 0; i < 8; i++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          }),
         );
-        await tester.pump();
-      }
-      for (final key in [
-        'fp-select-all',
-        'fp-batch-submit',
-        'fp-confirm-batch',
-      ]) {
-        await tester.tap(find.byKey(ValueKey(key)));
+        addTearDown(api.close);
+        final first = item();
+        await tester.pumpWidget(
+          _screen(
+            api,
+            directory.path,
+            first,
+            classificationModelPath: model,
+            itemsOverride: [first, second],
+            autoGroup: true,
+            onRefresh: () async => fullRefreshCount++,
+            onRefreshChangedPaths: (paths) async {
+              refreshedPaths.addAll(paths);
+              await pending.future;
+            },
+          ),
+        );
+        await _waitForImage(tester);
+        await _openBoxMenu(tester);
+        await tester.tap(find.text('联动标空'));
         await tester.pumpAndSettle();
-      }
-      expect(calls, ['review', 'apply']);
-      final viewer = tester.widget<DetectionMediaViewer>(
-        find.byType(DetectionMediaViewer),
-      );
-      expect(viewer.item.detectionBoxes.single.species, '空');
-      expect(viewer.visibleBoxes, isEmpty);
-      expect(pending.isCompleted, isFalse);
-      expect(fullRefreshCount, 0);
-      expect(refreshedPaths.toSet(), {imagePath, secondPath});
-      refreshedPaths.clear();
-      await tester.tap(find.byIcon(Icons.undo_rounded));
-      await tester.pumpAndSettle();
-      expect(calls, ['review', 'apply', 'revert']);
-      expect(
-        tester
-            .widget<DetectionMediaViewer>(find.byType(DetectionMediaViewer))
-            .item
-            .detectionBoxes
-            .single
-            .species,
-        '中亚兔',
-      );
-      pending.complete();
-      await tester.pumpAndSettle();
-      expect(fullRefreshCount, 0);
-      expect(refreshedPaths.toSet(), {imagePath, secondPath});
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
+        expect(find.text('同机位相似框'), findsOneWidget);
+        await tester.tap(find.text('连拍组对应框'));
+        await tester.pumpAndSettle();
+        expect(calls, ['review']);
+        expect(
+          find.byKey(const ValueKey('fp-review-dialog')),
+          findsOneWidget,
+          reason: tester
+              .widgetList<Text>(find.byType(Text))
+              .map((e) => e.data)
+              .whereType<String>()
+              .where((s) => s.contains('失败'))
+              .join(' '),
+        );
+        for (var i = 0; i < 8; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump();
+        }
+        for (final key in [
+          'fp-select-all',
+          'fp-batch-submit',
+          'fp-confirm-batch',
+        ]) {
+          await tester.tap(find.byKey(ValueKey(key)));
+          await tester.pumpAndSettle();
+        }
+        expect(calls, ['review', 'apply']);
+        final viewer = tester.widget<DetectionMediaViewer>(
+          find.byType(DetectionMediaViewer),
+        );
+        expect(viewer.item.detectionBoxes.single.species, '空');
+        expect(viewer.visibleBoxes, isEmpty);
+        expect(pending.isCompleted, isFalse);
+        expect(fullRefreshCount, 0);
+        expect(refreshedPaths.toSet(), {imagePath, secondPath});
+        refreshedPaths.clear();
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        expect(calls, ['review', 'apply', 'revert']);
+        expect(
+          tester
+              .widget<DetectionMediaViewer>(find.byType(DetectionMediaViewer))
+              .item
+              .detectionBoxes
+              .single
+              .species,
+          '中亚兔',
+        );
+        pending.complete();
+        await tester.pumpAndSettle();
+        expect(fullRefreshCount, 0);
+        expect(refreshedPaths.toSet(), {imagePath, secondPath});
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 
   testWidgets(
     'camera search reports progress and recognises a single validation burst',
@@ -3782,6 +4051,7 @@ Widget _screen(
   NeriApiClient api,
   String path,
   DetectionItem item, {
+  String? classificationModelPath = 'model.dino',
   String? rootPath,
   String exportMode = 'ask',
   Future<void> Function(String)? onFormatModeChanged,
@@ -3804,7 +4074,7 @@ Widget _screen(
       rootInputPath: rootPath ?? path,
       rootItems: itemsOverride ?? [item],
       exportFormatMode: exportMode,
-      classificationModelPath: 'model.dino',
+      classificationModelPath: classificationModelPath,
       items: itemsOverride ?? [item],
       loading: false,
       refreshVersion: 0,

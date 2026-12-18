@@ -189,6 +189,10 @@ def _migrate_selected_classification_model(
     from system.dinov3.shared_learning import PREVIEW_BASE, PREVIEW_ENCODER, family_descriptor
 
     new_manifest = (_component_root() / manifest_name).resolve()
+    if context.get("selected_component") and context.get("saved_value"):
+        previous = _component_root() / Path(context["saved_value"]).name
+        if previous.name.lower().endswith(".neri.json") and previous.is_file():
+            new_manifest = previous.resolve()
     if not new_manifest.is_file():
         return
     try:

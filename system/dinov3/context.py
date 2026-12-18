@@ -490,10 +490,17 @@ def _assign_cluster_tracks(
     """Partition a 30-minute camera event into per-target trajectories (track_id).
 
     Enforces hard same-photo exclusion (distinct boxes from the same frame never
-    share a track) and links boxes across frames via greedy one-to-one spatial
-    and visual similarity matching.
+    share a track). Still-photo records with width/height metadata use
+    burst-first association; legacy callers keep the original greedy matcher.
     """
     if not cluster:
+        return
+    from .track_association import (
+        associate_photo_tracks,
+        should_use_photo_track_association,
+    )
+    if should_use_photo_track_association(cluster):
+        associate_photo_tracks(cluster, event_key)
         return
 
     frames: list[list[list[int]]] = []

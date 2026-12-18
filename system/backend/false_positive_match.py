@@ -129,6 +129,48 @@ _VISUAL_CACHE_LIMIT = 4096
 # Cache only compact descriptors across preview and export, never source pixels.
 _visuals = OrderedDict()
 _visual_lock = Lock()
+_PREVIEW_SCAN_SUPERSEDED = "Preview scan superseded"
+
+
+def _raise_if_cancelled(cancelled) -> None:
+    if cancelled is not None and cancelled():
+        raise RuntimeError(_PREVIEW_SCAN_SUPERSEDED)
+
+
+def _reraise_superseded(error: Exception) -> None:
+    if isinstance(error, RuntimeError) and str(error) == _PREVIEW_SCAN_SUPERSEDED:
+        raise error
+
+
+class _FileProgress:
+    def __init__(self, callback, total: int):
+        self._callback = callback
+        self.total = max(0, int(total))
+        self._last = -1
+        self._emit(0)
+
+    def _emit(self, done: int) -> None:
+        if self._callback is None:
+            return
+        done = max(self._last, min(self.total, int(done)))
+        if done == self._last:
+            return
+        self._last = done
+        self._callback(done, self.total)
+
+    def step(self, done: int, count: int, low: float, high: float) -> None:
+        if self._callback is None or self.total <= 0:
+            return
+        ratio = min(1.0, max(0.0, float(done) / float(count))) if count else 1.0
+        self._emit(min(self.total - 1, int(self.total * (low + (high - low) * ratio))))
+
+    def stage(self, fraction: float) -> None:
+        if self._callback is None or self.total <= 0:
+            return
+        self._emit(min(self.total - 1, int(self.total * max(0.0, min(1.0, fraction)))))
+
+    def finish(self) -> None:
+        self._emit(self.total)
 
 
 def _reduce_photo(source):
@@ -136,7 +178,8 @@ def _reduce_photo(source):
         size = opened.size
         try:
             opened.draft("RGB", (_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE))
-        except Exception:
+        except Exception as error:
+            _reraise_superseded(error)
             pass
         image = opened.convert("RGB")
         image.thumbnail((_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE), Image.Resampling.BILINEAR)
@@ -222,9 +265,14 @@ def _clamp(value: float, lower: float = 0.0, upper: float = 1.0) -> float:
     return max(lower, min(upper, float(value)))
 
 
-def _normalized_records(records: Mapping[Path, Mapping[str, Any]]) -> list[tuple[Path, Mapping[str, Any]]]:
+def _normalized_records(
+    records: Mapping[Path, Mapping[str, Any]],
+    *,
+    cancelled=None,
+) -> list[tuple[Path, Mapping[str, Any]]]:
     rows: list[tuple[Path, Mapping[str, Any]]] = []
     for raw_path, record in records.items():
+        _raise_if_cancelled(cancelled)
         if not isinstance(record, Mapping):
             continue
         path = raw_path if isinstance(raw_path, Path) else Path(str(raw_path))
@@ -715,12 +763,14 @@ def _coerce_unit_vector(value: Any) -> np.ndarray | None:
     if hasattr(value, "detach"):
         try:
             value = value.detach().cpu().numpy()
-        except Exception:
+        except Exception as error:
+            _reraise_superseded(error)
             return None
     elif hasattr(value, "tolist") and not isinstance(value, (str, bytes, list, tuple, np.ndarray)):
         try:
             value = value.tolist()
-        except Exception:
+        except Exception as error:
+            _reraise_superseded(error)
             return None
     if isinstance(value, memoryview):
         value = value.tobytes()
@@ -797,8 +847,15 @@ def _container_vector(
 
 
 class _MatchContext:
-    def __init__(self, records: Mapping[Path, Mapping[str, Any]]):
-        self.rows = _normalized_records(records)
+    def __init__(
+        self,
+        records: Mapping[Path, Mapping[str, Any]],
+        *,
+        cancelled=None,
+    ):
+        self._cancelled = cancelled
+        self.check_cancelled()
+        self.rows = _normalized_records(records, cancelled=cancelled)
         self.records_by_key: dict[str, tuple[Path, Mapping[str, Any]]] = {
             _path_key(path): (path, record) for path, record in self.rows
         }
@@ -813,7 +870,11 @@ class _MatchContext:
         self._extent: tuple[float, float] | None = None
         self.feature_store = None
 
+    def check_cancelled(self) -> None:
+        _raise_if_cancelled(self._cancelled)
+
     def lookup(self, path: Path) -> tuple[Path, Mapping[str, Any]] | None:
+        self.check_cancelled()
         exact = self.records_by_key.get(_path_key(path))
         if exact is not None:
             return exact
@@ -857,27 +918,34 @@ class _MatchContext:
         return None
 
     def dimensions(self, path: Path, record: Mapping[str, Any]) -> tuple[int, int] | None:
+        self.check_cancelled()
         if path in self.dimensions_cache:
             return self.dimensions_cache[path]
         dimensions = self.record_dimensions(record)
         base, _, proxy = _split_video_proxy(path)
         source = base if proxy else path
         if dimensions is None and source.is_file() and source.suffix.lower() not in _VIDEO_EXTENSIONS:
+            self.check_cancelled()
             try:
                 stamp = source.stat()
                 dimensions = _photo_dimensions(source, stamp.st_size, stamp.st_mtime_ns)
-            except Exception:
+            except Exception as error:
+                _reraise_superseded(error)
                 dimensions = None
+            self.check_cancelled()
         self.dimensions_cache[path] = dimensions
         return dimensions
 
     def _fallback_extent(self) -> tuple[float, float]:
+        self.check_cancelled()
         if self._extent is not None:
             return self._extent
         max_x = 1.0
         max_y = 1.0
         for path, record in self.rows:
+            self.check_cancelled()
             for _, box in _record_box_entries(record):
+                self.check_cancelled()
                 values = _raw_bbox_values(box)
                 if values is None:
                     continue
@@ -889,6 +957,7 @@ class _MatchContext:
         return self._extent
 
     def geometry(self, ref: _BoxRef) -> _Geometry | None:
+        self.check_cancelled()
         key = (ref.path, ref.index)
         if key in self.geometry_cache:
             return self.geometry_cache[key]
@@ -936,12 +1005,14 @@ class _MatchContext:
     def all_geometries(self, path: Path, record: Mapping[str, Any]) -> list[_Geometry]:
         result: list[_Geometry] = []
         for index, box in self.boxes(path, record):
+            self.check_cancelled()
             geometry = self.geometry(_BoxRef(path, index, box, record))
             if geometry is not None:
                 result.append(geometry)
         return result
 
     def explicit_features(self, ref: _BoxRef) -> tuple[np.ndarray | None, np.ndarray | None]:
+        self.check_cancelled()
         key = (ref.path, ref.index)
         if key in self.explicit_cache:
             return self.explicit_cache[key]
@@ -959,6 +1030,7 @@ class _MatchContext:
         box_count = len(self.boxes(ref.path, ref.record))
         if target is None:
             for container_key in _TARGET_CONTAINERS:
+                self.check_cancelled()
                 if container_key in ref.record:
                     target = _container_vector(ref.record.get(container_key), ref.index, ref.box, box_count)
                     if target is not None:
@@ -967,6 +1039,7 @@ class _MatchContext:
             target = _named_vector(ref.record, _TARGET_FEATURE_KEYS)
         if background is None:
             for container_key in _BACKGROUND_CONTAINERS:
+                self.check_cancelled()
                 if container_key in ref.record:
                     background = _container_vector(
                         ref.record.get(container_key), ref.index, ref.box, box_count
@@ -983,11 +1056,15 @@ class _MatchContext:
         video_path: Path,
         frame_index: int | None,
     ) -> np.ndarray | None:
+        self.check_cancelled()
         try:
             import cv2
-        except Exception:
+        except Exception as error:
+            _reraise_superseded(error)
             return None
+        self.check_cancelled()
         capture = None
+        frame = None
         try:
             capture = cv2.VideoCapture(str(video_path))
             if not capture.isOpened():
@@ -997,15 +1074,20 @@ class _MatchContext:
             ok, frame = capture.read()
             if not ok or frame is None:
                 return None
-            return _reduce_frame(frame)
-        except Exception:
+        except Exception as error:
+            _reraise_superseded(error)
             return None
         finally:
             if capture is not None:
                 try:
                     capture.release()
-                except Exception:
+                except Exception as error:
+                    _reraise_superseded(error)
                     pass
+        self.check_cancelled()
+        image = _reduce_frame(frame)
+        self.check_cancelled()
+        return image
 
     def _image_cache_key(self, ref: _BoxRef) -> tuple[Path, int | None]:
         base, _, proxy = _split_video_proxy(ref.path)
@@ -1020,6 +1102,7 @@ class _MatchContext:
             self.image_cache.popitem(last=False)
 
     def reduced_image(self, ref: _BoxRef) -> np.ndarray | None:
+        self.check_cancelled()
         cache_key = self._image_cache_key(ref)
         if cache_key in self.image_cache:
             self.image_cache.move_to_end(cache_key)
@@ -1027,31 +1110,40 @@ class _MatchContext:
         base, _, proxy = _split_video_proxy(ref.path)
         source = base if proxy else ref.path
         if not source.is_file():
+            self.check_cancelled()
             self._store_image(cache_key, None)
             return None
         if proxy or _is_video(ref.path, ref.record) or source.suffix.lower() in _VIDEO_EXTENSIONS:
             frame_index = _frame_index(ref.path, ref.record, ref.box)
+            self.check_cancelled()
             image = self._read_frame_image(source, frame_index)
+            self.check_cancelled()
             self._store_image(cache_key, image)
             return image
+        self.check_cancelled()
         try:
             _, array = _reduce_photo(source)
-        except Exception:
+        except Exception as error:
+            _reraise_superseded(error)
             array = None
+        self.check_cancelled()
         self._store_image(cache_key, array)
         return array
 
     def background_visual(self, ref: _BoxRef) -> np.ndarray | None:
+        self.check_cancelled()
         cache_key = self._image_cache_key(ref)
         if cache_key in self.background_cache:
             return self.background_cache[cache_key]
         image = self.reduced_image(ref)
+        self.check_cancelled()
         if image is None:
             self.background_cache[cache_key] = None
             return None
         height, width = image.shape[:2]
         mask = np.zeros((height, width), dtype=bool)
         for geometry in self.all_geometries(ref.path, ref.record):
+            self.check_cancelled()
             x1 = max(0, int(math.floor(geometry.x1 * width)) - 2)
             y1 = max(0, int(math.floor(geometry.y1 * height)) - 2)
             x2 = min(width, int(math.ceil(geometry.x2 * width)) + 2)
@@ -1060,6 +1152,7 @@ class _MatchContext:
                 mask[y1:y2, x1:x2] = True
         unmasked = ~mask
         unmasked_count = int(unmasked.sum())
+        self.check_cancelled()
         if unmasked_count < max(16, int(height * width * 0.08)):
             self.background_cache[cache_key] = None
             return None
@@ -1068,12 +1161,14 @@ class _MatchContext:
         indices = (bins[:, 0] * 6 + bins[:, 1]) * 6 + bins[:, 2]
         counts = np.bincount(indices, minlength=216).astype(np.float64)
         histogram = _unit_vector(counts)
+        self.check_cancelled()
         layout_image = Image.fromarray(image).resize((12, 12), Image.Resampling.BILINEAR)
         layout = np.asarray(layout_image, dtype=np.float64).reshape(-1, 3) / 255.0
         small_mask = np.asarray(
             Image.fromarray((mask.astype(np.uint8) * 255)).resize((12, 12), Image.Resampling.NEAREST),
             dtype=np.uint8,
         ).reshape(-1) > 127
+        self.check_cancelled()
         mean_color = pixels.astype(np.float64).mean(axis=0) / 255.0
         if small_mask.any():
             layout[small_mask] = mean_color
@@ -1081,17 +1176,21 @@ class _MatchContext:
         background = _concat_weighted_blocks(
             ((histogram, 0.65), (layout_vector, 0.35)),
         )
+        self.check_cancelled()
         self.background_cache[cache_key] = background
         return background
 
     def _ensure_visual(self, ref: _BoxRef) -> tuple[np.ndarray | None, np.ndarray | None]:
+        self.check_cancelled()
         key = (ref.path, ref.index)
         if key in self.visual_cache:
             return self.visual_cache[key]
         store = self.feature_store
         if store is not None:
             persistent_key = store.feature_key(self, ref)
+            self.check_cancelled()
             hit = store.get(ref, persistent_key)
+            self.check_cancelled()
             if hit is not None:
                 self.visual_cache[key] = hit
                 return hit
@@ -1107,13 +1206,17 @@ class _MatchContext:
                     if cached is not None:
                         _visuals.move_to_end(signature)
                 if cached is not None:
+                    self.check_cancelled()
                     self.visual_cache[key] = cached
                     if store is not None:
                         store.put(ref, persistent_key, *cached)
+                        self.check_cancelled()
                     return cached
             except OSError:
                 pass
+        self.check_cancelled()
         image = self.reduced_image(ref)
+        self.check_cancelled()
         if image is None:
             target = None
         else:
@@ -1127,12 +1230,18 @@ class _MatchContext:
                 x2 = max(x1 + 1, min(width, int(math.ceil(geometry.x2 * width))))
                 y2 = max(y1 + 1, min(height, int(math.ceil(geometry.y2 * height))))
                 crop = image[y1:y2, x1:x2]
+                self.check_cancelled()
                 target = _crop_visual(crop)
+                self.check_cancelled()
+        self.check_cancelled()
         background = self.background_visual(ref)
+        self.check_cancelled()
         self.visual_cache[key] = (target, background)
         if store is not None:
             store.put(ref, persistent_key, target, background)
+            self.check_cancelled()
         if signature is not None and target is not None and background is not None:
+            self.check_cancelled()
             with _visual_lock:
                 _visuals[signature] = (target, background)
                 if len(_visuals) > _VISUAL_CACHE_LIMIT:
@@ -1146,6 +1255,7 @@ class _MatchContext:
         force_visual: bool = False,
         need_background: bool = True,
     ) -> _Descriptors:
+        self.check_cancelled()
         cache_key = (ref.path, ref.index, bool(force_visual), bool(need_background))
         if cache_key in self.descriptor_cache:
             return self.descriptor_cache[cache_key]
@@ -1156,6 +1266,7 @@ class _MatchContext:
         else:
             visual, background_visual = self.visual_cache.get((ref.path, ref.index), (None, None))
         result = _Descriptors(feature, visual, background_feature, background_visual)
+        self.check_cancelled()
         self.descriptor_cache[cache_key] = result
         return result
 
@@ -1366,10 +1477,12 @@ def _neighbor_cells(cell: tuple[int, int], radius: int = _GRID_RADIUS_CELLS):
             yield (cx + dx, cy + dy)
 
 
-def _assign_time_event_keys(evidence: list[_Evidence]) -> None:
+def _assign_time_event_keys(evidence: list[_Evidence], *, check=None) -> None:
     timed: list[tuple[datetime, str, int, _Evidence]] = []
     unknown: list[_Evidence] = []
     for item in evidence:
+        if check is not None:
+            check()
         if item.event_key:
             item.event_reliable = True
             continue
@@ -1382,6 +1495,8 @@ def _assign_time_event_keys(evidence: list[_Evidence]) -> None:
     previous: datetime | None = None
     start: datetime | None = None
     for timestamp, _, _, item in timed:
+        if check is not None:
+            check()
         if previous is None or (timestamp - previous).total_seconds() >= _EVENT_GAP_SECONDS:
             if previous is not None:
                 cluster_index += 1
@@ -1390,6 +1505,8 @@ def _assign_time_event_keys(evidence: list[_Evidence]) -> None:
         item.event_reliable = True
         previous = timestamp
     for item in unknown:
+        if check is not None:
+            check()
         item.event_key = "unknown_event"
         item.event_reliable = False
 
@@ -1403,6 +1520,8 @@ def _assign_time_event_keys(evidence: list[_Evidence]) -> None:
         return key
 
     for item in evidence:
+        if check is not None:
+            check()
         burst_id = _text(item.ref.box.get("empty_burst_id"))
         if not burst_id:
             continue
@@ -1412,17 +1531,24 @@ def _assign_time_event_keys(evidence: list[_Evidence]) -> None:
             parents[event] = burst
     if parents:
         for item in evidence:
+            if check is not None:
+                check()
             item.event_key = root(item.event_key)
 
 
-def _collect_evidence(context: _MatchContext) -> list[_Evidence]:
+def _collect_evidence(context: _MatchContext, *, tracker=None) -> list[_Evidence]:
     evidence: list[_Evidence] = []
-    for path, record in context.rows:
+    for row_index, (path, record) in enumerate(context.rows, 1):
+        context.check_cancelled()
+        if tracker is not None:
+            tracker.step(row_index, len(context.rows), 0.08, 0.28)
         for index, box in context.boxes(path, record):
+            context.check_cancelled()
             if not _explicit_empty_evidence(record, box):
                 continue
             ref = _BoxRef(path, index, box, record)
             geometry = context.geometry(ref)
+            context.check_cancelled()
             if geometry is None:
                 continue
             event_key = _explicit_event_key(path, record, box)
@@ -1435,31 +1561,41 @@ def _collect_evidence(context: _MatchContext) -> list[_Evidence]:
                     timestamp=None if event_key else _capture_time(path, record, box),
                 )
             )
-    _assign_time_event_keys(evidence)
+    _assign_time_event_keys(evidence, check=context.check_cancelled)
+    context.check_cancelled()
     return evidence
 
 
-def _collect_positives(context: _MatchContext) -> list[_Positive]:
+def _collect_positives(context: _MatchContext, *, tracker=None) -> list[_Positive]:
     positives: list[_Positive] = []
-    for path, record in context.rows:
+    for row_index, (path, record) in enumerate(context.rows, 1):
+        context.check_cancelled()
+        if tracker is not None:
+            tracker.step(row_index, len(context.rows), 0.72, 0.84)
         for index, box in context.boxes(path, record):
+            context.check_cancelled()
             if not _manual_positive_box(record, box):
                 continue
             ref = _BoxRef(path, index, box, record)
             geometry = context.geometry(ref)
+            context.check_cancelled()
             if geometry is not None:
                 positives.append(_Positive(ref=ref, geom=geometry))
     return positives
 
 
-def _cluster_evidence(evidence: list[_Evidence]) -> list[_GeomCluster]:
+def _cluster_evidence(evidence: list[_Evidence], *, check=None) -> list[_GeomCluster]:
     clusters: list[_GeomCluster] = []
     buckets: dict[tuple[int, int], list[_GeomCluster]] = {}
     for item in evidence:
+        if check is not None:
+            check()
         nearest: _GeomCluster | None = None
         nearest_score = -1.0
         for cell in _neighbor_cells(_cell(item.geom), radius=2):
             for cluster in buckets.get(cell, ()):
+                if check is not None:
+                    check()
                 spatial = _position_metrics(item.geom, cluster.mean)
                 if _cross_position_ok(spatial) and spatial.score > nearest_score:
                     nearest = cluster
@@ -1481,10 +1617,12 @@ def _cluster_evidence(evidence: list[_Evidence]) -> list[_GeomCluster]:
     return clusters
 
 
-def _deduplicate_cluster_events(cluster: _GeomCluster) -> list[_Evidence]:
+def _deduplicate_cluster_events(cluster: _GeomCluster, *, check=None) -> list[_Evidence]:
     mean = cluster.mean
     by_event: dict[str, tuple[float, str, _Evidence]] = {}
     for item in cluster.members:
+        if check is not None:
+            check()
         spatial = _position_metrics(item.geom, mean)
         score = spatial.score
         current = by_event.get(item.event_key)
@@ -1528,7 +1666,11 @@ def _descriptor_key(item: _Evidence) -> tuple[str, int]:
 def _prototypes_for(
     items: list[_Evidence],
     descriptors: dict[tuple[str, int], _Descriptors],
+    *,
+    check=None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    if check is not None:
+        check()
     rows = [descriptors[_descriptor_key(item)] for item in items]
     return (
         _mean_prototype([row.feature for row in rows]),
@@ -1542,10 +1684,12 @@ def _prepare_descriptors(
     context: _MatchContext,
     reps: list[_Evidence],
 ) -> dict[tuple[str, int], _Descriptors]:
-    descriptors = {
-        _descriptor_key(item): context.descriptors(item.ref, need_background=True)
-        for item in reps
-    }
+    descriptors: dict[tuple[str, int], _Descriptors] = {}
+    for item in reps:
+        context.check_cancelled()
+        descriptors[_descriptor_key(item)] = context.descriptors(
+            item.ref, need_background=True
+        )
     feature_rows = [row for row in descriptors.values() if row.feature is not None]
     visual_only_rows = [row for row in descriptors.values() if row.feature is None and row.visual is not None]
     bg_feature_rows = [row for row in descriptors.values() if row.background_feature is not None]
@@ -1554,6 +1698,7 @@ def _prepare_descriptors(
     ]
     if (feature_rows and visual_only_rows) or (bg_feature_rows and bg_visual_only_rows):
         for item in reps:
+            context.check_cancelled()
             key = _descriptor_key(item)
             row = descriptors[key]
             if (row.feature is not None and row.visual is None) or (
@@ -1562,6 +1707,7 @@ def _prepare_descriptors(
                 descriptors[key] = context.descriptors(
                     item.ref, force_visual=True, need_background=True
                 )
+    context.check_cancelled()
     return descriptors
 
 
@@ -1569,11 +1715,15 @@ def _select_compatible_subset(
     reps: list[_Evidence],
     descriptors: dict[tuple[str, int], _Descriptors],
     min_events: int,
+    *,
+    check=None,
 ) -> list[_Evidence]:
     if len(reps) < min_events:
         return []
     anchor_indices: list[int] = []
     for index, item in enumerate(reps):
+        if check is not None:
+            check()
         desc = descriptors[_descriptor_key(item)]
         if desc.feature is not None or desc.visual is not None:
             anchor_indices.append(index)
@@ -1584,10 +1734,14 @@ def _select_compatible_subset(
     best_group: list[_Evidence] = []
     best_key: tuple[int, int, float] = (-1, -1, -1.0)
     for anchor_index in anchor_indices:
+        if check is not None:
+            check()
         anchor = reps[anchor_index]
         anchor_desc = descriptors[_descriptor_key(anchor)]
         group: list[_Evidence] = []
         for item in reps:
+            if check is not None:
+                check()
             desc = descriptors[_descriptor_key(item)]
             match = _point_target_similarity(anchor_desc, desc)
             if match is None or match[1] >= _floor_for_kind(match[0], True):
@@ -1597,6 +1751,8 @@ def _select_compatible_subset(
         ) else None
         if bg_anchor_desc is None:
             for item in group:
+                if check is not None:
+                    check()
                 desc = descriptors[_descriptor_key(item)]
                 if desc.background_feature is not None or desc.background_visual is not None:
                     bg_anchor_desc = desc
@@ -1604,6 +1760,8 @@ def _select_compatible_subset(
         if bg_anchor_desc is not None:
             filtered: list[_Evidence] = []
             for item in group:
+                if check is not None:
+                    check()
                 desc = descriptors[_descriptor_key(item)]
                 match = _point_background_similarity(bg_anchor_desc, desc)
                 if match is None or match[1] >= _floor_for_kind(match[0], False):
@@ -1613,6 +1771,8 @@ def _select_compatible_subset(
         score_total = 0.0
         score_count = 0
         for item in group:
+            if check is not None:
+                check()
             desc = descriptors[_descriptor_key(item)]
             target_match = _point_target_similarity(anchor_desc, desc)
             bg_match = _point_background_similarity(bg_anchor_desc, desc) if bg_anchor_desc else None
@@ -1633,10 +1793,14 @@ def _filter_group_against_prototypes(
     group: list[_Evidence],
     descriptors: dict[tuple[str, int], _Descriptors],
     prototypes: tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None],
+    *,
+    check=None,
 ) -> list[_Evidence]:
     target_feature, target_visual, background_feature, background_visual = prototypes
     kept: list[_Evidence] = []
     for item in group:
+        if check is not None:
+            check()
         desc = descriptors[_descriptor_key(item)]
         target_match = _compare_rule_target(target_feature, target_visual, desc)
         background_match = _compare_rule_background(background_feature, background_visual, desc)
@@ -1657,17 +1821,25 @@ def _build_rule_candidates(
 ) -> list[_Rule]:
     rules: list[_Rule] = []
     for cluster in clusters:
-        reps = _deduplicate_cluster_events(cluster)
+        context.check_cancelled()
+        reps = _deduplicate_cluster_events(cluster, check=context.check_cancelled)
         if len(reps) < min_events:
             continue
         descriptors = _prepare_descriptors(context, reps)
         remaining = list(reps)
         while len(remaining) >= min_events:
-            selected = _select_compatible_subset(remaining, descriptors, min_events)
+            context.check_cancelled()
+            selected = _select_compatible_subset(
+                remaining, descriptors, min_events, check=context.check_cancelled
+            )
             if not selected:
                 break
-            prototypes = _prototypes_for(selected, descriptors)
-            selected = _filter_group_against_prototypes(selected, descriptors, prototypes)
+            prototypes = _prototypes_for(
+                selected, descriptors, check=context.check_cancelled
+            )
+            selected = _filter_group_against_prototypes(
+                selected, descriptors, prototypes, check=context.check_cancelled
+            )
             if len(selected) < min_events:
                 break
             mean_geom = _mean_geometry([item.geom for item in selected])
@@ -1678,8 +1850,11 @@ def _build_rule_candidates(
             ]
             if len(selected) < min_events:
                 break
-            prototypes = _prototypes_for(selected, descriptors)
+            prototypes = _prototypes_for(
+                selected, descriptors, check=context.check_cancelled
+            )
             mean_geom = _mean_geometry([item.geom for item in selected])
+            context.check_cancelled()
             rule = _make_rule(
                 selected,
                 descriptors,
@@ -1688,6 +1863,7 @@ def _build_rule_candidates(
                 min_events,
                 position_mode,
                 appearance_mode,
+                check=context.check_cancelled,
             )
             if rule is not None:
                 # Only one vote per event, but forgetting must also retire the
@@ -1724,11 +1900,15 @@ def _make_rule(
     min_events: int,
     position_mode: str,
     appearance_mode: str,
+    *,
+    check=None,
 ) -> _Rule | None:
     target_feature, target_visual, background_feature, background_visual = prototypes
     target_matches: list[tuple[str, float]] = []
     background_matches: list[tuple[str, float]] = []
     for item in selected:
+        if check is not None:
+            check()
         desc = descriptors[_descriptor_key(item)]
         target_match = _compare_rule_target(target_feature, target_visual, desc)
         background_match = _compare_rule_background(background_feature, background_visual, desc)
@@ -1824,9 +2004,11 @@ def _make_rule(
     return rule
 
 
-def _index_rules(rules: list[_Rule]) -> dict[tuple[int, int], list[_Rule]]:
+def _index_rules(rules: list[_Rule], *, check=None) -> dict[tuple[int, int], list[_Rule]]:
     buckets: dict[tuple[int, int], list[_Rule]] = {}
     for rule in rules:
+        if check is not None:
+            check()
         buckets.setdefault(_cell(rule.geom), []).append(rule)
     return buckets
 
@@ -1834,20 +2016,32 @@ def _index_rules(rules: list[_Rule]) -> dict[tuple[int, int], list[_Rule]]:
 def _query_rules(
     buckets: dict[tuple[int, int], list[_Rule]],
     geometry: _Geometry,
+    *,
+    check=None,
 ) -> list[_Rule]:
     result: list[_Rule] = []
     seen: set[str] = set()
     for cell in _neighbor_cells(_cell(geometry), radius=3):
+        if check is not None:
+            check()
         for rule in buckets.get(cell, ()):
+            if check is not None:
+                check()
             if rule.rule_id not in seen:
                 seen.add(rule.rule_id)
                 result.append(rule)
     return result
 
 
-def _index_positives(positives: list[_Positive]) -> dict[tuple[int, int], list[_Positive]]:
+def _index_positives(
+    positives: list[_Positive],
+    *,
+    check=None,
+) -> dict[tuple[int, int], list[_Positive]]:
     buckets: dict[tuple[int, int], list[_Positive]] = {}
     for positive in positives:
+        if check is not None:
+            check()
         buckets.setdefault(_cell(positive.geom), []).append(positive)
     return buckets
 
@@ -1855,9 +2049,13 @@ def _index_positives(positives: list[_Positive]) -> dict[tuple[int, int], list[_
 def _query_positives(
     buckets: dict[tuple[int, int], list[_Positive]],
     geometry: _Geometry,
+    *,
+    check=None,
 ) -> list[_Positive]:
     result: list[_Positive] = []
     for cell in _neighbor_cells(_cell(geometry), radius=3):
+        if check is not None:
+            check()
         result.extend(buckets.get(cell, ()))
     return result
 
@@ -1869,15 +2067,20 @@ def _apply_positive_conflicts(
 ) -> None:
     if not rules or not positives:
         return
-    positive_buckets = _index_positives(positives)
+    positive_buckets = _index_positives(positives, check=context.check_cancelled)
     for rule in rules:
-        nearby = _query_positives(positive_buckets, rule.geom)
+        context.check_cancelled()
+        nearby = _query_positives(
+            positive_buckets, rule.geom, check=context.check_cancelled
+        )
         conflict = False
         for positive in nearby:
+            context.check_cancelled()
             spatial = _position_metrics(rule.geom, positive.geom)
             if not _cluster_position_ok(spatial):
                 continue
             desc = context.descriptors(positive.ref, need_background=True)
+            context.check_cancelled()
             target_match = _compare_rule_target(rule.target_feature, rule.target_visual, desc)
             if target_match is None and rule.target_visual is not None:
                 desc = context.descriptors(positive.ref, force_visual=True, need_background=True)
@@ -1915,15 +2118,18 @@ def _manual_positive_veto(
     nearby_positives: list[_Positive],
 ) -> bool:
     for positive in nearby_positives:
+        context.check_cancelled()
         spatial = _position_metrics(candidate_geom, positive.geom)
         if not _standard_position_ok(spatial):
             continue
         positive_desc = context.descriptors(positive.ref, need_background=True)
+        context.check_cancelled()
         target_match = _compare_target(candidate_desc, positive_desc)
         background_match = _compare_background(candidate_desc, positive_desc)
         if target_match is None and (candidate_desc.feature is not None or positive_desc.feature is not None):
             candidate_force = context.descriptors(candidate_ref, force_visual=True, need_background=True)
             positive_force = context.descriptors(positive.ref, force_visual=True, need_background=True)
+            context.check_cancelled()
             target_match = _compare_target(candidate_force, positive_force)
             if target_match is not None:
                 background_match = _compare_background(candidate_force, positive_force)
@@ -1982,6 +2188,7 @@ def _video_reliable(
     *,
     burst: bool,
 ) -> bool:
+    context.check_cancelled()
     seed_video = _is_video(seed_ref.path, seed_ref.record)
     candidate_video = _is_video(candidate_ref.path, candidate_ref.record)
     if not seed_video and not candidate_video:
@@ -1993,6 +2200,7 @@ def _video_reliable(
     candidate_source = _video_source(candidate_ref.path, candidate_ref.record)
     same_source = seed_video and candidate_video and _path_key(seed_source) == _path_key(candidate_source)
     if same_track and (same_source or burst or _same_identity_values(seed_ref, candidate_ref)):
+        context.check_cancelled()
         target_match = _compare_target(seed_desc, candidate_desc)
         if target_match is None:
             return True
@@ -2304,12 +2512,16 @@ def _restore_archived_rules(
     archived_rules: Any,
     min_events: int,
     ignored: set[str],
+    *,
+    check=None,
 ) -> list[_Rule]:
     if not isinstance(archived_rules, list):
         return []
     restored: list[_Rule] = []
     seen_ids: set[str] = set()
     for entry in archived_rules:
+        if check is not None:
+            check()
         if not isinstance(entry, Mapping):
             continue
         prototype = entry.get("prototype")
@@ -2391,30 +2603,60 @@ def evaluate_camera(
     validated: set[Path],
     rules: list[dict] | None = None,
     index_cache=None,
+    cancelled=None,
+    progress=None,
 ) -> dict[tuple[Path, int], dict]:
     """Return unlabelled boxes matching camera-level manual-empty rules."""
     from .annotation_review import review_issue, review_snapshot
 
+    total_files = len(records)
+    _raise_if_cancelled(cancelled)
+    tracker = _FileProgress(progress, total_files)
+    _raise_if_cancelled(cancelled)
     enabled, min_events, position_mode, appearance_mode, ignored = _parse_settings(settings)
     if not enabled:
+        tracker.finish()
         return {}
     history = review_snapshot()
-    blocked = {path for path, data in records.items()
-               if data.get("annotation_review") or review_issue(path, data, path in validated, history=history)}
+    blocked: set[Path] = set()
+    for index, (path, data) in enumerate(records.items(), 1):
+        _raise_if_cancelled(cancelled)
+        if data.get("annotation_review") or review_issue(
+            path, data, path in validated, history=history
+        ):
+            blocked.add(path)
+        tracker.step(index, total_files, 0.0, 0.08)
+    _raise_if_cancelled(cancelled)
     if blocked:
-        records = {path: data for path, data in records.items() if path not in blocked}
-    context = _MatchContext(records)
+        filtered = {}
+        for path, data in records.items():
+            _raise_if_cancelled(cancelled)
+            if path not in blocked:
+                filtered[path] = data
+        records = filtered
+    context = _MatchContext(records, cancelled=cancelled)
+    context.check_cancelled()
     if index_cache is not None:
         # Excluded/conflicting records can change the fallback coordinate
         # extent. Never use bounds built in a different coordinate system.
+        context.check_cancelled()
         extent = context._fallback_extent()
+        context.check_cancelled()
         index_cache.configure(context)
+        context.check_cancelled()
         context._extent = extent
-    evidence = _collect_evidence(context)
-    evidence = [item for item in evidence if item.evidence_id not in ignored]
+    tracker.stage(0.08)
+    evidence = _collect_evidence(context, tracker=tracker)
+    filtered_evidence: list[_Evidence] = []
+    for item in evidence:
+        context.check_cancelled()
+        if item.evidence_id not in ignored:
+            filtered_evidence.append(item)
+    evidence = filtered_evidence
     rules_built: list[_Rule] = []
     if len(evidence) >= min_events:
-        clusters = _cluster_evidence(evidence)
+        tracker.stage(0.30)
+        clusters = _cluster_evidence(evidence, check=context.check_cancelled)
         rules_built = _build_rule_candidates(
             context,
             clusters,
@@ -2422,19 +2664,47 @@ def evaluate_camera(
             position_mode,
             appearance_mode,
         )
+        context.check_cancelled()
+    tracker.stage(0.65)
     archived_source = settings.get("archived_rules") if isinstance(settings, Mapping) else None
     if blocked and archived_source:
         names = {path.name.casefold() for path in blocked}
-        archived_source = [r for r in archived_source if isinstance(r, Mapping)
-                           and not any(n.casefold() in names for n in r.get("source_names", []))]
-    archived = _restore_archived_rules(archived_source, min_events, ignored)
+        filtered_archived = []
+        for archived_rule in archived_source:
+            context.check_cancelled()
+            if not isinstance(archived_rule, Mapping):
+                continue
+            if any(
+                name.casefold() in names
+                for name in archived_rule.get("source_names", [])
+            ):
+                continue
+            filtered_archived.append(archived_rule)
+        archived_source = filtered_archived
+    archived = _restore_archived_rules(
+        archived_source,
+        min_events,
+        ignored,
+        check=context.check_cancelled,
+    )
+    context.check_cancelled()
     current_ids = {rule.rule_id for rule in rules_built}
-    rules_built.extend(rule for rule in archived if rule.rule_id not in current_ids)
+    for rule in archived:
+        context.check_cancelled()
+        if rule.rule_id not in current_ids:
+            rules_built.append(rule)
+            current_ids.add(rule.rule_id)
     if not rules_built:
+        tracker.finish()
         return {}
-    positives = _collect_positives(context)
+    tracker.stage(0.72)
+    positives = _collect_positives(context, tracker=tracker)
+    context.check_cancelled()
     _apply_positive_conflicts(context, rules_built, positives)
+    context.check_cancelled()
+    tracker.stage(0.86)
     context.image_cache.clear()
+    context.check_cancelled()
     rules_built.sort(
         key=lambda rule: (
             rule.geom.y1,
@@ -2444,51 +2714,71 @@ def evaluate_camera(
             rule.rule_id,
         )
     )
+    context.check_cancelled()
     if rules is not None:
-        known_rule_ids = {
-            str(item.get("rule_id"))
-            for item in rules
-            if isinstance(item, Mapping) and item.get("rule_id") is not None
-        }
+        known_rule_ids = set()
+        for item in rules:
+            context.check_cancelled()
+            if isinstance(item, Mapping) and item.get("rule_id") is not None:
+                known_rule_ids.add(str(item.get("rule_id")))
         for rule in rules_built:
+            context.check_cancelled()
             if rule.rule_id not in known_rule_ids:
                 rules.append(rule.public())
                 known_rule_ids.add(rule.rule_id)
-    rule_buckets = _index_rules(rules_built)
-    positive_buckets = _index_positives(positives)
+    tracker.stage(0.90)
+    rule_buckets = _index_rules(rules_built, check=context.check_cancelled)
+    positive_buckets = _index_positives(positives, check=context.check_cancelled)
     candidate_boxes = None
     if index_cache is not None and index_cache.extent == context._fallback_extent():
         # Cross-event matches require a positive IoU. Evidence, protected
         # animals and rule withdrawal must still see the entire camera.
         candidate_boxes = defaultdict(set)
         for rule in rules_built:
-            for path, indices in index_cache.overlapping(rule.geom).items():
+            context.check_cancelled()
+            overlaps = index_cache.overlapping(rule.geom)
+            context.check_cancelled()
+            for path, indices in overlaps.items():
+                context.check_cancelled()
                 candidate_boxes[path].update(indices)
-    validated_keys = {_path_key(path) for path in (validated or set())}
+    validated_keys: set[str] = set()
+    for path in validated or set():
+        context.check_cancelled()
+        validated_keys.add(_path_key(path))
     results: dict[tuple[Path, int], dict] = {}
-    for path, record in context.rows:
+    for row_index, (path, record) in enumerate(context.rows, 1):
+        context.check_cancelled()
+        tracker.step(row_index, len(context.rows), 0.90, 0.99)
         if candidate_boxes is not None and path not in candidate_boxes:
             continue
         if _path_key(path) in validated_keys or _manual_whole_image(record):
             continue
         candidate_is_video = _is_video(path, record)
         for index, box in context.boxes(path, record):
+            context.check_cancelled()
             if candidate_boxes is not None and index not in candidate_boxes[path]:
                 continue
             if _manual_box(box):
                 continue
             ref = _BoxRef(path, index, box, record)
             geometry = context.geometry(ref)
+            context.check_cancelled()
             if geometry is None:
                 continue
-            nearby_rules = [
-                (rule, spatial) for rule in _query_rules(rule_buckets, geometry)
-                if _cross_position_ok(spatial := _position_metrics(geometry, rule.geom))
-            ]
+            nearby_rules = []
+            for rule in _query_rules(
+                rule_buckets, geometry, check=context.check_cancelled
+            ):
+                spatial = _position_metrics(geometry, rule.geom)
+                if _cross_position_ok(spatial):
+                    nearby_rules.append((rule, spatial))
             if not nearby_rules:
                 continue
             candidate_desc = context.descriptors(ref, need_background=True)
-            nearby_positives = _query_positives(positive_buckets, geometry)
+            context.check_cancelled()
+            nearby_positives = _query_positives(
+                positive_buckets, geometry, check=context.check_cancelled
+            )
             if nearby_positives and _manual_positive_veto(
                 context, ref, geometry, candidate_desc, nearby_positives
             ):
@@ -2496,6 +2786,7 @@ def evaluate_camera(
             best: dict[str, Any] | None = None
             best_key: tuple[int, float, int] = (-1, -1.0, -1)
             for rule, spatial in nearby_rules:
+                context.check_cancelled()
                 target_match = _compare_rule_target(
                     rule.target_feature, rule.target_visual, candidate_desc
                 )
@@ -2505,9 +2796,11 @@ def evaluate_camera(
                 if target_match is None and (
                     rule.target_feature is not None or rule.target_visual is not None
                 ):
+                    context.check_cancelled()
                     candidate_force = context.descriptors(
                         ref, force_visual=True, need_background=True
                     )
+                    context.check_cancelled()
                     target_match = _compare_rule_target(
                         rule.target_feature, rule.target_visual, candidate_force
                     )
@@ -2519,9 +2812,11 @@ def evaluate_camera(
                 if background_match is None and (
                     rule.background_feature is not None or rule.background_visual is not None
                 ):
+                    context.check_cancelled()
                     candidate_force = context.descriptors(
                         ref, force_visual=True, need_background=True
                     )
+                    context.check_cancelled()
                     background_match = _compare_rule_background(
                         rule.background_feature, rule.background_visual, candidate_force
                     )
@@ -2608,4 +2903,6 @@ def evaluate_camera(
                     best_key = rank
             if best is not None:
                 results[(path, index)] = best
+    context.check_cancelled()
+    tracker.finish()
     return results

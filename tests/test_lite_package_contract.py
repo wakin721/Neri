@@ -83,6 +83,7 @@ class LitePackageContractTests(unittest.TestCase):
             files = {
                 'translate.json': '{}', 'demo/help.md': 'help',
                 'model/tracker.yaml': 'tracker_type: botsort',
+                'trackers/ultralytics-tracker.yaml': 'tracker_type: ultralytics-tracker',
                 'model/detect/sync/detector.tflite': 'LiteRT model',
                 'model/detect/sync/detector.labels.txt': 'animal',
                 'model/detect/sync/detector.LICENSE.md': 'license',
@@ -110,6 +111,7 @@ class LitePackageContractTests(unittest.TestCase):
             self.assertTrue((output/'translate.json').is_file())
             self.assertTrue((output/'demo/help.md').is_file())
             self.assertTrue((output/'model/tracker.yaml').is_file())
+            self.assertTrue((output/'trackers/ultralytics-tracker.yaml').is_file())
             self.assertTrue((output/'model/detect/sync/detector.LICENSE.md').is_file())
             self.assertFalse((output/'model/detect/sync/legacy.labels.txt').exists())
             self.assertFalse((output/'model/DINOv3').exists())

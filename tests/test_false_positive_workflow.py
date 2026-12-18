@@ -6,6 +6,7 @@ import csv
 import json
 from pathlib import Path
 import sqlite3
+import time
 from unittest.mock import Mock
 
 from fastapi import FastAPI
@@ -22,6 +23,7 @@ from tests.test_dinov3_box_explanation_and_feedback import _box, _write_detectio
 
 BASE = "/api/dino/feedback/"
 FP = BASE + "false-positives/"
+_OMIT = object()
 
 
 @pytest.fixture
@@ -80,6 +82,20 @@ def post(client, path, body):
     return result.json()
 
 
+def wait_search(client, initial, *, timeout=5.0):
+    if initial["state"] != "running":
+        return initial
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = client.get(FP + "search/" + initial["job_id"])
+        assert response.status_code == 200, response.text[:400]
+        payload = response.json()
+        if payload["state"] != "running":
+            return payload
+        time.sleep(0.01)
+    raise AssertionError("false-positive search did not finish")
+
+
 def select(camera, scope="camera", indices=(0, 1)):
     client, _, _, rows, _ = camera
     body = dict(seed(camera), scope=scope, burst_paths=[str(p) for p,_ in rows[:3]] if scope=="burst" else [])
@@ -127,6 +143,117 @@ def test_review_commit_subset_and_undo(camera,scope):
     for item in undo["items"]:
         assert [b["species"] for b in item["detection_boxes"]] == ["赤狐", "中亚兔"]
         assert "feedback_status" not in item["detection_boxes"][0]
+
+
+@pytest.mark.parametrize("scope", ["burst", "camera"])
+@pytest.mark.parametrize(
+    "model_field",
+    [
+        pytest.param(_OMIT, id="omitted"),
+        pytest.param(None, id="none"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_linked_empty_without_model_searches_applies_and_reverts_without_learning(
+    camera, monkeypatch, scope, model_field
+):
+    from system.backend import dinov3_learning as learning
+    from system.backend import false_positive_jobs
+
+    client, directory, _, rows, db = camera
+    if scope == "burst":
+        for _, data in rows[:3]:
+            for i, box in enumerate(data["检测框"]):
+                box.update(event_id="burst-1", track_id=f"burst-1:{i}")
+        _write_detection_db(directory, rows[:3])
+
+    learning_calls = []
+
+    def forbidden_learning(*args, **kwargs):
+        learning_calls.append(args)
+        raise AssertionError("classification model learning must stay disabled")
+
+    for name in (
+        "stage_feedback",
+        "schedule_learning",
+        "revert_staged_feedback",
+        "_is_fixed_dual_evidence",
+        "prepare_shared_learning",
+        "_load_model",
+    ):
+        monkeypatch.setattr(learning, name, forbidden_learning)
+
+    body = dict(
+        seed(camera),
+        scope=scope,
+        burst_paths=[str(path) for path, _ in rows[:3]] if scope == "burst" else [],
+    )
+    if model_field is _OMIT:
+        body.pop("classification_model_path")
+    else:
+        body["classification_model_path"] = model_field
+
+    before = snapshot(db)
+    ids = [rows[i][1]["检测框"][0]["observation_id"] for i in (0, 1)]
+    manager = false_positive_jobs.FalsePositiveSearchJobs()
+    monkeypatch.setattr(false_positive_jobs, "get_job_manager", lambda: manager)
+    try:
+        searched = wait_search(client, post(client, FP + "search", body))
+        assert searched["state"] == "done", searched
+        review = post(client, FP + "review", body)
+        for result in (searched["result"], review):
+            candidates = {candidate["observation_id"]: candidate for candidate in result["candidates"]}
+            assert set(ids).issubset(candidates)
+            assert all(candidates[identifier]["species"] == "赤狐" for identifier in ids)
+            assert sum(candidate["seed"] for candidate in result["candidates"]) == 1
+
+        discarded = client.delete(FP + "review/" + review["review_id"])
+        assert discarded.status_code == 200, discarded.text[:400]
+        applied = post(
+            client,
+            FP + "apply",
+            {"review_id": searched["result"]["review_id"], "observation_ids": ids},
+        )
+        assert applied["count"] == 2 and snapshot(db) != before
+        after = snapshot(db)
+        for identifier, (path, data) in zip(ids, rows[:2]):
+            box = json.loads(after[path.name])["检测框"][0]
+            assert box["observation_id"] == identifier
+            assert box["边界框"] == data["检测框"][0]["边界框"]
+
+        revert_body = {"feedback_operation_id": applied["operation_id"]}
+        if model_field is not _OMIT:
+            revert_body["classification_model_path"] = model_field
+        reverted = post(client, BASE + "revert", revert_body)
+        assert reverted["restored_count"] == 2
+        assert snapshot(db) == before
+    finally:
+        manager.close(wait=True)
+    assert learning_calls == []
+
+
+def test_linked_empty_accepts_saved_detector_boxes_without_observations(camera):
+    client, directory, _, rows, db = camera
+    for _, data in rows[:3]:
+        data.clear()
+        data["检测框"] = [{"物种": "赤狐", "边界框": [60, 60, 130, 135],
+                          "event_id": "burst-1", "track_id": "burst-1:0"}]
+    _write_detection_db(directory, rows[:3])
+    before = snapshot(db)
+    path = rows[0][0]
+    first = services.preview_media_item(str(path), str(directory)).detection_boxes[0]
+    assert first["edit_id"].startswith("box:")
+    review = post(client, FP + "review", {
+        "input_path": str(directory), "file_path": str(path),
+        "observation_id": first["edit_id"], "bbox": first["bbox"],
+        "scope": "burst", "burst_paths": [str(file) for file, _ in rows[:3]],
+    })
+    ids = [entry["observation_id"] for entry in review["candidates"]]
+    assert len(ids) == 3 and all(key.startswith("box:") for key in ids)
+    applied = post(client, FP + "apply", {"review_id": review["review_id"], "observation_ids": ids})
+    assert applied["count"] == 3
+    post(client, BASE + "revert", {"feedback_operation_id": applied["operation_id"]})
+    assert snapshot(db) == before
 
 
 def test_reject_stale_review_and_foreign_directory(camera):

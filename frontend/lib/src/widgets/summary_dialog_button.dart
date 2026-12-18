@@ -1,7 +1,11 @@
 import 'package:flutter/material.dart';
 
 class SummaryDialogButton extends StatelessWidget {
-  const SummaryDialogButton({required this.summary, required this.onPressed});
+  const SummaryDialogButton({
+    required this.summary,
+    required this.onPressed,
+    super.key,
+  });
 
   final String summary;
   final VoidCallback? onPressed;
@@ -15,8 +19,7 @@ class SummaryDialogButton extends StatelessWidget {
       style: TextButton.styleFrom(
         foregroundColor: scheme.primary,
         disabledForegroundColor: scheme.onSurfaceVariant,
-        minimumSize: Size.zero,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(48, 48),
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
         alignment: Alignment.centerRight,
         textStyle: Theme.of(

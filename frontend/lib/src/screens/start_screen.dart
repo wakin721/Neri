@@ -1,12 +1,19 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../models/job.dart';
+import '../models/model_acceleration.dart';
 import '../models/settings.dart';
 import '../models/video_processing_mode.dart';
 import '../widgets/app_menu_style.dart';
-import '../widgets/input_folder_field.dart';
 import '../widgets/expressive_action_button.dart';
+import '../widgets/expressive_dialog.dart';
+import '../widgets/rounded_scroll_viewport.dart';
+import '../widgets/habitat_banner.dart';
+import '../widgets/input_folder_field.dart';
+import '../widgets/onboarding.dart' show OnboardingTargets;
 import '../widgets/section_card.dart';
 
 const _defaultModelDirectory = 'res/model/detect';
@@ -22,12 +29,7 @@ ModelInfo? _classificationModelForPath(NeriSettings? settings, String? path) {
 }
 
 ModelInfo? _detectionModelForPath(NeriSettings? settings, String? path) {
-  final target = path?.trim() ?? '';
-  if (target.isEmpty) return null;
-  for (final model in settings?.availableModels ?? const <ModelInfo>[]) {
-    if (model.path == target || model.checkpointPath == target) return model;
-  }
-  return null;
+  return detectionModelForPath(settings, path);
 }
 
 String _modelSelectorHelperText({
@@ -95,6 +97,7 @@ List<DropdownMenuEntry<String>> _modelDropdownEntries(List<ModelInfo> models) {
 
 class StartScreen extends StatelessWidget {
   const StartScreen({
+    this.guideTargets,
     required this.settings,
     required this.inputController,
     required this.selectedModelPath,
@@ -127,6 +130,7 @@ class StartScreen extends StatelessWidget {
     super.key,
   });
 
+  final OnboardingTargets? guideTargets;
   final NeriSettings? settings;
   final TextEditingController inputController;
   final String? selectedModelPath;
@@ -161,34 +165,49 @@ class StartScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final detectionSettingsEnabled =
         settings == null || settings!.detectionReady;
-    return ListView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.all(16),
-      children: [
-        _HeroPanel(colorScheme: Theme.of(context).colorScheme),
-        _CreateJobCard(
-          settings: settings,
-          detectionSettingsEnabled: detectionSettingsEnabled,
-          inputController: inputController,
-          selectedModelPath: selectedModelPath,
-          onModelChanged: onModelChanged,
-          selectedClassificationModelPath: selectedClassificationModelPath,
-          onClassificationModelChanged: onClassificationModelChanged,
-          videoMode: videoMode,
-          onVideoModeChanged: onVideoModeChanged,
-          vidStride: vidStride,
-          onVidStrideChanged: onVidStrideChanged,
-          useFp16: useFp16,
-          onUseFp16Changed: onUseFp16Changed,
-          confidence: confidence,
-          onConfidenceChanged: onConfidenceChanged,
-          iou: iou,
-          onIouChanged: onIouChanged,
-          submitting: submitting,
-          onCreateJob: onCreateJob,
-          historyButton: _TaskHistoryButton(source: this),
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1320),
+          child: RoundedScrollViewport.singleChild(
+            radius: 20,
+            physics: const AlwaysScrollableScrollPhysics(),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const HabitatBanner(),
+                const SizedBox(height: 16),
+                _TaskComposer(
+                  guideTargets: guideTargets,
+                  settings: settings,
+                  detectionSettingsEnabled: detectionSettingsEnabled,
+                  inputController: inputController,
+                  selectedModelPath: selectedModelPath,
+                  onModelChanged: onModelChanged,
+                  selectedClassificationModelPath:
+                      selectedClassificationModelPath,
+                  onClassificationModelChanged: onClassificationModelChanged,
+                  videoMode: videoMode,
+                  onVideoModeChanged: onVideoModeChanged,
+                  vidStride: vidStride,
+                  onVidStrideChanged: onVidStrideChanged,
+                  useFp16: useFp16,
+                  onUseFp16Changed: onUseFp16Changed,
+                  confidence: confidence,
+                  onConfidenceChanged: onConfidenceChanged,
+                  iou: iou,
+                  onIouChanged: onIouChanged,
+                  submitting: submitting,
+                  onCreateJob: onCreateJob,
+                  historyButton: _TaskHistoryButton(source: this),
+                ),
+              ],
+            ),
+          ),
         ),
-      ],
+      ),
     );
   }
 }
@@ -233,78 +252,58 @@ class _TaskHistoryButtonState extends State<_TaskHistoryButton> {
 
   Future<void> _showHistory() async {
     if (_dialogRoute != null) return;
+    HapticFeedback.lightImpact();
     _snapshot.value = widget.source;
     final scrollController = ScrollController();
     final expandedJobIds = <String>{};
     final route = DialogRoute<void>(
       context: context,
-      builder: (dialogContext) => Dialog(
-        insetPadding: const EdgeInsets.all(16),
-        clipBehavior: Clip.antiAlias,
-        child: SizedBox(
-          width: 960,
-          height: MediaQuery.sizeOf(dialogContext).height * 0.85,
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(24, 12, 12, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '任务历史',
-                        style: Theme.of(dialogContext).textTheme.titleLarge,
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: '关闭任务历史',
-                      onPressed: () => Navigator.of(dialogContext).pop(),
-                      icon: const Icon(Icons.close_rounded),
-                    ),
-                  ],
+      builder: (dialogContext) => ValueListenableBuilder<StartScreen>(
+        valueListenable: _snapshot,
+        builder: (context, source, _) {
+          final fullHeight = MediaQuery.sizeOf(context).height * 0.85;
+          final height = source.jobs.isEmpty
+              ? math.min(fullHeight, 380.0)
+              : fullHeight;
+          return Dialog(
+            insetPadding: const EdgeInsets.all(16),
+            clipBehavior: Clip.none,
+            backgroundColor: Colors.transparent,
+            shadowColor: Colors.transparent,
+            surfaceTintColor: Colors.transparent,
+            elevation: 0,
+            child: SizedBox(
+              width: 960,
+              height: height,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: _JobsCard(
+                  scrollController: scrollController,
+                  onClose: () => Navigator.of(dialogContext).pop(),
+                  jobs: source.jobs,
+                  expandedJobIds: expandedJobIds,
+                  onCancelJob: source.onCancelJob,
+                  onResumeJob: source.onResumeJob,
+                  onDeleteJob: source.onDeleteJob,
+                  onClearJobs: source.onClearJobs,
+                  pendingStartJobIds: source.pendingStartJobIds,
+                  pendingStopJobIds: source.pendingStopJobIds,
+                  onJobExpansionChanged: (job, expanded) {
+                    if (expanded) {
+                      expandedJobIds.add(job.id);
+                    } else {
+                      expandedJobIds.remove(job.id);
+                    }
+                    source.onJobExpansionChanged?.call(job, expanded);
+                  },
+                  onRetryJobDetails: source.onRetryJobDetails,
+                  loadingJobDetailIds: source.loadingJobDetailIds,
+                  failedJobDetailIds: source.failedJobDetailIds,
                 ),
               ),
-              const Divider(height: 1),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Scrollbar(
-                    controller: scrollController,
-                    thumbVisibility: true,
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ValueListenableBuilder<StartScreen>(
-                        valueListenable: _snapshot,
-                        builder: (context, source, _) => _JobsCard(
-                          scrollController: scrollController,
-                          jobs: source.jobs,
-                          expandedJobIds: expandedJobIds,
-                          onCancelJob: source.onCancelJob,
-                          onResumeJob: source.onResumeJob,
-                          onDeleteJob: source.onDeleteJob,
-                          onClearJobs: source.onClearJobs,
-                          pendingStartJobIds: source.pendingStartJobIds,
-                          pendingStopJobIds: source.pendingStopJobIds,
-                          onJobExpansionChanged: (job, expanded) {
-                            if (expanded) {
-                              expandedJobIds.add(job.id);
-                            } else {
-                              expandedJobIds.remove(job.id);
-                            }
-                            source.onJobExpansionChanged?.call(job, expanded);
-                          },
-                          onRetryJobDetails: source.onRetryJobDetails,
-                          loadingJobDetailIds: source.loadingJobDetailIds,
-                          failedJobDetailIds: source.failedJobDetailIds,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
+            ),
+          );
+        },
       ),
     );
     _dialogRoute = route;
@@ -324,72 +323,31 @@ class _TaskHistoryButtonState extends State<_TaskHistoryButton> {
   }
 
   @override
-  Widget build(BuildContext context) => IconButton.filledTonal(
-    tooltip: '任务历史',
-    onPressed: _showHistory,
-    style: IconButton.styleFrom(
-      fixedSize: const Size.square(48),
-      shape: const CircleBorder(),
-    ),
-    icon: const Icon(Icons.history_rounded),
-  );
-}
-
-class _HeroPanel extends StatelessWidget {
-  const _HeroPanel({required this.colorScheme});
-
-  final ColorScheme colorScheme;
-
-  @override
   Widget build(BuildContext context) {
-    return Card.filled(
-      margin: const EdgeInsets.only(bottom: 16),
-      color: colorScheme.primaryContainer,
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: colorScheme.primary,
-                borderRadius: const BorderRadius.only(
-                  topLeft: Radius.circular(28),
-                  topRight: Radius.circular(28),
-                  bottomLeft: Radius.circular(8),
-                  bottomRight: Radius.circular(28),
-                ),
-              ),
-              child: Icon(
-                Icons.camera_outdoor_rounded,
-                size: 32,
-                color: colorScheme.onPrimary,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              '红外相机影像智能处理',
-              style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                color: colorScheme.onPrimaryContainer,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Neri: NERI Enables Rapid Identification',
-              style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                color: colorScheme.onPrimaryContainer,
-              ),
-            ),
-          ],
+    final running = widget.source.jobs.where((job) => job.isActive).length;
+    return IconButton.filledTonal(
+      tooltip: '任务历史',
+      onPressed: _showHistory,
+      style: IconButton.styleFrom(
+        fixedSize: const Size.square(56),
+        shape: const CircleBorder(),
+      ),
+      icon: Badge.count(
+        count: running,
+        offset: const Offset(0, -6),
+        isLabelVisible: running > 0,
+        child: Icon(
+          Icons.history_rounded,
+          semanticLabel: running == 0 ? null : '排队或处理中：$running 个任务',
         ),
       ),
     );
   }
 }
 
-class _CreateJobCard extends StatelessWidget {
-  const _CreateJobCard({
+class _TaskComposer extends StatelessWidget {
+  const _TaskComposer({
+    required this.guideTargets,
     required this.settings,
     required this.detectionSettingsEnabled,
     required this.inputController,
@@ -413,6 +371,7 @@ class _CreateJobCard extends StatelessWidget {
   });
 
   final NeriSettings? settings;
+  final OnboardingTargets? guideTargets;
   final bool detectionSettingsEnabled;
   final TextEditingController inputController;
   final String? selectedModelPath;
@@ -435,28 +394,99 @@ class _CreateJobCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final fp16Enabled =
-        detectionSettingsEnabled && settings?.gpuAvailable == true;
+    final accelerationMode = modelAccelerationModeFromSettings(settings);
+    final accelerationPreview = resolveModelAccelerationPreview(
+      settings: settings,
+      configuredMode: accelerationMode,
+      selectedModelPath: selectedModelPath,
+    );
+    final tensorRtActive = accelerationPreview.tensorRtActive;
     final classificationInfo = _classificationModelForPath(
       settings,
       selectedClassificationModelPath,
     );
+    final hasDetector = selectedModelPath?.trim().isNotEmpty == true;
+    final hasClassifier =
+        selectedClassificationModelPath?.trim().isNotEmpty == true;
     final dinoNeedsDetector =
-        classificationInfo?.requiresDetector == true &&
-        (selectedModelPath == null || selectedModelPath!.isEmpty);
-    return SectionCard(
+        classificationInfo?.requiresDetector == true && !hasDetector;
+    final liteRtOnly =
+        settings?.litertAvailable == true &&
+        settings?.detectionReady == true &&
+        (settings?.pytorchAvailable == false ||
+            (settings?.missingYoloDependencies.isNotEmpty ?? false));
+    final guidance = switch ((hasDetector, hasClassifier)) {
+      _ when !detectionSettingsEnabled => '检测环境尚未就绪，请在设置中检查模型和依赖。',
+      _ when dinoNeedsDetector =>
+        '${classificationInfo?.rawName ?? '联合分类模型'} 必须同时选择探测模型后才能开始处理。',
+      _ when liteRtOnly =>
+        classificationInfo?.encoderBackend == 'litert'
+            ? '使用内置 LiteRT 模型在本机进行目标探测与物种分类。'
+            : '当前使用 LiteRT 本地探测；选择内置分类模型可启用物种识别。',
+      (false, false) => '开始处理前，请至少选择一个探测模型或分类模型。',
+      (true, false) => '仅使用探测模型。选择分类模型后，还可识别物种。',
+      (false, true) => '仅使用分类模型，对整张图像进行分类。',
+      (true, true) => '先定位图像中的目标，再识别目标的物种。',
+    };
+    final colors = Theme.of(context).colorScheme;
+    final source = SectionCard(
+      key: const ValueKey('task-source'),
       title: '新建处理任务',
-      subtitle: '可选择根目录批量处理，也可选择单个子目录；包含所选目录中的所有子目录。',
-      icon: Icons.playlist_add_rounded,
+      subtitle: '选择根目录或单个子目录，自动包含下级目录。',
+      icon: Icons.create_new_folder_outlined,
+      footer: Semantics(
+        liveRegion: true,
+        container: true,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 44),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          decoration: BoxDecoration(
+            color: dinoNeedsDetector
+                ? colors.errorContainer
+                : colors.surfaceContainer,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                dinoNeedsDetector
+                    ? Icons.error_outline_rounded
+                    : Icons.info_outline_rounded,
+                size: 20,
+                color: dinoNeedsDetector
+                    ? colors.onErrorContainer
+                    : colors.primary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  guidance,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: dinoNeedsDetector
+                        ? colors.onErrorContainer
+                        : colors.onSurface,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
       child: Column(
         children: [
-          InputFolderField(controller: inputController),
-          const SizedBox(height: 12),
+          InputFolderField(
+            key: guideTargets?.folder,
+            controller: inputController,
+          ),
+          const SizedBox(height: 16),
           _StartOptionGrid(
+            key: guideTargets?.models,
             settings: settings,
             enabled: detectionSettingsEnabled,
             selectedModelPath: selectedModelPath,
             onChanged: onModelChanged,
+            modelAcceleration: accelerationMode,
+            tensorRtActive: tensorRtActive,
             selectedClassificationModelPath: selectedClassificationModelPath,
             onClassificationModelChanged: onClassificationModelChanged,
             videoMode: videoMode,
@@ -464,86 +494,106 @@ class _CreateJobCard extends StatelessWidget {
             vidStride: vidStride,
             onVidStrideChanged: onVidStrideChanged,
           ),
-          if (settings?.litertAvailable == true &&
-              settings?.detectionReady == true &&
-              (settings?.pytorchAvailable == false ||
-                  (settings?.missingYoloDependencies.isNotEmpty ?? false))) ...[
-            const SizedBox(height: 8),
-            Text(
-              classificationInfo?.encoderBackend == 'litert'
-                  ? '使用内置 LiteRT 模型在本机进行目标探测与物种分类。'
-                  : '当前使用 LiteRT 本地探测；选择内置分类模型可启用物种识别。',
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-          if (dinoNeedsDetector) ...[
-            const SizedBox(height: 8),
-            Text(
-              '${classificationInfo?.rawName ?? '联合分类模型'} 必须同时选择探测模型后才能开始处理。',
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-          ],
-          const SizedBox(height: 12),
-          SwitchListTile(
-            value: fp16Enabled && useFp16,
-            onChanged: fp16Enabled ? onUseFp16Changed : null,
-            title: const Text('使用 FP16 加速'),
-            subtitle: Text(
-              fp16Enabled
-                  ? '加速 GPU 检测'
-                  : '未检测到可用的 NVIDIA GPU，已禁用 FP16',
-            ),
-          ),
-          _ProcessingSlider(
-            label: '置信度阈值',
-            value: confidence,
-            onChanged: detectionSettingsEnabled ? onConfidenceChanged : null,
-          ),
-          _ProcessingSlider(
-            label: 'IOU 阈值',
-            value: iou,
-            onChanged: detectionSettingsEnabled ? onIouChanged : null,
-          ),
-          const SizedBox(height: 8),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Flexible(
-                child: ExpressiveActionButton(
-                  onPressed:
-                      submitting ||
-                          dinoNeedsDetector ||
-                          !detectionSettingsEnabled
-                      ? null
-                      : onCreateJob,
-                  icon: submitting
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.play_arrow_rounded),
-                  label: Text(submitting ? '提交中...' : '开始处理'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              historyButton,
-            ],
-          ),
         ],
       ),
+    );
+
+    final parameters = SectionCard(
+      key: const ValueKey('task-parameters'),
+      title: '处理参数',
+      icon: Icons.tune_rounded,
+      footer: Row(
+        key: guideTargets?.run,
+        children: [
+          Expanded(
+            child: ExpressiveActionButton(
+              onPressed:
+                  submitting || dinoNeedsDetector || !detectionSettingsEnabled
+                  ? null
+                  : onCreateJob,
+              icon: submitting
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.play_arrow_rounded),
+              label: Text(submitting ? '提交中...' : '开始处理'),
+            ),
+          ),
+          const SizedBox(width: 12),
+          historyButton,
+        ],
+      ),
+      child: Material(
+        color: colors.surfaceContainer,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+          child: Column(
+            children: [
+              ListTile(
+                key: const ValueKey('current-detection-backend'),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                leading: const Icon(Icons.bolt_rounded),
+                title: Text(accelerationPreview.currentBackendText(useFp16)),
+              ),
+              Divider(
+                height: 1,
+                indent: 4,
+                endIndent: 4,
+                color: colors.outlineVariant,
+              ),
+              const SizedBox(height: 8),
+              _ProcessingSlider(
+                label: '置信度阈值',
+                value: confidence,
+                onChanged: detectionSettingsEnabled
+                    ? onConfidenceChanged
+                    : null,
+              ),
+              _ProcessingSlider(
+                label: 'IOU 阈值',
+                value: iou,
+                onChanged: detectionSettingsEnabled ? onIouChanged : null,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+        final wide = constraints.maxWidth >= 920 * scale.clamp(1.0, 1.35);
+        // Keep both subtrees mounted when the window crosses the breakpoint.
+        return Flex(
+          direction: wide ? Axis.horizontal : Axis.vertical,
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: wide
+              ? CrossAxisAlignment.start
+              : CrossAxisAlignment.stretch,
+          spacing: 16,
+          children: [
+            Flexible(flex: wide ? 3 : 0, child: source),
+            Flexible(flex: wide ? 2 : 0, child: parameters),
+          ],
+        );
+      },
     );
   }
 }
 
 class _StartOptionGrid extends StatelessWidget {
   const _StartOptionGrid({
+    super.key,
     required this.settings,
     required this.enabled,
     required this.selectedModelPath,
     required this.onChanged,
+    required this.modelAcceleration,
+    required this.tensorRtActive,
     required this.selectedClassificationModelPath,
     required this.onClassificationModelChanged,
     required this.videoMode,
@@ -556,6 +606,8 @@ class _StartOptionGrid extends StatelessWidget {
   final bool enabled;
   final String? selectedModelPath;
   final ValueChanged<String?> onChanged;
+  final String modelAcceleration;
+  final bool tensorRtActive;
   final String? selectedClassificationModelPath;
   final ValueChanged<String?> onClassificationModelChanged;
   final String videoMode;
@@ -570,15 +622,17 @@ class _StartOptionGrid extends StatelessWidget {
       selectedClassificationModelPath,
     );
     final detectionInfo = _detectionModelForPath(settings, selectedModelPath);
-    final videoInfo = classificationInfo ?? detectionInfo;
+    final supportsVideoAll =
+        (tensorRtActive || (detectionInfo?.supportsVideoAll ?? true)) &&
+        (classificationInfo?.supportsVideoAll ?? true);
+    final supportsVideoFast =
+        (tensorRtActive || (detectionInfo?.supportsVideoFast ?? true)) &&
+        (classificationInfo?.supportsVideoFast ?? true);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final columns = constraints.maxWidth >= 1040
-            ? 4
-            : constraints.maxWidth >= 620
-            ? 2
-            : 1;
-        const spacing = 12.0;
+        final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+        final columns = constraints.maxWidth >= 490 * scale ? 2 : 1;
+        const spacing = 16.0;
         final itemWidth =
             (constraints.maxWidth - spacing * (columns - 1)) / columns;
         return Wrap(
@@ -589,6 +643,7 @@ class _StartOptionGrid extends StatelessWidget {
               width: itemWidth,
               child: _ModelSelector(
                 settings: settings,
+                modelAcceleration: modelAcceleration,
                 enabled: enabled,
                 selectedModelPath: selectedModelPath,
                 onChanged: onChanged,
@@ -609,9 +664,11 @@ class _StartOptionGrid extends StatelessWidget {
               child: _VideoModeSelector(
                 enabled: enabled,
                 videoMode: videoMode,
-                supportsVideoAll: videoInfo?.supportsVideoAll ?? true,
-                supportsVideoFast: videoInfo?.supportsVideoFast ?? true,
+                supportsVideoAll: supportsVideoAll,
+                supportsVideoFast: supportsVideoFast,
                 isDino: classificationInfo?.isDino == true,
+                classifiesByTrack:
+                    classificationInfo?.inferenceRecipe == 'tgef',
                 onChanged: onVideoModeChanged,
               ),
             ),
@@ -634,19 +691,24 @@ class _StartOptionGrid extends StatelessWidget {
 class _ModelSelector extends StatelessWidget {
   const _ModelSelector({
     required this.settings,
+    required this.modelAcceleration,
     required this.enabled,
     required this.selectedModelPath,
     required this.onChanged,
   });
 
   final NeriSettings? settings;
+  final String modelAcceleration;
   final bool enabled;
   final String? selectedModelPath;
   final ValueChanged<String?> onChanged;
 
   @override
   Widget build(BuildContext context) {
-    final models = settings?.availableModels ?? const <ModelInfo>[];
+    final models = detectionModelsForSelection(
+      settings,
+      mode: modelAcceleration,
+    );
     final modelDirectory = settings?.modelDirectory ?? _defaultModelDirectory;
     final selectedValue =
         selectedModelPath == null || selectedModelPath!.isEmpty
@@ -722,6 +784,7 @@ class _VideoModeSelector extends StatelessWidget {
     required this.supportsVideoAll,
     required this.supportsVideoFast,
     required this.isDino,
+    required this.classifiesByTrack,
     required this.onChanged,
   });
 
@@ -730,6 +793,7 @@ class _VideoModeSelector extends StatelessWidget {
   final bool supportsVideoAll;
   final bool supportsVideoFast;
   final bool isDino;
+  final bool classifiesByTrack;
   final ValueChanged<String> onChanged;
 
   @override
@@ -744,8 +808,10 @@ class _VideoModeSelector extends StatelessWidget {
         : normalized;
     final helperText = !supportsVideoFast && !supportsVideoAll
         ? '所选分类模型处理完整照片序列，任务中跳过视频'
-        : isDino
+        : isDino && !supportsVideoAll
         ? '当前联合模型仅支持抽帧快速识别或跳过视频'
+        : selectedValue == videoProcessingModeAll && classifiesByTrack
+        ? '全部识别先追踪视频，再按轨迹分类'
         : switch (selectedValue) {
             videoProcessingModeFast => '抽帧批量识别',
             videoProcessingModeSkip => '任务中忽略视频文件',
@@ -802,7 +868,9 @@ class _VideoStrideSelector extends StatelessWidget {
       enabled: enabled,
       label: '视频跳帧',
       helperText: videoProcessingEnabled(videoMode)
-          ? '快速识别包含首帧、中间帧和末帧；全部识别使用帧间隔'
+          ? videoMode == videoProcessingModeFast
+                ? '保留首帧、中间帧和末帧'
+                : '按所选帧间隔追踪目标'
           : '跳过视频时不可用',
       leadingIcon: const Icon(Icons.skip_next_rounded),
       options: [
@@ -829,18 +897,48 @@ class _ProcessingSlider extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final number = value.toStringAsFixed(2);
+    return Column(
       children: [
-        SizedBox(width: 96, child: Text(label)),
-        Expanded(
+        Row(
+          children: [
+            Expanded(child: Text(label, style: theme.textTheme.titleMedium)),
+            ExcludeSemantics(
+              child: DecoratedBox(
+                decoration: ShapeDecoration(
+                  shape: const StadiumBorder(),
+                  color: scheme.secondaryContainer,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    number,
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: scheme.onSecondaryContainer,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        Semantics(
+          label: label,
           child: Slider(
             value: value,
             divisions: 100,
-            label: value.toStringAsFixed(2),
+            label: number,
+            semanticFormatterCallback: (n) => n.toStringAsFixed(2),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
             onChanged: onChanged,
           ),
         ),
-        Text(value.toStringAsFixed(2)),
       ],
     );
   }
@@ -849,6 +947,7 @@ class _ProcessingSlider extends StatelessWidget {
 class _JobsCard extends StatelessWidget {
   const _JobsCard({
     required this.scrollController,
+    required this.onClose,
     required this.jobs,
     required this.expandedJobIds,
     required this.onCancelJob,
@@ -864,6 +963,7 @@ class _JobsCard extends StatelessWidget {
   });
 
   final ScrollController scrollController;
+  final VoidCallback onClose;
   final List<ProcessingJob> jobs;
   final Set<String> expandedJobIds;
   final void Function(ProcessingJob, bool)? onJobExpansionChanged;
@@ -879,49 +979,138 @@ class _JobsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final jobIndices = {
-      for (var i = 0; i < jobs.length; i++) jobs[i].id: i + 1,
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final rowIndices = {
+      for (var i = 0; i < jobs.length; i++) 'job-row-${jobs[i].id}': i + 1,
     };
     return Card.filled(
+      margin: EdgeInsets.zero,
       color: scheme.surfaceContainerLow,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.all(Radius.circular(28)),
       ),
       clipBehavior: Clip.antiAlias,
-      child: ScrollConfiguration(
-        behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-        child: CustomScrollView(
-          key: const PageStorageKey('task-history-scroll'),
-          controller: scrollController,
-          slivers: [
-            SliverPadding(
-              padding: const EdgeInsets.all(20),
-              sliver: SliverList.builder(
-                itemCount: jobs.length + 2,
-                findChildIndexCallback: (key) => key is PageStorageKey<String>
-                    ? jobIndices[key.value]
-                    : null,
-                itemBuilder: (context, index) {
-                  if (index == 0) return _buildHeader(context);
-                  if (index <= jobs.length) {
-                    return _buildJobTile(context, jobs[index - 1]);
-                  }
-                  return jobs.isEmpty
-                      ? const Text('创建任务后，处理进度和识别结果会显示在这里。')
-                      : Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: OutlinedButton.icon(
-                            onPressed: () => _confirmClearJobs(context),
-                            icon: const Icon(Icons.delete_sweep_outlined),
-                            label: const Text('清除所有任务'),
+      child: Column(
+        children: [
+          _buildDialogHeader(context),
+          Divider(height: 1, color: scheme.outlineVariant),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: ScrollConfiguration(
+                behavior: ScrollConfiguration.of(
+                  context,
+                ).copyWith(scrollbars: false),
+                child: Scrollbar(
+                  controller: scrollController,
+                  thumbVisibility: true,
+                  child: RoundedScrollViewport(
+                    inset: const EdgeInsets.symmetric(horizontal: 8),
+                    radius: 20,
+                    child: CustomScrollView(
+                      key: const PageStorageKey('task-history-scroll'),
+                      controller: scrollController,
+                      slivers: [
+                        SliverPadding(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          sliver: SliverList.builder(
+                            itemCount: jobs.length + 2,
+                            findChildIndexCallback: (key) =>
+                                key is ValueKey<String>
+                                ? rowIndices[key.value]
+                                : null,
+                            itemBuilder: (context, index) {
+                              if (index == 0) return _buildHeader(context);
+                              if (index <= jobs.length) {
+                                final job = jobs[index - 1];
+                                return Padding(
+                                  key: ValueKey<String>('job-row-${job.id}'),
+                                  padding: const EdgeInsets.only(bottom: 12),
+                                  child: _buildJobTile(context, job),
+                                );
+                              }
+                              if (jobs.isEmpty) {
+                                return _buildEmptyState(context);
+                              }
+                              return Align(
+                                alignment: AlignmentDirectional.centerEnd,
+                                child: OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: scheme.error,
+                                    side: BorderSide(
+                                      color: scheme.outlineVariant,
+                                    ),
+                                  ),
+                                  onPressed: () => _confirmClearJobs(context),
+                                  icon: const Icon(Icons.delete_sweep_outlined),
+                                  label: const Text('清除所有任务'),
+                                ),
+                              );
+                            },
                           ),
-                        );
-                },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDialogHeader(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final running = jobs.where((job) => job.isActive).length;
+    final completed = jobs.where((job) => job.state == 'completed').length;
+    final failed = jobs.where((job) => job.state == 'failed').length;
+    final summary = jobs.isEmpty
+        ? '暂无任务记录'
+        : [
+            '共 ${jobs.length} 项',
+            if (running > 0) '$running 项进行中',
+            if (completed > 0) '$completed 项已完成',
+            if (failed > 0) '$failed 项失败',
+          ].join(' · ');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 20, 12, 16),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const NeriDialogTitle(
+                  icon: Icons.history_rounded,
+                  title: '任务历史',
+                ),
+                const SizedBox(height: 8),
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 58),
+                  child: Text(
+                    summary,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            tooltip: '关闭任务历史',
+            onPressed: onClose,
+            icon: const Icon(Icons.close_rounded),
+          ),
+        ],
       ),
     );
   }
@@ -930,31 +1119,40 @@ class _JobsCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 20),
+      padding: const EdgeInsets.only(bottom: 16),
       child: Row(
         children: [
           Container(
-            width: 44,
-            height: 44,
+            width: 36,
+            height: 36,
             decoration: BoxDecoration(
-              color: scheme.primaryContainer,
-              borderRadius: BorderRadius.circular(16),
+              color: scheme.secondaryContainer,
+              borderRadius: BorderRadius.circular(12),
             ),
             child: Icon(
               Icons.insights_rounded,
-              color: scheme.onPrimaryContainer,
+              size: 20,
+              color: scheme.onSecondaryContainer,
             ),
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 10),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('任务进度', style: theme.textTheme.titleLarge),
-                const SizedBox(height: 4),
+                Semantics(
+                  header: true,
+                  child: Text(
+                    '任务进度',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 2),
                 Text(
                   jobs.isEmpty ? '暂无任务' : '自动每 2 秒刷新一次',
-                  style: theme.textTheme.bodyMedium?.copyWith(
+                  style: theme.textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
                 ),
@@ -966,67 +1164,176 @@ class _JobsCard extends StatelessWidget {
     );
   }
 
+  Widget _buildEmptyState(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              color: scheme.secondaryContainer,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Icon(
+              Icons.history_toggle_off_rounded,
+              color: scheme.onSecondaryContainer,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            '创建任务后，处理进度和识别结果会显示在这里。',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildJobTile(BuildContext context, ProcessingJob job) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final runtimeText = _jobRuntimeText(job);
+    final palette = _jobStatePalette(scheme, job.state);
+    final compact =
+        MediaQuery.sizeOf(context).width < 620 ||
+        MediaQuery.textScalerOf(context).scale(14) > 17.5;
+    final countPill = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: ShapeDecoration(
+        shape: const StadiumBorder(),
+        color: palette.$1,
+      ),
+      child: Text(
+        '${job.processed}/${job.total}',
+        style: theme.textTheme.labelLarge?.copyWith(
+          color: palette.$2,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+    final actionButtons = <Widget>[
+      if (job.isActive)
+        IconButton(
+          tooltip: '停止任务',
+          color: scheme.error,
+          onPressed: () => onCancelJob(job),
+          icon: const Icon(Icons.stop_circle_outlined),
+        )
+      else if (job.canResume || job.canRetryFailed)
+        IconButton(
+          tooltip: job.canRetryFailed ? '重试失败文件' : '继续任务',
+          color: scheme.primary,
+          onPressed: () => onResumeJob(job),
+          icon: const Icon(Icons.play_circle_outline_rounded),
+        ),
+      IconButton(
+        tooltip: '删除任务',
+        color: scheme.onSurfaceVariant,
+        onPressed: () => _confirmDeleteJob(context, job),
+        icon: const Icon(Icons.delete_outline_rounded),
+      ),
+    ];
+    final subtitle = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (job.message.isNotEmpty) ...[
+          Text(job.message, maxLines: 1, overflow: TextOverflow.ellipsis),
+          const SizedBox(height: 8),
+        ],
+        LinearProgressIndicator(
+          value: _jobProgressValue(job),
+          minHeight: 5,
+          borderRadius: BorderRadius.circular(8),
+          color: palette.$2,
+          backgroundColor: palette.$1,
+        ),
+        if (runtimeText.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(
+            runtimeText,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+        if (compact) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [countPill, ...actionButtons],
+          ),
+        ],
+      ],
+    );
     return ExpansionTile(
       key: PageStorageKey<String>(job.id),
       // Restore expansion before the tile attaches its change listener.
       initiallyExpanded: expandedJobIds.contains(job.id),
       onExpansionChanged: (expanded) =>
           onJobExpansionChanged?.call(job, expanded),
-      leading: Icon(_jobIcon(job.state)),
-      title: Text(job.inputDir, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (job.message.isNotEmpty) ...[
-            Text(job.message, maxLines: 1, overflow: TextOverflow.ellipsis),
-            const SizedBox(height: 8),
-          ],
-          LinearProgressIndicator(value: _jobProgressValue(job)),
-          if (runtimeText.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Text(
-              runtimeText,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ],
-        ],
+      clipBehavior: Clip.antiAlias,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.all(Radius.circular(20)),
+        side: BorderSide.none,
       ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Chip(label: Text('${job.processed}/${job.total}')),
-          if (job.isActive) ...[
-            const SizedBox(width: 8),
-            IconButton(
-              tooltip: '停止任务',
-              onPressed: () => onCancelJob(job),
-              icon: const Icon(Icons.stop_circle_outlined),
-            ),
-          ] else if (job.canResume || job.canRetryFailed) ...[
-            const SizedBox(width: 8),
-            IconButton(
-              tooltip: job.canRetryFailed ? '重试失败文件' : '继续任务',
-              onPressed: () => onResumeJob(job),
-              icon: const Icon(Icons.play_circle_outline_rounded),
-            ),
-          ],
-          const SizedBox(width: 8),
-          IconButton(
-            tooltip: '删除任务',
-            onPressed: () => _confirmDeleteJob(context, job),
-            icon: const Icon(Icons.delete_outline_rounded),
-          ),
-        ],
+      collapsedShape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.all(Radius.circular(20)),
+        side: BorderSide.none,
       ),
-      children: [Builder(builder: (_) => _buildJobDetails(job))],
+      backgroundColor: scheme.surfaceContainer,
+      collapsedBackgroundColor: scheme.surfaceContainer,
+      iconColor: scheme.onSurfaceVariant,
+      collapsedIconColor: scheme.onSurfaceVariant,
+      tilePadding: const EdgeInsetsDirectional.fromSTEB(14, 8, 8, 8),
+      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      leading: Container(
+        width: 40,
+        height: 40,
+        decoration: BoxDecoration(
+          color: palette.$1,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Icon(_jobIcon(job.state), color: palette.$2, size: 21),
+      ),
+      title: Text(
+        job.inputDir,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.titleMedium?.copyWith(
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      subtitle: subtitle,
+      trailing: compact
+          ? null
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [countPill, ...actionButtons],
+            ),
+      children: [Builder(builder: (context) => _buildJobDetails(context, job))],
     );
   }
 
-  Widget _buildJobDetails(ProcessingJob job) {
+  Widget _buildJobDetails(BuildContext context, ProcessingJob job) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     const previewLimit = 12;
     final failedResults = <DetectionItem>[];
     final successfulResults = <DetectionItem>[];
@@ -1048,70 +1355,91 @@ class _JobsCard extends StatelessWidget {
     final knownFailureCount = job.failedCount > failedResultCount
         ? job.failedCount
         : failedResultCount;
-    return Column(
-      children: [
-        if (loadingJobDetailIds.contains(job.id))
-          const ListTile(
-            leading: SizedBox.square(
-              dimension: 20,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-            title: Text('正在加载任务结果'),
-          ),
-        if (failedJobDetailIds.contains(job.id))
-          ListTile(
-            title: const Text('任务结果加载失败'),
-            trailing: TextButton(
-              onPressed: () => onRetryJobDetails?.call(job),
-              child: const Text('重试'),
-            ),
-          ),
-        if (job.error != null)
-          ListTile(
-            leading: const Icon(Icons.error_outline_rounded),
-            title: Text(job.error!),
-          ),
-        if (job.state == 'completed' && knownFailureCount > 0)
-          ListTile(
-            leading: const Icon(Icons.warning_amber_rounded),
-            title: Text('$knownFailureCount 个文件处理失败'),
-            subtitle: job.canRetryFailed ? const Text('可仅重新处理这些失败文件') : null,
-            trailing: job.canRetryFailed
-                ? TextButton(
-                    onPressed: () => onResumeJob(job),
-                    child: const Text('重试失败文件'),
-                  )
-                : null,
-          ),
-        ...visibleResults.map((item) {
-          final error = item.error?.trim();
-          final hasError = error != null && error.isNotEmpty;
-          return ListTile(
-            leading: hasError ? const Icon(Icons.error_outline_rounded) : null,
-            title: Text(item.filename),
-            subtitle: Text(
-              hasError
-                  ? error
-                  : item.species.isEmpty
-                  ? (item.dateTaken ?? item.path)
-                  : item.species.join('、'),
-            ),
-            trailing: hasError || item.confidence == null
-                ? null
-                : Text(item.confidence!.toStringAsFixed(2)),
-          );
-        }),
-        if (hiddenFailureCount > 0)
-          ListTile(
-            leading: const Icon(Icons.error_outline_rounded),
-            title: Text('还有 $hiddenFailureCount 个失败文件未展开显示'),
-            subtitle: job.canRetryFailed
-                ? Text('“重试失败文件”会一次处理全部 $knownFailureCount 个失败项。')
-                : null,
-          )
-        else if (hiddenResultCount > 0)
-          ListTile(title: Text('还有 $hiddenResultCount 条结果未在此处展开显示。')),
-      ],
+    return Material(
+      color: scheme.surfaceContainerLowest,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Column(
+          children: [
+            if (loadingJobDetailIds.contains(job.id))
+              const ListTile(
+                contentPadding: EdgeInsets.symmetric(horizontal: 12),
+                leading: SizedBox.square(
+                  dimension: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                title: Text('正在加载任务结果'),
+              ),
+            if (failedJobDetailIds.contains(job.id))
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                title: const Text('任务结果加载失败'),
+                trailing: TextButton(
+                  onPressed: () => onRetryJobDetails?.call(job),
+                  child: const Text('重试'),
+                ),
+              ),
+            if (job.error != null)
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                leading: Icon(Icons.error_outline_rounded, color: scheme.error),
+                title: Text(job.error!),
+              ),
+            if (job.state == 'completed' && knownFailureCount > 0)
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                leading: Icon(Icons.warning_amber_rounded, color: scheme.error),
+                title: Text('$knownFailureCount 个文件处理失败'),
+                subtitle: job.canRetryFailed
+                    ? const Text('可仅重新处理这些失败文件')
+                    : null,
+                trailing: job.canRetryFailed
+                    ? TextButton(
+                        onPressed: () => onResumeJob(job),
+                        child: const Text('重试失败文件'),
+                      )
+                    : null,
+              ),
+            ...visibleResults.map((item) {
+              final error = item.error?.trim();
+              final hasError = error != null && error.isNotEmpty;
+              return ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                leading: hasError
+                    ? Icon(Icons.error_outline_rounded, color: scheme.error)
+                    : null,
+                title: Text(item.filename),
+                subtitle: Text(
+                  hasError
+                      ? error
+                      : item.species.isEmpty
+                      ? (item.dateTaken ?? item.path)
+                      : item.species.join('、'),
+                ),
+                trailing: hasError || item.confidence == null
+                    ? null
+                    : Text(item.confidence!.toStringAsFixed(2)),
+              );
+            }),
+            if (hiddenFailureCount > 0)
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                leading: Icon(Icons.error_outline_rounded, color: scheme.error),
+                title: Text('还有 $hiddenFailureCount 个失败文件未展开显示'),
+                subtitle: job.canRetryFailed
+                    ? Text('“重试失败文件”会一次处理全部 $knownFailureCount 个失败项。')
+                    : null,
+              )
+            else if (hiddenResultCount > 0)
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                title: Text('还有 $hiddenResultCount 条结果未在此处展开显示。'),
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1174,6 +1502,15 @@ class _JobsCard extends StatelessWidget {
     };
   }
 
+  (Color, Color) _jobStatePalette(ColorScheme scheme, String state) {
+    return switch (state) {
+      'completed' => (scheme.tertiaryContainer, scheme.onTertiaryContainer),
+      'failed' => (scheme.errorContainer, scheme.onErrorContainer),
+      'running' => (scheme.primaryContainer, scheme.onPrimaryContainer),
+      _ => (scheme.secondaryContainer, scheme.onSecondaryContainer),
+    };
+  }
+
   Future<void> _confirmDeleteJob(
     BuildContext context,
     ProcessingJob job,
@@ -1182,24 +1519,70 @@ class _JobsCard extends StatelessWidget {
     final status = job.message.trim();
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除任务？'),
-        content: Text(
-          status.isEmpty
-              ? '将从任务进度中删除：\n$inputPath'
-              : '将从任务进度中删除：\n$inputPath\n\n当前状态：$status',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
+      builder: (context) {
+        final colors = Theme.of(context).colorScheme;
+        return AlertDialog(
+          scrollable: true,
+          title: const NeriDialogTitle(
+            icon: Icons.delete_outline_rounded,
+            title: '删除任务？',
+            danger: true,
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('删除'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: colors.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.folder_outlined,
+                        color: colors.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(child: Text('将从任务进度中删除：\n$inputPath')),
+                    ],
+                  ),
+                ),
+                if (status.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    '当前状态：$status',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: colors.error,
+                foregroundColor: colors.onError,
+              ),
+              onPressed: () {
+                HapticFeedback.lightImpact();
+                Navigator.of(context).pop(true);
+              },
+              child: const Text('删除'),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed == true) onDeleteJob(job);
   }
@@ -1207,20 +1590,62 @@ class _JobsCard extends StatelessWidget {
   Future<void> _confirmClearJobs(BuildContext context) async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('清除所有任务？'),
-        content: const Text('所有任务进度都会从列表中移除，正在运行的任务也会被停止。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
+      builder: (context) {
+        final colors = Theme.of(context).colorScheme;
+        return AlertDialog(
+          scrollable: true,
+          title: const NeriDialogTitle(
+            icon: Icons.delete_sweep_outlined,
+            title: '清除所有任务？',
+            danger: true,
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('清除'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: colors.errorContainer,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.warning_amber_rounded,
+                    color: colors.onErrorContainer,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      '所有任务进度都会从列表中移除，正在运行的任务也会被停止。',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: colors.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: colors.error,
+                foregroundColor: colors.onError,
+              ),
+              onPressed: () {
+                HapticFeedback.lightImpact();
+                Navigator.of(context).pop(true);
+              },
+              child: const Text('清除'),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed == true) onClearJobs();
   }

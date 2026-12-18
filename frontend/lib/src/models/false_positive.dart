@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 class FalsePositiveOtherBox {
   const FalsePositiveOtherBox({
     this.bbox = const <double>[],
@@ -37,6 +39,7 @@ class FalsePositiveCandidate {
     this.seed = false,
     this.frameIndex,
     this.previewPath,
+    this.previewBytes,
     this.otherBoxes = const <FalsePositiveOtherBox>[],
     this.onlyBox = false,
   });
@@ -70,6 +73,9 @@ class FalsePositiveCandidate {
   final bool seed;
   final int? frameIndex;
   final String? previewPath;
+
+  /// Optional in-memory source for local previews. Never sent to the backend.
+  final Uint8List? previewBytes;
   final List<FalsePositiveOtherBox> otherBoxes;
   final bool onlyBox;
 

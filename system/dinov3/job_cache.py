@@ -107,6 +107,7 @@ class DinoV3JobCache:
                 buffer = io.BytesIO()
                 np.save(buffer, features, allow_pickle=False)
                 metadata = [dict(box_index=c.box_index, bbox=list(c.bbox),
+                                 image_size=c.image_size,
                                  detection_confidence=c.detection_confidence,
                                  detector_category=c.detector_category,
                                  partzoom_data=c.partzoom_data,
@@ -152,6 +153,7 @@ class DinoV3JobCache:
                         detection_confidence=m["detection_confidence"], raw_embedding=f.copy(),
                         detector_category=m.get("detector_category"), partzoom_data=m.get("partzoom_data"),
                         sharpness=m.get("sharpness"),
+                        image_size=tuple(m["image_size"]) if m.get("image_size") else None,
                     ) for m, f in zip(metadata, features)]
                     if _path_key(item.path) != key or not self._validate(item, crops):
                         raise ValueError("Incomplete cached detection")

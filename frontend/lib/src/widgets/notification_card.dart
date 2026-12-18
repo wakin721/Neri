@@ -1,4 +1,20 @@
 import 'package:flutter/material.dart';
+import 'expressive_dialog.dart';
+
+/// In-window modals do not push a route. Keep notices below them, too.
+class NotificationPause extends InheritedWidget {
+  const NotificationPause({
+    required this.paused,
+    required super.child,
+    super.key,
+  });
+
+  final bool paused;
+
+  @override
+  bool updateShouldNotify(NotificationPause oldWidget) =>
+      oldWidget.paused != paused;
+}
 
 /// Registers a card in the root overlay's shared, scrollable notification lane.
 class NotificationCard extends StatefulWidget {
@@ -13,10 +29,14 @@ class NotificationCard extends StatefulWidget {
 class _NotificationCardState extends State<NotificationCard> {
   static final _lanes = Expando<_NotificationLane>();
   _NotificationLane? _lane;
+  bool _paused = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<NotificationPause>();
+    _paused = scope?.paused == true || ModalRoute.isCurrentOf(context) == false;
     _scheduleUpdate();
   }
 
@@ -33,7 +53,14 @@ class _NotificationCardState extends State<NotificationCard> {
       final lane = _lanes[overlay] ??= _NotificationLane(overlay);
       if (_lane != lane) _lane?.remove(this);
       _lane = lane;
-      lane.cards[this] = InheritedTheme.captureAll(context, widget.child);
+      // Keep the entry mounted so closing a dialog does not replay its spring.
+      lane.cards[this] = Offstage(
+        offstage: _paused,
+        child: ExcludeFocus(
+          excluding: _paused,
+          child: InheritedTheme.captureAll(context, widget.child),
+        ),
+      );
       lane.refresh();
     });
   }
@@ -95,7 +122,11 @@ class _NotificationLane {
                           const SizedBox(height: 12),
                         KeyedSubtree(
                           key: ObjectKey(entry.key),
-                          child: entry.value,
+                          child: NeriEntrance(
+                            offset: 16,
+                            initialScale: .97,
+                            child: entry.value,
+                          ),
                         ),
                       ],
                     ],

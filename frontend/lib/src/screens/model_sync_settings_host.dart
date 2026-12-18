@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../widgets/expressive_dialog.dart';
 import '../widgets/notification_card.dart';
 import '../widgets/settings_progress_indicator.dart';
 import '../api_client.dart';
@@ -30,7 +31,6 @@ class ModelSyncSettingsHost extends StatefulWidget {
 
 class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
   late ModelSyncController _controller;
-  OverlayEntry? _messageEntry;
   String? _dismissedStatusKey;
   String? _retryError;
   bool _retrying = false;
@@ -50,7 +50,6 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
         oldWidget.pollInterval != widget.pollInterval ||
         (oldWidget.enabled && !widget.enabled);
     if (configurationChanged) {
-      _removeMessageEntry();
       _controller.removeListener(_handleStatusChanged);
       _controller.dispose();
       _dismissedStatusKey = null;
@@ -62,7 +61,6 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
     }
     if (oldWidget.enabled != widget.enabled) {
       if (widget.enabled) unawaited(_loadStatus());
-      _syncMessageEntry();
     }
   }
 
@@ -101,7 +99,6 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
       _dismissedStatusKey = null;
     }
     setState(() => _retryError = null);
-    _syncMessageEntry();
   }
 
   String _statusKey(ModelSyncStatus status) {
@@ -122,23 +119,7 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
     return _controller.warning == null ? null : 'status-warning';
   }
 
-  void _syncMessageEntry() {
-    if (!mounted) return;
-    final key = _messageKey;
-    if (key == null || _dismissedStatusKey == key) {
-      _removeMessageEntry();
-      return;
-    }
-
-    if (_messageEntry == null) {
-      _messageEntry = OverlayEntry(builder: _buildMessageEntry);
-      Overlay.of(context, rootOverlay: true).insert(_messageEntry!);
-    } else {
-      _messageEntry!.markNeedsBuild();
-    }
-  }
-
-  Widget _buildMessageEntry(BuildContext context) {
+  Widget _buildMessage() {
     final key = _messageKey;
     if (key == null || _dismissedStatusKey == key) {
       return const SizedBox.shrink();
@@ -173,8 +154,7 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
   }
 
   void _dismissMessage() {
-    _dismissedStatusKey = _messageKey;
-    _removeMessageEntry();
+    setState(() => _dismissedStatusKey = _messageKey);
   }
 
   Future<void> _retrySync() async {
@@ -187,7 +167,6 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
       _retryError = null;
       _retrying = true;
     });
-    _messageEntry?.markNeedsBuild();
     try {
       await controller.runNow();
     } catch (error) {
@@ -197,20 +176,12 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
     } finally {
       if (mounted && controller == _controller) {
         setState(() => _retrying = false);
-        _syncMessageEntry();
       }
     }
   }
 
-  void _removeMessageEntry() {
-    final entry = _messageEntry;
-    _messageEntry = null;
-    entry?.remove();
-  }
-
   @override
   void dispose() {
-    _removeMessageEntry();
     _controller.removeListener(_handleStatusChanged);
     _controller.dispose();
     super.dispose();
@@ -226,7 +197,15 @@ class _ModelSyncSettingsHostState extends State<ModelSyncSettingsHost> {
       retrying: _retrying,
       error: _controller.warning ?? _retryError,
       onSync: () => unawaited(_retrySync()),
-      child: widget.child,
+      // NotificationCard already registers in the shared overlay. Keeping its
+      // source here lets it follow this route and pause for modal workflows.
+      child: Stack(
+        fit: StackFit.passthrough,
+        children: [
+          widget.child,
+          Positioned.fill(child: _buildMessage()),
+        ],
+      ),
     );
   }
 }
@@ -323,13 +302,22 @@ class ModelSyncSettingsRow extends StatelessWidget {
         : failed
         ? '重试'
         : '立即同步';
+    // A failed sync must not paint a successful dependency check as an error.
+    final syncColor = combined && !unsynced
+        ? (busy ? scheme.primary : scheme.onSurfaceVariant)
+        : color;
+    final dependencyColor = dependencyFailed
+        ? scheme.error
+        : installingDependencies
+        ? scheme.primary
+        : scheme.onSurface;
 
     final row = Row(
       children: [
         Icon(
           failed ? Icons.cloud_off_rounded : Icons.cloud_sync_rounded,
           size: 20,
-          color: color,
+          color: syncColor,
         ),
         const SizedBox(width: 12),
         Expanded(
@@ -339,7 +327,7 @@ class ModelSyncSettingsRow extends StatelessWidget {
               label,
               style: combined
                   ? theme.textTheme.bodyMedium?.copyWith(
-                      color: color,
+                      color: syncColor,
                       fontWeight: FontWeight.w600,
                     )
                   : unsynced
@@ -370,7 +358,7 @@ class ModelSyncSettingsRow extends StatelessWidget {
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
           color: color.withValues(alpha: 0.10),
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(20),
           border: Border.all(color: color.withValues(alpha: 0.35)),
         ),
         child: Column(
@@ -382,7 +370,7 @@ class ModelSyncSettingsRow extends StatelessWidget {
                       ? Icons.check_circle_outline_rounded
                       : Icons.build_rounded,
                   size: 20,
-                  color: color,
+                  color: dependencyColor,
                 ),
                 const SizedBox(width: 12),
                 Expanded(
@@ -393,7 +381,7 @@ class ModelSyncSettingsRow extends StatelessWidget {
                         ? '依赖检查完成'
                         : '依赖检查失败，当前缺少：$missingDependencies。',
                     style: theme.textTheme.bodyMedium?.copyWith(
-                      color: color,
+                      color: dependencyColor,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -422,7 +410,7 @@ class ModelSyncSettingsRow extends StatelessWidget {
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
           color: scheme.errorContainer.withValues(alpha: 0.55),
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(20),
           border: Border.all(color: scheme.error.withValues(alpha: 0.35)),
         ),
         child: row,
@@ -462,11 +450,14 @@ class _ModelSyncMessageCard extends StatelessWidget {
     return NotificationCard(
       child: Card(
         key: const Key('model-sync-message-card'),
-        elevation: 7,
+        elevation: 4,
+        shadowColor: scheme.shadow.withValues(alpha: 0.24),
+        color: scheme.surfaceContainerHigh,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         child: SizedBox(
           width: 400,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 18, 16, 14),
+            padding: const EdgeInsets.fromLTRB(18, 16, 12, 14),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -474,7 +465,11 @@ class _ModelSyncMessageCard extends StatelessWidget {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(_statusIcon(), color: scheme.primary),
+                    NeriEmblem(
+                      _statusIcon(),
+                      size: 40,
+                      danger: status.state == 'failed',
+                    ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(
@@ -482,7 +477,9 @@ class _ModelSyncMessageCard extends StatelessWidget {
                         children: [
                           Text(
                             status.state == 'completed' ? '模型同步完成' : '模型同步',
-                            style: theme.textTheme.titleSmall,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
                           ),
                           const SizedBox(height: 3),
                           Text(
@@ -497,7 +494,7 @@ class _ModelSyncMessageCard extends StatelessWidget {
                     IconButton(
                       onPressed: onClose,
                       tooltip: '关闭',
-                      icon: const Icon(Icons.close_rounded, size: 19),
+                      icon: const Icon(Icons.close_rounded, size: 20),
                     ),
                   ],
                 ),
@@ -538,7 +535,21 @@ class _ModelSyncMessageCard extends StatelessWidget {
                 ],
                 if (status.state == 'failed' && error.isNotEmpty) ...[
                   const SizedBox(height: 10),
-                  Text('同步错误：$error'),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: scheme.errorContainer.withValues(alpha: 0.6),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      '同步错误：$error',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onErrorContainer,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
                 ],
                 if (retryFailure.isNotEmpty) ...[
                   const SizedBox(height: 6),

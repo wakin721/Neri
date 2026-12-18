@@ -1,6 +1,10 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../api_client.dart';
+import 'dino_tgef_adaptation_panel.dart';
+import 'expressive_dialog.dart';
+import 'rounded_scroll_viewport.dart';
 import 'section_card.dart';
 import 'settings_progress_indicator.dart';
 
@@ -8,6 +12,7 @@ typedef SpeciesLearningSnapshot = ({
   Map<String, dynamic>? status,
   String? error,
   bool busy,
+  bool submitting,
 });
 
 String learningStateLabel(Map<String, dynamic> status) =>
@@ -26,6 +31,10 @@ class DinoSpeciesLearningDialog extends StatelessWidget {
     required this.onRefresh,
     required this.onRetry,
     required this.onImportCalibration,
+    required this.apiClient,
+    required this.modelPath,
+    required this.onLearningChanged,
+    this.onTgefApply,
     super.key,
   });
 
@@ -33,12 +42,20 @@ class DinoSpeciesLearningDialog extends StatelessWidget {
   final VoidCallback onRefresh;
   final VoidCallback onRetry;
   final VoidCallback onImportCalibration;
+  final NeriApiClient apiClient;
+  final String modelPath;
+  final Future<void> Function() onLearningChanged;
+  final TgefAdaptationSubmitter? onTgefApply;
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return Dialog(
       insetPadding: const EdgeInsets.all(16),
       clipBehavior: Clip.antiAlias,
+      backgroundColor: scheme.surfaceContainerHigh,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 600, maxHeight: 560),
         child: ValueListenableBuilder<SpeciesLearningSnapshot>(
@@ -48,13 +65,18 @@ class DinoSpeciesLearningDialog extends StatelessWidget {
             return Column(
               children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 10, 8, 8),
+                  padding: const EdgeInsets.fromLTRB(20, 14, 10, 12),
                   child: Row(
                     children: [
+                      const NeriEmblem(Icons.psychology_rounded),
+                      const SizedBox(width: 14),
                       Expanded(
-                        child: Text(
-                          '模型学习状态',
-                          style: Theme.of(context).textTheme.titleLarge,
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            '模型学习状态',
+                            style: theme.textTheme.titleLarge,
+                          ),
                         ),
                       ),
                       IconButton(
@@ -70,12 +92,20 @@ class DinoSpeciesLearningDialog extends StatelessWidget {
                     ],
                   ),
                 ),
-                const Divider(height: 1),
+                Divider(
+                  height: 1,
+                  color: scheme.outlineVariant.withValues(alpha: 0.55),
+                ),
                 Expanded(
                   child: status != null
                       ? _LearningTabs(
                           status: status,
                           stale: snapshot.error != null,
+                          submitting: snapshot.submitting,
+                          apiClient: apiClient,
+                          modelPath: modelPath,
+                          onLearningChanged: onLearningChanged,
+                          onTgefApply: onTgefApply,
                           overview: _LearningOverview(
                             status: status,
                             error: snapshot.error,
@@ -89,8 +119,33 @@ class DinoSpeciesLearningDialog extends StatelessWidget {
                           child: snapshot.error == null
                               ? const SettingsProgressIndicator()
                               : SingleChildScrollView(
-                                  padding: const EdgeInsets.all(20),
-                                  child: Text('读取学习状态失败：${snapshot.error}'),
+                                  padding: const EdgeInsets.all(24),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 56,
+                                        height: 56,
+                                        decoration: BoxDecoration(
+                                          color: scheme.errorContainer,
+                                          borderRadius: BorderRadius.circular(
+                                            16,
+                                          ),
+                                        ),
+                                        child: Icon(
+                                          Icons.error_outline_rounded,
+                                          color: scheme.onErrorContainer,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Text(
+                                        '读取学习状态失败：${snapshot.error}',
+                                        textAlign: TextAlign.center,
+                                        style: theme.textTheme.bodyMedium
+                                            ?.copyWith(color: scheme.error),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                         ),
                 ),
@@ -124,7 +179,8 @@ class _LearningOverview extends StatelessWidget {
     final failed = state == 'failed' || state == 'blocked';
     final calibration = status['calibration_available'];
     final canImport = calibration == false;
-    final canRetry = state == 'failed' || (state == 'blocked' && calibration == true);
+    final canRetry =
+        state == 'failed' || (state == 'blocked' && calibration == true);
     final last = DateTime.tryParse(
       status['last_update']?.toString() ?? '',
     )?.toLocal();
@@ -132,26 +188,40 @@ class _LearningOverview extends StatelessWidget {
     final reason = status['last_error']?.toString() ?? '';
     final rejection = status['rejection'] as Map? ?? const {};
     final experiment = rejection['gate_mode'] == 'sequence';
+    final screened = rejection['screened'] == true;
+    final adaptation = status['tgef_adaptation'];
+    final localAdaptationActive =
+        adaptation is Map && adaptation['active'] == true;
     String threshold(String key) =>
         (rejection[key] as num?)?.toStringAsFixed(3) ?? '未记录';
 
-    Widget metric(String field, String label) => Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          '${status[field] ?? '—'}',
-          style: text.headlineSmall?.copyWith(color: colors.primary),
-        ),
-        Text(
-          label,
-          style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant),
-        ),
-      ],
+    Widget metric(String field, String label) => Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainer,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '${status[field] ?? '—'}',
+            style: text.headlineSmall?.copyWith(
+              color: colors.primary,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          Text(
+            label,
+            style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+          ),
+        ],
+      ),
     );
-    return ListView(
+    final overview = ListView(
       key: const PageStorageKey('learning-overview'),
-      padding: const EdgeInsets.all(12),
+      padding: EdgeInsets.zero,
       children: [
         SectionCard(
           title: learningStateLabel(status),
@@ -160,14 +230,37 @@ class _LearningOverview extends StatelessWidget {
               : active
               ? Icons.sync_rounded
               : Icons.psychology_rounded,
-          subtitle: '人工确认或修改物种后在后台自动学习，完成后用于下一次识别。',
+          subtitle:
+              '人工确认或修改物种后在后台自动学习，完成后用于下一次识别。'
+              '视频逐框确认可学习：全帧跟踪在已人工确认框中，每视频同轨迹同物种最多取首、中、尾 3 帧；快速模式使用人工确认的已抽帧框。',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (canImport || canRetry)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Wrap(
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: [
+                      if (canImport)
+                        FilledButton.tonalIcon(
+                          onPressed: onImportCalibration,
+                          icon: const Icon(Icons.upload_file_rounded, size: 18),
+                          label: const Text('导入校准数据'),
+                        ),
+                      if (canRetry)
+                        FilledButton.tonalIcon(
+                          onPressed: onRetry,
+                          icon: const Icon(Icons.refresh_rounded, size: 18),
+                          label: const Text('重试自动学习'),
+                        ),
+                    ],
+                  ),
+                ),
               Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                spacing: 32,
-                runSpacing: 12,
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   metric('class_count', '模型物种'),
                   metric('learned_count', '已学习独立样本'),
@@ -199,29 +292,10 @@ class _LearningOverview extends StatelessWidget {
                   padding: const EdgeInsets.only(top: 6),
                   child: Text(error!, style: TextStyle(color: colors.error)),
                 ),
-              if (canImport || canRetry)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Wrap(
-                    spacing: 8,
-                    children: [
-                      if (canImport)
-                        TextButton(
-                          onPressed: onImportCalibration,
-                          child: const Text('导入校准数据'),
-                        ),
-                      if (canRetry)
-                        TextButton(
-                          onPressed: onRetry,
-                          child: const Text('重试自动学习'),
-                        ),
-                    ],
-                  ),
-                ),
             ],
           ),
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 8),
         SectionCard(
           title: 'DINO 拒识门限（只读）',
           icon: Icons.tune_rounded,
@@ -236,15 +310,30 @@ class _LearningOverview extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               Text(
-                experiment
+                screened
+                    ? 'TGEF 原始分数和阈值仅供参考，以分层核验决定为准。'
+                    : experiment
                     ? '事件分数达到门限才接纳。门限由模型自动校准。'
                     : '单框和序列均达到门限才接纳。门限由模型自动校准。',
                 style: text.bodySmall,
               ),
+              if (localAdaptationActive)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    '当前已启用 TGEF 本地增量，自动放行还须通过本地近邻检查。',
+                    style: text.bodySmall?.copyWith(color: colors.primary),
+                  ),
+                ),
             ],
           ),
         ),
       ],
+    );
+    return RoundedScrollViewport(
+      inset: const EdgeInsets.all(12),
+      radius: 20,
+      child: overview,
     );
   }
 }
@@ -253,20 +342,28 @@ class _LearningTabs extends StatelessWidget {
   const _LearningTabs({
     required this.status,
     required this.stale,
+    required this.submitting,
+    required this.apiClient,
+    required this.modelPath,
+    required this.onLearningChanged,
+    required this.onTgefApply,
     required this.overview,
   });
   final Map<String, dynamic> status;
   final bool stale;
+  final bool submitting;
+  final NeriApiClient apiClient;
+  final String modelPath;
+  final Future<void> Function() onLearningChanged;
+  final TgefAdaptationSubmitter? onTgefApply;
   final Widget overview;
 
   @override
   Widget build(BuildContext context) {
-    final learned = Map<String, int>.from(
-      status['learned_species_counts'] as Map? ?? {},
-    );
-    final pending = Map<String, int>.from(
-      status['species_counts'] as Map? ?? {},
-    );
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final learned = _speciesCounts(status['learned_species_counts']);
+    final pending = _speciesCounts(status['species_counts']);
     final original = (status['original_species'] as List?)
         ?.whereType<String>()
         .toSet();
@@ -276,6 +373,13 @@ class _LearningTabs extends StatelessWidget {
     final withdrawals =
         (status['pending_count'] as int? ?? 0) -
         pending.values.fold(0, (total, count) => total + count);
+    final rawAdaptation = status['tgef_adaptation'];
+    final adaptation = rawAdaptation is Map
+        ? TgefAdaptationSnapshot.fromJson(
+            Map<String, dynamic>.from(rawAdaptation),
+          )
+        : null;
+    final showAdaptation = adaptation != null && onTgefApply != null;
     final messages = [
       if (original == null) '未找到基础模型物种清单，以下按物种列出学习记录。',
       if (stale) '刷新失败，显示上次读取的记录。',
@@ -295,57 +399,124 @@ class _LearningTabs extends StatelessWidget {
           return byLearned != 0 ? byLearned : a.compareTo(b);
         });
       final header = [...messages, if (sorted.isEmpty) emptyText];
-      return ListView.builder(
-        primary: false,
-        padding: const EdgeInsets.fromLTRB(8, 8, 8, 16),
-        itemCount: header.length + sorted.length,
-        itemBuilder: (context, index) {
-          if (index < header.length) {
-            return Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Text(header[index]),
-            );
-          }
-          final name = sorted[index - header.length];
-          final samples = learned[name] ?? 0;
-          final boxes = pending[name] ?? 0;
-          final isOriginal = original?.contains(name);
-          final summary = [
-            if (isOriginal == false) current.contains(name) ? '已加入模型' : '待加入模型',
-            if (samples > 0)
-              '${isOriginal == true ? '已补入' : '已学习'} $samples 个独立样本'
-            else if (isOriginal == true)
-              '尚未补入样本',
-            if (boxes > 0) '待处理 $boxes 个检测框',
-          ].join(' · ');
-          return ListTile(title: Text(name), subtitle: Text(summary));
-        },
+      return Padding(
+        padding: const EdgeInsets.all(12),
+        child: RoundedScrollCard(
+          radius: 20,
+          inset: 6,
+          child: ListView.builder(
+            primary: false,
+            padding: EdgeInsets.zero,
+            itemCount: header.length + sorted.length,
+            itemBuilder: (context, index) {
+              if (index < header.length) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  child: Text(
+                    header[index],
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                );
+              }
+              final name = sorted[index - header.length];
+              final samples = learned[name] ?? 0;
+              final boxes = pending[name] ?? 0;
+              final isOriginal = original?.contains(name);
+              final summary = [
+                if (isOriginal == false)
+                  current.contains(name) ? '已加入模型' : '待加入模型',
+                if (samples > 0)
+                  '${isOriginal == true ? '已补入' : '已学习'} $samples 个独立样本'
+                else if (isOriginal == true)
+                  '尚未补入样本',
+                if (boxes > 0) '待处理 $boxes 个检测框',
+              ].join(' · ');
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: ListTile(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                  titleTextStyle: theme.textTheme.titleSmall?.copyWith(
+                    color: scheme.onSurface,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  subtitleTextStyle: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  title: Text(name),
+                  subtitle: Text(summary),
+                ),
+              );
+            },
+          ),
+        ),
       );
     }
 
     final recorded = {...learned.keys, ...pending.keys};
     final added = {...current, ...recorded}.difference(original ?? const {});
+    final tabCount = 1 + (showAdaptation ? 1 : 0) + (original == null ? 1 : 2);
     return DefaultTabController(
-      length: original == null ? 2 : 3,
+      length: tabCount,
       child: Column(
         children: [
-          TabBar(
-            isScrollable: true,
-            tabAlignment: TabAlignment.start,
-            tabs: [
-              const Tab(text: '学习概览'),
-              if (original == null)
-                const Tab(text: '物种记录')
-              else ...[
-                Tab(text: '原有物种（${original.length}）'),
-                Tab(text: '新物种（${added.length}）'),
+          RoundedScrollViewport(
+            inset: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            radius: 24,
+            child: TabBar(
+              isScrollable: true,
+              tabAlignment: TabAlignment.start,
+              dividerColor: Colors.transparent,
+              indicatorSize: TabBarIndicatorSize.tab,
+              indicator: BoxDecoration(
+                color: scheme.secondaryContainer,
+                borderRadius: BorderRadius.circular(24),
+              ),
+              labelColor: scheme.onSecondaryContainer,
+              unselectedLabelColor: scheme.onSurfaceVariant,
+              labelStyle: theme.textTheme.labelLarge?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+              unselectedLabelStyle: theme.textTheme.labelLarge?.copyWith(
+                fontWeight: FontWeight.w500,
+              ),
+              overlayColor: WidgetStatePropertyAll(
+                scheme.onSurface.withValues(alpha: 0.06),
+              ),
+              tabs: [
+                const Tab(text: '学习概览'),
+                if (showAdaptation) const Tab(text: 'TGEF 本地增量'),
+                if (original == null)
+                  const Tab(text: '物种记录')
+                else ...[
+                  Tab(text: '原有物种（${original.length}）'),
+                  Tab(text: '新物种（${added.length}）'),
+                ],
               ],
-            ],
+            ),
           ),
           Expanded(
             child: TabBarView(
               children: [
                 overview,
+                if (showAdaptation)
+                  DinoTgefAdaptationPanel(
+                    snapshot: adaptation,
+                    learnedSpeciesCounts: learned,
+                    originalSpecies: original,
+                    submitting: submitting,
+                    apiClient: apiClient,
+                    modelPath: modelPath,
+                    onLearningChanged: onLearningChanged,
+                    onApply: onTgefApply!,
+                  ),
                 if (original == null)
                   list(recorded, '暂无学习记录。')
                 else ...[
@@ -359,4 +530,18 @@ class _LearningTabs extends StatelessWidget {
       ),
     );
   }
+}
+
+Map<String, int> _speciesCounts(dynamic value) {
+  if (value is! Map) return const <String, int>{};
+  final counts = <String, int>{};
+  value.forEach((key, count) {
+    final name = key.toString().trim();
+    if (name.isEmpty) return;
+    final parsed = count is num
+        ? count.toInt()
+        : int.tryParse(count?.toString() ?? '') ?? 0;
+    counts[name] = parsed;
+  });
+  return counts;
 }

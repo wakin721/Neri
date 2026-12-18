@@ -4,6 +4,9 @@ import 'package:flutter/material.dart';
 import '../utils/species_search.dart';
 import 'species_autocomplete.dart';
 
+import 'expressive_dialog.dart';
+import 'rounded_scroll_viewport.dart';
+
 class ClusterReviewFrame {
   const ClusterReviewFrame(this.id, this.filename, this.unit, this.rank);
   final String id, filename, unit;
@@ -78,12 +81,21 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
         requiredUnits.every(confirmed.containsKey) &&
         resolved != null &&
         resolved.isNotEmpty;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final compactButtonStyle = TextButton.styleFrom(
+      minimumSize: const Size(48, 48),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+    );
     return AlertDialog(
-      title: const Text('按簇审核'),
+      insetPadding: const EdgeInsets.all(16),
+      title: NeriDialogTitle(icon: Icons.fact_check_outlined, title: '按簇审核'),
       content: SizedBox(
         width: 650,
         height: 480,
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             SpeciesAutocomplete(
               index: _search,
@@ -94,132 +106,239 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
                 hintText: '物种名、拼音或首字母',
               ),
             ),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                '保留 ${retained.length} 段连拍，已核对 ${requiredUnits.where(confirmed.containsKey).length}/${requiredUnits.length} 段代表连拍',
+            const SizedBox(height: 10),
+            Semantics(
+              liveRegion: true,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      ready
+                          ? Icons.task_alt_rounded
+                          : Icons.pending_actions_rounded,
+                      size: 20,
+                      color: ready ? scheme.primary : scheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '保留 ${retained.length} 段连拍，已核对 ${requiredUnits.where(confirmed.containsKey).length}/${requiredUnits.length} 段代表连拍',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
+            const SizedBox(height: 10),
             Expanded(
-              child: ListView.builder(
-                itemCount: units.length,
-                itemBuilder: (context, i) {
-                  final unit = units[i], frames = groups[unit]!;
-                  final index = frameIndex[unit] ?? 0, frame = frames[index];
-                  final kept = !excluded.contains(unit),
-                      representative = requiredUnits.contains(unit);
-                  return Card(
-                    child: ExpansionTile(
-                      key: PageStorageKey(unit),
-                      initiallyExpanded: i == 0,
-                      title: Text(
-                        '${representative ? '代表连拍 · ' : ''}${frames.first.filename}',
+              child: RoundedScrollCard(
+                radius: 20,
+                inset: 6,
+                child: ListView.builder(
+                  padding: EdgeInsets.zero,
+                  itemCount: units.length,
+                  itemBuilder: (context, i) {
+                    final unit = units[i], frames = groups[unit]!;
+                    final index = frameIndex[unit] ?? 0, frame = frames[index];
+                    final kept = !excluded.contains(unit),
+                        representative = requiredUnits.contains(unit);
+                    return Padding(
+                      padding: EdgeInsets.only(
+                        bottom: i + 1 == units.length ? 0 : 6,
                       ),
-                      subtitle: Text(
-                        '${frames.length} 个目标框 · ${kept
-                            ? confirmed.containsKey(unit)
-                                  ? '已核对'
-                                  : '本次赋标'
-                            : '已剔除，留待审核'}',
-                      ),
-                      leading: Checkbox(
-                        value: kept,
-                        onChanged: (value) => setState(() {
-                          confirmed.remove(unit);
-                          if (value == true) {
-                            excluded.remove(unit);
-                          } else {
-                            excluded.add(unit);
-                          }
-                        }),
-                      ),
-                      children: [
-                        if (kept)
-                          FutureBuilder<Uint8List>(
-                            future: images.putIfAbsent(
-                              frame.id,
-                              () => widget.loadImage(frame.id),
-                            ),
-                            builder: (context, snapshot) => Column(
-                              children: [
-                                if (snapshot.hasData)
-                                  Image.memory(
-                                    snapshot.data!,
-                                    height: 140,
-                                    fit: BoxFit.contain,
-                                  )
-                                else if (snapshot.hasError)
-                                  TextButton(
-                                    onPressed: () => setState(() {
-                                      images.remove(frame.id);
-                                    }),
-                                    child: const Text('重新加载目标图'),
-                                  )
-                                else
-                                  const LinearProgressIndicator(),
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    IconButton(
-                                      tooltip: '上一帧',
-                                      onPressed: index == 0
-                                          ? null
-                                          : () => setState(
-                                              () =>
-                                                  frameIndex[unit] = index - 1,
-                                            ),
-                                      icon: const Icon(Icons.chevron_left),
-                                    ),
-                                    Text('${index + 1}/${frames.length}'),
-                                    IconButton(
-                                      tooltip: '下一帧',
-                                      onPressed: index + 1 == frames.length
-                                          ? null
-                                          : () => setState(
-                                              () =>
-                                                  frameIndex[unit] = index + 1,
-                                            ),
-                                      icon: const Icon(Icons.chevron_right),
-                                    ),
-                                    if (frames.length > 1)
-                                      TextButton(
-                                        onPressed: () => setState(() {
-                                          confirmed.remove(unit);
-                                          if (!excludedFrames.add(frame.id))
-                                            excludedFrames.remove(frame.id);
-                                        }),
-                                        child: Text(
-                                          excludedFrames.contains(frame.id)
-                                              ? '保留此框'
-                                              : '剔除此框',
-                                        ),
-                                      ),
-                                    if (representative &&
-                                        !excludedFrames.contains(frame.id))
-                                      TextButton(
-                                        onPressed:
-                                            snapshot.hasData &&
-                                                species.text.trim().isNotEmpty
-                                            ? () => setState(
-                                                () =>
-                                                    confirmed[unit] = frame.id,
-                                              )
-                                            : null,
-                                        child: Text(
-                                          confirmed.containsKey(unit)
-                                              ? '已核对'
-                                              : '确认代表连拍',
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ],
+                      child: Card.filled(
+                        margin: EdgeInsets.zero,
+                        color: scheme.surfaceContainerLowest,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: ExpansionTile(
+                          key: PageStorageKey(unit),
+                          initiallyExpanded: i == 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          collapsedShape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          backgroundColor: Colors.transparent,
+                          collapsedBackgroundColor: Colors.transparent,
+                          iconColor: scheme.onSurfaceVariant,
+                          collapsedIconColor: scheme.onSurfaceVariant,
+                          title: Text(
+                            '${representative ? '代表连拍 · ' : ''}${frames.first.filename}',
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                      ],
-                    ),
-                  );
-                },
+                          subtitle: Text(
+                            '${frames.length} 个目标框 · ${kept
+                                ? confirmed.containsKey(unit)
+                                      ? '已核对'
+                                      : '本次赋标'
+                                : '已剔除，留待审核'}',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          leading: Checkbox(
+                            value: kept,
+                            onChanged: (value) => setState(() {
+                              confirmed.remove(unit);
+                              if (value == true) {
+                                excluded.remove(unit);
+                              } else {
+                                excluded.add(unit);
+                              }
+                            }),
+                          ),
+                          children: [
+                            if (kept)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  12,
+                                  0,
+                                  12,
+                                  12,
+                                ),
+                                child: FutureBuilder<Uint8List>(
+                                  future: images.putIfAbsent(
+                                    frame.id,
+                                    () => widget.loadImage(frame.id),
+                                  ),
+                                  builder: (context, snapshot) => Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      if (snapshot.hasData)
+                                        Center(
+                                          child: ClipRRect(
+                                            borderRadius: BorderRadius.circular(
+                                              6,
+                                            ),
+                                            child: Image.memory(
+                                              snapshot.data!,
+                                              height: 140,
+                                              fit: BoxFit.contain,
+                                            ),
+                                          ),
+                                        )
+                                      else if (snapshot.hasError)
+                                        Center(
+                                          child: TextButton(
+                                            style: compactButtonStyle,
+                                            onPressed: () => setState(() {
+                                              images.remove(frame.id);
+                                            }),
+                                            child: const Text('重新加载目标图'),
+                                          ),
+                                        )
+                                      else
+                                        const LinearProgressIndicator(),
+                                      const SizedBox(height: 8),
+                                      Wrap(
+                                        alignment: WrapAlignment.center,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        spacing: 4,
+                                        runSpacing: 4,
+                                        children: [
+                                          IconButton(
+                                            tooltip: '上一帧',
+                                            onPressed: index == 0
+                                                ? null
+                                                : () => setState(
+                                                    () => frameIndex[unit] =
+                                                        index - 1,
+                                                  ),
+                                            icon: const Icon(
+                                              Icons.chevron_left_rounded,
+                                            ),
+                                          ),
+                                          Text(
+                                            '${index + 1}/${frames.length}',
+                                            style: theme.textTheme.labelLarge,
+                                          ),
+                                          IconButton(
+                                            tooltip: '下一帧',
+                                            onPressed:
+                                                index + 1 == frames.length
+                                                ? null
+                                                : () => setState(
+                                                    () => frameIndex[unit] =
+                                                        index + 1,
+                                                  ),
+                                            icon: const Icon(
+                                              Icons.chevron_right_rounded,
+                                            ),
+                                          ),
+                                          if (frames.length > 1)
+                                            TextButton(
+                                              style: compactButtonStyle,
+                                              onPressed: () => setState(() {
+                                                confirmed.remove(unit);
+                                                if (!excludedFrames.add(
+                                                  frame.id,
+                                                )) {
+                                                  excludedFrames.remove(
+                                                    frame.id,
+                                                  );
+                                                }
+                                              }),
+                                              child: Text(
+                                                excludedFrames.contains(
+                                                      frame.id,
+                                                    )
+                                                    ? '保留此框'
+                                                    : '剔除此框',
+                                              ),
+                                            ),
+                                          if (representative &&
+                                              !excludedFrames.contains(
+                                                frame.id,
+                                              ))
+                                            TextButton(
+                                              style: compactButtonStyle,
+                                              onPressed:
+                                                  snapshot.hasData &&
+                                                      species.text
+                                                          .trim()
+                                                          .isNotEmpty
+                                                  ? () => setState(
+                                                      () => confirmed[unit] =
+                                                          frame.id,
+                                                    )
+                                                  : null,
+                                              child: Text(
+                                                confirmed.containsKey(unit)
+                                                    ? '已核对'
+                                                    : '确认代表连拍',
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
               ),
             ),
           ],

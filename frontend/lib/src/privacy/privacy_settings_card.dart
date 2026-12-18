@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api_client.dart';
+import '../widgets/expressive_dialog.dart';
 import '../widgets/settings_progress_indicator.dart';
+import '../widgets/settings_section.dart';
 import 'privacy_consent_dialog.dart';
 import 'privacy_status.dart';
 
@@ -129,20 +131,39 @@ class _PrivacySettingsCardState extends State<PrivacySettingsCard> {
   Future<void> _clearQueue() async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('清除待处理任务？'),
-        content: const Text('将丢弃尚未上传和等待重试的任务；已完成的记录与空照片配额会保留。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
+      builder: (dialogContext) {
+        final scheme = Theme.of(dialogContext).colorScheme;
+        final compact = MediaQuery.sizeOf(dialogContext).width < 520;
+        return AlertDialog(
+          insetPadding: EdgeInsets.symmetric(
+            horizontal: compact ? 16 : 32,
+            vertical: 24,
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('清除'),
+          title: const NeriDialogTitle(
+            icon: Icons.delete_sweep_rounded,
+            title: '清除待处理任务？',
+            danger: true,
           ),
-        ],
-      ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: const Text('将丢弃尚未上传和等待重试的任务；已完成的记录与空照片配额会保留。'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: scheme.error,
+                foregroundColor: scheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('清除'),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed == true) {
       await _mutate(widget.apiClient.clearPrivacyQueue);
@@ -169,33 +190,17 @@ class _PrivacySettingsCardState extends State<PrivacySettingsCard> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
     final status = _status;
-    return Card(
-      clipBehavior: Clip.antiAlias,
+    return SettingsSection(
+      title: '隐私与数据',
+      subtitle: '用户协议、模型改进计划和待处理提交',
+      icon: Icons.privacy_tip_rounded,
       child: Padding(
-        padding: const EdgeInsets.all(18),
+        padding: const EdgeInsets.all(6),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                Icon(Icons.privacy_tip_rounded, color: scheme.primary),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '隐私与数据',
-                        style: Theme.of(context).textTheme.titleLarge,
-                      ),
-                      const Text('用户协议、模型改进计划和待处理提交'),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
             if (_loading && status == null)
               const Center(
                 child: Padding(
@@ -207,136 +212,251 @@ class _PrivacySettingsCardState extends State<PrivacySettingsCard> {
               _PrivacyError(message: _error ?? '隐私状态不可用，将自动重试')
             else ...[
               Container(
-                padding: const EdgeInsets.all(14),
+                padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
                 decoration: BoxDecoration(
                   color: status.trainingEnabled
-                      ? scheme.primaryContainer.withValues(alpha: 0.5)
-                      : scheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(12),
+                      ? Color.alphaBlend(
+                          scheme.primaryContainer.withValues(alpha: 0.52),
+                          scheme.surface,
+                        )
+                      : scheme.surface,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(20),
+                    bottom: Radius.circular(6),
+                  ),
+                  border: Border.all(
+                    color: status.trainingEnabled
+                        ? scheme.primary.withValues(alpha: 0.22)
+                        : scheme.outlineVariant.withValues(alpha: 0.55),
+                  ),
                 ),
                 child: Row(
                   children: [
-                    Icon(
-                      status.trainingEnabled
-                          ? Icons.cloud_upload_rounded
-                          : Icons.cloud_off_rounded,
-                      color: status.trainingEnabled
-                          ? scheme.primary
-                          : scheme.onSurfaceVariant,
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: status.trainingEnabled
+                            ? scheme.primaryContainer
+                            : scheme.surfaceContainerHighest,
+                        borderRadius: const BorderRadius.only(
+                          topLeft: Radius.circular(20),
+                          topRight: Radius.circular(20),
+                          bottomLeft: Radius.circular(6),
+                          bottomRight: Radius.circular(20),
+                        ),
+                      ),
+                      child: Icon(
+                        status.trainingEnabled
+                            ? Icons.cloud_upload_rounded
+                            : Icons.cloud_off_rounded,
+                        color: status.trainingEnabled
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurfaceVariant,
+                      ),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
-                      child: Text(
-                        status.trainingEnabled ? '模型改进计划已启用' : '模型改进计划未启用',
-                        style: Theme.of(context).textTheme.titleMedium,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            status.trainingEnabled ? '模型改进计划已启用' : '模型改进计划未启用',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '协议版本 ${status.agreementVersion.isEmpty ? '未知' : status.agreementVersion} · ${status.hasCurrentAgreement ? '已同意' : '需重新确认'}',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
                 ),
               ),
-              const SizedBox(height: 8),
-              Text(
-                '协议版本 ${status.agreementVersion.isEmpty ? '未知' : status.agreementVersion} · ${status.hasCurrentAgreement ? '已同意' : '需重新确认'}',
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+              const SizedBox(height: 3),
+              Container(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 14),
+                decoration: BoxDecoration(
+                  color: scheme.surface,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
                       children: [
-                        Text(
-                          '设备匿名 ID',
-                          style: Theme.of(context).textTheme.labelMedium,
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '设备匿名 ID',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              SelectableText(
+                                status.hasDeviceId
+                                    ? status.deviceId
+                                    : '当前后端未提供 ID，请更新后端',
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
                         ),
-                        SelectableText(
-                          status.hasDeviceId
-                              ? status.deviceId
-                              : '当前后端未提供 ID，请更新后端',
-                          style: Theme.of(context).textTheme.bodySmall,
+                        IconButton(
+                          key: privacyCopyDeviceIdButtonKey,
+                          tooltip: '复制设备匿名 ID',
+                          onPressed: status.hasDeviceId ? _copyDeviceId : null,
+                          icon: const Icon(Icons.copy_rounded),
                         ),
                       ],
                     ),
-                  ),
-                  IconButton(
-                    key: privacyCopyDeviceIdButtonKey,
-                    tooltip: '复制设备匿名 ID',
-                    onPressed: status.hasDeviceId ? _copyDeviceId : null,
-                    icon: const Icon(Icons.copy_rounded),
-                  ),
-                ],
-              ),
-              Text(
-                '申请删除上传照片时，请向 wakin721@outlook.com 提供此 ID。ID 随当前安装保存；清除应用数据或更换设备后可能改变，请提前留存。',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 14,
-                runSpacing: 8,
-                children: [
-                  Text('待处理 ${status.stats.pending}'),
-                  Text('上传中 ${status.stats.uploading}'),
-                  Text('已上传 ${status.stats.uploaded}'),
-                  Text('失败 ${status.stats.failed}'),
-                  Text('已跳过 ${status.stats.skipped}'),
-                ],
-              ),
-              if (_error case final error?) ...[
-                const SizedBox(height: 12),
-                _PrivacyError(message: error),
-              ],
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: _mutating ? null : _showAgreement,
-                    icon: const Icon(Icons.description_outlined),
-                    label: const Text('查看完整协议'),
-                  ),
-                  if (status.trainingEnabled)
-                    FilledButton.tonalIcon(
-                      key: privacyDisableButtonKey,
-                      onPressed: _mutating
-                          ? null
-                          : () => _mutate(
-                              () => widget.apiClient.savePrivacyStatus(
-                                trainingEnabled: false,
-                              ),
-                            ),
-                      icon: const Icon(Icons.pause_circle_outline_rounded),
-                      label: const Text('停止参加'),
-                    )
-                  else
-                    FilledButton.icon(
-                      key: privacyEnableButtonKey,
-                      onPressed: _mutating ? null : _openConsent,
-                      icon: const Icon(Icons.volunteer_activism_rounded),
-                      label: const Text('了解并选择参加'),
+                    const SizedBox(height: 4),
+                    Text(
+                      '申请删除上传照片时，请向 wakin721@outlook.com 提供此 ID。ID 随当前安装保存；清除应用数据或更换设备后可能改变，请提前留存。',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        height: 1.5,
+                      ),
                     ),
-                  OutlinedButton.icon(
-                    onPressed: _mutating || status.stats.waiting == 0
-                        ? null
-                        : _clearQueue,
-                    icon: const Icon(Icons.delete_sweep_outlined),
-                    label: const Text('清除待处理任务'),
-                  ),
-                ],
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12, right: 8),
+                      child: Divider(
+                        height: 1,
+                        color: scheme.outlineVariant.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          _PrivacyStat(label: '待处理 ${status.stats.pending}'),
+                          _PrivacyStat(label: '上传中 ${status.stats.uploading}'),
+                          _PrivacyStat(label: '已上传 ${status.stats.uploaded}'),
+                          _PrivacyStat(
+                            label: '失败 ${status.stats.failed}',
+                            emphasized: status.stats.failed > 0,
+                          ),
+                          _PrivacyStat(label: '已跳过 ${status.stats.skipped}'),
+                        ],
+                      ),
+                    ),
+                    if (_error case final error?) ...[
+                      const SizedBox(height: 12),
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: _PrivacyError(message: error),
+                      ),
+                    ],
+                  ],
+                ),
               ),
-              const SizedBox(height: 10),
-              Text(
-                '停止参加会在下一次传输前取消等待中或进行中的任务。远程未完成上传创建满 20 分钟后进入清理；已完成照片、YOLO 标注和类别文件自修订创建起最长保存 365 天，故障导致的到期清理会在服务恢复后重试。也可联系 wakin721@outlook.com 申请提前删除。',
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+              const SizedBox(height: 3),
+              Container(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                decoration: BoxDecoration(
+                  color: scheme.surface,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(6),
+                    bottom: Radius.circular(20),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _mutating ? null : _showAgreement,
+                          icon: const Icon(Icons.description_outlined),
+                          label: const Text('查看完整协议'),
+                        ),
+                        if (status.trainingEnabled)
+                          FilledButton.tonalIcon(
+                            key: privacyDisableButtonKey,
+                            onPressed: _mutating
+                                ? null
+                                : () => _mutate(
+                                    () => widget.apiClient.savePrivacyStatus(
+                                      trainingEnabled: false,
+                                    ),
+                                  ),
+                            icon: const Icon(
+                              Icons.pause_circle_outline_rounded,
+                            ),
+                            label: const Text('停止参加'),
+                          )
+                        else
+                          FilledButton.icon(
+                            key: privacyEnableButtonKey,
+                            onPressed: _mutating ? null : _openConsent,
+                            icon: const Icon(Icons.volunteer_activism_rounded),
+                            label: const Text('了解并选择参加'),
+                          ),
+                        OutlinedButton.icon(
+                          onPressed: _mutating || status.stats.waiting == 0
+                              ? null
+                              : _clearQueue,
+                          icon: const Icon(Icons.delete_sweep_outlined),
+                          label: const Text('清除待处理任务'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '停止参加会在下一次传输前取消等待中或进行中的任务。远程未完成上传创建满 20 分钟后进入清理；已完成照片、YOLO 标注和类别文件自修订创建起最长保存 365 天，故障导致的到期清理会在服务恢复后重试。也可联系 wakin721@outlook.com 申请提前删除。',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        height: 1.5,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PrivacyStat extends StatelessWidget {
+  const _PrivacyStat({required this.label, this.emphasized = false});
+
+  final String label;
+  final bool emphasized;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: emphasized
+            ? scheme.errorContainer.withValues(alpha: 0.72)
+            : scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.labelMedium?.copyWith(
+          color: emphasized ? scheme.onErrorContainer : scheme.onSurfaceVariant,
+          fontWeight: FontWeight.w600,
         ),
       ),
     );
@@ -355,13 +475,22 @@ class _PrivacyError extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: scheme.errorContainer,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(16),
       ),
       child: Row(
         children: [
-          Icon(Icons.error_outline_rounded, color: scheme.onErrorContainer),
+          Icon(
+            Icons.error_outline_rounded,
+            color: scheme.onErrorContainer,
+            size: 20,
+          ),
           const SizedBox(width: 10),
-          Expanded(child: Text(message)),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(color: scheme.onErrorContainer),
+            ),
+          ),
         ],
       ),
     );

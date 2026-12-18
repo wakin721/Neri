@@ -11,6 +11,7 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
+import re
 from system.dinov3.display import model_display_name
 import sqlite3
 import threading
@@ -29,8 +30,16 @@ _CONTEXT = threading.local()
 _CALIBRATION_CHECKS = set()
 _UNKNOWN = {"", "空", "Unknown", "unknown", "拒识/Unknown", "无"}
 _UNKNOWN_FOLDED = {name.casefold() for name in _UNKNOWN} | {"unknow", "empty", "未知", "未知物种", "待确认", "待核实"}
+_UNSPECIFIED = _UNKNOWN_FOLDED | {
+    '未定', '未识别', '未确定', '无法识别', '不确定', '待定', '空片', '未知动物',
+    'animal', 'vehicle', 'unidentified', 'none', 'null', '动物', '其他动物',
+}
 _REQUIRED = {"features", "labels", "cameras", "sequences"}
 _OPTIONAL = {"sites", "contents", "source_contents", "adapted_features", "datetimes"}
+
+
+def usable_sample_name(name):
+    return name.casefold() not in _UNSPECIFIED and not re.search(r'[,，、;；\n]', name)
 
 
 def _candidate_mode(payload):
@@ -82,15 +91,12 @@ def _import_candidate_memory(conn, payload):
     conn.execute("INSERT INTO candidate_imports VALUES(?)", (key,))
 
 
-def local_candidate_samples(payload):
+def candidate_records(conn, payload, *, by_source=None):
+    """Read one conflict-free feature per crop, preserving its event identity."""
     from system.dinov3.shared_learning import encoder_compatible
     key = _candidate_key(payload)
-    with closing(_connect()) as conn:
-        if not conn.execute("SELECT 1 FROM candidate_imports WHERE model=?", (key,)).fetchone():
-            with _write_lock() as writer:
-                _import_candidate_memory(writer, payload)
-        rows = conn.execute("SELECT data,feature FROM samples WHERE model=? AND applied=1 AND feature IS NOT NULL",
-                            (key,)).fetchall()
+    rows = conn.execute("SELECT data,feature FROM samples WHERE model=? AND applied=1 "
+                        "AND feature IS NOT NULL ORDER BY observation", (key,))
     unique = {}
     conflicts = set()
     for row in rows:
@@ -101,10 +107,31 @@ def local_candidate_samples(payload):
         vec = np.frombuffer(row["feature"], np.float32)
         if not np.isfinite(vec).all() or not vec.any():
             continue
-        if sid in unique and unique[sid][0] != label:
-            conflicts.add(sid)
-        unique[sid] = (label, sid, vec)
-    return [record for sid, record in unique.items() if sid not in conflicts]
+        record = (label, data.get("camera") or "", data.get("sequence") or sid, vec)
+        targets = [("", unique)]
+        if by_source is not None:
+            source = data.get("input_path")
+            if not source and data.get("file_path"):
+                source = str(Path(data["file_path"]).parent)
+            if source:
+                targets.append((source, by_source.setdefault(source, {})))
+        for scope, target in targets:
+            if sid in target and target[sid][0] != label:
+                conflicts.add((scope, sid))
+            target[sid] = record
+    for scope, sid in conflicts:
+        (by_source[scope] if scope else unique).pop(sid)
+    return unique
+
+
+def local_candidate_samples(payload):
+    key = _candidate_key(payload)
+    with closing(_connect()) as conn:
+        if not conn.execute("SELECT 1 FROM candidate_imports WHERE model=?", (key,)).fetchone():
+            with _write_lock() as writer:
+                _import_candidate_memory(writer, payload)
+        records = candidate_records(conn, payload)
+    return [(label, sid, vec) for sid, (label, _, _, vec) in records.items()]
 
 
 def register_candidate_manifest(manifest, payload):
@@ -126,14 +153,23 @@ def _update_candidate_memory(manifest, payload):
         _import_candidate_memory(conn, payload)
         pending = conn.execute("SELECT * FROM samples WHERE model=? AND applied=0", (key,)).fetchall()
     prepared = []
+    unreadable = []
     encoder = None
     for row in pending:
         data = json.loads(row["data"])
         blob = row["feature"]
         if data["species"] and (blob is None or not encoder_compatible(data, payload)):
+            # TGEF and Part-Zoom use a tighter, unpadded crop at inference.
+            try:
+                crop, data["sample_id"], _ = _load_crop(
+                    data, tight="partzoom" in payload or payload.get("inference_recipe") == "tgef")
+            except (OSError, ValueError) as exc:
+                if "frame_index" not in data:
+                    raise
+                unreadable.append((row, str(exc)))
+                continue
             if encoder is None:
                 encoder = load_manifest_encoder(manifest, payload)
-            crop, data["sample_id"], _ = _load_crop(data)
             vector = np.asarray(encoder.encode([crop], array_color="rgb")[0], np.float32)
             if vector.shape != (768,) or not np.isfinite(vector).all() or not vector.any():
                 raise ValueError("本地确认样本特征无效。")
@@ -146,7 +182,18 @@ def _update_candidate_memory(manifest, payload):
         prepared.append((row, data, blob))
     counts = Counter()
     applied = 0
+    skipped = []
     with _write_lock() as conn:
+        for row, error in unreadable:
+            # A missing frame must not block unrelated photos or future adaptation.
+            # Keep the annotation and undo journal, never retain a stale feature.
+            changed = conn.execute("DELETE FROM samples WHERE model=? AND observation=? AND operation=? "
+                                   "AND data=? AND applied=0",
+                                   (key,row["observation"],row["operation"],row["data"])).rowcount
+            if changed:
+                conn.execute("DELETE FROM shared_learning_committed WHERE model=? AND observation=?",
+                             (key,row["observation"]))
+                skipped.append(error)
         for row, data, blob in prepared:
             serialized = json.dumps(data, ensure_ascii=False)
             changed = conn.execute("UPDATE samples SET data=?,feature=?,applied=1 WHERE model=? AND observation=? "
@@ -158,10 +205,13 @@ def _update_candidate_memory(manifest, payload):
                 applied += 1
                 if data["species"]:
                     counts[data["species"]] += 1
-        if prepared:
-            conn.execute("INSERT OR REPLACE INTO learning_runs VALUES(?,?,?,?,NULL)",
-                         (key,"ready","本地候选样本已更新。",datetime.now(timezone.utc).isoformat()))
-    return dict(updated_count=applied,species_counts=dict(counts),model_path=str(manifest),message="本地候选样本已同步。")
+        message = (f"校验已保存，{len(skipped)} 个视频框无法取帧，已跳过。可从历史样本重新导入。"
+                   if skipped else "本地候选样本已更新。")
+        if prepared or skipped:
+            conn.execute("INSERT OR REPLACE INTO learning_runs VALUES(?,?,?,?,?)",
+                         (key,"ready",message,datetime.now(timezone.utc).isoformat(),skipped[0] if skipped else None))
+    return dict(updated_count=applied,species_counts=dict(counts),model_path=str(manifest),
+                message=message,skipped_video_count=len(skipped),video_error=skipped[0] if skipped else None)
 
 
 class _Superseded(RuntimeError):
@@ -216,6 +266,8 @@ def _connect():
           operation TEXT NOT NULL, feature BLOB, PRIMARY KEY(model,observation));
         CREATE TABLE IF NOT EXISTS candidate_imports(model TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS candidate_manifests(model TEXT PRIMARY KEY, path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS tgef_adaptations(
+          model TEXT PRIMARY KEY, settings TEXT NOT NULL, digest TEXT NOT NULL, delta BLOB NOT NULL);
     """)
     if "feature" not in {row[1] for row in conn.execute("PRAGMA table_info(samples)")}:
         conn.execute("ALTER TABLE samples ADD COLUMN feature BLOB")
@@ -398,18 +450,31 @@ def _is_fixed_dual_evidence(model_path):
 
     try:
         payload = json.loads(Path(model_path).read_text("utf-8"))
-        return isinstance(payload, dict) and payload.get("inference_recipe") in FROZEN_RECIPES
+        return (isinstance(payload, dict) and payload.get("inference_recipe") in FROZEN_RECIPES
+                and not _candidate_mode(payload))
     except (OSError, ValueError, TypeError):
         return False
 
 
-def stage_feedback(model_path, input_path, file_path, box, action, operation_id, *, connection=None):
+def stage_feedback(model_path, input_path, file_path, box, action, operation_id, *, connection=None, video=None):
     """Stage only an explicit per-box confirmation; repeated marks replace a row."""
     from system.dinov3.observation_support import _box_bbox, make_dinov3_observation_id
     from system.dinov3.context import camera_id_for_path
 
+    from .video_learning import is_video, video_metadata
     if not model_path or _is_fixed_dual_evidence(model_path):
         return
+    if is_video(file_path) or box.get("frame_index") is not None:
+        # Older photo-only heads must not be given an entire movie as an image.
+        if not _key(model_path).startswith("candidate:"):
+            return
+        if action in ("update", "correct", "geometry") and video is None:
+            if not is_video(file_path):
+                return
+            try:
+                video = video_metadata(file_path, {}, box)
+            except ValueError:
+                return
     prepare_shared_learning(model_path,connection=connection)
     file_path = Path(file_path).resolve()
     bbox = _box_bbox(box)
@@ -425,8 +490,6 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
     if action == "geometry" and (len(bbox) != 4 or not np.isfinite(bbox).all() or
                                  bbox[2] <= bbox[0] or bbox[3] <= bbox[1]):
         raise ValueError("几何更新需要有效的目标检测框。")
-    if eligible and box.get("frame_index") is not None:
-        raise ValueError("联合模型补图暂只支持照片。")
     stat = file_path.stat()
     primary = (box.get("候选项") or [{}])[0]
     camera = camera_id_for_path(file_path, root=input_path)
@@ -435,7 +498,12 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
     data = dict(file_path=str(file_path), bbox=bbox, species=species,
                 camera=camera, sequence=sequence, size=stat.st_size,
                 mtime_ns=stat.st_mtime_ns)
+    if video is not None:
+        data.update(video)
     model = _key(model_path)
+    if input_path and model.startswith("candidate:"):
+        source = Path(input_path).resolve()
+        data["input_path"] = str(source.parent if source == file_path else source)
     with (nullcontext(connection) if connection is not None else _write_lock()) as conn:
         old = conn.execute("SELECT * FROM samples WHERE model=? AND observation=?",
                            (model, observation)).fetchone()
@@ -457,7 +525,10 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
                 size=stat.st_size,
                 mtime_ns=stat.st_mtime_ns,
             )
+            if video is not None:
+                data.update(video)
             if (old_data.get("bbox") != bbox
+                    or old_data.get("frame_index") != data.get("frame_index")
                     or old_data.get("mtime_ns") != stat.st_mtime_ns
                     or old_data.get("size") != stat.st_size
                     or old_data.get("file_path") != str(file_path)):
@@ -476,13 +547,17 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
         if old is not None and old["applied"]:
             old_data = json.loads(old["data"])
             if (eligible and old_data["species"] == species and old_data["mtime_ns"] == stat.st_mtime_ns
+                    and old_data.get("frame_index") == data.get("frame_index")
+                    and old_data.get("sequence") == data.get("sequence")
                     and old_data["bbox"] == bbox and old_data["size"] == stat.st_size):
                 return
             if feature is None:
                 raise ValueError("该检测框属于旧版学习记录，缺少可撤回特征，请重新导出模型后修改训练标签。")
         if old is not None:
             old_data = json.loads(old["data"])
-            if eligible and (old_data["mtime_ns"] != stat.st_mtime_ns or old_data["bbox"] != bbox):
+            if eligible and (old_data["mtime_ns"] != stat.st_mtime_ns or old_data["bbox"] != bbox
+                             or old_data.get("frame_index") != data.get("frame_index")
+                             or old_data.get("size") != stat.st_size or old_data.get("file_path") != str(file_path)):
                 feature = None
             if feature is not None and old_data.get("sample_id"):
                 data["sample_id"] = old_data["sample_id"]
@@ -559,6 +634,8 @@ def _load_model(path):
 
     manifest = Path(path).expanduser().resolve()
     payload = read_manifest(manifest)
+    if _candidate_mode(payload):
+        raise ValueError("本地候选模式使用服务端模型内置门限。")
     if _is_fixed_dual_evidence(manifest):
         raise ValueError("冻结模型新增物种需离线建库、重新拟合并校准。")
     manifest,payload=prepare_shared_learning(manifest,payload)
@@ -653,47 +730,75 @@ def _original_classes(manifest, payload, info):
         return None
 
 
+@lru_cache(maxsize=8)
+def _frozen_summary(manifest, serialized, mtime_ns, size):
+    # Polling the settings panel must not repeatedly build screened camera banks.
+    from system.dinov3.runtime import load_manifest_checkpoint
+    model = load_manifest_checkpoint(manifest, json.loads(serialized))
+    return (tuple(model.classes.tolist()), model.threshold, model.inference_recipe,
+            getattr(model, "screened", None) is not None)
+
+
 def learning_status(model_path, include_species=False):
+    from . import tgef_adaptation
     from system.dinov3.dual_evidence import FROZEN_RECIPES, RECIPE
-    from system.dinov3.runtime import load_manifest_checkpoint, read_manifest, resolve_manifest_asset
+    from system.dinov3.runtime import read_manifest, resolve_manifest_asset
 
     manifest = Path(model_path).expanduser().resolve()
     payload = read_manifest(manifest)
-    if payload.get("inference_recipe") in FROZEN_RECIPES:
-        model = load_manifest_checkpoint(manifest, payload)
-        label = "C1" if model.inference_recipe == RECIPE else "TGEF"
-        classes = model.classes.tolist()
+    frozen = payload.get("inference_recipe") in FROZEN_RECIPES
+    if frozen:
+        stat = resolve_manifest_asset(manifest, payload["checkpoint"]).stat()
+        names, threshold, recipe, screened = _frozen_summary(
+            manifest, json.dumps(payload, sort_keys=True), stat.st_mtime_ns, stat.st_size)
+        label = "C1" if recipe == RECIPE else "TGEF"
+        classes = list(names)
         details = dict(original_species=classes, current_species=classes) if include_species else {}
-        rejection = dict(box_threshold=None, sequence_threshold=model.threshold, gate_mode="sequence",
-                         inference_recipe=model.inference_recipe, direction="higher_is_known")
-        if model.inference_recipe == RECIPE:
+        rejection = dict(box_threshold=None, sequence_threshold=threshold, gate_mode="sequence",
+                         inference_recipe=recipe, direction="higher_is_known")
+        if recipe == RECIPE:
             rejection["target_unknown_recall"] = 0.90
-        return dict(pending_count=0, species_counts={}, calibration_available=False, state="blocked",
-                    message=f"{label} 使用冻结模型。新增物种由建库、重新拟合和校准后发布。",
-                    learned_count=0, learned_species_counts={}, class_count=len(classes), last_update=None,
-                    last_error=None, rejection=rejection, **details)
+        elif screened:
+            rejection["screened"] = True
+        if not _candidate_mode(payload):
+            return dict(pending_count=0, species_counts={}, calibration_available=False, state="blocked",
+                        message=f"{label} 使用冻结模型。新增物种由建库、重新拟合和校准后发布。",
+                        learned_count=0, learned_species_counts={}, class_count=len(classes), last_update=None,
+                        last_error=None, rejection=rejection, **details)
+        info = {"classes": classes}
     manifest,payload=prepare_shared_learning(manifest,payload)
+    extra_status = {}
     with closing(_connect()) as conn:
+        conn.execute("BEGIN")
         rows = conn.execute("SELECT data FROM samples WHERE model=? AND applied=0", (_key(manifest),)).fetchall()
         run = conn.execute("SELECT * FROM learning_runs WHERE model=?", (_key(manifest),)).fetchone()
+        if tgef_adaptation.supported(payload):
+            by_source = {}
+            records = candidate_records(conn, payload, by_source=by_source)
+            adaptation = tgef_adaptation.status(conn, payload, records, by_source, include_species)
+            extra_status["tgef_adaptation"] = adaptation
+            classes = classes + sorted(set(adaptation["positive_species"]) - set(classes))
     counts = Counter(name for row in rows if (name := json.loads(row["data"])["species"]))
     learned = {}
-    classes = []
-    rejection = {}
-    with zipfile.ZipFile(resolve_manifest_asset(manifest, payload["checkpoint"])) as archive:
-        info = json.loads(archive.read("manifest.json"))
-        learned = info.get("metadata", {}).get("human_learning_samples", {})
-        classes = info.get("classes", [])
-        if 'calibration.json' in archive.namelist():
-            calibration_info = json.loads(archive.read('calibration.json'))
-            experiment = info.get('inference_recipe') == 'experiment_full'
-            rejection = dict(box_threshold=None if experiment else calibration_info.get('box_threshold', calibration_info.get('threshold')),
-                             sequence_threshold=calibration_info.get('threshold'),
-                             gate_mode='sequence' if experiment else 'box_and_sequence',
-                             inference_recipe=info.get('inference_recipe', 'production_dual'),
-                             target_unknown_recall=calibration_info.get('target'), direction='higher_is_known')
+    if not frozen:
+        rejection = {}
+        with zipfile.ZipFile(resolve_manifest_asset(manifest, payload["checkpoint"])) as archive:
+            info = json.loads(archive.read("manifest.json"))
+            learned = info.get("metadata", {}).get("human_learning_samples", {})
+            classes = info.get("classes", [])
+            if 'calibration.json' in archive.namelist():
+                calibration_info = json.loads(archive.read('calibration.json'))
+                experiment = info.get('inference_recipe') == 'experiment_full'
+                rejection = dict(box_threshold=None if experiment else calibration_info.get('box_threshold', calibration_info.get('threshold')),
+                                 sequence_threshold=calibration_info.get('threshold'),
+                                 gate_mode='sequence' if experiment else 'box_and_sequence',
+                                 inference_recipe=info.get('inference_recipe', 'production_dual'),
+                                 target_unknown_recall=calibration_info.get('target'), direction='higher_is_known')
     try:
-        if _candidate_mode(payload):
+        if extra_status:
+            learned = {sid: item[0] for sid, item in records.items()}
+            available, message = True, "人工确认的相似样本用于本地候选提示。"
+        elif _candidate_mode(payload):
             learned = {sid: label for label, sid, _ in local_candidate_samples(payload)}
             available, message = True, "人工确认的相似样本用于本地候选提示。"
         elif not payload.get("calibration"):
@@ -715,6 +820,9 @@ def learning_status(model_path, include_species=False):
         state = "blocked"
     elif run is not None:
         message = run["message"]
+    if extra_status and adaptation["active"] and state in ("ready", "idle") and not (run and run["last_error"]):
+        message = ("确认样本已变更，重新应用后更新本地模型。" if adaptation["stale"]
+                   else "TGEF 本地适配已启用。新识别任务使用本地模型。")
     if state == "queued":
         message = "人工校验已保存，等待后台自动学习。"
     details = {}
@@ -725,7 +833,7 @@ def learning_status(model_path, include_species=False):
                 calibration_available=available, message=message, state=state,
                 learned_count=len(learned), learned_species_counts=dict(Counter(learned.values())),
                 class_count=len(classes), last_update=run["last_update"] if run else None,
-                last_error=run["last_error"] if run else None, rejection=rejection, **details)
+                last_error=run["last_error"] if run else None, rejection=rejection, **details, **extra_status)
 
 
 def discard_pending(model_path):
@@ -769,8 +877,6 @@ def import_calibration(model_path, calibration_path):
     from system.dinov3.deployment import publish_model
 
     manifest, payload, model = _load_model(model_path)
-    if _candidate_mode(payload):
-        raise ValueError("本地候选模式使用服务端模型内置门限。")
     data = _read_calibration(calibration_path, payload["encoder_sha256"])
     _recalibrate(model, data)
     with _write_lock():
@@ -782,36 +888,58 @@ def import_calibration(model_path, calibration_path):
     return learning_status(manifest)
 
 
-def _load_crop(data):
-    """Use the same 10% expansion and square RGB114 padding as inference."""
+def _load_crop(data, *, tight=False):
+    """Mirror ImageProcessor._crop_single_box for the active classifier."""
     import cv2
 
     path = Path(data["file_path"])
     stat = path.stat()
     if stat.st_size != data["size"] or stat.st_mtime_ns != data["mtime_ns"]:
         raise ValueError(f"补图源文件已改变，请重新人工确认：{path.name}")
-    image_bytes = path.read_bytes()
-    frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if "frame_index" in data:
+        from .video_learning import read_frame
+        try:
+            frame = read_frame(path, data["frame_index"])
+        except cv2.error as exc:
+            raise ValueError(f"无法读取视频帧：{path.name}") from exc
+        after = path.stat()
+        if (after.st_size,after.st_mtime_ns) != (stat.st_size,stat.st_mtime_ns):
+            raise ValueError(f"视频文件已改变，请重新核对：{path.name}")
+        # Frame identity is independent of the video container's encoding.
+        source_digest = hashlib.sha256(memoryview(np.ascontiguousarray(frame))).hexdigest()
+    else:
+        image_bytes = path.read_bytes()
+        frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        source_digest = hashlib.sha256(image_bytes).hexdigest()
     if frame is None:
         raise ValueError(f"无法读取补图照片：{path.name}")
     height, width = frame.shape[:2]
     x1, y1, x2, y2 = map(int, data["bbox"])
-    pad_w, pad_h = int((x2-x1)*0.1), int((y2-y1)*0.1)
+    expansion = 0.05 if tight else 0.1
+    pad_w, pad_h = int((x2-x1)*expansion), int((y2-y1)*expansion)
     left, top = max(0, x1-pad_w), max(0, y1-pad_h)
     right, bottom = min(width, x2+pad_w), min(height, y2+pad_h)
     if right <= left or bottom <= top:
         raise ValueError(f"补图检测框超出照片范围：{path.name}")
     crop = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2RGB)
-    ch, cw = crop.shape[:2]
-    size = max(ch, cw)
-    pt, pl = (size-ch)//2, (size-cw)//2
-    crop = cv2.copyMakeBorder(crop, pt, size-ch-pt, pl, size-cw-pl,
-                              cv2.BORDER_CONSTANT, value=(114,114,114))
+    if not tight:
+        ch, cw = crop.shape[:2]
+        size = max(ch, cw)
+        pt, pl = (size-ch)//2, (size-cw)//2
+        crop = cv2.copyMakeBorder(crop, pt, size-ch-pt, pl, size-cw-pl,
+                                  cv2.BORDER_CONSTANT, value=(114,114,114))
     sample_id = hashlib.sha256(str(crop.shape).encode()+crop.tobytes()).hexdigest()
-    return crop, sample_id, hashlib.sha256(image_bytes).hexdigest()
+    return crop, sample_id, source_digest
 
 
 def update_model(model_path):
+    from system.dinov3.runtime import read_manifest
+
+    payload = read_manifest(model_path)
+    if _candidate_mode(payload):
+        with _UPDATE_LOCK:
+            return _update_candidate_memory(Path(model_path), payload)
+
     from system.dinov3.deployment import publish_model
     from system.dinov3.encoder import sha256
     from system.dinov3.runtime import load_manifest_encoder, resolve_manifest_asset
@@ -820,11 +948,6 @@ def update_model(model_path):
 
     from system.dinov3.model import DinoV3RidgeWithinModel
     requested_model_path=str(Path(model_path).expanduser().resolve())
-    from system.dinov3.runtime import read_manifest
-    payload = read_manifest(model_path)
-    if _candidate_mode(payload):
-        with _UPDATE_LOCK:
-            return _update_candidate_memory(Path(model_path), payload)
 
     # Heavy encoding and calibration happen outside the annotation transaction.
     # Before publishing, compare the snapshot again so a correction can never
@@ -981,7 +1104,10 @@ def _learning_worker(model, root, control):
             if result.get("superseded"):
                 control["event"].set()
                 continue
-            _run_state(model, "ready", "人工确认样本已自动学习，下次识别生效。")
+            if result.get("skipped_video_count"):
+                _run_state(model, "ready", result["message"], result.get("video_error"))
+            else:
+                _run_state(model, "ready", "人工确认样本已自动学习，下次识别生效。")
         except Exception as exc:
             _run_state(model, "blocked" if isinstance(exc, (ValueError, FileNotFoundError)) else "failed",
                        f"自动学习未完成：{exc}", str(exc))

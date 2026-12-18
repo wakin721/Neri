@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/services.dart';
 
 /// A medium, prominent action with M3 Expressive spring press feedback.
 /// Flutter's FilledButton owns focus, keyboard activation and semantics.
@@ -73,11 +74,19 @@ class _ExpressiveActionButtonState extends State<ExpressiveActionButton>
       scale: _scale,
       child: FilledButton.icon(
         statesController: _states,
-        onPressed: widget.onPressed,
+        onPressed: widget.onPressed == null
+            ? null
+            : () {
+                HapticFeedback.lightImpact();
+                widget.onPressed!();
+              },
         style: FilledButton.styleFrom(
           minimumSize: const Size(160, 56),
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-          textStyle: Theme.of(context).textTheme.titleMedium,
+          textStyle: Theme.of(
+            context,
+          ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+          iconSize: 22,
         ),
         icon: widget.icon,
         label: widget.label,

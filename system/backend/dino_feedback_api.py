@@ -2,16 +2,23 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+
+# Stored annotations need only the file and the identity of the saved box.
+# An empty dropdown must never turn into a filesystem path for learning.
+OptionalFeedbackModel = Annotated[
+    str | None, AfterValidator(lambda value: (value or "").strip() or None)
+]
 
 
 class DinoV3BoxFeedbackRequest(BaseModel):
     input_path: str = Field(..., min_length=1)
     file_path: str = Field(..., min_length=1)
-    classification_model_path: str = Field(..., min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
     observation_id: str = Field(..., min_length=1)
     action: str
     species_name: str | None = None
@@ -23,7 +30,7 @@ class DinoV3BoxFeedbackRequest(BaseModel):
 class FalsePositiveReviewRequest(BaseModel):
     input_path: str = Field(min_length=1)
     file_path: str = Field(min_length=1)
-    classification_model_path: str = Field(min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
     observation_id: str = Field(min_length=1)
     bbox: list[float] = Field(min_length=4, max_length=4)
     scope: Literal["burst", "camera"]
@@ -53,7 +60,7 @@ class CameraMemoryRequest(BaseModel):
 
 
 class DinoV3FeedbackRevertRequest(BaseModel):
-    classification_model_path: str = Field(..., min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
     feedback_operation_id: str = Field(..., min_length=1)
 
 
@@ -64,6 +71,28 @@ class DinoV3LearningRequest(BaseModel):
 
 class DinoV3CalibrationRequest(DinoV3LearningRequest):
     calibration_path: str = Field(..., min_length=1)
+
+
+class TgefAdaptationRequest(BaseModel):
+    classification_model_path: str = Field(..., min_length=1)
+    enabled: bool
+    revision: str = Field(..., min_length=1)
+    positive_species: list[str] = Field(default_factory=list)
+    negative_species: list[str] = Field(default_factory=list)
+    profile: Literal["standard", "strict"] = "standard"
+    source: str = ""
+
+
+class HistoryScanRequest(DinoV3LearningRequest):
+    roots: list[str] = Field(..., min_length=1)
+
+
+class HistoryJobRequest(BaseModel):
+    job_id: str = Field(..., min_length=1)
+
+
+class HistoryImportRequest(HistoryJobRequest):
+    groups: list[str] = Field(..., min_length=1)
 
 
 class DinoRejectionClustersRequest(BaseModel):
@@ -81,7 +110,11 @@ class DinoClusterFeedbackRequest(BaseModel):
     previous_boxes: dict[str, list[float]] | None = None
 
 
-class PartZoomClusterReviewRequest(DinoClusterFeedbackRequest):
+class DinoClusterReviewRequest(DinoClusterFeedbackRequest):
+    classification_model_path: OptionalFeedbackModel = None
+
+
+class PartZoomClusterReviewRequest(DinoClusterReviewRequest):
     confirmed_observation_ids: list[str] = Field(..., min_length=1, max_length=3)
 
 
@@ -108,6 +141,36 @@ def dino_feedback_router() -> APIRouter:
         from .dinov3_learning import update_model
         return learning_call(update_model, request.classification_model_path)
 
+    @router.post("/learning/tgef-adaptation")
+    def configure_tgef(request: TgefAdaptationRequest):
+        from .tgef_adaptation import configure
+        return learning_call(configure, request)
+
+    @router.post("/learning/history/roots")
+    def history_roots(request: DinoV3LearningRequest):
+        from .history_import import recent_roots
+        return learning_call(recent_roots)
+
+    @router.post("/learning/history/scan")
+    def history_scan(request: HistoryScanRequest):
+        from .history_import import start_scan
+        return learning_call(start_scan, request.classification_model_path, request.roots)
+
+    @router.post("/learning/history/import")
+    def history_import(request: HistoryImportRequest):
+        from .history_import import start_import
+        return learning_call(start_import, request.job_id, request.groups)
+
+    @router.post("/learning/history/status")
+    def history_status(request: HistoryJobRequest):
+        from .history_import import status
+        return learning_call(status, request.job_id)
+
+    @router.post("/learning/history/cancel")
+    def history_cancel(request: HistoryJobRequest):
+        from .history_import import status
+        return learning_call(status, request.job_id, True)
+
     @router.post("/learning/discard")
     def learning_discard(request: DinoV3LearningRequest):
         from .dinov3_learning import discard_pending
@@ -130,7 +193,7 @@ def dino_feedback_router() -> APIRouter:
         return learning_call(label_selection,request)
 
     @router.post("/feedback/cluster-review")
-    def cluster_review(request: DinoClusterFeedbackRequest):
+    def cluster_review(request: DinoClusterReviewRequest):
         from .cluster_review import apply_cluster_review
         return learning_call(apply_cluster_review, request)
 

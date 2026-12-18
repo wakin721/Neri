@@ -13,6 +13,7 @@ import '../utils/detection_box_label.dart';
 import '../utils/preview_decode_size.dart';
 import '../utils/validation_video_session.dart';
 import '../utils/video_detection_index.dart';
+import 'expressive_dialog.dart';
 
 part 'detection_box_editor.dart';
 
@@ -93,9 +94,9 @@ class DetectionMediaViewer extends StatelessWidget {
     // 彻底移除 Semantics(container: true)，因为它会强行抓取内部高速变换的进度条和 YOLO 框，导致 AXTree 崩溃
     return ExcludeSemantics(
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(16),
         child: ColoredBox(
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          color: scheme.surfaceContainerHighest,
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -114,35 +115,44 @@ class DetectionMediaViewer extends StatelessWidget {
               Positioned(
                 top: 12,
                 right: 12,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (showFavoriteButton) ...[
-                      IconButton.filledTonal(
-                        tooltip: isFavorite
-                            ? '取消收藏$favoriteLabel'
-                            : '收藏$favoriteLabel',
-                        icon: Icon(
-                          isFavorite
-                              ? Icons.star_rounded
-                              : Icons.star_border_rounded,
+                child: Material(
+                  color: scheme.surfaceContainerHigh,
+                  elevation: 2,
+                  shadowColor: scheme.shadow.withValues(alpha: .25),
+                  borderRadius: BorderRadius.circular(26),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (showFavoriteButton) ...[
+                        IconButton(
+                          tooltip: isFavorite
+                              ? '取消收藏$favoriteLabel'
+                              : '收藏$favoriteLabel',
+                          icon: Icon(
+                            isFavorite
+                                ? Icons.star_rounded
+                                : Icons.star_border_rounded,
+                          ),
+                          style: isFavorite
+                              ? IconButton.styleFrom(
+                                  backgroundColor: scheme.primary,
+                                  foregroundColor: scheme.onPrimary,
+                                )
+                              : null,
+                          onPressed: onToggleFavorite,
                         ),
-                        style: isFavorite
-                            ? IconButton.styleFrom(
-                                backgroundColor: scheme.primaryContainer,
-                                foregroundColor: scheme.onPrimaryContainer,
-                              )
-                            : null,
-                        onPressed: onToggleFavorite,
+                        const SizedBox(
+                          height: 20,
+                          child: VerticalDivider(width: 1),
+                        ),
+                      ],
+                      IconButton(
+                        tooltip: '使用系统应用打开',
+                        icon: const Icon(Icons.open_in_new_rounded),
+                        onPressed: onOpenExternal,
                       ),
-                      const SizedBox(width: 8),
                     ],
-                    IconButton.filledTonal(
-                      tooltip: '使用系统应用打开',
-                      icon: const Icon(Icons.open_in_new_rounded),
-                      onPressed: onOpenExternal,
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ],
@@ -300,11 +310,53 @@ class _ImageMediaViewerState extends State<_ImageMediaViewer> {
     if (imageSize == null) {
       return const Center(child: CircularProgressIndicator());
     }
+    return DetectionImageViewport(
+      path: widget.path,
+      image: FileImage(File(widget.path)),
+      imageSize: imageSize,
+      visibleBoxes: widget.visibleBoxes,
+      showDetections: widget.showDetections,
+      selectedObservationId: widget.selectedObservationId,
+      scoreFocus: widget.scoreFocus,
+      onDetectionBoxSelected: widget.onDetectionBoxSelected,
+      boxEditing: widget.boxEditing,
+    );
+  }
+}
+
+/// The photo and detection overlay share the same fit and hit-test coordinates
+/// for files in the workspace and bundled examples in the guide.
+class DetectionImageViewport extends StatelessWidget {
+  const DetectionImageViewport({
+    required this.path,
+    required this.image,
+    required this.imageSize,
+    required this.visibleBoxes,
+    required this.showDetections,
+    this.selectedObservationId,
+    this.scoreFocus,
+    this.onDetectionBoxSelected,
+    this.boxEditing,
+    super.key,
+  });
+
+  final String path;
+  final ImageProvider image;
+  final Size imageSize;
+  final List<DetectionBox> visibleBoxes;
+  final bool showDetections;
+  final String? selectedObservationId;
+  final DetectionBoxFocus? scoreFocus;
+  final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
+  final DetectionBoxEditing? boxEditing;
+
+  @override
+  Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final viewport = Size(constraints.maxWidth, constraints.maxHeight);
         final imageProvider = ResizeImage(
-          FileImage(File(widget.path)),
+          image,
           width: previewDecodeWidth(
             imageSize,
             viewport,
@@ -317,22 +369,22 @@ class _ImageMediaViewerState extends State<_ImageMediaViewer> {
           children: [
             Image(
               image: imageProvider,
-              key: ValueKey(widget.path),
+              key: ValueKey(path),
               fit: BoxFit.contain,
               errorBuilder: (context, error, stackTrace) =>
-                  _MissingImagePlaceholder(path: widget.path),
+                  _MissingImagePlaceholder(path: path),
             ),
-            if (widget.showDetections)
+            if (showDetections)
               RepaintBoundary(
                 child: _DetectionOverlay(
-                  key: ValueKey(widget.path),
-                  boxes: widget.visibleBoxes,
-                  focus: widget.scoreFocus,
+                  key: ValueKey(path),
+                  boxes: visibleBoxes,
+                  focus: scoreFocus,
                   mediaSize: imageSize,
                   viewport: viewport,
-                  selectedId: widget.selectedObservationId,
-                  onSelect: widget.onDetectionBoxSelected,
-                  editing: widget.boxEditing,
+                  selectedId: selectedObservationId,
+                  onSelect: onDetectionBoxSelected,
+                  editing: boxEditing,
                 ),
               ),
           ],
@@ -358,11 +410,7 @@ class _MissingImagePlaceholder extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              Icons.image_not_supported_outlined,
-              size: 48,
-              color: scheme.onSurfaceVariant,
-            ),
+            const NeriEmblem(Icons.image_not_supported_outlined, size: 68),
             const SizedBox(height: 12),
             Text('图片已被删除或移动', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 4),
@@ -969,12 +1017,15 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
     final colorScheme = Theme.of(context).colorScheme;
     final duration = _session.duration;
     final showControls = _session.showControls;
+    final transition = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 300);
     final progress = duration.inMilliseconds == 0
         ? 0.0
         : (position.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0);
 
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 300),
+      duration: transition,
       curve: Curves.easeOutCubic,
       height: showControls ? 72 : 4,
       decoration: BoxDecoration(
@@ -990,7 +1041,7 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
         alignment: Alignment.bottomLeft,
         children: [
           AnimatedOpacity(
-            duration: const Duration(milliseconds: 300),
+            duration: transition,
             opacity: showControls ? 0.0 : 1.0,
             child: Container(
               height: 4,
@@ -1012,7 +1063,7 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
           ),
 
           AnimatedOpacity(
-            duration: const Duration(milliseconds: 300),
+            duration: transition,
             opacity: showControls ? 1.0 : 0.0,
             child: IgnorePointer(
               ignoring: !showControls,
@@ -1021,14 +1072,14 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    IconButton(
+                    IconButton.filled(
                       key: const ValueKey('validation-video-play-pause'),
                       icon: Icon(
                         _session.displayPlaying
                             ? Icons.pause_rounded
                             : Icons.play_arrow_rounded,
-                        color: Colors.white,
-                        size: 32,
+                        color: colorScheme.onPrimary,
+                        size: 26,
                       ),
                       onPressed: () => unawaited(_session.togglePlayPause()),
                     ),
@@ -1043,9 +1094,9 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
                           overlayShape: const RoundSliderOverlayShape(
                             overlayRadius: 16,
                           ),
-                          activeTrackColor: colorScheme.primary,
+                          activeTrackColor: colorScheme.primaryFixedDim,
                           inactiveTrackColor: Colors.white30,
-                          thumbColor: colorScheme.primary,
+                          thumbColor: colorScheme.primaryFixedDim,
                           overlayColor: colorScheme.primary.withValues(
                             alpha: 0.12,
                           ),
@@ -1242,12 +1293,14 @@ class _DetectionOverlayPainter extends CustomPainter {
     required this.mediaSize,
     this.selected,
     this.draft,
+    required this.labelStyle,
   });
 
   final List<DetectionBox> boxes;
   final Size mediaSize;
   final DetectionBox? selected;
   final Rect? draft;
+  final TextStyle labelStyle;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1290,11 +1343,11 @@ class _DetectionOverlayPainter extends CustomPainter {
 
       textPainter.text = TextSpan(
         text: ' $label ',
-        style: const TextStyle(
-          color: Colors.white,
-          fontSize: 12,
+        style: labelStyle.copyWith(
+          // The higher-contrast foreground changes at this luminance.
+          color: color.computeLuminance() > 0.179 ? Colors.black : Colors.white,
           fontWeight: FontWeight.bold,
-          height: 1.2,
+          height: 1.5,
         ),
       );
       textPainter.layout(maxWidth: fitted.width);
@@ -1311,13 +1364,13 @@ class _DetectionOverlayPainter extends CustomPainter {
         textPainter.height,
       );
 
-      final bgPaint = Paint()
-        ..style = PaintingStyle.fill
-        ..color = color.withValues(alpha: 0.85);
-
-      canvas.drawRect(bgRect, bgPaint);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(bgRect, const Radius.circular(5)),
+        Paint()..color = color,
+      );
       textPainter.paint(canvas, Offset(textX, textY));
     }
+    textPainter.dispose();
     final active = selected;
     if (active == null) return;
     final rect = draft ?? _renderRectForBox(active, size, mediaSize);
@@ -1336,6 +1389,7 @@ class _DetectionOverlayPainter extends CustomPainter {
   bool shouldRepaint(covariant _DetectionOverlayPainter oldDelegate) {
     return oldDelegate.boxes != boxes ||
         oldDelegate.mediaSize != mediaSize ||
+        oldDelegate.labelStyle != labelStyle ||
         oldDelegate.selected != selected ||
         oldDelegate.draft != draft;
   }

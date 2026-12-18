@@ -33,7 +33,9 @@ def _standard(x, scale):
 
 
 def _selected_frames(raw, cameras, sequences, contents, capture_times, event_ids, frame_order,
-                     history_eligible, known_bounds=None):
+                     history_eligible, known_bounds=None, *, completeness=None,
+                     qualities=None, bank_sharp_median=None):
+    from .evidence import representative_rows
     tracks = defaultdict(list)
     event_times = defaultdict(list)
     times = [parse_capture_time(value) for value in capture_times]
@@ -65,10 +67,8 @@ def _selected_frames(raw, cameras, sequences, contents, capture_times, event_ids
             identity = contents[i] if contents[i] is not None else i
             unique.setdefault(identity, i)
         rows = list(unique.values())
-        sample = np.linspace(0, len(rows) - 1, min(3, len(rows))).round().astype(int)
         selected = []
-        for pos in sample:
-            i = rows[pos]
+        for i in representative_rows(rows, completeness, qualities, bank_sharp_median):
             camera, event = cameras[i], event_ids[i]
             start, end = event_bounds.get((camera, event), (None, None))
             if times[i] is None or not history_eligible[i]:
@@ -121,8 +121,11 @@ class FrozenEventModel:
                 or not np.isfinite(self.coef).all() or not np.isfinite(self.intercept).all()):
             raise ValueError("Invalid event classifier")
 
+    def accept_events(self, events, logits, score, evidence):
+        return score >= self.threshold
+
     def predict(self, raw, cameras, sequences, *, contents, sharpness, capture_times,
-                event_ids, frame_order, history_eligible):
+                event_ids, frame_order, history_eligible, evidence_weights=None):
         count = len(raw)
         qualities = np.asarray(sharpness, dtype=np.float32)
         if qualities.shape != (count,) or not np.isfinite(qualities).all() or np.any(qualities < 0):
@@ -136,10 +139,11 @@ class FrozenEventModel:
             raise ValueError("Crop metadata length does not match its features")
         cameras, sequences, contents, capture_times, event_ids, frame_order, history_eligible = inputs
         pooled, owner = pool_events(raw, qualities, self.bank_sharp_median, cameras, sequences,
-                                    contents, capture_times, event_ids, frame_order, history_eligible)
+                                    contents, capture_times, event_ids, frame_order, history_eligible,
+                                    evidence_weights=evidence_weights)
         logits, score, evidence = self.event_scores(pooled)
         fused = logits[owner]
-        accepted = score[owner] >= self.threshold
+        accepted = self.accept_events(pooled, logits, score, evidence)[owner]
         return dict(predictions=self.classes[fused.argmax(axis=1)], accepted=accepted,
                     known_score=score[owner], threshold=self.threshold, fused_scores=fused,
                     ridge_scores=fused, within_scores=np.zeros_like(fused), gate_mode="sequence",
@@ -206,14 +210,20 @@ class DualEvidenceModel(FrozenEventModel):
 
 
 def pool_events(raw, qualities, bank_sharp_median, cameras, sequences, contents, capture_times,
-                event_ids, frame_order, history_eligible, *, known_bounds=None):
+                event_ids, frame_order, history_eligible, *, known_bounds=None, evidence_weights=None):
+    from .evidence import validate_evidence_weights
+    if evidence_weights is not None:
+        evidence_weights = validate_evidence_weights(evidence_weights, len(raw))
     members, take, history_records, candidates = _selected_frames(
-        raw, cameras, sequences, contents, capture_times, event_ids, frame_order, history_eligible, known_bounds)
+        raw, cameras, sequences, contents, capture_times, event_ids, frame_order, history_eligible,
+        known_bounds, completeness=evidence_weights, qualities=qualities, bank_sharp_median=bank_sharp_median)
     chosen = np.concatenate(take)
     adapted = adapt_with_history(_unit(raw[chosen]), FastCausalHistoryIndex(
         history_records, candidate_indices=candidates, completion_key="history_completed_at",
     ).build())
     weights = 0.5 + 0.5 * np.clip(qualities[chosen] / bank_sharp_median, 0.25, 2.5)
+    if evidence_weights is not None:
+        weights = weights * evidence_weights[chosen].astype(weights.dtype)
     pooled, start = [], 0
     owner = np.empty(len(raw), dtype=np.intp)
     for event, (group, selected) in enumerate(zip(members, take)):

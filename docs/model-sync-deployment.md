@@ -64,3 +64,54 @@ The public manifest is
 fallback. Component installation is separate from ordinary detection and
 classification model sync. A healthy component exposes Delete in Environment
 Maintenance and is discovered as a NeriCloud classification model.
+
+## Multi-model classifier updates
+
+The desktop installer uses `GET /api/models/v1/dinov3/current/manifest?runtime=cpu`
+or `runtime=gpu`. Both use the existing direct capability and ranged proxy routes.
+The logical prefixes are `DINOv3/current/cpu/` and `DINOv3/current/gpu/`. Each
+package contains its own `package_inventory.json`. The first item in `manifests`
+is the default. Prior single-model clients keep the original preview endpoints
+and OneDrive mappings. The new packages use the local server proxy and its
+existing traffic limits.
+
+In **设置 → 环境维护**, choose the runtime and install the component. For an
+installed component, **检查更新** compares the active files to the cloud snapshot
+without starting maintenance. Confirming an update reuses files with matching
+size and SHA-256 and downloads changed files into staging. Switching runtimes
+uses **安装/切换**. The active directory changes only after package validation.
+An existing selection is kept if its manifest is still present. Local samples
+remain outside the component.
+
+### Publishing
+
+Prepare a clean CPU release under `<release>/cpu` and a matching PyTorch
+release under `<release>/gpu`. Use the official preview encoder inventory for
+the PyTorch code and weights. Do not copy a desktop runtime state file, user
+data, or a learning database into a release.
+
+```powershell
+python scripts/package_dinov3_classifiers.py --cpu <release>/cpu --source <original-model-dir> --preview <verified-gpu-preview> --output <release>/gpu
+python scripts/package_dinov3_cloud_service.py --output <release>/service-bundle.zip
+python scripts/publish_dinov3_classifiers.py --root <release> --check
+python scripts/verify_dinov3_classifiers.py --serve-local <release> --work <new-isolated-directory>
+```
+
+Upload both directories, the service bundle and `scripts/publish_dinov3_classifiers.py`
+to a versioned staging directory. Compare the publisher script hash and the
+fingerprint printed by `--check` with the local values. On the server, from that
+directory, an administrator runs the following command.
+
+```sh
+sudo python3 -I publish_dinov3_classifiers.py --apply <verified-fingerprint>
+```
+
+The publisher sets `NERI_DINOV3_CURRENT_ROOT` in a separate
+`60-classifiers.conf` drop-in, restarts `neri-models`, verifies both new
+snapshots and compares both preview IDs to their pre-activation values.
+It rolls back the drop-in on failure. To restore a previous deployment, use
+`sudo python3 -I publish_dinov3_classifiers.py --rollback <backup-directory>`
+with the backup path in the deployment receipt. To test production downloads,
+run `scripts/verify_dinov3_classifiers.py --work <new-isolated-directory>`
+with the desktop Python environment. The optional `--seed` argument accepts a
+previous component directory for an upgrade test.

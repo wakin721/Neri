@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .capabilities import CapabilityStore, safe_direct_headers, valid_direct_download_url
+from .manifest import CurrentClassifierManifestBuilder
 from .manifest import DinoV2ManifestBuilder, DinoV3ManifestBuilder, DinoV3CpuManifestBuilder, ManifestBuilder, ManifestEntry, ManifestSnapshot
 
 
@@ -11,12 +12,17 @@ class DistributionError(RuntimeError):
 
 
 class DistributionService:
-    def __init__(self, state_dir: Path, store, *, ttl_seconds: int = 600):
+    def __init__(self, state_dir: Path, store, *, ttl_seconds: int = 600, current_classifiers=False):
         self.store = store
         state_dir = Path(state_dir)
         self.builder = ManifestBuilder(state_dir, store)
         self.dinov3_builder = DinoV3ManifestBuilder(state_dir, store)
         self.dinov3_cpu_builder = DinoV3CpuManifestBuilder(state_dir, store)
+        self.classifier_builders = {
+            runtime: CurrentClassifierManifestBuilder(state_dir, store, runtime)
+            for runtime in ("cpu", "gpu")
+        } if current_classifiers else {}
+        self._classifier_snapshots: dict[str, ManifestSnapshot] = {}
         self.dinov2_builder = DinoV2ManifestBuilder(state_dir, store)
         self.capabilities = CapabilityStore(state_dir, ttl_seconds=ttl_seconds)
         self._snapshot: ManifestSnapshot | None = None
@@ -40,6 +46,13 @@ class DistributionService:
     def dinov2_manifest(self) -> ManifestSnapshot:
         self._dinov2_snapshot = self.dinov2_builder.build()
         return self._dinov2_snapshot
+
+    def classifier_manifest(self, runtime: str) -> ManifestSnapshot:
+        if runtime not in self.classifier_builders:
+            raise DistributionError("classifier_release_unavailable")
+        snapshot = self.classifier_builders[runtime].build()
+        self._classifier_snapshots[runtime] = snapshot
+        return snapshot
 
     @staticmethod
     def _entry_from_snapshot(
@@ -68,6 +81,10 @@ class DistributionService:
         path: str,
         sha256: str,
     ) -> ManifestEntry:
+        if path.startswith('DINOv3/current/'):
+            runtime = path.split('/', 3)[2]
+            snapshot = self._classifier_snapshots.get(runtime) or self.classifier_manifest(runtime)
+            return self._entry_from_snapshot(snapshot, manifest_id, path, sha256)
         if path.startswith('DINOv3/cpu/'):
             return self._entry_from_snapshot(
                 self._dinov3_cpu_snapshot or self.dinov3_manifest('cpu'),

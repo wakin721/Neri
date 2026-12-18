@@ -14,6 +14,7 @@ import 'src/crash_watchdog.dart';
 import 'src/dino_startup_check.dart';
 import 'src/models/theme_settings.dart';
 import 'src/main_window.dart';
+import 'src/widgets/expressive_dialog.dart';
 
 // SharedPreferences keys
 const _kThemeModeKey = 'theme_mode';
@@ -176,11 +177,10 @@ class _CrashReportOnlyScreenState extends State<_CrashReportOnlyScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              widget.report.title,
-              style: theme.textTheme.headlineSmall?.copyWith(
-                color: scheme.onSurface,
-              ),
+            NeriDialogTitle(
+              icon: Icons.error_outline_rounded,
+              title: widget.report.title,
+              danger: true,
             ),
             const SizedBox(height: 18),
             Expanded(

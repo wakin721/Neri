@@ -533,6 +533,7 @@ class CameraIndex:
                 context.dimensions_cache[path] = self.sizes[path]
         context._extent = self.extent
         context.feature_store = self
+        context._feature_mask = None
 
     def overlapping(self, geom):
         if geom is None:
@@ -551,9 +552,19 @@ class CameraIndex:
         stamp = self.stamps.get(ref.path)
         if not stamp:
             return None
-        mask = tuple((g.x1, g.y1, g.x2, g.y2) for g in context.all_geometries(ref.path, ref.record))
+        # A context fixes the boxes for a file. Reuse the serialized mask for
+        # consecutive frames, retaining only the current file's geometry.
+        cached = getattr(context, "_feature_mask", None)
+        if cached is None or cached[0] != ref.path:
+            mask = tuple((g.x1, g.y1, g.x2, g.y2) for g in context.all_geometries(ref.path, ref.record))
+            cached = context._feature_mask = (ref.path, repr(mask).encode())
         frame = context._image_cache_key(ref)[1]
-        return hashlib.sha256(repr((stamp, frame, mask, context.geometry(ref))).encode()).digest()
+        # Preserve the exact stored tuple representation without copying the
+        # potentially large mask into a new string for every observation.
+        digest = hashlib.sha256(f"({stamp!r}, {frame!r}, ".encode())
+        digest.update(cached[1])
+        digest.update(f", {context.geometry(ref)!r})".encode())
+        return digest.digest()
 
     def get(self, ref, key):
         if key is None:

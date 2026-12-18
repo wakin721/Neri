@@ -26,6 +26,19 @@ import 'package:neri_flutter/src/widgets/input_folder_field.dart';
 import 'package:neri_flutter/src/widgets/selectable_list_card.dart';
 
 void main() {
+  test('仅启用本地候选的 TGEF 版本显示学习状态', () {
+    final model = <String, dynamic>{
+      'backend': 'dinov3',
+      'kind': 'cls',
+      'inference_recipe': 'tgef',
+    };
+    expect(ModelInfo.fromJson(model).supportsDinoLearning, isFalse);
+    model['local_learning_mode'] = 'candidate_memory_v1';
+    expect(ModelInfo.fromJson(model).supportsDinoLearning, isTrue);
+    model['inference_recipe'] = 'dual_evidence_c1';
+    expect(ModelInfo.fromJson(model).supportsDinoLearning, isFalse);
+  });
+
   test('bundled LiteRT species classifier keeps the DINO event contract', () {
     final model = ModelInfo.fromJson({
       'name': 'Neri1.2preview·LiteRT',
@@ -280,6 +293,168 @@ void main() {
       contains('跳过视频'),
     );
     expect(strideDropdown.enabled, isFalse);
+  });
+
+  testWidgets('TGEF 全部识别仅在探测器和分类模型均支持时可用', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final inputController = TextEditingController();
+    addTearDown(inputController.dispose);
+
+    const pytorchDetector = ModelInfo(
+      name: 'MDV6-yolov10-c',
+      path: 'res/model/detect/sync/MDV6-yolov10-c.pt',
+      kind: 'detect',
+      supportsVideoFast: true,
+      supportsVideoAll: true,
+    );
+    const litertDetector = ModelInfo(
+      name: 'MDV6-yolov10-c·LiteRT',
+      path: 'res/model/detect/bundled/MDV6-yolov10-c.tflite',
+      kind: 'detect',
+      backend: 'litert',
+      supportsVideoFast: true,
+      supportsVideoAll: false,
+    );
+    const tgef = ModelInfo(
+      name: 'Neri-TGEF-48',
+      path: 'res/model/cls/user/Neri-TGEF-48.neri.json',
+      kind: 'cls',
+      backend: 'dinov3',
+      encoderBackend: 'pytorch',
+      requiresDetector: true,
+      inferenceRecipe: 'tgef',
+      supportsVideoFast: true,
+      supportsVideoAll: true,
+    );
+    const unsupportedClassifier = ModelInfo(
+      name: 'Neri1.2preview',
+      path: 'res/model/cls/DINOv3/Neri1.2preview.neri.json',
+      kind: 'cls',
+      backend: 'dinov3',
+      encoderBackend: 'pytorch',
+      requiresDetector: true,
+      inferenceRecipe: 'tgef',
+      supportsVideoFast: true,
+      supportsVideoAll: false,
+    );
+
+    String? selectedMode;
+    NeriSettings settingsFor(ModelInfo detector, ModelInfo classifier) =>
+        NeriSettings(
+          appTitle: 'Neri',
+          appVersion: 'test',
+          supportedImageExtensions: const <String>['.jpg'],
+          supportedVideoExtensions: const <String>['.mp4'],
+          modelDirectory: 'res/model/detect',
+          classificationModelDirectory: 'res/model/cls',
+          availableModels: <ModelInfo>[detector],
+          availableClassificationModels: <ModelInfo>[classifier],
+          selectedModel: detector.path,
+          selectedClassificationModel: classifier.path,
+          speciesTypes: const <String, String>{},
+          settings: const <String, dynamic>{},
+          gpuAvailable: true,
+          pytorchAvailable: true,
+          litertAvailable: true,
+          detectionReady: true,
+          missingYoloDependencies: const <String>[],
+        );
+
+    Future<AppFormMenu<String>> pumpVideoMenu(
+      ModelInfo detector,
+      ModelInfo classifier,
+      String mode,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StartScreen(
+              settings: settingsFor(detector, classifier),
+              inputController: inputController,
+              selectedModelPath: detector.path,
+              onModelChanged: (_) {},
+              selectedClassificationModelPath: classifier.path,
+              onClassificationModelChanged: (_) {},
+              videoMode: mode,
+              onVideoModeChanged: (value) => selectedMode = value,
+              vidStride: 1,
+              onVidStrideChanged: (_) {},
+              useFp16: false,
+              onUseFp16Changed: (_) {},
+              confidence: 0.25,
+              onConfidenceChanged: (_) {},
+              iou: 0.30,
+              onIouChanged: (_) {},
+              submitting: false,
+              onCreateJob: () {},
+              onCancelJob: (_) {},
+              onResumeJob: (_) {},
+              onDeleteJob: (_) {},
+              onClearJobs: () {},
+              pendingStartJobIds: const <String>{},
+              pendingStopJobIds: const <String>{},
+              jobs: const [],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      return tester
+          .widgetList<AppFormMenu<String>>(find.byType(AppFormMenu<String>))
+          .singleWhere(
+            (dropdown) => dropdown.options.any(
+              (entry) => entry.value == videoProcessingModeAll,
+            ),
+          );
+    }
+
+    var videoMenu = await pumpVideoMenu(
+      pytorchDetector,
+      tgef,
+      videoProcessingModeFast,
+    );
+    expect(videoMenu.value, videoProcessingModeFast);
+    expect(
+      videoMenu.options
+          .singleWhere((entry) => entry.value == videoProcessingModeAll)
+          .enabled,
+      isTrue,
+    );
+    videoMenu.onSelected(videoProcessingModeAll);
+    expect(selectedMode, videoProcessingModeAll);
+
+    videoMenu = await pumpVideoMenu(
+      pytorchDetector,
+      tgef,
+      videoProcessingModeAll,
+    );
+    expect(videoMenu.helperText, '全部识别先追踪视频，再按轨迹分类');
+
+    videoMenu = await pumpVideoMenu(
+      litertDetector,
+      tgef,
+      videoProcessingModeFast,
+    );
+    expect(
+      videoMenu.options
+          .singleWhere((entry) => entry.value == videoProcessingModeAll)
+          .enabled,
+      isFalse,
+    );
+
+    videoMenu = await pumpVideoMenu(
+      pytorchDetector,
+      unsupportedClassifier,
+      videoProcessingModeFast,
+    );
+    expect(
+      videoMenu.options
+          .singleWhere((entry) => entry.value == videoProcessingModeAll)
+          .enabled,
+      isFalse,
+    );
+    expect(videoMenu.helperText, '当前联合模型仅支持抽帧快速识别或跳过视频');
   });
 
   testWidgets('检测设置使用弹出菜单选择视频模式并隐藏跳帧设置', (tester) async {
@@ -1124,6 +1299,8 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(1400, 1100));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final installRequests = <Map<String, dynamic>>[];
+    var updateAvailable = false;
+    final updateChecks = <String>[];
     var statusPayload = <String, dynamic>{
       'installed': false,
       'healthy': false,
@@ -1137,6 +1314,17 @@ void main() {
             utf8.encode(jsonEncode(statusPayload)),
             200,
             headers: const {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (request.url.path == '/api/environment/dinov3-update') {
+          updateChecks.add(request.url.queryParameters['runtime_choice']!);
+          return http.Response(
+            jsonEncode({
+              'available': updateAvailable,
+              'runtime': 'cpu',
+              'download_bytes': updateAvailable ? 5242880 : 0,
+            }),
+            200,
           );
         }
         if (request.url.path == '/api/environment/install-dinov3') {
@@ -1351,6 +1539,29 @@ void main() {
     );
     await tester.tap(find.text('环境维护').first);
     await tester.pumpAndSettle();
+    statusPayload['runtime_choice'] = 'auto';
+    await tester.pumpWidget(
+      buildScreen(
+        savedSettings: const <String, dynamic>{'dino_runtime_choice': 'auto'},
+        backendGeneration: 4,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final updateButton = find.byKey(const Key('dino-component-update'));
+    await tester.ensureVisible(updateButton);
+    await tester.tap(updateButton);
+    await tester.pumpAndSettle();
+    expect(updateChecks, ['auto']);
+    expect(installRequests, hasLength(2));
+    expect(find.text('开始安装'), findsNothing);
+    updateAvailable = true;
+    await tester.tap(updateButton);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('预计下载 5 MiB'), findsOneWidget);
+    await tester.tap(find.text('开始安装'));
+    await tester.pumpAndSettle();
+    expect(installRequests, hasLength(3));
+    expect(installRequests.last['runtime_choice'], 'auto');
     statusPayload = <String, dynamic>{
       'installed': false,
       'healthy': false,
@@ -1360,7 +1571,7 @@ void main() {
     await tester.pumpWidget(
       buildScreen(
         savedSettings: const <String, dynamic>{'dino_runtime_choice': 'auto'},
-        backendGeneration: 4,
+        backendGeneration: 5,
       ),
     );
     await tester.pumpAndSettle();
