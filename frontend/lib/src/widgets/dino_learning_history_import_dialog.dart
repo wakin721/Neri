@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api_client.dart';
+import 'overflow_marquee.dart';
 
 typedef DinoHistoryDirectoryPicker =
     Future<String?> Function(String initialDirectory);
@@ -2012,7 +2013,7 @@ class _HistoryMetric extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
+        OverflowMarquee(
           value,
           style: theme.textTheme.titleMedium?.copyWith(
             color: colors.primary,

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'overflow_marquee.dart';
 import 'rounded_scroll_viewport.dart';
 
 class AppMenuOption<T> {
@@ -81,11 +82,7 @@ class AppMenuButton<T> extends StatelessWidget {
           child: Row(
             children: [
               Expanded(
-                child: Text(
-                  label,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.left,
-                ),
+                child: OverflowMarquee(label),
               ),
               const SizedBox(width: 8),
               const Icon(Icons.arrow_drop_down_rounded),
@@ -203,7 +200,7 @@ class AppFormMenu<T> extends StatelessWidget {
                     child: const Icon(Icons.keyboard_arrow_down_rounded),
                   ),
                 ),
-                child: Text(selectedLabel, overflow: TextOverflow.ellipsis),
+                child: OverflowMarquee(selectedLabel),
               ),
             ),
           ),

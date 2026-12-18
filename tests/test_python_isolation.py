@@ -3,8 +3,31 @@ import sys
 
 import pytest
 
-from scripts.verify_python_isolation import verify
+from scripts.verify_python_isolation import (
+    REQUIRED_ACCELERATION_FILES,
+    verify,
+    verify_acceleration_bootstrap,
+)
 from system.python_runtime import python_environment
+
+
+def _acceleration_package(root):
+    for relative in REQUIRED_ACCELERATION_FILES:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    for relative in (
+        "system/__init__.py",
+        "system/backend/__init__.py",
+        "system/dinov3/__init__.py",
+        "system/model_sync/__init__.py",
+        "system/model_sync/catalog.py",
+        "system/backend/dinov3_environment.py",
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    return root
 
 
 def test_python_environment_preserves_application_and_os_settings():
@@ -36,6 +59,69 @@ def test_pollution_probe_detects_missing_isolation(incomplete_flags):
     root = Path(__file__).resolve().parents[1]
     with pytest.raises(RuntimeError, match="Python isolation probe failed"):
         verify(root, python_executable=sys.executable, isolation_args=incomplete_flags)
+
+
+def test_acceleration_bootstrap_imports_without_gpu_packages(tmp_path):
+    root = _acceleration_package(tmp_path)
+    report = verify_acceleration_bootstrap(
+        root,
+        python_executable=sys.executable,
+        isolation_args=("-I", "-S"),
+    )
+    assert report["passed"]
+    assert report["gpu_modules_loaded"] == []
+    assert report["required_files"] == list(REQUIRED_ACCELERATION_FILES)
+
+
+@pytest.mark.parametrize("relative", REQUIRED_ACCELERATION_FILES)
+def test_acceleration_bootstrap_rejects_incomplete_package(tmp_path, relative):
+    root = _acceleration_package(tmp_path)
+    (root / relative).unlink()
+    with pytest.raises(FileNotFoundError, match=Path(relative).name):
+        verify_acceleration_bootstrap(
+            root,
+            python_executable=sys.executable,
+            isolation_args=("-I", "-S"),
+        )
+
+
+@pytest.mark.parametrize("package_name", ["torch", "tensorrt"])
+def test_acceleration_bootstrap_rejects_preinstalled_gpu_packages(tmp_path, package_name):
+    root = _acceleration_package(tmp_path)
+    (root / f"{package_name}.py").write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=f"must not preinstall {package_name}"):
+        verify_acceleration_bootstrap(
+            root,
+            python_executable=sys.executable,
+            isolation_args=("-I", "-S"),
+        )
+
+
+def test_acceleration_bootstrap_rejects_gpu_imports_during_basic_imports(tmp_path):
+    root = _acceleration_package(tmp_path)
+    (root / "system/backend/tensorrt_setup.py").write_text(
+        "import sys, types\nsys.modules['tensorrt'] = types.ModuleType('tensorrt')\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Basic imports loaded GPU-only modules: tensorrt"):
+        verify_acceleration_bootstrap(
+            root,
+            python_executable=sys.executable,
+            isolation_args=("-I", "-S"),
+        )
+
+
+def test_acceleration_bootstrap_rejects_bundled_engine(tmp_path):
+    root = _acceleration_package(tmp_path)
+    engine = root / "toolkit/video_trt/larch-fp16.engine"
+    engine.parent.mkdir(parents=True)
+    engine.write_bytes(b"machine-specific")
+    with pytest.raises(ValueError, match="must not bundle TensorRT"):
+        verify_acceleration_bootstrap(
+            root,
+            python_executable=sys.executable,
+            isolation_args=("-I", "-S"),
+        )
 
 
 def test_backend_restart_and_workers_propagate_clean_environment(monkeypatch, tmp_path):

@@ -24,6 +24,7 @@ import '../utils/preview_snapshot_cache.dart';
 import '../utils/species_search.dart';
 import '../widgets/app_menu_style.dart';
 import '../widgets/expressive_dialog.dart';
+import '../widgets/overflow_marquee.dart';
 import '../widgets/environment_overview.dart';
 import '../widgets/rounded_scroll_viewport.dart';
 import '../widgets/settings_section.dart';
@@ -682,15 +683,24 @@ class SettingsScreenState extends State<SettingsScreen> {
         try {
           final update = await widget.apiClient.checkDinoUpdate(runtimeChoice);
           if (!mounted) return busy;
-          if (!update.available) {
+          if (!update.available &&
+              update.runtime == 'gpu' &&
+              plan.acceleration != modelAccelerationPytorch &&
+              widget.settings?.nvidiaGpuAvailable == true &&
+              (widget.settings?.tensorrtAvailable != true ||
+                  widget.settings?.tensorrtEncoderAvailable != true)) {
+            repair = true;
+            checkUpdate = false;
+          } else if (!update.available) {
             const message = '联合模型已是最新版本。';
             widget.onShowMessage(message);
             return (accepted: true, message: message);
+          } else {
+            final size = (update.downloadBytes / (1024 * 1024)).ceil();
+            updateSummary =
+                '发现新的 ${update.runtime.toUpperCase()} 模型包，预计下载 $size MiB。'
+                '校验通过后将替换当前组件，保留本地学习记录和自定义模型。';
           }
-          final size = (update.downloadBytes / (1024 * 1024)).ceil();
-          updateSummary =
-              '发现新的 ${update.runtime.toUpperCase()} 模型包，预计下载 $size MiB。'
-              '校验通过后将替换当前组件，保留本地学习记录和自定义模型。';
         } catch (_) {
           const message = '无法检查联合模型更新，请稍后再试。当前模型仍可使用。';
           if (mounted) widget.onShowMessage(message);
@@ -747,8 +757,12 @@ class SettingsScreenState extends State<SettingsScreen> {
         };
     final message = [
       if (repair) '将检查并补齐当前方案缺少的运行依赖，保留已安装模型和本地学习记录。' else summary,
-      if (plan.acceleration == modelAccelerationTensorrtFp16)
-        'TensorRT FP16 用于 Larch 探测。将检查本机引擎和运行库，物种分类仍使用 PyTorch。',
+      if (plan.acceleration == modelAccelerationAuto ||
+          plan.acceleration == modelAccelerationTensorrtFp16)
+        '在支持的 NVIDIA 显卡上，将复用或在本机生成 Larch 和 DINOv3 引擎。'
+        '首次构建会从 NVIDIA、PyPI 和 MegaDetector 官方 GitHub 下载所需文件'
+        '（约 2 GB，含缺失的 Larch 权重），请预留至少 4 GiB 空间。'
+        '构建可能需要几分钟，失败时保留可用模型。',
     ].join('\n\n');
     final confirmed = await _confirmPythonInstallation(
       title: title,
@@ -1881,7 +1895,8 @@ class SettingsScreenState extends State<SettingsScreen> {
           ),
           _SettingsPanel(
             title: '模型加速选项',
-            subtitle: '仅影响探测后端。选择后自动保存，后续任务沿用此设置。',
+            subtitle:
+                '自动检测会分别为动物探测和 DINOv3 特征提取选择可用的加速引擎。',
             icon: Icons.bolt_rounded,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.end,
@@ -1900,7 +1915,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                   onChanged: _selectModelAcceleration,
                 ),
                 const SizedBox(height: 8),
-                Text(
+                OverflowMarquee(
                   accelerationPreview.statusText,
                   key: const ValueKey('model-acceleration-status'),
                   textAlign: TextAlign.end,
@@ -2310,11 +2325,15 @@ class SettingsScreenState extends State<SettingsScreen> {
     );
     final component = _dinoStatus;
     final plan = _installationPlan();
+    final componentEdition = component == null
+        ? null
+        : _dinoComponentEditionLabel(component);
     final details = switch (plan.acceleration) {
-      modelAccelerationTensorrtFp16 => '检查 Larch 本机引擎，分类使用 PyTorch。',
+      modelAccelerationTensorrtFp16 =>
+        '检查 Larch 探测与 DINOv3 特征提取的兼容 TensorRT FP16 引擎，不兼容时回退 PyTorch 或 LiteRT。',
       modelAccelerationLitert => '安装 CPU 模型，按需补齐 LiteRT。',
       modelAccelerationPytorch => '安装 GPU 模型，按需补齐 PyTorch 和探测依赖。',
-      _ => '按设备选择 PyTorch 或 LiteRT，优先复用兼容的 TensorRT 引擎。',
+      _ => '优先复用兼容的 TensorRT FP16 引擎，不兼容时按设备回退 PyTorch 或 LiteRT。',
     };
     final colors = Theme.of(context).colorScheme;
     return SettingsSection(
@@ -2341,6 +2360,7 @@ class SettingsScreenState extends State<SettingsScreen> {
           _SettingsPanel(
             firstInGroup: true,
             title: '官方模型组件',
+            scrollSubtitle: !_loadingDinoStatus && component?.healthy == true,
             subtitle: _loadingDinoStatus
                 ? widget.backendReady
                       ? '正在检查组件...'
@@ -2353,8 +2373,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                     '${component.classCount} 类',
                     if (component.featureDim != null)
                       '${component.featureDim} 维',
-                    if (_dinoInstalledRuntimeLabel(component) case final label?)
-                      label,
+                    if (componentEdition != null) componentEdition,
                   ].join(' · ')
                 : component.message,
             icon: Icons.hub_rounded,
@@ -4175,6 +4194,14 @@ class SettingsScreenState extends State<SettingsScreen> {
     return null;
   }
 
+  String? _dinoComponentEditionLabel(DinoComponentStatus status) {
+    final backend = status.encoderBackend?.trim().toLowerCase();
+    final resolved = status.resolvedRuntimeChoice?.trim().toLowerCase();
+    if (backend == 'litert' || resolved == 'cpu') return 'CPU 版（LiteRT）';
+    if (backend == 'pytorch' || resolved == 'gpu') return 'GPU 版';
+    return null;
+  }
+
   bool _shouldOfferDinoVersionSwitch(
     DinoComponentStatus status,
     String selectedRuntimeChoice,
@@ -4203,13 +4230,14 @@ class SettingsScreenState extends State<SettingsScreen> {
   String _dinoRuntimeChoiceHint(String runtimeChoice) {
     return switch (runtimeChoice) {
       modelAccelerationTensorrtFp16 =>
-        'TensorRT FP16 用于 Larch 探测，分类依赖 PyTorch。',
+        'TensorRT FP16 用于 Larch 探测；兼容的 DINOv3 TGEF 特征提取使用 TensorRT FP16，否则回退 PyTorch 或 LiteRT。',
       'cpu' => 'CPU（LiteRT FP32）不要求安装 PyTorch，可在无 PyTorch 环境下运行。',
       'gpu' =>
         widget.settings?.gpuAvailable == false
             ? 'GPU（PyTorch）需要 PyTorch 环境；安装或修复时若缺失将自动补齐（当前未检测到可用 GPU）。'
             : 'GPU（PyTorch）需要 PyTorch 环境；安装或修复时若缺失将自动补齐。',
-      _ => '自动检测将按当前硬件与环境选择 GPU（PyTorch）或 CPU（LiteRT FP32）；仅 GPU 模式要求 PyTorch。',
+      _ =>
+        '自动检测优先使用兼容的 TensorRT FP16（Larch 探测与 DINOv3 特征），不兼容时选择 GPU（PyTorch）或 CPU（LiteRT FP32）；仅 GPU 模式要求 PyTorch。',
     };
   }
 
@@ -4661,11 +4689,7 @@ class _SettingsMenuButton<T> extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    child: OverflowMarquee(label),
                   ),
                   const SizedBox(width: 6),
                   Icon(
@@ -4700,6 +4724,7 @@ class _SettingsPanel extends StatelessWidget {
     this.firstInGroup = false,
     this.lastInGroup = false,
     this.stackControl = false,
+    this.scrollSubtitle = false,
   });
 
   final String title;
@@ -4709,6 +4734,7 @@ class _SettingsPanel extends StatelessWidget {
   final bool firstInGroup;
   final bool lastInGroup;
   final bool stackControl;
+  final bool scrollSubtitle;
 
   @override
   Widget build(BuildContext context) {
@@ -4729,6 +4755,9 @@ class _SettingsPanel extends StatelessWidget {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final narrow = constraints.maxWidth < 420 * scale;
+            final subtitleStyle = theme.textTheme.bodyMedium?.copyWith(
+              color: scheme.onSurfaceVariant,
+            );
             final label = Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -4746,12 +4775,10 @@ class _SettingsPanel extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 4),
-                      Text(
-                        subtitle,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
+                      if (scrollSubtitle)
+                        OverflowMarquee(subtitle, style: subtitleStyle)
+                      else
+                        Text(subtitle, style: subtitleStyle),
                     ],
                   ),
                 ),
@@ -5702,11 +5729,13 @@ class _DebugFactRow extends StatelessWidget {
             const SizedBox(width: 5),
           ],
           Expanded(
-            child: SelectableText(
+          child: SelectionArea(
+            child: OverflowMarquee(
               value,
               style: theme.textTheme.bodyMedium?.copyWith(
                 fontWeight: FontWeight.w600,
               ),
+            ),
             ),
           ),
         ],
@@ -5745,15 +5774,21 @@ class _DebugDetailsState extends State<_DebugDetails> {
             minimumSize: const Size(48, 40),
           ),
         ),
-        if (expanded)
-          SelectableText(
-            [
-              if (widget.devices.isEmpty) '未读取到显卡信息',
-              ...widget.devices,
-              if (widget.error.isNotEmpty) '诊断信息：${widget.error}',
-            ].join('\n'),
-            style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
-          ),
+        if (expanded) ...[
+          if (widget.devices.isEmpty) const Text('未读取到显卡信息'),
+          for (final device in widget.devices)
+            SelectionArea(
+              child: OverflowMarquee(
+                device,
+                style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
+              ),
+            ),
+          if (widget.error.isNotEmpty)
+            SelectableText(
+              '诊断信息：${widget.error}',
+              style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
+            ),
+        ],
       ],
     );
   }

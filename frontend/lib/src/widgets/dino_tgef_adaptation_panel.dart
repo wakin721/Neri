@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../api_client.dart';
 import 'dino_learning_history_import_dialog.dart';
+import 'overflow_marquee.dart';
 import 'section_card.dart';
 import 'settings_progress_indicator.dart';
 
@@ -924,7 +925,7 @@ class _Metric extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(value, style: text.titleMedium?.copyWith(color: colors.primary)),
+        OverflowMarquee(value, style: text.titleMedium?.copyWith(color: colors.primary)),
         Text(
           label,
           style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant),

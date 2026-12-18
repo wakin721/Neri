@@ -1,4 +1,4 @@
-"""Exercise bundled Uvicorn startup with deliberately polluted host Python paths."""
+"""Verify bundled Python isolation and CUDA-free acceleration bootstrap."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+
+REQUIRED_ACCELERATION_FILES = (
+    "scripts/build_larch_tensorrt.py",
+    "scripts/build_dinov3_tensorrt.py",
+    "system/dinov3/tensorrt_encoder.py",
+    "system/backend/tensorrt_setup.py",
+)
+FORBIDDEN_ACCELERATION_BUNDLES = ("toolkit/video_trt", "toolkit/dinov3_trt")
 
 
 def verify(application_root, *, python_executable=None, isolation_args=None):
@@ -96,7 +104,106 @@ raise SystemExit(0)
         return report
 
 
+def verify_acceleration_bootstrap(application_root, *, python_executable=None, isolation_args=None):
+    root = Path(application_root).resolve(strict=True)
+    missing = [
+        relative
+        for relative in REQUIRED_ACCELERATION_FILES
+        if not (root / relative).is_file()
+    ]
+    if missing:
+        raise FileNotFoundError(
+            "Packaged acceleration bootstrap is missing required files: " + ", ".join(missing)
+        )
+    bundled = [
+        relative
+        for relative in FORBIDDEN_ACCELERATION_BUNDLES
+        if (root / relative).exists()
+    ]
+    engines = sorted(
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() == ".engine"
+    )
+    if bundled or engines:
+        raise ValueError(
+            "Lite package must not bundle TensorRT engines or runtime bundles: "
+            + ", ".join(bundled + engines)
+        )
+
+    sys.path.insert(0, str(root))
+    from system.python_runtime import PYTHON_ISOLATION_ARGS, python_environment
+
+    executable = Path(python_executable) if python_executable else root / "toolkit/python.exe"
+    arguments = PYTHON_ISOLATION_ARGS if isolation_args is None else isolation_args
+    probe = '''import importlib
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1]).resolve(strict=True)
+sys.path.insert(0, str(root))
+for forbidden in ("torch", "tensorrt"):
+    if importlib.util.find_spec(forbidden) is not None:
+        raise RuntimeError(f"Lite package must not preinstall {forbidden}")
+modules = (
+    "system.model_sync.catalog",
+    "system.backend.dinov3_environment",
+    "system.backend.tensorrt_setup",
+    "system.dinov3.tensorrt_encoder",
+)
+for name in modules:
+    module = importlib.import_module(name)
+    origin = getattr(module, "__file__", None)
+    if not origin or not Path(origin).resolve().is_relative_to(root):
+        raise RuntimeError(f"Package import resolved outside application root: {name}")
+import system
+if not Path(system.__file__).resolve().is_relative_to(root):
+    raise RuntimeError("Verification imported a different application")
+forbidden_roots = {
+    "torch", "torchvision", "torchaudio", "tensorrt",
+    "cuda", "cupy", "pycuda", "cudnn",
+}
+gpu_modules = sorted(
+    name for name in sys.modules
+    if name.split(".", 1)[0] in forbidden_roots
+    or name == "numba.cuda" or name.startswith("numba.cuda.")
+)
+if gpu_modules:
+    raise RuntimeError("Basic imports loaded GPU-only modules: " + ", ".join(gpu_modules))
+print(json.dumps({
+    "passed": True,
+    "modules": list(modules),
+    "gpu_modules_loaded": gpu_modules,
+}))
+'''
+    result = subprocess.run(
+        [str(executable), *arguments, "-B", "-c", probe, str(root)],
+        cwd=root,
+        env=python_environment(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"Acceleration bootstrap probe failed ({result.returncode}):\n"
+            f"{result.stdout}\n{result.stderr}"
+        )
+    report = json.loads(result.stdout.strip())
+    if report.get("passed") is not True or report.get("gpu_modules_loaded") != []:
+        raise RuntimeError(f"Invalid acceleration bootstrap report: {report}")
+    report["required_files"] = list(REQUIRED_ACCELERATION_FILES)
+    return report
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--application-root", type=Path, required=True)
-    print(json.dumps(verify(parser.parse_args().application_root), indent=2))
+    application_root = parser.parse_args().application_root
+    report = verify(application_root)
+    report["acceleration_bootstrap"] = verify_acceleration_bootstrap(application_root)
+    print(json.dumps(report, indent=2))

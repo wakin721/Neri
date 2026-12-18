@@ -239,7 +239,8 @@ def _persist_dino_observations(*args, **kwargs):
     return None
 
 
-def _load_detector(model_path: str | None, classification_model_path: str | None = None):
+def _load_detector(model_path: str | None, classification_model_path: str | None = None,
+                   model_acceleration: str = "auto"):
     import importlib.util
 
     from system.dino.image_processor import ImageProcessor
@@ -298,7 +299,7 @@ def _load_detector(model_path: str | None, classification_model_path: str | None
         if payload is not None:
             from system.dinov3.runtime import load_dinov3_model
 
-            runtime = load_dinov3_model(resolved_classification_path)
+            runtime = load_dinov3_model(resolved_classification_path, model_acceleration=model_acceleration)
             detector.load_dino_classifier(runtime.classifier)
             detector.dino_registry = None
             detector.dino_feedback = None

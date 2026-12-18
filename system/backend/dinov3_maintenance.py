@@ -837,6 +837,28 @@ def _prepare_install_acceleration(
     }
 
 
+def _encoder_status(runtime, acceleration, component):
+    """Report the encoder separately. Larch availability does not decide it."""
+    if runtime == "cpu":
+        return "litert", ""
+    if acceleration == "pytorch":
+        return "pytorch", ""
+    if not component or not component.get("manifest"):
+        return "pytorch", ""
+    from system.dinov3 import tensorrt_encoder
+    from system.dinov3.runtime import read_manifest
+    try:
+        manifest = _component_root() / component["manifest"]
+        payload = read_manifest(manifest)
+        if payload.get("inference_recipe") != "tgef":
+            return "pytorch", ""
+        if tensorrt_encoder.matches(payload, tensorrt_encoder.available_weights()):
+            return "tensorrt_fp16", "DINOv3 分类特征可复用本机 TensorRT FP16 引擎。"
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
+    return "pytorch", "未找到匹配的 DINOv3 引擎，分类特征将使用 PyTorch。"
+
+
 def _assert_repair_only_target(resolved_runtime: str) -> dict[str, Any]:
     status = dinov3_component_status(root=_component_root())
     if not status.get("installed") or not status.get("healthy"):
@@ -1031,7 +1053,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
                 }
             )
             if args.repair_only:
-                _assert_repair_only_target(resolved_runtime)
+                installed_status = _assert_repair_only_target(resolved_runtime)
             if resolved_runtime == "gpu":
                 _ensure_gpu_pytorch_environment(
                     args.env_choice,
@@ -1077,12 +1099,30 @@ def _run(argv: Sequence[str] | None = None) -> int:
                     installed_status,
                 )
                 final_message = "联合模型组件安装完成，Python 后端已重启。"
+            from . import tensorrt_setup
+            built, setup_errors = tensorrt_setup.prepare(
+                installed_status, validated_acceleration, resolved_runtime,
+            )
             acceleration_result = _prepare_install_acceleration(
                 validated_acceleration,
                 resolved_runtime,
             )
+            if "Larch" in built:
+                acceleration_result.update(
+                    tensorrt_reused=False, tensorrt_build_attempted=True,
+                    message="已为当前显卡构建并验证 TensorRT FP16 引擎。",
+                )
+            encoder_backend, encoder_message = _encoder_status(
+                resolved_runtime, validated_acceleration, installed_status,
+            )
+            if "DINOv3" in built:
+                encoder_message = "已为当前显卡构建并验证 DINOv3 TensorRT FP16 引擎。"
             _maintenance._write_status(
                 {
+                    "tensorrt_built": built,
+                    "tensorrt_setup_errors": setup_errors,
+                    "resolved_encoder_backend": encoder_backend,
+                    "encoder_message": encoder_message,
                     "resolved_acceleration": acceleration_result[
                         "resolved_acceleration"
                     ],
@@ -1106,8 +1146,12 @@ def _run(argv: Sequence[str] | None = None) -> int:
                 == "tensorrt_fp16"
             ):
                 final_message = (
-                    f"{final_message} {acceleration_result['message']}"
+                    f"{final_message} Larch 探测：{acceleration_result['message']}"
                 )
+            if encoder_message:
+                final_message += " " + encoder_message
+            if setup_errors:
+                final_message += " " + " ".join(setup_errors) + " 未加速的模块可用 PyTorch，稍后可修复环境。"
         else:
             _maintenance._write_status(
                 {"message": "正在删除联合模型组件资产...", "progress": 55}

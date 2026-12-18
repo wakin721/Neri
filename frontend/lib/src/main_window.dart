@@ -1036,7 +1036,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           gpuAvailable: probed.gpuAvailable,
           nvidiaGpuAvailable: probed.nvidiaGpuAvailable,
           tensorrtAvailable: probed.tensorrtAvailable,
+          tensorrtEncoderAvailable: probed.tensorrtEncoderAvailable,
           tensorrtModelPath: probed.tensorrtModelPath,
+          availableClassificationModels: probed.availableClassificationModels,
         );
         final selectedModelPath = preferredDetectionModelPath(
           settings: next,
@@ -3275,6 +3277,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       gpuAvailable: previous.gpuAvailable,
       nvidiaGpuAvailable: previous.nvidiaGpuAvailable,
       tensorrtAvailable: previous.tensorrtAvailable,
+      tensorrtEncoderAvailable: previous.tensorrtEncoderAvailable,
       tensorrtModelPath: previous.tensorrtModelPath,
     );
   }

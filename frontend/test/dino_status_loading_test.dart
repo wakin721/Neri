@@ -35,6 +35,14 @@ class StatusHarness {
         if (request.url.path == '/api/environment/dinov3-status') {
           return response(++requests);
         }
+        if (request.url.path == '/api/debug/runtime') {
+          return http.Response(
+            jsonEncode({
+              'gpu_devices': ['CUDA: NVIDIA GeForce RTX 5070 Ti'],
+            }),
+            200,
+          );
+        }
         if (request.url.path == '/api/environment/remove-dinov3') {
           removeRequests += 1;
           return http.Response(
@@ -131,6 +139,22 @@ void main() {
     expect(find.textContaining('Neri1.2preview · 45 类'), findsOneWidget);
     expect(find.text('TensorRT FP16 · Larch'), findsOneWidget);
     expect(find.text('PyTorch'), findsOneWidget);
+    final device = find.text('CUDA: NVIDIA GeForce RTX 5070 Ti');
+    expect(tester.widget<Text>(device).maxLines, 1);
+    final bounds =
+        [device, find.text('TensorRT FP16 · Larch'), find.text('PyTorch')]
+            .map(
+              (value) => tester.getRect(
+                find
+                    .ancestor(of: value, matching: find.byType(DecoratedBox))
+                    .first,
+              ),
+            )
+            .toList();
+    expect(bounds[0].height, bounds[1].height);
+    expect(bounds[1].height, bounds[2].height);
+    expect(bounds[0].width, greaterThan(bounds[2].width));
+    expect(bounds[0].top, bounds[2].top);
     expect(find.text('手动安装 PyTorch'), findsNothing);
     await tester.tap(find.text('高级选项'));
     await tester.pumpAndSettle();
@@ -139,6 +163,179 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(700, 600));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('无 Larch 引擎时独立显示 PyTorch 探测与 TensorRT 分类特征', (
+    tester,
+  ) async {
+    final harness = StatusHarness(
+      (_) async => http.Response.bytes(
+        utf8.encode(
+          jsonEncode({
+            'installed': true,
+            'healthy': true,
+            'display_name': 'Neri1.2preview',
+            'class_count': 45,
+            'feature_dim': 768,
+            'encoder_backend': 'pytorch',
+          }),
+        ),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      ),
+    );
+    harness.settings = NeriSettings.fromJson({
+      'selected_classification_model': 'user/tgef.neri.json',
+      'selected_model': 'yolo.pt',
+      'available_models': [
+        {'name': 'YOLO', 'path': 'yolo.pt', 'backend': 'yolo'},
+      ],
+      'available_classification_models': [
+        {
+          'path': 'user/tgef.neri.json',
+          'name': 'Neri-TGEF 分类',
+          'backend': 'dinov3',
+          'kind': 'cls',
+          'encoder_backend': 'pytorch',
+          'inference_recipe': 'tgef',
+          'tensorrt_encoder_compatible': true,
+        },
+      ],
+      'settings': {'model_acceleration': 'auto'},
+      'nvidia_gpu_available': true,
+      'gpu_available': true,
+      'pytorch_available': true,
+      'tensorrt_available': false,
+      'tensorrt_encoder_available': true,
+    });
+
+    await mount(tester, harness);
+    await tester.pumpAndSettle();
+
+    expect(find.text('探测后端'), findsOneWidget);
+    expect(find.text('分类特征后端'), findsOneWidget);
+    expect(find.text('PyTorch'), findsOneWidget);
+    expect(find.text('TensorRT FP16'), findsOneWidget);
+    expect(
+      find.textContaining('Neri1.2preview · 45 类 · 768 维 · GPU 版'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('手动 PyTorch 关闭分类 TensorRT 并保持探测规则', (tester) async {
+    final harness = StatusHarness(
+      (_) async => http.Response.bytes(
+        utf8.encode(
+          jsonEncode({
+            'installed': true,
+            'healthy': true,
+            'display_name': 'Neri1.2preview',
+            'class_count': 45,
+            'feature_dim': 768,
+            'encoder_backend': 'pytorch',
+          }),
+        ),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      ),
+    );
+    harness.settings = NeriSettings.fromJson({
+      'selected_classification_model': 'user/tgef.neri.json',
+      'selected_model': 'yolo.pt',
+      'available_models': [
+        {'name': 'YOLO', 'path': 'yolo.pt', 'backend': 'yolo'},
+        {'name': 'Larch', 'path': 'larch.pt', 'backend': 'yolo'},
+      ],
+      'available_classification_models': [
+        {
+          'path': 'user/tgef.neri.json',
+          'name': 'Neri-TGEF 分类',
+          'backend': 'dinov3',
+          'kind': 'cls',
+          'encoder_backend': 'pytorch',
+          'inference_recipe': 'tgef',
+          'tensorrt_encoder_compatible': true,
+        },
+      ],
+      'settings': {'model_acceleration': 'pytorch'},
+      'nvidia_gpu_available': true,
+      'gpu_available': true,
+      'pytorch_available': true,
+      'tensorrt_available': true,
+      'tensorrt_model_path': 'larch.pt',
+      'tensorrt_encoder_available': true,
+    });
+
+    await mount(tester, harness);
+    await tester.pumpAndSettle();
+
+    expect(find.text('PyTorch'), findsNWidgets(2));
+    expect(find.text('TensorRT FP16'), findsNothing);
+    expect(
+      find.textContaining('Neri1.2preview · 45 类 · 768 维 · GPU 版'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('手动 LiteRT 显示分类 LiteRT 且不启用 TensorRT', (tester) async {
+    final harness = StatusHarness(
+      (_) async => http.Response.bytes(
+        utf8.encode(
+          jsonEncode({
+            'installed': true,
+            'healthy': true,
+            'display_name': 'Neri1.2preview',
+            'class_count': 45,
+            'feature_dim': 768,
+            'encoder_backend': 'litert',
+          }),
+        ),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      ),
+    );
+    harness.settings = NeriSettings.fromJson({
+      'selected_classification_model': 'user/tgef-lite.tflite',
+      'selected_model': 'yolo.tflite',
+      'available_models': [
+        {
+          'name': 'YOLO',
+          'path': 'yolo.tflite',
+          'backend': 'litert',
+          'supports_video_all': false,
+        },
+        {'name': 'Larch', 'path': 'larch.pt', 'backend': 'yolo'},
+      ],
+      'available_classification_models': [
+        {
+          'path': 'user/tgef-lite.tflite',
+          'name': 'Neri-TGEF LiteRT',
+          'backend': 'dinov3',
+          'kind': 'cls',
+          'encoder_backend': 'litert',
+          'inference_recipe': 'tgef',
+          'tensorrt_encoder_compatible': true,
+        },
+      ],
+      'settings': {'model_acceleration': 'litert'},
+      'nvidia_gpu_available': true,
+      'gpu_available': true,
+      'pytorch_available': true,
+      'litert_available': true,
+      'tensorrt_available': true,
+      'tensorrt_model_path': 'larch.pt',
+      'tensorrt_encoder_available': true,
+    });
+
+    await mount(tester, harness);
+    await tester.pumpAndSettle();
+
+    expect(find.text('LiteRT'), findsNWidgets(2));
+    expect(find.text('TensorRT FP16'), findsNothing);
+    expect(
+      find.textContaining('Neri1.2preview · 45 类 · 768 维 · CPU 版（LiteRT）'),
+      findsOneWidget,
+    );
   });
 
   testWidgets(

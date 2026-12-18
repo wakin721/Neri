@@ -129,7 +129,8 @@ def read_manifest(path):
     return payload
 
 
-def load_manifest_encoder(manifest_path, payload, device=None, *, encoder_factory=None, **kwargs):
+def load_manifest_encoder(manifest_path, payload, device=None, *, encoder_factory=None,
+                          model_acceleration=None, **kwargs):
     path = Path(manifest_path).expanduser().resolve()
     encoder_backend = payload.get("encoder_backend", "pytorch")
     if encoder_backend not in ENCODER_BACKENDS:
@@ -155,6 +156,21 @@ def load_manifest_encoder(manifest_path, payload, device=None, *, encoder_factor
     code = resolve_manifest_asset(path, payload.get("encoder_code"))
     if not code.is_dir():
         raise ValueError("DINOv3 encoder_code must be a directory")
+    # Local, explicitly trusted engines only. Never take a plan path from
+    # a downloaded manifest. The same loader is used for reviewed crops.
+    if encoder_factory is None and payload.get("inference_recipe") == TGEF_RECIPE:
+        import os
+        from . import tensorrt_encoder as trt
+        mode = model_acceleration or trt.saved_acceleration()
+        engine_dir = kwargs.get("tensorrt_dir") or os.environ.get("NERI_DINOV3_TRT_DIR")
+        if (mode in ("auto", "tensorrt_fp16")
+                and (device is None or str(device).split(":")[0] == "cuda")):
+            if engine_dir:
+                # Explicit experimental plans fail loudly for benchmark integrity.
+                kwargs["tensorrt_dir"] = engine_dir
+                encoder_factory = trt.TensorRTEncoder
+            elif trt.has_profile():
+                encoder_factory = trt.preferred_encoder
     if encoder_factory is None:
         from . import encoder as _encoder
 

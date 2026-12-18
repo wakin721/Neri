@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../api_client.dart';
 import '../models/model_acceleration.dart';
 import '../models/settings.dart';
+import 'overflow_marquee.dart';
 
 /// The task selection may point to a user model outside the managed package.
 class EnvironmentOverview extends StatefulWidget {
@@ -74,11 +75,18 @@ class _EnvironmentOverviewState extends State<EnvironmentOverview> {
       'pytorch' => 'PyTorch',
       _ => '未启用',
     };
+    final classifierBackend = classificationEncoderBackend(
+      settings: settings,
+      model: model,
+      configuredMode: widget.acceleration,
+    );
     final classifierName = model == null
         ? (selected ? '待确认' : '未启用')
-        : model.isLiteRt
-        ? 'LiteRT · CPU'
-        : 'PyTorch';
+        : switch (classifierBackend) {
+            'tensorrt' => 'TensorRT FP16',
+            'litert' => 'LiteRT',
+            _ => 'PyTorch',
+          };
     final warnings = <String>[
       if (selected && model == null) '找不到已选分类模型，请检查模型路径',
       if (model?.requiresDetector == true && detector.modelPath.isEmpty)
@@ -86,7 +94,7 @@ class _EnvironmentOverviewState extends State<EnvironmentOverview> {
       if (widget.acceleration == modelAccelerationTensorrtFp16 &&
           !detector.tensorRtActive &&
           detector.modelPath.isNotEmpty)
-        '未检测到兼容的 TensorRT 引擎',
+        '未检测到兼容的 Larch TensorRT 引擎',
       if ((model?.isLiteRt == true || detector.effectiveBackend == 'litert') &&
           settings?.litertAvailable == false)
         '缺少 LiteRT 运行库',
@@ -125,7 +133,7 @@ class _EnvironmentOverviewState extends State<EnvironmentOverview> {
                           color: colors.onSecondaryContainer,
                         ),
                       ),
-                      Text(
+                      OverflowMarquee(
                         !ready
                             ? '正在读取模型配置'
                             : model?.rawName ??
@@ -166,7 +174,7 @@ class _EnvironmentOverviewState extends State<EnvironmentOverview> {
                           ? 'TensorRT 不可用'
                           : detectorName,
                     ),
-                    (Icons.category_outlined, '分类后端', classifierName),
+                    (Icons.category_outlined, '分类特征后端', classifierName),
                   ];
                   return LayoutBuilder(
                     builder: (context, constraints) {
@@ -177,10 +185,13 @@ class _EnvironmentOverviewState extends State<EnvironmentOverview> {
                         spacing: 6,
                         runSpacing: 6,
                         children: [
-                          for (final (icon, label, value) in values)
+                          for (final (index, (icon, label, value))
+                              in values.indexed)
                             SizedBox(
+                              // Give device names room for the GPU model suffix.
                               width: wide
-                                  ? (constraints.maxWidth - 12) / 3
+                                  ? (constraints.maxWidth - 12) *
+                                        const [0.40, 0.33, 0.27][index]
                                   : constraints.maxWidth,
                               child: DecoratedBox(
                                 decoration: BoxDecoration(
@@ -216,7 +227,7 @@ class _EnvironmentOverviewState extends State<EnvironmentOverview> {
                                                           .onSurfaceVariant,
                                                     ),
                                               ),
-                                              Text(
+                                              OverflowMarquee(
                                                 value,
                                                 style:
                                                     theme.textTheme.titleSmall,

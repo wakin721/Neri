@@ -12,6 +12,7 @@ import 'package:neri_flutter/src/screens/settings_screen.dart';
 
 NeriSettings _settings({
   List<ModelInfo> models = const <ModelInfo>[],
+  List<ModelInfo> classificationModels = const <ModelInfo>[],
   Map<String, dynamic> settings = const <String, dynamic>{},
   bool gpuAvailable = false,
   bool pytorchAvailable = true,
@@ -19,6 +20,7 @@ NeriSettings _settings({
   bool detectionReady = true,
   bool nvidiaGpuAvailable = false,
   bool tensorrtAvailable = false,
+  bool tensorrtEncoderAvailable = false,
   String? tensorrtModelPath,
 }) {
   return NeriSettings(
@@ -29,7 +31,7 @@ NeriSettings _settings({
     modelDirectory: 'res/model/detect',
     classificationModelDirectory: 'res/model/cls',
     availableModels: models,
-    availableClassificationModels: const <ModelInfo>[],
+    availableClassificationModels: classificationModels,
     speciesTypes: const <String, String>{},
     settings: settings,
     gpuAvailable: gpuAvailable,
@@ -39,6 +41,7 @@ NeriSettings _settings({
     detectionReady: detectionReady,
     nvidiaGpuAvailable: nvidiaGpuAvailable,
     tensorrtAvailable: tensorrtAvailable,
+    tensorrtEncoderAvailable: tensorrtEncoderAvailable,
     tensorrtModelPath: tensorrtModelPath,
   );
 }
@@ -89,15 +92,154 @@ void main() {
     final settings = NeriSettings.fromJson(<String, dynamic>{
       'nvidia_gpu_available': true,
       'tensorrt_available': true,
+      'tensorrt_encoder_available': true,
       'tensorrt_model_path': ' res/model/detect/larch.pt ',
+      'available_classification_models': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'name': 'TGEF',
+          'path': 'res/model/cls/tgef.neri.json',
+          'kind': 'cls',
+          'backend': 'dinov3',
+          'encoder_backend': 'pytorch',
+          'inference_recipe': 'tgef',
+          'tensorrt_encoder_compatible': true,
+        },
+      ],
       'settings': <String, dynamic>{},
     });
 
     expect(modelAccelerationModeFromSettings(settings), modelAccelerationAuto);
     expect(settings.nvidiaGpuAvailable, isTrue);
     expect(settings.tensorrtAvailable, isTrue);
+    expect(settings.tensorrtEncoderAvailable, isTrue);
     expect(settings.tensorrtModelPath, 'res/model/detect/larch.pt');
-    expect(settings.copyWith(tensorrtModelPath: null).tensorrtModelPath, isNull);
+    expect(
+      settings.availableClassificationModels.single.tensorrtEncoderCompatible,
+      isTrue,
+    );
+    final copied = settings.copyWith(
+      tensorrtModelPath: null,
+      settings: const <String, dynamic>{'model_acceleration': 'pytorch'},
+    );
+    expect(copied.tensorrtModelPath, isNull);
+    expect(copied.tensorrtEncoderAvailable, isTrue);
+    expect(
+      copied.availableClassificationModels.single.tensorrtEncoderCompatible,
+      isTrue,
+    );
+    expect(
+      settings.copyWith(tensorrtEncoderAvailable: false)
+          .tensorrtEncoderAvailable,
+      isFalse,
+    );
+  });
+
+  test(
+    'classification encoder uses TensorRT only for compatible models in auto or TensorRT mode',
+    () {
+      const gpuTgef = ModelInfo(
+        name: 'TGEF',
+        path: 'res/model/cls/tgef.neri.json',
+        kind: 'cls',
+        backend: 'dinov3',
+        encoderBackend: 'pytorch',
+        inferenceRecipe: 'tgef',
+        tensorrtEncoderCompatible: true,
+      );
+      const incompatible = ModelInfo(
+        name: 'TGEF-old',
+        path: 'res/model/cls/tgef-old.neri.json',
+        kind: 'cls',
+        backend: 'dinov3',
+        encoderBackend: 'pytorch',
+        inferenceRecipe: 'tgef',
+      );
+      const lite = ModelInfo(
+        name: 'TGEF-LiteRT',
+        path: 'res/model/cls/tgef-lite.tflite',
+        kind: 'cls',
+        backend: 'dinov3',
+        encoderBackend: 'litert',
+        inferenceRecipe: 'tgef',
+        tensorrtEncoderCompatible: true,
+      );
+      final settings = _settings(
+        classificationModels: const <ModelInfo>[gpuTgef, incompatible, lite],
+        nvidiaGpuAvailable: true,
+        tensorrtEncoderAvailable: true,
+      );
+
+      expect(
+        classificationEncoderBackend(
+          settings: settings,
+          model: gpuTgef,
+          configuredMode: modelAccelerationAuto,
+        ),
+        'tensorrt',
+      );
+      expect(
+        classificationEncoderBackend(
+          settings: settings,
+          model: gpuTgef,
+          configuredMode: modelAccelerationTensorrtFp16,
+        ),
+        'tensorrt',
+      );
+      expect(
+        classificationEncoderBackend(
+          settings: settings,
+          model: gpuTgef,
+          configuredMode: modelAccelerationPytorch,
+        ),
+        'pytorch',
+      );
+      expect(
+        classificationEncoderBackend(
+          settings: settings,
+          model: gpuTgef,
+          configuredMode: modelAccelerationLitert,
+        ),
+        'pytorch',
+      );
+      expect(
+        classificationEncoderBackend(
+          settings: settings,
+          model: incompatible,
+          configuredMode: modelAccelerationAuto,
+        ),
+        'pytorch',
+      );
+      expect(
+        classificationEncoderBackend(
+          settings: settings,
+          model: lite,
+          configuredMode: modelAccelerationAuto,
+        ),
+        'litert',
+      );
+      expect(
+        classificationEncoderBackend(
+          settings: settings.copyWith(tensorrtEncoderAvailable: false),
+          model: gpuTgef,
+          configuredMode: modelAccelerationAuto,
+        ),
+        'pytorch',
+      );
+    },
+  );
+
+  test('TensorRT encoder availability does not enable detector TensorRT', () {
+    final settings = _settings(
+      gpuAvailable: true,
+      nvidiaGpuAvailable: true,
+      tensorrtEncoderAvailable: true,
+    );
+    final tensorRt = modelAccelerationOptions(settings).singleWhere(
+      (option) => option.value == modelAccelerationTensorrtFp16,
+    );
+
+    expect(tensorRt.enabled, isFalse);
+    expect(tensorRt.unavailableReason, '缺少匹配的 Larch 引擎');
   });
 
   test('auto selects Larch TensorRT unless detection is explicitly disabled', () {
