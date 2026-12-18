@@ -1467,6 +1467,7 @@ void main() {
     await tester.tap(find.text('开始安装'));
     await tester.pumpAndSettle();
     expect(installRequests.last['runtime_choice'], 'cpu');
+    expect(installRequests.last['acceleration'], 'litert');
 
     statusPayload = <String, dynamic>{
       'installed': true,
@@ -1500,6 +1501,7 @@ void main() {
     await tester.tap(find.text('开始安装'));
     await tester.pumpAndSettle();
     expect(installRequests.last['runtime_choice'], 'gpu');
+    expect(installRequests.last['acceleration'], 'pytorch');
 
     await tester.ensureVisible(runtimeChoiceTrigger());
     await tester.pumpAndSettle();
@@ -1562,6 +1564,27 @@ void main() {
     await tester.pumpAndSettle();
     expect(installRequests, hasLength(3));
     expect(installRequests.last['runtime_choice'], 'auto');
+    expect(installRequests.last['acceleration'], 'auto');
+    expect(installRequests.last.containsKey('repair_only'), isFalse);
+    statusPayload['encoder_backend'] = 'pytorch';
+    statusPayload['resolved_runtime_choice'] = 'gpu';
+    await tester.pumpWidget(buildScreen(
+      savedSettings: const {'dino_runtime_choice': 'auto',
+        'model_acceleration': 'tensorrt_fp16'},
+      backendGeneration: 40,
+    ));
+    await tester.pumpAndSettle();
+    final repair = find.byKey(const Key('dino-environment-repair'));
+    await tester.ensureVisible(repair);
+    await tester.tap(repair);
+    await tester.pumpAndSettle();
+    expect(find.text('修复推理环境'), findsOneWidget);
+    expect(find.textContaining('NeriCloud'), findsNothing);
+    await tester.tap(find.text('开始安装'));
+    await tester.pumpAndSettle();
+    expect(installRequests.last['runtime_choice'], 'gpu');
+    expect(installRequests.last['acceleration'], 'tensorrt_fp16');
+    expect(installRequests.last['repair_only'], isTrue);
     statusPayload = <String, dynamic>{
       'installed': false,
       'healthy': false,

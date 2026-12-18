@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -15,24 +16,81 @@ import shutil
 import tempfile
 
 
+ULTRALYTICS_VERSION = "8.4.244"
+TENSORRT_VERSION = "10.16.1.11"
+ONNX_VERSION = "1.23.2"
+CUDA_MAJOR = "13"
 LARCH_SHA256 = "029b81bcbe58f22b8e86a8d47232b925409ad7b8122f4f48617a7b9d3fe2f273"
 
 
-def build(weights: Path, output: Path) -> None:
+def _set_offline_environment() -> None:
     os.environ["YOLO_AUTOINSTALL"] = "false"
     os.environ["YOLO_OFFLINE"] = "true"
+
+
+def preflight(weights: Path) -> dict:
+    """Check local build inputs without downloading or modifying packages."""
+    _set_offline_environment()
+    issues: list[str] = []
+    versions: dict[str, str | None] = {}
+    weights = Path(weights)
+    if not weights.is_file():
+        issues.append(f"Larch weights not found: {weights}")
+    elif hashlib.sha256(weights.read_bytes()).hexdigest() != LARCH_SHA256:
+        issues.append("This profile is only for md_v1000.0.0-larch.pt (SHA-256 mismatch).")
+
+    torch = None
+    requirements = (
+        ("onnx", ONNX_VERSION),
+        ("torch", None),
+        ("ultralytics", ULTRALYTICS_VERSION),
+        ("tensorrt", TENSORRT_VERSION),
+    )
+    for module_name, expected_version in requirements:
+        try:
+            module = importlib.import_module(module_name)
+        except Exception as exc:  # noqa: BLE001 - preflight reports import failures
+            versions[module_name] = None
+            issues.append(f"{module_name} is unavailable: {type(exc).__name__}: {exc}")
+            continue
+        version = str(getattr(module, "__version__", "") or "")
+        versions[module_name] = version or None
+        if expected_version is not None and version != expected_version:
+            issues.append(
+                f"{module_name}=={expected_version} is required; found {version or 'unknown'}."
+            )
+        if module_name == "torch":
+            torch = module
+
+    if torch is not None:
+        cuda_version = str(getattr(getattr(torch, "version", None), "cuda", "") or "")
+        if not cuda_version.startswith(f"{CUDA_MAJOR}."):
+            issues.append(
+                f"PyTorch CUDA {CUDA_MAJOR}.x is required; found {cuda_version or 'CPU-only'}."
+            )
+        if not bool(torch.cuda.is_available()):
+            issues.append("Build requires a compatible CUDA GPU on the target machine.")
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "versions": versions,
+    }
+
+
+def build(weights: Path, output: Path) -> None:
+    weights = Path(weights)
+    output = Path(output)
+    if output.exists():
+        raise FileExistsError(f"Output directory already exists: {output}")
+    report = preflight(weights)
+    if not report["ok"]:
+        raise RuntimeError("Larch TensorRT preflight failed: " + "; ".join(report["issues"]))
+    output.mkdir(parents=True, exist_ok=False)
     import onnx
     import torch
     import ultralytics
     import tensorrt as trt
 
-    if ultralytics.__version__ != "8.4.244" or trt.__version__ != "10.16.1.11":
-        raise RuntimeError("Use Ultralytics 8.4.244 and TensorRT 10.16.1.11.")
-    if not torch.cuda.is_available():
-        raise RuntimeError("Build on the target CUDA GPU.")
-    if hashlib.sha256(weights.read_bytes()).hexdigest() != LARCH_SHA256:
-        raise ValueError("This profile is only for md_v1000.0.0-larch.pt.")
-    output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         local = Path(tmp) / "larch.pt"
         shutil.copyfile(weights, local)
@@ -97,7 +155,23 @@ def build(weights: Path, output: Path) -> None:
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument(
+        "--check",
+        action="store_true",
+        help="Check local build dependencies and weights without building",
+    )
     cli.add_argument("weights", type=Path)
-    cli.add_argument("output", type=Path, help="New directory for the engine and its compatibility profile")
+    cli.add_argument(
+        "output",
+        type=Path,
+        nargs="?",
+        help="New directory for the engine and its compatibility profile",
+    )
     args = cli.parse_args()
+    if args.check:
+        report = preflight(args.weights.resolve())
+        print(json.dumps(report, ensure_ascii=False))
+        raise SystemExit(0 if report["ok"] else 2)
+    if args.output is None:
+        cli.error("output is required unless --check is used")
     build(args.weights.resolve(), args.output.resolve())

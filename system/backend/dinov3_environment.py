@@ -19,6 +19,8 @@ class DinoV3InstallRequest(BaseModel):
     env_choice: str = Field(default="自动检测", min_length=1, max_length=64)
     package_source: str = Field(default="auto", min_length=1, max_length=32)
     runtime_choice: Literal["auto", "cpu", "gpu"] = "auto"
+    acceleration: Literal["auto", "litert", "pytorch", "tensorrt_fp16"] = "auto"
+    repair_only: bool = False
 
 
 class DinoV3ComponentStatusResponse(BaseModel):
@@ -46,6 +48,13 @@ class DinoV3MaintenanceStartResponse(BaseModel):
     maintenance_pid: int | None = None
     runtime_choice: str | None = None
     resolved_runtime_choice: str | None = None
+    acceleration: str | None = None
+    resolved_acceleration: str | None = None
+    acceleration_message: str = ""
+    tensorrt_reused: bool | None = None
+    tensorrt_build_attempted: bool | None = None
+    tensorrt_unavailable: bool | None = None
+    repair_only: bool = False
 
 
 class DinoV3UpdateResponse(BaseModel):
@@ -87,11 +96,19 @@ def dinov3_environment_router() -> APIRouter:
         background_tasks: BackgroundTasks,
     ) -> DinoV3MaintenanceStartResponse:
         try:
+            options: dict[str, object] = {}
+            if request.acceleration != "auto":
+                options["acceleration"] = request.acceleration
+            if request.repair_only:
+                options["repair_only"] = True
             result = start_dinov3_install(
                 request.env_choice,
                 request.package_source,
                 request.runtime_choice,
+                **options,
             )
+            result.setdefault("acceleration", request.acceleration)
+            result.setdefault("repair_only", request.repair_only)
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         background_tasks.add_task(schedule_backend_shutdown)

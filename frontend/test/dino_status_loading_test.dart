@@ -91,61 +91,112 @@ Future<void> mount(WidgetTester tester, StatusHarness harness) async {
 }
 
 void main() {
-  testWidgets('species and component settings paint a text-sized loading ring', (
-    tester,
-  ) async {
-    final classes = Completer<http.Response>();
-    final component = Completer<http.Response>();
-    final harness =
-        StatusHarness((_) => component.future, classes: classes.future)
-          ..settings = NeriSettings.fromJson({
-            'selected_model': 'detector.pt',
-            'available_models': [
-              {'name': 'Detector', 'path': 'detector.pt'},
-            ],
-          });
-    await tester.binding.setSurfaceSize(const Size(1400, 1000));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    addTearDown(harness.api.close);
-    addTearDown(harness.theme.dispose);
-    await tester.pumpWidget(harness.screen());
-    await tester.pump();
-    await tester.ensureVisible(find.byType(SettingsProgressIndicator));
-    await tester.pump();
-
-    void expectRing() {
-      final ring = find.descendant(
-        of: find.byType(SettingsProgressIndicator),
-        matching: find.byType(CircularProgressIndicator),
-      );
-      expect(tester.widget<CircularProgressIndicator>(ring).strokeWidth, 2);
-      final paint = find.descendant(
-        of: ring,
-        matching: find.byType(CustomPaint),
-      );
-      expect(tester.getSize(paint), const Size(14, 14));
-    }
-
-    expectRing();
-    expect(
-      tester
-          .widget<CircularProgressIndicator>(
-            find.byType(CircularProgressIndicator),
-          )
-          .semanticsLabel,
-      '正在读取识别物种',
+  testWidgets('显示当前分类与两种后端，独立列出官方组件和高级维护操作', (tester) async {
+    final harness = StatusHarness(
+      (_) async => http.Response.bytes(
+        utf8.encode(
+          jsonEncode({
+            'installed': true,
+            'healthy': true,
+            'display_name': 'Neri1.2preview',
+            'class_count': 45,
+            'feature_dim': 768,
+            'encoder_backend': 'pytorch',
+          }),
+        ),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      ),
     );
-    classes.complete(http.Response('[]', 200));
-    await tester.pump();
-    expect(find.byType(SettingsProgressIndicator), findsNothing);
-    await tester.tap(find.text('环境维护').first);
-    await tester.pump();
-    expectRing();
-    component.complete(statusResponse(installed: true));
+    harness.settings = NeriSettings.fromJson({
+      'selected_classification_model': 'user/60.neri.json',
+      'selected_model': 'larch.pt',
+      'available_classification_models': [
+        {
+          'path': 'user/60.neri.json',
+          'name': 'Neri-TGEF-60 分层核验',
+          'backend': 'dinov3',
+          'kind': 'cls',
+          'encoder_backend': 'pytorch',
+        },
+      ],
+      'nvidia_gpu_available': true,
+      'gpu_available': true,
+      'tensorrt_available': true,
+      'tensorrt_model_path': 'larch.pt',
+    });
+    await mount(tester, harness);
     await tester.pumpAndSettle();
-    expect(find.byType(SettingsProgressIndicator), findsNothing);
-    await tester.pumpWidget(const SizedBox());
+    expect(find.text('Neri-TGEF-60 分层核验'), findsOneWidget);
+    expect(find.textContaining('Neri1.2preview · 45 类'), findsOneWidget);
+    expect(find.text('TensorRT FP16 · Larch'), findsOneWidget);
+    expect(find.text('PyTorch'), findsOneWidget);
+    expect(find.text('手动安装 PyTorch'), findsNothing);
+    await tester.tap(find.text('高级选项'));
+    await tester.pumpAndSettle();
+    expect(find.text('手动安装 PyTorch'), findsOneWidget);
+    expect(find.text('重新安装单个 Python 包'), findsOneWidget);
+    await tester.binding.setSurfaceSize(const Size(700, 600));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'species and component settings paint a text-sized loading ring',
+    (tester) async {
+      final classes = Completer<http.Response>();
+      final component = Completer<http.Response>();
+      final harness =
+          StatusHarness((_) => component.future, classes: classes.future)
+            ..settings = NeriSettings.fromJson({
+              'selected_model': 'detector.pt',
+              'available_models': [
+                {'name': 'Detector', 'path': 'detector.pt'},
+              ],
+            });
+      await tester.binding.setSurfaceSize(const Size(1400, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      addTearDown(harness.api.close);
+      addTearDown(harness.theme.dispose);
+      await tester.pumpWidget(harness.screen());
+      await tester.pump();
+      await tester.ensureVisible(find.byType(SettingsProgressIndicator));
+      await tester.pump();
+
+      void expectRing() {
+        final ring = find.descendant(
+          of: find.byType(SettingsProgressIndicator),
+          matching: find.byType(CircularProgressIndicator),
+        );
+        expect(tester.widget<CircularProgressIndicator>(ring).strokeWidth, 2);
+        final paint = find.descendant(
+          of: ring,
+          matching: find.byType(CustomPaint),
+        );
+        expect(tester.getSize(paint), const Size(14, 14));
+      }
+
+      expectRing();
+      expect(
+        tester
+            .widget<CircularProgressIndicator>(
+              find.byType(CircularProgressIndicator),
+            )
+            .semanticsLabel,
+        '正在读取识别物种',
+      );
+      classes.complete(http.Response('[]', 200));
+      await tester.pump();
+      expect(find.byType(SettingsProgressIndicator), findsNothing);
+      await tester.tap(find.text('环境维护').first);
+      await tester.pump();
+      expectRing();
+      component.complete(statusResponse(installed: true));
+      await tester.pumpAndSettle();
+      expect(find.byType(SettingsProgressIndicator), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   testWidgets('unhealthy installed component offers deletion beside repair', (
     tester,

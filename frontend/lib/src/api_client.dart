@@ -318,8 +318,9 @@ class NeriApiClient extends core.NeriApiClient {
     );
   }
 
-  Future<({bool available, int downloadBytes, String runtime})>
-  checkDinoUpdate(String runtimeChoice) async {
+  Future<({bool available, int downloadBytes, String runtime})> checkDinoUpdate(
+    String runtimeChoice,
+  ) async {
     final response = await _http
         .get(
           _dinoUri('/api/environment/dinov3-update', {
@@ -340,6 +341,8 @@ class NeriApiClient extends core.NeriApiClient {
     required String envChoice,
     String packageSource = 'auto',
     String runtimeChoice = 'auto',
+    String? acceleration,
+    bool repairOnly = false,
   }) async {
     final normalizedRuntimeChoice = switch (runtimeChoice
         .trim()
@@ -355,6 +358,8 @@ class NeriApiClient extends core.NeriApiClient {
         'env_choice': envChoice,
         'package_source': packageSource,
         'runtime_choice': normalizedRuntimeChoice,
+        if (acceleration != null) 'acceleration': acceleration,
+        if (repairOnly) 'repair_only': true,
       }),
     );
     _ensureSuccess(response);
