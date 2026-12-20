@@ -6248,6 +6248,18 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     var hasRelevantItemAnnotation = false;
     for (final item in group.items) {
       if (_isSkippedUnrecognizedVideo(item)) continue;
+      // Whole-image/manual validation and legacy `validated=true` snapshots
+      // may not carry per-box feedback statuses. Trust a completed item for
+      // this bucket when its resolved species matches the bucket's targets.
+      if (_isItemValidated(item)) {
+        final itemSpecies = _splitGroupSpeciesNames(
+          _primarySpeciesAfterConfidenceFilter(item),
+        );
+        if (isCombinedDinoBucket || itemSpecies.any(targetSpecies.contains)) {
+          hasRelevantItemAnnotation = true;
+          continue;
+        }
+      }
       final visibleBoxes = _confidenceFilteredBoxes(item);
       final relevantBoxes = isCombinedDinoBucket
           ? visibleBoxes
