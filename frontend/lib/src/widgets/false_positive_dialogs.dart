@@ -116,12 +116,7 @@ List<FalsePositiveOtherBox> _validOtherBoxes(FalsePositiveCandidate candidate) {
 
 FalsePositiveKeepSize? _recommendedKeepSize(FalsePositiveCandidate candidate) {
   if (candidate.onlyBox || _bboxArea(candidate.bbox) <= 0) return null;
-  // A larger box is the safer default when two detections cover the same
-  // target. The user can still choose the smaller box explicitly. A candidate
-  // without companion geometry keeps the recommendation available, while a
-  // unique valid box remains protected by onlyBox.
-  final value = candidate.recommendedKeep?.trim().toLowerCase();
-  return value == 'smaller'
+  return candidate.recommendedKeep?.trim().toLowerCase() == 'smaller'
       ? FalsePositiveKeepSize.smaller
       : FalsePositiveKeepSize.larger;
 }
@@ -132,12 +127,6 @@ bool _isCurrentBoxTheLargerOne(FalsePositiveCandidate candidate) {
   if (currentArea <= 0 || others.isEmpty) return false;
   return currentArea >=
       others.map((box) => _bboxArea(box.bbox)).reduce(math.max);
-}
-
-String _recommendationMethod(FalsePositiveCandidate candidate) {
-  return candidate.recommendationModel?.contains('LightGBM') == true
-      ? 'I 方案推荐'
-      : '默认推荐';
 }
 
 class _FalsePositiveReviewDialog extends StatefulWidget {
@@ -242,10 +231,8 @@ class _FalsePositiveReviewDialogState
   List<_CandidateEntry> _entriesToDiscardFor(FalsePositiveKeepSize keepSize) {
     return _selectedEntries
         .where((entry) {
-          final recommendation = _recommendedKeepSize(entry.candidate);
-          if (recommendation == null) return false;
-          final currentIsLarger = _isCurrentBoxTheLargerOne(entry.candidate);
-          final currentSize = currentIsLarger
+          if (_recommendedKeepSize(entry.candidate) == null) return false;
+          final currentSize = _isCurrentBoxTheLargerOne(entry.candidate)
               ? FalsePositiveKeepSize.larger
               : FalsePositiveKeepSize.smaller;
           return currentSize != keepSize;
@@ -262,49 +249,6 @@ class _FalsePositiveReviewDialogState
         keepSize: keepSize,
       ),
     );
-  }
-
-  Future<void> _submitSelection() async {
-    final selected = _selectedEntries;
-    if (selected.isEmpty) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        key: const ValueKey('fp-confirm-batch-dialog'),
-        title: const NeriDialogTitle(
-          icon: Icons.warning_amber_rounded,
-          title: '确认批量标空',
-        ),
-        content: Text('将把选中的 ${selected.length} 个框标为空，是否继续？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            key: const ValueKey('fp-confirm-batch'),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('确认批量处理'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted || confirmed != true) return;
-    Navigator.of(context).pop<List<FalsePositiveCandidate>>(
-      selected.map((entry) => entry.candidate).toList(growable: false),
-    );
-  }
-
-  String _recommendationText(FalsePositiveCandidate candidate) {
-    final recommendation = _recommendedKeepSize(candidate);
-    if (recommendation == null) return '';
-    final confidence = candidate.recommendationConfidence;
-    final confidenceText = confidence != null && confidence > 0
-        ? ' · ${(confidence * 100).round()}%'
-        : '';
-    return recommendation == FalsePositiveKeepSize.larger
-        ? '${_recommendationMethod(candidate)}保留大框$confidenceText'
-        : '${_recommendationMethod(candidate)}保留小框$confidenceText';
   }
 
   void _setThreshold(double value) {
@@ -385,8 +329,8 @@ class _FalsePositiveReviewDialogState
     return ReviewGuideStep(
       3,
       total,
-      'fp-keep-larger',
-      '已选 ${_selected.length} 个框。点「保留大框」直接完成本次处理。',
+      'fp-batch-submit',
+      '已选 ${_selected.length} 个框。点「批量标空」，在下一步核对名单。',
     );
   }
 
@@ -437,6 +381,32 @@ class _FalsePositiveReviewDialogState
     return groups.length;
   }
 
+  Future<void> _confirmAndSubmit() async {
+    final chosen = _selectedEntries;
+    if (chosen.isEmpty) return;
+    final summaries = <_BatchCandidateSummary>[
+      for (final entry in chosen)
+        _BatchCandidateSummary(
+          filename: _displayFilename(entry.candidate),
+          scoreText: _scoreText(entry.candidate),
+          onlyBox: entry.candidate.onlyBox,
+        ),
+    ];
+    final accepted = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _BatchFalsePositiveConfirmDialog(
+        candidates: summaries,
+        groupCount: _groupCount(chosen),
+        practice: widget.practice != null,
+      ),
+    );
+    if (!mounted || accepted != true) return;
+    Navigator.of(context).pop<List<FalsePositiveCandidate>>(
+      <FalsePositiveCandidate>[for (final entry in chosen) entry.candidate],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final visible = _visibleEntries;
@@ -462,10 +432,10 @@ class _FalsePositiveReviewDialogState
     final narrow = MediaQuery.sizeOf(context).width < 640;
     return BatchReviewLayout(
       dialogKey: const ValueKey('fp-review-dialog'),
-      title: '疑似重复 · ${_entries.length} 对',
+      title: widget.burst ? '连拍相似框复核' : '机位相似框复核',
       guide: guide,
       subtitle: guide == null
-          ? '显示 ${visible.length} / ${_entries.length} 个目标框 · 已直接标出模型推荐保留框'
+          ? '显示 ${visible.length} / ${_entries.length} 个目标框 · 黄色为当前框，青色为同帧其他框'
           : '练习 · 不会修改真实标注',
       closeTooltip: '关闭复核',
       controls: BatchReviewControls(
@@ -518,7 +488,7 @@ class _FalsePositiveReviewDialogState
         ],
         description: unique > 0
             ? '全选时可选择是否包含唯一有效框，反选仍会跳过。'
-            : '模型推荐保留大框 · 勾选重复框后可直接处理，结果会加入自学习。',
+            : '按相似度排序 · 点击缩略图查看原图，勾选要标空的框。',
       ),
       targets: _entries.isEmpty
           ? const _ReviewEmptyState()
@@ -717,13 +687,6 @@ class _FalsePositiveReviewDialogState
                         const ReviewChip(label: '当前选中框', emphasized: true)
                       else if (candidate.species.isNotEmpty)
                         ReviewChip(label: candidate.species),
-                      if (_recommendationText(candidate).isNotEmpty) ...[
-                        const SizedBox(height: 3),
-                        ReviewChip(
-                          label: _recommendationText(candidate),
-                          emphasized: true,
-                        ),
-                      ],
                       if (candidate.seed && (candidate.onlyBox || others > 0))
                         Text(
                           '当前选中框',
@@ -756,7 +719,7 @@ class _FalsePositiveReviewDialogState
     final scheme = Theme.of(context).colorScheme;
     final selectedText = Text(
       selectedCount == 0
-          ? '请选择要处理的重复框'
+          ? '尚未选择目标'
           : '已选 $selectedCount 框 · $fileCount 文件 · ${groupCount == null
                 ? "分组待核对"
                 : groupCount == 1
@@ -785,26 +748,18 @@ class _FalsePositiveReviewDialogState
       required String label,
       required IconData icon,
     }) {
-      final button = FilledButton.icon(
-        key: ValueKey(key),
-        onPressed:
-            selectedCount == 0 ||
-                !enabled ||
-                (guide != null && guide.target != key)
-            ? null
-            : () => _keepSize(keepSize),
-        style: FilledButton.styleFrom(
-          backgroundColor: scheme.primary,
-          foregroundColor: scheme.onPrimary,
-          disabledBackgroundColor: scheme.onSurface.withValues(alpha: 0.12),
-          disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          visualDensity: VisualDensity.compact,
+      return guideAction(
+        guide,
+        key,
+        FilledButton.icon(
+          key: ValueKey(key),
+          onPressed: selectedCount == 0 || !enabled
+              ? null
+              : () => _keepSize(keepSize),
+          icon: Icon(icon, size: 18),
+          label: Text(label),
         ),
-        icon: Icon(icon, size: 18),
-        label: Text(label),
       );
-      return guideAction(guide, key, button);
     }
 
     final keepLarger = keepButton(
@@ -821,48 +776,66 @@ class _FalsePositiveReviewDialogState
       label: '保留小框',
       icon: Icons.crop_square_rounded,
     );
-    final submit = FilledButton.icon(
-      key: const ValueKey('fp-batch-submit'),
-      onPressed: selectedCount == 0 ? null : _submitSelection,
-      style: FilledButton.styleFrom(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        visualDensity: VisualDensity.compact,
+    Widget submitButton({bool compact = false}) => guideAction(
+      guide,
+      'fp-batch-submit',
+      FilledButton.icon(
+        key: const ValueKey('fp-batch-submit'),
+        onPressed:
+            selectedCount == 0 ||
+                (guide != null && guide.target != 'fp-batch-submit')
+            ? null
+            : () => unawaited(_confirmAndSubmit()),
+        style: FilledButton.styleFrom(
+          backgroundColor: scheme.error,
+          foregroundColor: scheme.onError,
+          disabledBackgroundColor: scheme.onSurface.withValues(alpha: 0.12),
+          disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
+          padding: compact ? const EdgeInsets.symmetric(horizontal: 12) : null,
+          visualDensity: compact ? VisualDensity.compact : null,
+        ),
+        icon: const Icon(Icons.block_rounded, size: 18),
+        label: Text('批量标空（$selectedCount 框）'),
       ),
-      icon: const Icon(Icons.playlist_add_check_rounded, size: 18),
-      label: const Text('批量标空'),
     );
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          if (constraints.maxWidth >= 620) {
+          if (constraints.maxWidth >= 380) {
             return Row(
               children: [
                 Expanded(child: selectedText),
                 cancelButton,
                 const SizedBox(width: 8),
-                submit,
-                const SizedBox(width: 8),
                 keepLarger,
                 const SizedBox(width: 8),
                 keepSmaller,
+                const SizedBox(width: 8),
+                submitButton(),
               ],
             );
           }
-          return Wrap(
-            alignment: WrapAlignment.end,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 6,
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              SizedBox(
-                width: math.max(180, constraints.maxWidth - 250),
-                child: selectedText,
+              selectedText,
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  cancelButton,
+                  const SizedBox(width: 8),
+                  Expanded(child: submitButton(compact: true)),
+                ],
               ),
-              cancelButton,
-              submit,
-              keepLarger,
-              keepSmaller,
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(child: keepLarger),
+                  const SizedBox(width: 8),
+                  Expanded(child: keepSmaller),
+                ],
+              ),
             ],
           );
         },
@@ -932,7 +905,6 @@ class _ReviewPreviewPane extends StatelessWidget {
     final current = candidate;
     final reason = _reason(current);
     final file = _displayFilename(current);
-    final recommendation = _recommendedKeepSize(current);
     final meta = [
       if (current.species.isNotEmpty) current.species,
       if (current.frameIndex != null) '帧 ${current.frameIndex}',
@@ -964,15 +936,6 @@ class _ReviewPreviewPane extends StatelessWidget {
                   ),
                   if (selected && constraints.maxWidth > 370) ...[
                     const ReviewChip(label: '已选', emphasized: true),
-                    const SizedBox(width: 6),
-                  ],
-                  if (recommendation != null && constraints.maxWidth > 470) ...[
-                    ReviewChip(
-                      label: recommendation == FalsePositiveKeepSize.larger
-                          ? '${_recommendationMethod(current)}保留大框'
-                          : '${_recommendationMethod(current)}保留小框',
-                      emphasized: true,
-                    ),
                     const SizedBox(width: 6),
                   ],
                   OutlinedButton.icon(
@@ -1146,6 +1109,214 @@ class _SelectAllDialog extends StatelessWidget {
   }
 }
 
+class _BatchCandidateSummary {
+  const _BatchCandidateSummary({
+    required this.filename,
+    required this.scoreText,
+    this.onlyBox = false,
+  });
+
+  final String filename;
+  final String scoreText;
+  final bool onlyBox;
+}
+
+class _BatchFalsePositiveConfirmDialog extends StatefulWidget {
+  const _BatchFalsePositiveConfirmDialog({
+    required this.candidates,
+    required this.groupCount,
+    required this.practice,
+  });
+
+  final List<_BatchCandidateSummary> candidates;
+  final int? groupCount;
+  final bool practice;
+
+  @override
+  State<_BatchFalsePositiveConfirmDialog> createState() =>
+      _BatchFalsePositiveConfirmDialogState();
+}
+
+class _BatchFalsePositiveConfirmDialogState
+    extends State<_BatchFalsePositiveConfirmDialog> {
+  bool _crossConfirmed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final count = widget.candidates.length;
+    final needsCheck = widget.groupCount != 1;
+    final unknown = widget.groupCount == null;
+    final previewCount = math.min(4, count);
+    final uniqueCount = widget.candidates
+        .where((candidate) => candidate.onlyBox)
+        .length;
+    final total = needsCheck ? 5 : 4;
+    final guide = !widget.practice
+        ? null
+        : needsCheck && !_crossConfirmed
+        ? const ReviewGuideStep(
+            4,
+            5,
+            'fp-confirm-cross-group',
+            '所选框跨越连拍组。核对每组后，勾选下方确认项。',
+          )
+        : ReviewGuideStep(
+            total,
+            total,
+            'fp-confirm-batch',
+            '检查文件和数量，点「确认标空」完成这项练习。',
+          );
+    return AlertDialog(
+      key: const ValueKey('fp-confirm-dialog'),
+      title: Text('确认标空（$count 框）'),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: RoundedScrollViewport.singleChild(
+          radius: 12,
+          padding: EdgeInsets.symmetric(
+            horizontal: guide == null ? 0 : 5,
+            vertical: 6,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (guide != null) ...[
+                ReviewGuideBar(guide),
+                const SizedBox(height: 12),
+              ],
+              Text('将把 $count 个框标记为空 / 误检。请确认名单：'),
+              const SizedBox(height: 10),
+              for (final candidate in widget.candidates.take(previewCount))
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.crop_square_rounded,
+                        size: 16,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${candidate.filename} · 相似度 ${candidate.scoreText}'
+                          '${candidate.onlyBox ? ' · 唯一有效框' : ''}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (count > previewCount)
+                Text(
+                  '另有 ${count - previewCount} 个框',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              if (uniqueCount > 0) ...[
+                const SizedBox(height: 12),
+                Container(
+                  key: const ValueKey('fp-confirm-unique-box-warning'),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.errorContainer.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.warning_amber_rounded, color: scheme.error),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '所选包含 $uniqueCount 个唯一有效框，继续标空后对应画面将没有其它有效框。',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onErrorContainer,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (needsCheck) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.errorContainer.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.warning_amber_rounded, color: scheme.error),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          unknown
+                              ? '部分文件缺少分组信息，无法确认是否属于同一连拍组，请核对后继续。'
+                              : '所选 $count 个框分属 ${widget.groupCount} 个连拍组。请核对各组后再批量标空。',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onErrorContainer,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                guideAction(
+                  guide,
+                  'fp-confirm-cross-group',
+                  CheckboxListTile(
+                    key: const ValueKey('fp-confirm-cross-group'),
+                    value: _crossConfirmed,
+                    onChanged: (value) =>
+                        setState(() => _crossConfirmed = value == true),
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: Text(unknown ? '已核对所选文件，确认标空' : '我确认跨组标空'),
+                  ),
+                  radius: 14,
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('fp-confirm-cancel'),
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('返回'),
+        ),
+        guideAction(
+          guide,
+          'fp-confirm-batch',
+          FilledButton(
+            key: const ValueKey('fp-confirm-batch'),
+            onPressed: needsCheck && !_crossConfirmed
+                ? null
+                : () => Navigator.of(context).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor: scheme.error,
+              foregroundColor: scheme.onError,
+              disabledBackgroundColor: scheme.onSurface.withValues(alpha: 0.12),
+              disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
+            ),
+            child: Text('确认标空（$count 框）'),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _OriginalLocationDialog extends StatelessWidget {
   const _OriginalLocationDialog({required this.candidate});
 
@@ -1286,13 +1457,6 @@ class _OriginalImageWithBox extends StatelessWidget {
           candidate.bbox,
           imageSize: originalSize,
         );
-        final currentIsLarger = _isCurrentBoxTheLargerOne(candidate);
-        final recommendation = _recommendedKeepSize(candidate);
-        final currentIsRecommended = recommendation == null
-            ? false
-            : (recommendation == FalsePositiveKeepSize.larger
-                  ? currentIsLarger
-                  : !currentIsLarger);
         final otherBoxes = <_OverlayBox>[];
         for (var index = 0; index < candidate.otherBoxes.length; index++) {
           final other = candidate.otherBoxes[index];
@@ -1307,13 +1471,6 @@ class _OriginalImageWithBox extends StatelessWidget {
               index: index,
               normalizedBox: normalized,
               species: other.species,
-              recommended:
-                  recommendation != null &&
-                  (recommendation == FalsePositiveKeepSize.larger
-                      ? !currentIsLarger &&
-                            _bboxArea(other.bbox) >= _bboxArea(candidate.bbox)
-                      : !currentIsLarger &&
-                            _bboxArea(other.bbox) <= _bboxArea(candidate.bbox)),
             ),
           );
         }
@@ -1351,9 +1508,7 @@ class _OriginalImageWithBox extends StatelessWidget {
                     normalizedBox: other.normalizedBox,
                     fittedSize: fitted,
                     maxWidth: labelMaxWidth,
-                    label: other.recommended
-                        ? '${_recommendationMethod(candidate)}保留${recommendation == FalsePositiveKeepSize.larger ? '大' : '小'}框 · ${_otherSpeciesLabel(other.species)}'
-                        : _otherSpeciesLabel(other.species),
+                    label: _otherSpeciesLabel(other.species),
                     color: _otherValidBoxColor,
                   ),
             ];
@@ -1391,9 +1546,7 @@ class _OriginalImageWithBox extends StatelessWidget {
                         normalizedBox: box,
                         fittedSize: fitted,
                         maxWidth: labelMaxWidth,
-                        label: currentIsRecommended
-                            ? '${_recommendationMethod(candidate)}保留${recommendation == FalsePositiveKeepSize.larger ? '大' : '小'}框 · ${_candidateSpeciesLabel(candidate.species)}'
-                            : _candidateSpeciesLabel(candidate.species),
+                        label: _candidateSpeciesLabel(candidate.species),
                         color: _candidateBoxColor,
                       ),
                     if (fitted.width >= 48 &&
@@ -1428,13 +1581,11 @@ class _OverlayBox {
     required this.index,
     required this.normalizedBox,
     required this.species,
-    required this.recommended,
   });
 
   final int index;
   final Rect normalizedBox;
   final String species;
-  final bool recommended;
 }
 
 Widget _buildOverlayBoxLabel({

@@ -5,9 +5,12 @@ class DinoBoxFeedbackResult {
     required this.item,
     required this.operationId,
     required this.affectedSpecies,
+    this.videoLearningMessage,
   });
 
   factory DinoBoxFeedbackResult.fromJson(Map<String, dynamic> json) {
+    final videoLearningMessage =
+        json['video_learning_message']?.toString().trim() ?? '';
     return DinoBoxFeedbackResult(
       item: DetectionItem.fromJson(json['item'] as Map<String, dynamic>),
       operationId: json['operation_id'] as String? ?? '',
@@ -15,12 +18,16 @@ class DinoBoxFeedbackResult {
           (json['affected_species'] as List<dynamic>? ?? const <dynamic>[])
               .map((value) => value.toString())
               .toList(),
+      videoLearningMessage: videoLearningMessage.isEmpty
+          ? null
+          : videoLearningMessage,
     );
   }
 
   final DetectionItem item;
   final String operationId;
   final List<String> affectedSpecies;
+  final String? videoLearningMessage;
 }
 
 class DinoFeedbackRevertResult {

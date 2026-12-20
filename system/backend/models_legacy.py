@@ -42,6 +42,7 @@ class ModelInfo(BaseModel):
     supports_video_all: bool = True
     checkpoint_path: str | None = None
     encoder_backend: Literal["pytorch", "litert"] | None = None
+    tensorrt_encoder_compatible: bool = False
     learning_family_id: str | None = None
     inference_recipe: str | None = None
     local_learning_mode: str | None = None
@@ -160,6 +161,7 @@ class SettingsResponse(BaseModel):
     gpu_available: bool = False
     nvidia_gpu_available: bool = False
     tensorrt_available: bool = False
+    tensorrt_encoder_available: bool = False
     tensorrt_model_path: str | None = None
     missing_yolo_dependencies: list[str] = Field(default_factory=list)
     pytorch_available: bool = True

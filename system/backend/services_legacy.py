@@ -1170,6 +1170,7 @@ class ProcessingJobManager:
                 detector = _load_detector(
                     request.options.model_path,
                     request.options.classification_model_path,
+                    request.options.model_acceleration,
                 )
                 configure_detector(detector, request.options)
                 classifier = getattr(detector, "dinov3_classifier", None)
@@ -1557,6 +1558,7 @@ class ProcessingJobManager:
                             worker_detector = _load_detector(
                                 request.options.model_path,
                                 request.options.classification_model_path,
+                                request.options.model_acceleration,
                             )
                             configure_detector(worker_detector, request.options)
                             worker_state.detector = worker_detector
@@ -2106,7 +2108,8 @@ def _persist_dino_observations(
     return None
 
 
-def _load_detector(model_path: str | None, classification_model_path: str | None = None):
+def _load_detector(model_path: str | None, classification_model_path: str | None = None,
+                   model_acceleration: str = "auto"):
     from system.dino.image_processor import ImageProcessor
 
     resolved_model_path = _resolve_model_path(model_path) if model_path else None
@@ -2159,7 +2162,7 @@ def _load_detector(model_path: str | None, classification_model_path: str | None
         if dino_payload is not None:
             from system.dinov3.runtime import load_dinov3_model
 
-            runtime = load_dinov3_model(resolved_classification_path)
+            runtime = load_dinov3_model(resolved_classification_path, model_acceleration=model_acceleration)
             detector.load_dino_classifier(runtime.classifier)
             detector.dino_registry = None
             detector.dino_feedback = None

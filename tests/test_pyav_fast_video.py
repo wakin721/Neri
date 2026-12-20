@@ -217,4 +217,3 @@ def test_parallel_samples_are_batched_in_file_order_even_when_first_file_is_slow
     assert [(f.video_index, f.frame_order) for b in batches for f in b] == [
         (i, j) for i in range(7) for j in range(3)
     ]
-

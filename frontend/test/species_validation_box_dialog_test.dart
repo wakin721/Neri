@@ -49,6 +49,89 @@ void main() {
   };
 
   test(
+    'box feedback surfaces UTF-8 detail and keeps the HTTP fallback',
+    () async {
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          final body =
+              jsonDecode(utf8.decode(request.bodyBytes))
+                  as Map<String, dynamic>;
+          if (body['action'] == 'update') {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({'detail': '该视频检测框暂不支持增量学习'}),
+              ),
+              400,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('not-json', 400);
+        }),
+      );
+      addTearDown(api.close);
+      Future<DinoBoxFeedbackResult> submit(String action) =>
+          api.markDinoBoxFeedback(
+            inputPath: directory.path,
+            filePath: imagePath,
+            observationId: 'bird-1',
+            action: action,
+            feedbackOperationId: 'op-$action',
+          );
+
+      await expectLater(
+        submit('update'),
+        throwsA(
+          isA<ApiException>().having(
+            (error) => error.message,
+            'message',
+            '该视频检测框暂不支持增量学习',
+          ),
+        ),
+      );
+      await expectLater(
+        submit('empty'),
+        throwsA(
+          isA<http.ClientException>().having(
+            (error) => error.message,
+            'message',
+            'Neri API 请求失败 (400)',
+          ),
+        ),
+      );
+    },
+  );
+
+  test('box feedback reads the optional video learning message', () {
+    Map<String, dynamic> payload({Object? message}) => {
+      'operation_id': 'op-1',
+      'item': {
+        'path': imagePath,
+        'filename': 'bird.png',
+        'file_type': 'png',
+        'species': const ['中亚兔'],
+        'detection_boxes': const <Map<String, dynamic>>[],
+      },
+      if (message != null) 'video_learning_message': message,
+    };
+    expect(
+      DinoBoxFeedbackResult.fromJson(payload()).videoLearningMessage,
+      isNull,
+    );
+    expect(
+      DinoBoxFeedbackResult.fromJson(
+        payload(message: '   '),
+      ).videoLearningMessage,
+      isNull,
+    );
+    expect(
+      DinoBoxFeedbackResult.fromJson(
+        payload(message: ' 已保存，但本次未参与学习。 '),
+      ).videoLearningMessage,
+      '已保存，但本次未参与学习。',
+    );
+  });
+
+  test(
     'legacy feedback reconciles all original boxes without setting validated',
     () {
       DetectionItem legacy(
@@ -1015,11 +1098,64 @@ void main() {
       ),
       findsOneWidget,
     );
+    expect(find.text('检测框反馈失败：stale box'), findsOneWidget);
     final undo = tester.widget<IconButton>(
       find.widgetWithIcon(IconButton, Icons.undo_rounded),
     );
     expect(undo.onPressed, isNull);
   });
+
+  testWidgets(
+    'box feedback shows the backend video learning notice after saving',
+    (tester) async {
+      _setSize(tester, 1280);
+      const notice = '该视频帧已保存为人工确认，但同轨迹同物种已满足取帧上限，本次未参与学习。';
+      final requests = <Map<String, dynamic>>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          final body =
+              jsonDecode(utf8.decode(request.bodyBytes))
+                  as Map<String, dynamic>;
+          requests.add(body);
+          return _jsonResponse({
+            'operation_id': body['feedback_operation_id'],
+            'video_learning_message': notice,
+            'item': {
+              'path': imagePath,
+              'filename': 'bird.png',
+              'file_type': 'png',
+              'species': const ['空'],
+              'detection_boxes': [
+                {
+                  'observation_id': 'bird-1',
+                  'species': '空',
+                  'feedback_status': 'confirmed',
+                  'bbox': [.2, .2, .8, .8],
+                },
+              ],
+            },
+          });
+        }),
+      );
+      addTearDown(api.close);
+      await tester.pumpWidget(_screen(api, directory.path, item()));
+      await _waitForImage(tester);
+      await _openBoxMenu(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(MenuItemButton),
+          matching: find.text('空'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(requests.single['action'], 'empty');
+      expect(find.text(notice), findsOneWidget);
+      expect(find.textContaining('检测框反馈失败'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets(
     'score click shows a hidden rejection and can inspect a discarded box without restoring it',

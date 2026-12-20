@@ -75,6 +75,28 @@ class DinoV3CalibrationRequest(DinoV3LearningRequest):
     calibration_path: str = Field(..., min_length=1)
 
 
+class TgefAdaptationRequest(BaseModel):
+    classification_model_path: str = Field(..., min_length=1)
+    enabled: bool
+    revision: str = Field(..., min_length=1)
+    positive_species: list[str] = Field(default_factory=list)
+    negative_species: list[str] = Field(default_factory=list)
+    profile: Literal["standard", "strict"] = "standard"
+    source: str = ""
+
+
+class HistoryScanRequest(DinoV3LearningRequest):
+    roots: list[str] = Field(..., min_length=1)
+
+
+class HistoryJobRequest(BaseModel):
+    job_id: str = Field(..., min_length=1)
+
+
+class HistoryImportRequest(HistoryJobRequest):
+    groups: list[str] = Field(..., min_length=1)
+
+
 class DinoRejectionClustersRequest(BaseModel):
     classification_model_path: str = Field(..., min_length=1)
     observation_ids: list[str] = Field(..., max_length=10000)
@@ -120,6 +142,36 @@ def dino_feedback_router() -> APIRouter:
     def learning_update(request: DinoV3LearningRequest):
         from .dinov3_learning import update_model
         return learning_call(update_model, request.classification_model_path)
+
+    @router.post("/learning/tgef-adaptation")
+    def configure_tgef(request: TgefAdaptationRequest):
+        from .tgef_adaptation import configure
+        return learning_call(configure, request)
+
+    @router.post("/learning/history/roots")
+    def history_roots(request: DinoV3LearningRequest):
+        from .history_import import recent_roots
+        return learning_call(recent_roots)
+
+    @router.post("/learning/history/scan")
+    def history_scan(request: HistoryScanRequest):
+        from .history_import import start_scan
+        return learning_call(start_scan, request.classification_model_path, request.roots)
+
+    @router.post("/learning/history/import")
+    def history_import(request: HistoryImportRequest):
+        from .history_import import start_import
+        return learning_call(start_import, request.job_id, request.groups)
+
+    @router.post("/learning/history/status")
+    def history_status(request: HistoryJobRequest):
+        from .history_import import status
+        return learning_call(status, request.job_id)
+
+    @router.post("/learning/history/cancel")
+    def history_cancel(request: HistoryJobRequest):
+        from .history_import import status
+        return learning_call(status, request.job_id, True)
 
     @router.post("/learning/discard")
     def learning_discard(request: DinoV3LearningRequest):

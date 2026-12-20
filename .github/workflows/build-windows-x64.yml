@@ -97,7 +97,7 @@ jobs:
           name: ${{ steps.artifact.outputs.artifact_name }}
           path: downloaded-package
 
-      - name: Verify downloaded Python dependencies
+      - name: Verify downloaded Python dependencies and GPU-free TensorRT bootstrap
         run: |
           $python = Join-Path $env:GITHUB_WORKSPACE "downloaded-package\Neri\toolkit\python.exe"
           # Isolated mode prevents the build environment from masking missing files.

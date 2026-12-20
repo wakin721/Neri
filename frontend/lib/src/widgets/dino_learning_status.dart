@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../api_client.dart';
 import 'dino_species_learning_dialog.dart';
+import 'dino_tgef_adaptation_panel.dart';
 import 'expressive_dialog.dart';
 import 'summary_dialog_button.dart';
 
@@ -91,6 +92,7 @@ class _DinoLearningStatusState extends State<DinoLearningStatus> {
       status: null,
       error: null,
       busy: true,
+      submitting: _working,
     ));
     final route = DialogRoute<void>(
       context: context,
@@ -99,6 +101,10 @@ class _DinoLearningStatusState extends State<DinoLearningStatus> {
         onRefresh: _refresh,
         onRetry: () => _run('retry'),
         onImportCalibration: _importCalibration,
+        apiClient: widget.apiClient,
+        modelPath: widget.modelPath,
+        onLearningChanged: _refresh,
+        onTgefApply: _applyTgefAdaptation,
       ),
     );
     _detailsRoute = route;
@@ -123,6 +129,7 @@ class _DinoLearningStatusState extends State<DinoLearningStatus> {
       status: status ?? details.value.status,
       error: _error,
       busy: _loading || _working,
+      submitting: _working,
     );
   }
 
@@ -181,6 +188,47 @@ class _DinoLearningStatusState extends State<DinoLearningStatus> {
       if (mounted && widget.modelPath == model) {
         setState(() => _error = '$error');
       }
+    } finally {
+      if (mounted) {
+        setState(() => _working = false);
+        _publishDialog();
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> _applyTgefAdaptation(
+    TgefAdaptationSubmission submission,
+  ) async {
+    if (_working) {
+      throw StateError('正在执行其他学习操作，请等待完成');
+    }
+    final model = widget.modelPath;
+    setState(() {
+      _request++;
+      _loading = false;
+      _working = true;
+    });
+    _publishDialog();
+    try {
+      final status = await widget.apiClient.applyDinoTgefAdaptation(
+        classificationModelPath: model,
+        enabled: submission.enabled,
+        positiveSpecies: submission.positiveSpecies,
+        negativeSpecies: submission.negativeSpecies,
+        profile: submission.profile,
+        revision: submission.revision,
+        source: submission.source,
+      );
+      if (!mounted || widget.modelPath != model) {
+        throw StateError('模型已切换，请重新打开学习状态');
+      }
+      setState(() {
+        _status = status;
+        _error = null;
+      });
+      _publishDialog(status: status);
+      widget.onLearned?.call();
+      return status;
     } finally {
       if (mounted) {
         setState(() => _working = false);

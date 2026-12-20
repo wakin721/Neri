@@ -3668,7 +3668,10 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         boxFeedback: true,
       );
       _publishBoxChange(merged);
-      if (action == 'restore') {
+      final videoLearningMessage = result.videoLearningMessage?.trim() ?? '';
+      if (videoLearningMessage.isNotEmpty) {
+        _showSnackBar(videoLearningMessage);
+      } else if (action == 'restore') {
         _showSnackBar('已恢复为有效目标，自动排除已取消，可撤销');
       } else {
         if (action != 'geometry') {
@@ -3971,11 +3974,18 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
           if (isTgefCandidate(candidate)) {
             String value(String key) =>
                 candidateMetric(candidate, key)?.toStringAsFixed(3) ?? '—';
+            final checks = [
+              if (candidate['screened_accepted'] is bool)
+                '分层核验${candidate['screened_accepted'] == true ? '通过' : '未通过'}',
+              if (candidate['local_accepted'] is bool)
+                '本地核验${candidate['local_accepted'] == true ? '通过' : '未通过'}',
+            ];
             return '$name TGEF ${value('known_score')} '
                 '(阈值 ${value('threshold')}) · '
                 'T ${value('trust_score')} · '
                 '近邻 ${value('top3_cosine')} · '
-                'q ${value('discrimination_evidence')}';
+                'q ${value('discrimination_evidence')}'
+                '${checks.isEmpty ? '' : ' · ${checks.join(' · ')}'}';
           }
           if (candidate['source'] == 'local_learning' &&
               candidate['assistive_match'] == true) {
@@ -6216,9 +6226,9 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     var hasRelevantItemAnnotation = false;
     for (final item in group.items) {
       if (_isSkippedUnrecognizedVideo(item)) continue;
-      final relevantBoxes = _confidenceFilteredBoxes(item)
-          .where((box) => targetSpecies.contains(box.species.trim()))
-          .toList();
+      final relevantBoxes = _confidenceFilteredBoxes(
+        item,
+      ).where((box) => targetSpecies.contains(box.species.trim())).toList();
       if (relevantBoxes.isNotEmpty) {
         relevantBoxCount += relevantBoxes.length;
         if (relevantBoxes.any((box) => !box.hasHumanLabel)) return false;

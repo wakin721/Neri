@@ -9,23 +9,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from system.dinov3.dual_evidence import RECIPE, TGEF_RECIPE
 from system.dinov3.encoder import sha256
-from system.dinov3.runtime import read_manifest, resolve_manifest_asset
-from system.dinov3.tgef import TGEFModel
-
-
-def density_mask(bank, labels):
-    """Keep the densest 90% in each class, including ties and all small classes."""
-    keep = np.ones(len(bank), dtype=bool)
-    for label in np.unique(labels):
-        ix = np.flatnonzero(labels == label)
-        if len(ix) < 10:
-            continue
-        x = bank[ix]
-        distance = np.sqrt(np.maximum(2.0 - 2.0 * (x @ x.T), 0.0))
-        np.fill_diagonal(distance, 0.0)
-        radius = np.partition(distance, 9, axis=1)[:, 9]
-        keep[ix] = radius <= np.sort(radius)[int(np.ceil(0.9 * len(ix))) - 1]
-    return keep
+from system.dinov3.runtime import CANDIDATE_MEMORY_MODE, read_manifest, resolve_manifest_asset
+from system.dinov3.tgef import TGEFModel, density_mask
 
 
 def verified(root, lock, relative):
@@ -70,6 +55,7 @@ def export(root, encoder_manifest, output):
     with checkpoint.open("xb") as stream:
         np.savez(stream, **arrays)
     payload.update(head_type=TGEF_RECIPE, inference_recipe=TGEF_RECIPE, display_name=name,
+                   local_learning_mode=CANDIDATE_MEMORY_MODE,
                    checkpoint=checkpoint.relative_to(output).as_posix(), checkpoint_sha256=sha256(checkpoint),
                    tgef_calibration=dict(run="fixed01", split="split1", route="single",
                                          bank_sha256=sha256(bank), calibration_sha256=sha256(cal)))

@@ -179,6 +179,7 @@ frontend/windows/runner/*
 !frontend/test/preview_snapshot_cache_test.dart
 !frontend/test/export_settings_test.dart
 !frontend/test/dino_status_loading_test.dart
+!frontend/test/overflow_marquee_test.dart
 !frontend/test/dino_startup_check_test.dart
 !frontend/test/dino_environment_api_test.dart
 !frontend/test/job_failed_retry_test.dart
@@ -207,3 +208,17 @@ frontend/windows/runner/*
 !/tests/test_cluster_images.py
 !/tests/test_cluster_review.py
 !/tests/test_review_status.py
+
+# Local TGEF assets and the tests for merged features
+/res/model/cls/user/Neri-TGEF-60-Screened.neri.json
+/res/model/cls/user/tgef-screened-local/
+!frontend/test/dino_tgef_adaptation_test.dart
+!frontend/test/dino_learning_history_import_test.dart
+!/tests/test_tgef_local_adaptation.py
+!/tests/test_tgef_screened.py
+!/tests/test_history_import.py
+!/tests/test_burst_track_association.py
+!/tests/test_track_evidence.py
+!/tests/test_video_learning.py
+!/tests/test_branch_method_comparison.py
+!/tests/test_startup_settings.py

@@ -184,6 +184,11 @@ def _load_model(model_path: Any) -> _ModelInfo:
     if not isinstance(payload, Mapping) or payload.get("backend") != "dinov3":
         raise ValueError("该分类模型不是 DINOv3 联合模型")
     direct_fingerprints = _model_fingerprints(payload)
+    if payload.get("inference_recipe") == "tgef":
+        from .tgef_adaptation import snapshot_id
+        digest = snapshot_id(payload)
+        if digest:
+            direct_fingerprints = {fp + ":local:" + digest for fp in direct_fingerprints}
     family_fingerprints: set[str] = set()
     try:
         from system.dino.state import default_state_root

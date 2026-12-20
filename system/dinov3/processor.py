@@ -59,6 +59,26 @@ class DinoV3CropRecord:
     detector_category: str | None = None
     partzoom_data: str | None = None
     sharpness: float | None = None
+    image_size: tuple[int, int] | None = None
+
+
+def _source_size(item, crop, frame_meta):
+    """Prefer the decoded dimensions, including when resuming a photo job."""
+    width = frame_meta.get("width") or getattr(item, "width", None)
+    height = frame_meta.get("height") or getattr(item, "height", None)
+    if width and height:
+        return width, height
+    if getattr(crop, "image_size", None):
+        return crop.image_size
+    if not frame_meta:
+        # Older checkpoints predate image_size. Read only the image header.
+        from PIL import Image
+        try:
+            with Image.open(item.path) as image:
+                return image.size
+        except (OSError, ValueError):
+            pass
+    return None, None
 
 
 def _image_file_digest(path: str | Path) -> str:
@@ -621,6 +641,7 @@ def finalize_photo_job(
         # Prepare metadata for event grouping
         event_input_records: list[dict[str, Any]] = []
         photo_context: dict[str, tuple[str, Any]] = {}
+        source_sizes = {}
         for crop_idx, (item, crop) in enumerate(crop_items):
             path_str = str(item.path)
             if path_str not in photo_context:
@@ -634,16 +655,20 @@ def finalize_photo_job(
             cam_id, date_taken = photo_context[path_str]
             content_hash = f"{image_digests[path_str]}:{crop.box_index}"
             frame_meta = (media_metadata or {}).get(path_str, {})
-            width = frame_meta.get("width") or getattr(item, "width", None)
-            height = frame_meta.get("height") or getattr(item, "height", None)
+            if path_str not in source_sizes:
+                source_sizes[path_str] = _source_size(item, crop, frame_meta)
+            width, height = source_sizes[path_str]
+            photo_data = getattr(item, "detection_data", None) or {}
             # Compare positions across native still-photo and movie resolutions.
-            boundary_box = (normalized_box(crop.bbox,width,height)
-                            if media_metadata and (dual_evidence or getattr(classifier, "uses_partzoom", False) is True) else None)
+            boundary_box = normalized_box(crop.bbox, width, height)
             event_input_records.append(
                 {
                     "crop_idx": crop_idx,
                     "box_index": int(crop.box_index),
                     "bbox": list(crop.bbox),
+                    "width": width,
+                    "height": height,
+                    "burst_id": photo_data.get("burst_id") or photo_data.get("burst_group_id"),
                     "normalized_box": boundary_box,
                     "sample_order": frame_meta.get("sample_order",0),
                     "raw_embedding": crop.raw_embedding,
@@ -760,6 +785,10 @@ def finalize_photo_job(
 
         report("全序列分类")
         extra = {}
+        from .evidence import track_completeness
+        completeness = track_completeness(event_input_records, camera_ids, sequence_ids)
+        if completeness is not None:
+            extra["evidence_weights"] = completeness
         if dual_evidence:
             extra.update(
                 sharpness=[crop.sharpness for _, crop in crop_items],

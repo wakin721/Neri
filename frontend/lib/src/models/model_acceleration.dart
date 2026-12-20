@@ -28,6 +28,24 @@ bool tensorRtRuntimeReady(NeriSettings? settings) =>
     settings.tensorrtAvailable &&
     (settings.tensorrtModelPath?.trim().isNotEmpty ?? false);
 
+String classificationEncoderBackend({
+  required NeriSettings? settings,
+  required ModelInfo? model,
+  required String? configuredMode,
+}) {
+  if (model == null) return 'none';
+  if (model.isLiteRt) return 'litert';
+  final mode = normalizeModelAcceleration(configuredMode);
+  final allowTensorRt =
+      mode == modelAccelerationAuto || mode == modelAccelerationTensorrtFp16;
+  if (allowTensorRt &&
+      settings?.tensorrtEncoderAvailable == true &&
+      model.tensorrtEncoderCompatible) {
+    return 'tensorrt';
+  }
+  return 'pytorch';
+}
+
 String _basename(String path) => path.replaceAll('\\', '/').split('/').last;
 String _stem(String path) =>
     _basename(path).toLowerCase().replaceFirst(RegExp(r'\.(pt|tflite|litert)$'), '');

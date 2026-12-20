@@ -58,7 +58,7 @@ class _OnboardingState extends State<Onboarding>
       'auto',
       '自动',
       Icons.auto_fix_high_rounded,
-      '有受支持的 GPU 时选用 PyTorch，否则选用 LiteRT。',
+      '兼容的 NVIDIA 显卡会在本机构建 TensorRT 引擎，其他设备使用 PyTorch 或 LiteRT。',
     ),
     ('cpu', 'LiteRT', Icons.memory_rounded, '使用 CPU 运行，无需安装 PyTorch。'),
     (

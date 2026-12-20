@@ -129,7 +129,8 @@ def read_manifest(path):
     return payload
 
 
-def load_manifest_encoder(manifest_path, payload, device=None, *, encoder_factory=None, **kwargs):
+def load_manifest_encoder(manifest_path, payload, device=None, *, encoder_factory=None,
+                          model_acceleration=None, **kwargs):
     path = Path(manifest_path).expanduser().resolve()
     encoder_backend = payload.get("encoder_backend", "pytorch")
     if encoder_backend not in ENCODER_BACKENDS:
@@ -155,6 +156,21 @@ def load_manifest_encoder(manifest_path, payload, device=None, *, encoder_factor
     code = resolve_manifest_asset(path, payload.get("encoder_code"))
     if not code.is_dir():
         raise ValueError("DINOv3 encoder_code must be a directory")
+    # Local, explicitly trusted engines only. Never take a plan path from
+    # a downloaded manifest. The same loader is used for reviewed crops.
+    if encoder_factory is None and payload.get("inference_recipe") == TGEF_RECIPE:
+        import os
+        from . import tensorrt_encoder as trt
+        mode = model_acceleration or trt.saved_acceleration()
+        engine_dir = kwargs.get("tensorrt_dir") or os.environ.get("NERI_DINOV3_TRT_DIR")
+        if (mode in ("auto", "tensorrt_fp16")
+                and (device is None or str(device).split(":")[0] == "cuda")):
+            if engine_dir:
+                # Explicit experimental plans fail loudly for benchmark integrity.
+                kwargs["tensorrt_dir"] = engine_dir
+                encoder_factory = trt.TensorRTEncoder
+            elif trt.has_profile():
+                encoder_factory = trt.preferred_encoder
     if encoder_factory is None:
         from . import encoder as _encoder
 
@@ -214,6 +230,10 @@ def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shar
         from system.backend.dinov3_learning import resolve_learning_snapshot
         path,payload=resolve_learning_snapshot(path,payload)
     model = load_manifest_checkpoint(path, payload)
+    adaptation_id = ""
+    if use_shared_learning and payload.get("inference_recipe") == TGEF_RECIPE:
+        from system.backend.tgef_adaptation import resolve
+        model, adaptation_id = resolve(model, payload)
     if payload.get("inference_recipe") not in FROZEN_RECIPES:
         if model.inference_recipe != payload.get("inference_recipe", PRODUCTION_RECIPE):
             raise ValueError("DINOv3 checkpoint and manifest inference recipes differ")
@@ -237,7 +257,11 @@ def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shar
         from functools import partial
         from system.backend.dinov3_learning import local_candidate_samples, register_candidate_manifest
         register_candidate_manifest(path, payload)
-        local_sample_provider = partial(local_candidate_samples, payload)
+        local_sample_provider = (
+            model.local_gate.suggestions
+            if adaptation_id
+            else partial(local_candidate_samples, payload)
+        )
     classifier = DinoV3Classifier(model, encoder=encoder, local_sample_provider=local_sample_provider)
     classifier.display_name = model_display_name(payload)
     if payload.get("encoder_backend", "pytorch") == "litert":
@@ -247,6 +271,8 @@ def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shar
         )
     else:
         classifier.model_fingerprint = f"{payload['encoder_sha256']}:{payload['checkpoint_sha256']}"
+    if adaptation_id:
+        classifier.model_fingerprint += ":local:" + adaptation_id
     if "partzoom" in payload:
         from .partzoom import PartZoom
         assets = {}

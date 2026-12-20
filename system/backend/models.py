@@ -15,3 +15,4 @@ class ModelInfo(_legacy.ModelInfo):
     backend: Literal["yolo", "dinov3", "litert"] = "yolo"
     encoder_backend: Literal["pytorch", "litert"] | None = None
     learning_family_id: str | None = None
+    local_learning_mode: str | None = None

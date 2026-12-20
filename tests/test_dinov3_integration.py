@@ -66,6 +66,8 @@ def test_dinov3_catalog_discovery_and_hiding_referenced_weights(tmp_path):
     assert model.supports_video_fast is True
     assert model.supports_video_all is False
     assert model.checkpoint_path == str(checkpoint.resolve())
+    assert model.local_learning_mode is None
+    assert model_services._to_model_info(model).local_learning_mode is None
 
     assert resolve_saved_model_path(str(checkpoint.resolve()), models) == str(
         manifest.resolve()
@@ -119,6 +121,111 @@ def test_old_dinov3_manifest_is_hidden_from_catalog(tmp_path):
     )
     models = discover_models(layout, "cls")
     assert models == []
+
+
+def test_catalog_propagates_local_learning_mode_for_candidate_tgef_and_partzoom(tmp_path):
+    from system.backend import models as active_models
+    from system.backend import models_legacy
+
+    layout = get_model_layout(tmp_path)
+    tgef_manifest, _, _, tgef_payload = _make_fake_dinov3_assets(layout.cls_user)
+    tgef_payload = dict(
+        tgef_payload,
+        display_name="TGEF Local",
+        head_type="tgef",
+        inference_recipe="tgef",
+        local_learning_mode="candidate_memory_v1",
+    )
+    tgef_manifest.write_text(json.dumps(tgef_payload), encoding="utf-8")
+
+    partzoom_manifest, _, _, partzoom_payload = _make_fake_dinov3_assets(
+        layout.cls_sync
+    )
+    partzoom_assets = {}
+    for asset_name in ("constants", "localizer", "network1", "network2"):
+        asset = layout.cls_sync / f"{asset_name}.npz"
+        asset.write_bytes(asset_name.encode("utf-8"))
+        partzoom_assets[asset_name] = {
+            "path": asset.name,
+            "sha256": hashlib.sha256(asset.read_bytes()).hexdigest(),
+        }
+    partzoom_payload = dict(
+        partzoom_payload,
+        display_name="PartZoom Local",
+        head_type="partzoom_hybrid_with_history",
+        inference_recipe="experiment_full",
+        local_learning_mode="candidate_memory_v1",
+        partzoom=partzoom_assets,
+    )
+    partzoom_manifest.write_text(json.dumps(partzoom_payload), encoding="utf-8")
+
+    by_name = {model.name: model for model in discover_models(layout, "cls")}
+    for name in ("TGEF Local", "PartZoom Local"):
+        entry = by_name[name]
+        assert entry.local_learning_mode == "candidate_memory_v1"
+        info = model_services._to_model_info(entry)
+        assert info.local_learning_mode == "candidate_memory_v1"
+        assert info.model_dump()["local_learning_mode"] == "candidate_memory_v1"
+
+    assert models_legacy.ModelInfo(
+        name="legacy",
+        path="legacy.neri.json",
+        local_learning_mode="candidate_memory_v1",
+    ).local_learning_mode == "candidate_memory_v1"
+    assert active_models.ModelInfo(
+        name="active",
+        path="active.neri.json",
+        local_learning_mode="candidate_memory_v1",
+    ).local_learning_mode == "candidate_memory_v1"
+
+
+def test_catalog_deduplicates_installed_models_by_name_and_encoder_backend(
+    tmp_path, monkeypatch
+):
+    from system.model_sync import catalog
+
+    layout = get_model_layout(tmp_path)
+    pytorch_dir = tmp_path / "installed-pytorch"
+    pytorch_dir.mkdir()
+    pytorch_manifest, _, _, pytorch_payload = _make_fake_dinov3_assets(pytorch_dir)
+    pytorch_payload = dict(pytorch_payload, display_name="Neri Same")
+    pytorch_manifest.write_text(json.dumps(pytorch_payload), encoding="utf-8")
+
+    duplicate_dir = tmp_path / "installed-pytorch-copy"
+    duplicate_dir.mkdir()
+    duplicate_manifest, _, _, duplicate_payload = _make_fake_dinov3_assets(duplicate_dir)
+    duplicate_payload = dict(duplicate_payload, display_name="Neri Same")
+    duplicate_manifest.write_text(json.dumps(duplicate_payload), encoding="utf-8")
+
+    litert_dir = tmp_path / "installed-litert"
+    litert_dir.mkdir()
+    litert_manifest, _, _, litert_payload = _make_fake_dinov3_assets(litert_dir)
+    litert_weights = litert_dir / "encoder_weights.tflite"
+    litert_weights.write_bytes(b"dummy_litert_encoder_weights_for_test")
+    litert_payload = dict(
+        litert_payload,
+        display_name="Neri Same",
+        encoder_backend="litert",
+        encoder_weights=litert_weights.name,
+        encoder_litert_sha256=hashlib.sha256(litert_weights.read_bytes()).hexdigest(),
+    )
+    litert_manifest.write_text(json.dumps(litert_payload), encoding="utf-8")
+
+    monkeypatch.setattr(
+        catalog, "dinov3_component_status", lambda *, root: {"healthy": True}
+    )
+    monkeypatch.setattr(
+        catalog,
+        "installed_dinov3_manifests",
+        lambda *, root: [pytorch_manifest, duplicate_manifest, litert_manifest],
+    )
+
+    models = discover_models(layout, "cls")
+
+    assert [(model.name, model.encoder_backend) for model in models] == [
+        ("Neri Same", "pytorch"),
+        ("Neri Same", "litert"),
+    ]
 
 
 def test_model_services_exposes_fast_video_for_old_and_new_dinov3_manifests(
@@ -204,7 +311,9 @@ def test_tgef_manifest_catalog_and_frozen_learning(tmp_path):
                    checkpoint=checkpoint.name, checkpoint_sha256=sha256(checkpoint))
     manifest.write_text(json.dumps(payload), encoding="utf-8")
     entry = next(m for m in discover_models(layout, "cls") if m.name == "TGEF-test")
-    assert model_services._to_model_info(entry).inference_recipe == "tgef"
+    info = model_services._to_model_info(entry)
+    assert info.inference_recipe == "tgef"
+    assert info.local_learning_mode is None
     status = learning_status(manifest, include_species=True)
     assert status["state"] == "blocked" and status["current_species"] == ["甲", "乙"]
     assert status["rejection"]["sequence_threshold"] == -1.25

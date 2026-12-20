@@ -622,6 +622,8 @@ def apply_review(request):
     op = "fp:" + uuid4().hex
     changes, notifications = [], []
     learning_feedback_count = 0
+    keep_size = getattr(request, "keep_size", None)
+    recommendation_scores = getattr(request, "recommendation_scores", {}) or {}
     with learning._write_lock() as conn:
         _journal(conn)
         conn.execute("ATTACH DATABASE ? AS camera", (str(_camera_db(proposal.camera)),))
@@ -638,13 +640,13 @@ def apply_review(request):
             )
             for index, identifier, _ in targets:
                 box = data["检测框"][index]
-                if request.keep_size is not None:
+                if keep_size is not None:
                     learning_feedback_count += duplicate_recommender.record_feedback(
                         conn,
                         current_bbox=_box_bbox(box),
                         other_boxes=_companion_boxes(data, index),
-                        keep_size=request.keep_size,
-                        dinov3_score=float(request.recommendation_scores.get(identifier, 0.0)),
+                        keep_size=keep_size,
+                        dinov3_score=float(recommendation_scores.get(identifier, 0.0)),
                     )
                 save_empty_original_snapshot(box, operation_id=op, observation_id=identifier)
                 box.update(物种="空", feedback_status="confirmed", label_source="box_annotation",

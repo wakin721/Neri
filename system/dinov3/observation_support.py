@@ -1155,24 +1155,26 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
             target_box["feedback_status"] = "image_label"
 
         _recompute_detection_summary(detection_data)
-    from system.backend.dinov3_learning import stage_feedback, _write_lock
-    learning_supported = bool(model_path)
-    learning_staged = False
+    from system.backend.video_learning import is_video, stage_review
 
-    with _write_lock() as conn:
-        if learning_supported and action not in {"keep", "restore"}:
-            stage_feedback(model_path, input_path, file_path,
-                           target_box, action, request.feedback_operation_id, connection=conn)
-            learning_staged = True
-        services._persist_validation_update(
-            file_path,
-            input_path,
-            detection_data,
-            current_validated,
-        )
+    video = is_video(file_path)
+    video_message = None
+    if video:
+        # The correction belongs to the user even when the encoder is not
+        # installed, the frame cannot be decoded or the learning store is busy.
+        services._persist_validation_update(file_path, input_path, detection_data, current_validated)
+        video_message = stage_review(model_path, input_path, file_path, detection_data, target_box,
+                                     action, request.feedback_operation_id)
+    else:
+        from system.backend.dinov3_learning import stage_feedback, _write_lock
+        with _write_lock() as conn:
+            if model_path and action not in {"keep", "restore"}:
+                stage_feedback(model_path, input_path, file_path,
+                               target_box, action, request.feedback_operation_id, connection=conn)
+            services._persist_validation_update(file_path, input_path, detection_data, current_validated)
     if geometry_update is None:
         _sync_empty_training_contribution(file_path, detection_data, was_empty=was_empty)
-    if learning_staged:
+    if not video and model_path and action not in {"keep", "restore"}:
         from system.backend.dinov3_learning import schedule_learning
         schedule_learning(model_path)
     item = services._reload_validation_item(file_path, input_path)
@@ -1181,6 +1183,7 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
         "operation_id": request.feedback_operation_id,
         "affected_species": [],
         "registry_id": None,
+        **({"video_learning_message": video_message} if video_message else {}),
     }
 
 

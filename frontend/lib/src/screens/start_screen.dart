@@ -13,6 +13,7 @@ import '../widgets/expressive_dialog.dart';
 import '../widgets/rounded_scroll_viewport.dart';
 import '../widgets/habitat_banner.dart';
 import '../widgets/input_folder_field.dart';
+import '../widgets/overflow_marquee.dart';
 import '../widgets/onboarding.dart' show OnboardingTargets;
 import '../widgets/section_card.dart';
 
@@ -537,7 +538,7 @@ class _TaskComposer extends StatelessWidget {
                 key: const ValueKey('current-detection-backend'),
                 contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                 leading: const Icon(Icons.bolt_rounded),
-                title: Text(accelerationPreview.currentBackendText(useFp16)),
+                title: OverflowMarquee(accelerationPreview.currentBackendText(useFp16)),
               ),
               Divider(
                 height: 1,
@@ -1262,10 +1263,8 @@ class _JobsCard extends StatelessWidget {
         ),
         if (runtimeText.isNotEmpty) ...[
           const SizedBox(height: 6),
-          Text(
+                  OverflowMarquee(
             runtimeText,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
             style: theme.textTheme.bodySmall?.copyWith(
               color: scheme.onSurfaceVariant,
             ),

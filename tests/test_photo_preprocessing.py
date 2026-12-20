@@ -274,6 +274,8 @@ def test_dino_lazy_crop_rgb_matches_eager_full_image_conversion():
     assert len(eager_classifier.crops) == len(lazy_classifier.crops) == 1
     np.testing.assert_array_equal(eager_classifier.crops[0], expected)
     np.testing.assert_array_equal(lazy_classifier.crops[0], expected)
+    for processor in (eager, lazy):
+        assert processor._dinov3_collector.get_all_crops()[0].image_size == (64, 48)
 
 
 def test_dino_detection_uses_direct_rgb_without_handle_conversion():

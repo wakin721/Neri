@@ -146,6 +146,7 @@ class ImageProcessor:
         if partzoom is not None and dual_evidence:
             raise ValueError("DINOv3 classifier cannot enable Part-Zoom and dual evidence together")
         crop_tasks = []
+        source_sizes = {}
         for result_index, result in enumerate(det_results):
             boxes = getattr(result, "boxes", None)
             if boxes is None:
@@ -157,6 +158,7 @@ class ImageProcessor:
                 source = processed_imgs[result_index]
                 if source is None:
                     continue
+            source_sizes[result_index] = tuple(source.shape[1::-1])
             for box_index, box in enumerate(boxes):
                 crop_tasks.append(
                     (result_index, box_index, box, source, True)
@@ -284,6 +286,7 @@ class ImageProcessor:
                 DinoV3CropRecord(
                     image_path=str(path),
                     box_index=box_index,
+                    image_size=source_sizes[result_index],
                     bbox=bbox,
                     detection_confidence=detection_confidence,
                     raw_embedding=embedding.copy(),

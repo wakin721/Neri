@@ -19,6 +19,7 @@ class NeriSettings {
     this.detectionReady = true,
     this.nvidiaGpuAvailable = false,
     this.tensorrtAvailable = false,
+    this.tensorrtEncoderAvailable = false,
     this.tensorrtModelPath,
     this.selectedModel,
     this.selectedClassificationModel,
@@ -70,6 +71,8 @@ class NeriSettings {
       litertAvailable: json['litert_available'] as bool? ?? false,
       nvidiaGpuAvailable: json['nvidia_gpu_available'] as bool? ?? false,
       tensorrtAvailable: json['tensorrt_available'] as bool? ?? false,
+      tensorrtEncoderAvailable:
+          json['tensorrt_encoder_available'] as bool? ?? false,
       tensorrtModelPath: _normalizedOptionalString(
         json['tensorrt_model_path'],
       ),
@@ -100,6 +103,7 @@ class NeriSettings {
   final bool detectionReady;
   final bool nvidiaGpuAvailable;
   final bool tensorrtAvailable;
+  final bool tensorrtEncoderAvailable;
   final String? tensorrtModelPath;
 
   NeriSettings copyWith({
@@ -122,6 +126,7 @@ class NeriSettings {
     bool? detectionReady,
     bool? nvidiaGpuAvailable,
     bool? tensorrtAvailable,
+    bool? tensorrtEncoderAvailable,
     Object? tensorrtModelPath = _unsetSettingsValue,
   }) {
     return NeriSettings(
@@ -150,6 +155,8 @@ class NeriSettings {
       detectionReady: detectionReady ?? this.detectionReady,
       nvidiaGpuAvailable: nvidiaGpuAvailable ?? this.nvidiaGpuAvailable,
       tensorrtAvailable: tensorrtAvailable ?? this.tensorrtAvailable,
+      tensorrtEncoderAvailable:
+          tensorrtEncoderAvailable ?? this.tensorrtEncoderAvailable,
       tensorrtModelPath: identical(tensorrtModelPath, _unsetSettingsValue)
           ? this.tensorrtModelPath
           : tensorrtModelPath as String?,
@@ -175,6 +182,7 @@ class ModelInfo {
     this.learningFamilyId,
     this.inferenceRecipe,
     this.localLearningMode,
+    this.tensorrtEncoderCompatible = false,
   }) : rawName = name,
        source = source ?? 'user',
        hasExplicitSource = source != null;
@@ -197,6 +205,8 @@ class ModelInfo {
       learningFamilyId: _normalizedOptionalString(json['learning_family_id']),
       inferenceRecipe: _normalizedOptionalString(json['inference_recipe']),
       localLearningMode: _normalizedOptionalString(json['local_learning_mode']),
+      tensorrtEncoderCompatible:
+          json['tensorrt_encoder_compatible'] as bool? ?? false,
     );
   }
 
@@ -217,6 +227,7 @@ class ModelInfo {
   final String? learningFamilyId;
   final String? inferenceRecipe;
   final String? localLearningMode;
+  final bool tensorrtEncoderCompatible;
 
   bool get isDinoV3 => backend == 'dinov3';
   bool get isLiteRt => backend == 'litert' || encoderBackend == 'litert';

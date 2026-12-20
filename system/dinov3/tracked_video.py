@@ -20,7 +20,7 @@ from .detection_categories import category_from_label, detector_category_box
 from .dual_evidence import TGEF_RECIPE, crop_sharpness
 from .job_cache import file_stamp
 from .observation_support import make_dinov3_observation_id
-from .tensorrt_video import EngineError, disable_engine, video_engine
+from .tensorrt_video import EngineError, disable_engine, encoder_metadata, video_engine
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +312,7 @@ def _track_clip(detector, path, options, check_cancelled, batch, engine):
         "video_source": str(path), "video_mode": "all", "classification_scope": "video_track",
         "inference_recipe": TGEF_RECIPE, "tracker_config": config, "ultralytics_version": version,
         "detector_backend": "tensorrt" if engine is not None else "pytorch",
+        **encoder_metadata(detector),
         "tensorrt_version": engine.version if engine is not None else None,
         "width": width, "height": height, "total_frames": total, "total_frames_processed": len(frames),
         "sampled_frames": frames, "vid_stride": stride, "tracking_batch_size": batch, "error": None,

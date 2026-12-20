@@ -48,9 +48,16 @@ def verify_release(root):
     for name, identity in expected.items():
         if _identity(_file(root, name)) != identity:
             raise ValueError('Release checksum mismatch: ' + name)
-    payload = json.loads((root / MANIFEST).read_text('utf8'))
-    if payload.get('encoder_backend') != 'litert':
-        raise ValueError('CPU release must use LiteRT')
+    manifests = receipt.get('manifests', [MANIFEST])
+    if (not isinstance(manifests, list) or not manifests or len(set(manifests)) != len(manifests)
+            or set(manifests) != {name for name in expected if name.endswith('.neri.json')}):
+        raise ValueError('CPU release manifest inventory differs')
+    for name in manifests:
+        payload = json.loads(_file(root, name).read_text('utf8'))
+        if payload.get('encoder_backend') != 'litert':
+            raise ValueError('CPU release must use LiteRT')
+        if 'manifests' in receipt and payload.get('local_learning_mode') != 'candidate_memory_v1':
+            raise ValueError('CPU release requires local candidate memory')
     return receipt
 
 

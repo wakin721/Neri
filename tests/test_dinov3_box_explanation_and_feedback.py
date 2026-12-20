@@ -1120,7 +1120,7 @@ def test_dinov3_video_box_species_feedback_persists_and_stages_learning(
     )
     stage = []
     monkeypatch.setattr(
-        "system.backend.dinov3_learning.stage_feedback",
+        "system.backend.video_learning.stage_review",
         lambda *args, **kwargs: stage.append(args),
     )
     observation_id = make_dinov3_observation_id(source, 0, raw_box["边界框"])

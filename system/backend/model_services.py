@@ -80,6 +80,9 @@ def _load_dinov3_model_classes(
         manifest_path,manifest=resolve_learning_snapshot(manifest_path,manifest)
 
     model = load_manifest_checkpoint(manifest_path, manifest)
+    if manifest.get("inference_recipe") == "tgef":
+        from .tgef_adaptation import resolve
+        model, _ = resolve(model, manifest)
     return [
         ModelClassInfo(id=index, name=str(name), display_name=str(name))
         for index, name in enumerate(model.classes)

@@ -1,15 +1,18 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../api_client.dart';
+import 'dino_tgef_adaptation_panel.dart';
 import 'expressive_dialog.dart';
+import 'rounded_scroll_viewport.dart';
 import 'section_card.dart';
 import 'settings_progress_indicator.dart';
-import 'rounded_scroll_viewport.dart';
 
 typedef SpeciesLearningSnapshot = ({
   Map<String, dynamic>? status,
   String? error,
   bool busy,
+  bool submitting,
 });
 
 String learningStateLabel(Map<String, dynamic> status) =>
@@ -28,6 +31,10 @@ class DinoSpeciesLearningDialog extends StatelessWidget {
     required this.onRefresh,
     required this.onRetry,
     required this.onImportCalibration,
+    required this.apiClient,
+    required this.modelPath,
+    required this.onLearningChanged,
+    this.onTgefApply,
     super.key,
   });
 
@@ -35,6 +42,10 @@ class DinoSpeciesLearningDialog extends StatelessWidget {
   final VoidCallback onRefresh;
   final VoidCallback onRetry;
   final VoidCallback onImportCalibration;
+  final NeriApiClient apiClient;
+  final String modelPath;
+  final Future<void> Function() onLearningChanged;
+  final TgefAdaptationSubmitter? onTgefApply;
 
   @override
   Widget build(BuildContext context) {
@@ -90,6 +101,11 @@ class DinoSpeciesLearningDialog extends StatelessWidget {
                       ? _LearningTabs(
                           status: status,
                           stale: snapshot.error != null,
+                          submitting: snapshot.submitting,
+                          apiClient: apiClient,
+                          modelPath: modelPath,
+                          onLearningChanged: onLearningChanged,
+                          onTgefApply: onTgefApply,
                           overview: _LearningOverview(
                             status: status,
                             error: snapshot.error,
@@ -172,6 +188,10 @@ class _LearningOverview extends StatelessWidget {
     final reason = status['last_error']?.toString() ?? '';
     final rejection = status['rejection'] as Map? ?? const {};
     final experiment = rejection['gate_mode'] == 'sequence';
+    final screened = rejection['screened'] == true;
+    final adaptation = status['tgef_adaptation'];
+    final localAdaptationActive =
+        adaptation is Map && adaptation['active'] == true;
     String threshold(String key) =>
         (rejection[key] as num?)?.toStringAsFixed(3) ?? '未记录';
 
@@ -210,7 +230,9 @@ class _LearningOverview extends StatelessWidget {
               : active
               ? Icons.sync_rounded
               : Icons.psychology_rounded,
-          subtitle: '人工确认或修改物种后在后台自动学习，完成后用于下一次识别。',
+          subtitle:
+              '人工确认或修改物种后在后台自动学习，完成后用于下一次识别。'
+              '视频逐框确认可学习：全帧跟踪在已人工确认框中，每视频同轨迹同物种最多取首、中、尾 3 帧；快速模式使用人工确认的已抽帧框。',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -288,11 +310,21 @@ class _LearningOverview extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               Text(
-                experiment
+                screened
+                    ? 'TGEF 原始分数和阈值仅供参考，以分层核验决定为准。'
+                    : experiment
                     ? '事件分数达到门限才接纳。门限由模型自动校准。'
                     : '单框和序列均达到门限才接纳。门限由模型自动校准。',
                 style: text.bodySmall,
               ),
+              if (localAdaptationActive)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    '当前已启用 TGEF 本地增量，自动放行还须通过本地近邻检查。',
+                    style: text.bodySmall?.copyWith(color: colors.primary),
+                  ),
+                ),
             ],
           ),
         ),
@@ -310,22 +342,28 @@ class _LearningTabs extends StatelessWidget {
   const _LearningTabs({
     required this.status,
     required this.stale,
+    required this.submitting,
+    required this.apiClient,
+    required this.modelPath,
+    required this.onLearningChanged,
+    required this.onTgefApply,
     required this.overview,
   });
   final Map<String, dynamic> status;
   final bool stale;
+  final bool submitting;
+  final NeriApiClient apiClient;
+  final String modelPath;
+  final Future<void> Function() onLearningChanged;
+  final TgefAdaptationSubmitter? onTgefApply;
   final Widget overview;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final learned = Map<String, int>.from(
-      status['learned_species_counts'] as Map? ?? {},
-    );
-    final pending = Map<String, int>.from(
-      status['species_counts'] as Map? ?? {},
-    );
+    final learned = _speciesCounts(status['learned_species_counts']);
+    final pending = _speciesCounts(status['species_counts']);
     final original = (status['original_species'] as List?)
         ?.whereType<String>()
         .toSet();
@@ -335,6 +373,13 @@ class _LearningTabs extends StatelessWidget {
     final withdrawals =
         (status['pending_count'] as int? ?? 0) -
         pending.values.fold(0, (total, count) => total + count);
+    final rawAdaptation = status['tgef_adaptation'];
+    final adaptation = rawAdaptation is Map
+        ? TgefAdaptationSnapshot.fromJson(
+            Map<String, dynamic>.from(rawAdaptation),
+          )
+        : null;
+    final showAdaptation = adaptation != null && onTgefApply != null;
     final messages = [
       if (original == null) '未找到基础模型物种清单，以下按物种列出学习记录。',
       if (stale) '刷新失败，显示上次读取的记录。',
@@ -417,8 +462,9 @@ class _LearningTabs extends StatelessWidget {
 
     final recorded = {...learned.keys, ...pending.keys};
     final added = {...current, ...recorded}.difference(original ?? const {});
+    final tabCount = 1 + (showAdaptation ? 1 : 0) + (original == null ? 1 : 2);
     return DefaultTabController(
-      length: original == null ? 2 : 3,
+      length: tabCount,
       child: Column(
         children: [
           RoundedScrollViewport(
@@ -446,6 +492,7 @@ class _LearningTabs extends StatelessWidget {
               ),
               tabs: [
                 const Tab(text: '学习概览'),
+                if (showAdaptation) const Tab(text: 'TGEF 本地增量'),
                 if (original == null)
                   const Tab(text: '物种记录')
                 else ...[
@@ -459,6 +506,17 @@ class _LearningTabs extends StatelessWidget {
             child: TabBarView(
               children: [
                 overview,
+                if (showAdaptation)
+                  DinoTgefAdaptationPanel(
+                    snapshot: adaptation,
+                    learnedSpeciesCounts: learned,
+                    originalSpecies: original,
+                    submitting: submitting,
+                    apiClient: apiClient,
+                    modelPath: modelPath,
+                    onLearningChanged: onLearningChanged,
+                    onApply: onTgefApply!,
+                  ),
                 if (original == null)
                   list(recorded, '暂无学习记录。')
                 else ...[
@@ -472,4 +530,18 @@ class _LearningTabs extends StatelessWidget {
       ),
     );
   }
+}
+
+Map<String, int> _speciesCounts(dynamic value) {
+  if (value is! Map) return const <String, int>{};
+  final counts = <String, int>{};
+  value.forEach((key, count) {
+    final name = key.toString().trim();
+    if (name.isEmpty) return;
+    final parsed = count is num
+        ? count.toInt()
+        : int.tryParse(count?.toString() ?? '') ?? 0;
+    counts[name] = parsed;
+  });
+  return counts;
 }

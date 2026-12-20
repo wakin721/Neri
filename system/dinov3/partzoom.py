@@ -460,7 +460,9 @@ class PartZoom:
         )
 
 
-    def apply(self, result, views, cameras, sequences, photo_links=None):
+    def apply(self, result, views, cameras, sequences, photo_links=None, *, evidence_weights=None):
+        from .evidence import representative_rows
+
         x, vis, sharp = views
         if x.shape != (len(cameras),5,768) or vis.shape != x.shape[:2] or sharp.shape != (len(x),):
             raise ValueError("Part-Zoom feature rows do not match the crop sequence")
@@ -477,8 +479,14 @@ class PartZoom:
             median = float(np.median(sharp_abs)) + 1e-6
         for (_,track), rows in groups.items():
             indices.append(rows)
-            take = np.asarray(rows)[np.linspace(0,len(rows)-1,min(3,len(rows))).round().astype(int)]
-            pooled_x, pooled_v = pool_views(x[take],vis[take],sharp[take],median)
+            take = representative_rows(rows, evidence_weights, sharp, median)
+            pooled_x, pooled_v = pool_views(
+                x[take],
+                vis[take],
+                sharp[take],
+                median,
+                None if evidence_weights is None else evidence_weights[take],
+            )
             is_dark_seq = bool(np.mean(sharp[take] < 0) >= 0.5)
             previous_logits = result["fused_scores"][rows].mean(0)
             previous_score = result["known_score"][rows].mean()
@@ -486,7 +494,13 @@ class PartZoom:
             if link:
                 # One burst and one video trajectory each contribute one pooled observation.
                 ix = link["indices"]
-                photo_x, photo_v = pool_views(x[ix], vis[ix], sharp[ix], median)
+                photo_x, photo_v = pool_views(
+                    x[ix],
+                    vis[ix],
+                    sharp[ix],
+                    median,
+                    None if evidence_weights is None else evidence_weights[ix],
+                )
                 pooled_x, pooled_v = pool_views(np.stack((pooled_x,photo_x)), np.stack((pooled_v,photo_v)),
                                                 np.ones(2), 1.)
                 is_dark_seq = is_dark_seq and bool(np.mean(sharp[ix] < 0) >= 0.5)
@@ -515,8 +529,10 @@ class PartZoom:
                     classification_scores=None,gate_mode='sequence')
 
 
-def pool_views(x, vis, sharp, median):
+def pool_views(x, vis, sharp, median, completeness=None):
     quality = .5 + .5 * np.clip(np.abs(sharp) / median,.25,2.5)
+    if completeness is not None:
+        quality = quality * np.asarray(completeness, dtype=quality.dtype)
     weights = vis ** 2
     weights[:,:2] = np.maximum(vis[:,:2],.25)
     weights *= quality[:,None]

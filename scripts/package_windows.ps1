@@ -43,6 +43,12 @@ $engineDll = Join-Path $package "flutter_windows.dll"
 & python "scripts\flutter_accessibility_hotfix.py" $engineDll $engineDll
 if ($LASTEXITCODE -ne 0) { throw "Flutter accessibility hotfix failed; review the engine version/hash." }
 Copy-Item "system" $package -Recurse -Force
+# Clients build hardware-specific engines only after GPU setup is confirmed.
+$packagedScripts = Join-Path $package "scripts"
+New-Item -ItemType Directory -Path $packagedScripts -Force | Out-Null
+foreach ($scriptName in @("build_larch_tensorrt.py", "build_dinov3_tensorrt.py")) {
+  Copy-Item -LiteralPath (Join-Path "scripts" $scriptName) -Destination $packagedScripts -Force -ErrorAction Stop
+}
 # Package MDV6 bundled LiteRT detector only; Neri1.2preview downloads on demand via NeriCloud.
 & python "scripts\package_litert_resources.py" --source "res" --destination (Join-Path $package "res") --require-bundled-detector
 if ($LASTEXITCODE -ne 0) { throw "LiteRT-only resource packaging failed." }

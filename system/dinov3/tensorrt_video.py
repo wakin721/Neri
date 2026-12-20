@@ -138,6 +138,21 @@ def disable_engine(detector):
     owner._neri_backend = "pytorch"
 
 
+def encoder_metadata(detector):
+    """Report the classification encoder independently of the box detector."""
+    classifier = getattr(detector, "dinov3_classifier", None)
+    encoder = getattr(classifier, "encoder", None)
+    if encoder is None:
+        return {}
+    from .encoder import DinoV3Encoder
+    if isinstance(encoder, DinoV3Encoder):
+        return {"classifier_backend": "tensorrt" if encoder.use_fp16 else "pytorch"}
+    from .litert_encoder import LiteRtDinoV3Encoder
+    if isinstance(encoder, LiteRtDinoV3Encoder):
+        return {"classifier_backend": "litert"}
+    return {}
+
+
 def backend_metadata(detector):
     if not hasattr(detector, "__dict__"):
         return {}
@@ -145,7 +160,8 @@ def backend_metadata(detector):
     backend = vars(owner).get("_neri_backend")
     if not backend:
         return {}
-    return {"detector_backend": backend, "tensorrt_version": getattr(owner._neri_video_engine, "version", None)}
+    return {"detector_backend": backend, "tensorrt_version": getattr(owner._neri_video_engine, "version", None),
+            **encoder_metadata(detector)}
 
 
 def predict_images(detector, images, **kwargs):

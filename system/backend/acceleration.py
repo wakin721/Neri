@@ -71,5 +71,9 @@ def resolve_request(request, list_models):
 def backend_summary(results):
     """Report successful inference, including any runtime fallback."""
     labels = {"litert": "LiteRT", "pytorch": "PyTorch", "tensorrt": "TensorRT FP16"}
-    used = {(item.detection_data or {}).get("detector_backend") for item in results}
-    return "、".join(label for key, label in labels.items() if key in used)
+    def summary(field):
+        used = {(item.detection_data or {}).get(field) for item in results}
+        return "、".join(label for key, label in labels.items() if key in used)
+    detector = summary("detector_backend")
+    classifier = summary("classifier_backend")
+    return f"{detector}，分类特征 {classifier}" if detector and classifier else detector

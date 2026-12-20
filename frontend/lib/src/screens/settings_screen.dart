@@ -24,6 +24,8 @@ import '../utils/preview_snapshot_cache.dart';
 import '../utils/species_search.dart';
 import '../widgets/app_menu_style.dart';
 import '../widgets/expressive_dialog.dart';
+import '../widgets/overflow_marquee.dart';
+import '../widgets/environment_overview.dart';
 import '../widgets/rounded_scroll_viewport.dart';
 import '../widgets/settings_section.dart';
 import '../widgets/settings_progress_indicator.dart';
@@ -107,6 +109,7 @@ String _normalizedDinoRuntimeChoice(String? value) {
   return switch (value?.trim().toLowerCase()) {
     'cpu' => 'cpu',
     'gpu' => 'gpu',
+    modelAccelerationTensorrtFp16 => modelAccelerationTensorrtFp16,
     _ => 'auto',
   };
 }
@@ -653,6 +656,7 @@ class SettingsScreenState extends State<SettingsScreen> {
   Future<({bool accepted, String message})> _installDinoV3({
     String? guideChoice,
     bool checkUpdate = false,
+    bool repair = false,
   }) async {
     const busy = (accepted: false, message: '已有环境维护任务，请在「设置 → 环境维护」查看进度。');
     if (_maintenanceBusy) return busy;
@@ -665,7 +669,8 @@ class SettingsScreenState extends State<SettingsScreen> {
       message: '正在检查联合模型组件安装环境...',
     );
 
-    final runtimeChoice = guideChoice ?? _dinoRuntimeChoice();
+    final plan = _installationPlan(guideChoice);
+    final runtimeChoice = plan.runtime;
     String? updateSummary;
     final envChoice = _normalizedPytorchVersion(
       _string('pytorch_version', '自动检测'),
@@ -678,15 +683,24 @@ class SettingsScreenState extends State<SettingsScreen> {
         try {
           final update = await widget.apiClient.checkDinoUpdate(runtimeChoice);
           if (!mounted) return busy;
-          if (!update.available) {
+          if (!update.available &&
+              update.runtime == 'gpu' &&
+              plan.acceleration != modelAccelerationPytorch &&
+              widget.settings?.nvidiaGpuAvailable == true &&
+              (widget.settings?.tensorrtAvailable != true ||
+                  widget.settings?.tensorrtEncoderAvailable != true)) {
+            repair = true;
+            checkUpdate = false;
+          } else if (!update.available) {
             const message = '联合模型已是最新版本。';
             widget.onShowMessage(message);
             return (accepted: true, message: message);
+          } else {
+            final size = (update.downloadBytes / (1024 * 1024)).ceil();
+            updateSummary =
+                '发现新的 ${update.runtime.toUpperCase()} 模型包，预计下载 $size MiB。'
+                '校验通过后将替换当前组件，保留本地学习记录和自定义模型。';
           }
-          final size = (update.downloadBytes / (1024 * 1024)).ceil();
-          updateSummary =
-              '发现新的 ${update.runtime.toUpperCase()} 模型包，预计下载 $size MiB。'
-              '校验通过后将替换当前组件，保留本地学习记录和自定义模型。';
         } catch (_) {
           const message = '无法检查联合模型更新，请稍后再试。当前模型仍可使用。';
           if (mounted) widget.onShowMessage(message);
@@ -718,14 +732,16 @@ class SettingsScreenState extends State<SettingsScreen> {
       return (accepted: false, message: '无法确定安装源，请检查网络后重试。');
     }
     final repairing = _dinoStatus?.installed == true;
-    final title = checkUpdate
+    final title = repair
+        ? '修复推理环境'
+        : checkUpdate
         ? '更新联合模型'
         : _dinoStatus?.healthy == true
         ? '切换联合模型版本'
         : repairing
         ? '修复联合模型组件'
         : '安装联合模型组件';
-    final message =
+    final summary =
         updateSummary ??
         switch (runtimeChoice) {
           'cpu' =>
@@ -739,6 +755,15 @@ class SettingsScreenState extends State<SettingsScreen> {
                 '否则安装 CPU（LiteRT FP32）版本。\n\n'
                 '已保存的补图、新物种和校验等共享学习记录会保留。',
         };
+    final message = [
+      if (repair) '将检查并补齐当前方案缺少的运行依赖，保留已安装模型和本地学习记录。' else summary,
+      if (plan.acceleration == modelAccelerationAuto ||
+          plan.acceleration == modelAccelerationTensorrtFp16)
+        '在支持的 NVIDIA 显卡上，将复用或在本机生成 Larch 和 DINOv3 引擎。'
+        '首次构建会从 NVIDIA、PyPI 和 MegaDetector 官方 GitHub 下载所需文件'
+        '（约 2 GB，含缺失的 Larch 权重），请预留至少 4 GiB 空间。'
+        '构建可能需要几分钟，失败时保留可用模型。',
+    ].join('\n\n');
     final confirmed = await _confirmPythonInstallation(
       title: title,
       message: message,
@@ -768,6 +793,8 @@ class SettingsScreenState extends State<SettingsScreen> {
         envChoice: envChoice,
         packageSource: packageSource.source,
         runtimeChoice: runtimeChoice,
+        acceleration: plan.acceleration,
+        repairOnly: repair,
       );
       if (!mounted) return busy;
       _startMaintenanceWatch(
@@ -1793,9 +1820,11 @@ class SettingsScreenState extends State<SettingsScreen> {
               title: '当前模型学习状态',
               subtitle: selectedClassificationInfo?.supportsDinoLearning != true
                   ? '当前模型不支持自动学习'
+                  : selectedClassificationInfo?.inferenceRecipe == 'tgef'
+                  ? '查看学习记录，配置 TGEF 本地增量与正负样本'
                   : selectedClassificationInfo?.usesLocalCandidateLearning ==
                         true
-                  ? '本机用已校验样本推荐拒识候选，模型阈值保持不变'
+                  ? '在设备本地学习拒识候选，不改服务器阈值'
                   : '查看学习进度、物种补样和新物种记录',
               icon: Icons.psychology_rounded,
               child: selectedClassificationInfo?.supportsDinoLearning != true
@@ -1866,7 +1895,8 @@ class SettingsScreenState extends State<SettingsScreen> {
           ),
           _SettingsPanel(
             title: '模型加速选项',
-            subtitle: '仅影响探测后端。选择后自动保存，后续任务沿用此设置。',
+            subtitle:
+                '自动检测会分别为动物探测和 DINOv3 特征提取选择可用的加速引擎。',
             icon: Icons.bolt_rounded,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.end,
@@ -1885,7 +1915,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                   onChanged: _selectModelAcceleration,
                 ),
                 const SizedBox(height: 8),
-                Text(
+                OverflowMarquee(
                   accelerationPreview.statusText,
                   key: const ValueKey('model-acceleration-status'),
                   textAlign: TextAlign.end,
@@ -2287,103 +2317,65 @@ class SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildEnvironmentMaintenance() {
+    final settings = widget.settings;
+    final path = _string('selected_classification_model');
+    final selected = _modelInfoForPath(
+      settings?.availableClassificationModels ?? const <ModelInfo>[],
+      path,
+    );
+    final component = _dinoStatus;
+    final plan = _installationPlan();
+    final componentEdition = component == null
+        ? null
+        : _dinoComponentEditionLabel(component);
+    final details = switch (plan.acceleration) {
+      modelAccelerationTensorrtFp16 =>
+        '检查 Larch 探测与 DINOv3 特征提取的兼容 TensorRT FP16 引擎，不兼容时回退 PyTorch 或 LiteRT。',
+      modelAccelerationLitert => '安装 CPU 模型，按需补齐 LiteRT。',
+      modelAccelerationPytorch => '安装 GPU 模型，按需补齐 PyTorch 和探测依赖。',
+      _ => '优先复用兼容的 TensorRT FP16 引擎，不兼容时按设备回退 PyTorch 或 LiteRT。',
+    };
+    final colors = Theme.of(context).colorScheme;
     return SettingsSection(
       title: '环境维护',
-      subtitle: 'PyTorch、联合模型与单个 Python 包维护入口',
+      subtitle: '管理官方模型和推理依赖，保留自定义模型与本地学习记录',
       icon: Icons.construction_rounded,
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (_maintenanceBusy) _buildMaintenanceProgress(),
+          EnvironmentOverview(
+            apiClient: widget.apiClient,
+            settings: settings,
+            classifier: selected,
+            classificationPath: path,
+            detectorPath: _string('selected_model'),
+            acceleration: normalizeModelAcceleration(
+              _draft[modelAccelerationSettingKey],
+            ),
+            backendReady: widget.backendReady,
+            backendGeneration: widget.backendGeneration,
+          ),
+          const SizedBox(height: 12),
           _SettingsPanel(
-            title: 'Python 包安装源',
             firstInGroup: true,
-            subtitle: '用于 PyTorch 依赖、ultralytics 和单个 Python 包安装',
-            icon: Icons.travel_explore_rounded,
-            child: _SettingsMenuButton<String>(
-              value: _string('package_source', 'auto'),
-              enabled: !_maintenanceBusy,
-              options: const [
-                _SettingsOption<String>(value: 'auto', label: '自动选择源'),
-                _SettingsOption<String>(value: 'official', label: '官方源'),
-                _SettingsOption<String>(value: 'aliyun', label: '阿里源'),
-                _SettingsOption<String>(value: 'tsinghua', label: '清华源'),
-                _SettingsOption<String>(value: 'nju', label: '南京大学源'),
-              ],
-              onChanged: (value) => _set('package_source', value),
-            ),
-          ),
-          _SettingsPanel(
-            title: '安装 PyTorch',
-            subtitle: '选择安装环境后执行安装或修复',
-            icon: Icons.download_rounded,
-            child: _MaintenanceActions(
-              field: _SettingsMenuButton<String>(
-                value: _string('pytorch_version', '自动检测'),
-                enabled: !_maintenanceBusy,
-                options: const [
-                  _SettingsOption<String>(value: '自动检测', label: '自动检测'),
-                  _SettingsOption<String>(
-                    value: 'CUDA 13.2',
-                    label: 'CUDA 13.2',
-                  ),
-                  _SettingsOption<String>(
-                    value: 'CUDA 13.0',
-                    label: 'CUDA 13.0',
-                  ),
-                  _SettingsOption<String>(
-                    value: 'CUDA 12.8',
-                    label: 'CUDA 12.8',
-                  ),
-                  _SettingsOption<String>(
-                    value: 'CUDA 12.6',
-                    label: 'CUDA 12.6',
-                  ),
-                  _SettingsOption<String>(
-                    value: 'CUDA 12.4',
-                    label: 'CUDA 12.4',
-                  ),
-                  _SettingsOption<String>(
-                    value: 'CUDA 12.1',
-                    label: 'CUDA 12.1',
-                  ),
-                  _SettingsOption<String>(
-                    value: 'CUDA 11.8',
-                    label: 'CUDA 11.8',
-                  ),
-                  if (_xpuEnabled)
-                    _SettingsOption<String>(
-                      value: 'Intel XPU',
-                      label: 'Intel XPU',
-                    ),
-                  _SettingsOption<String>(value: 'CPU Only', label: 'CPU Only'),
-                ],
-                onChanged: (value) => _set('pytorch_version', value),
-              ),
-              actions: [
-                FilledButton(
-                  onPressed: _maintenanceBusy ? null : _installPytorch,
-                  child:
-                      _maintenancePreparationOperation == 'install_pytorch' ||
-                          _installingPytorch
-                      ? const SettingsProgressIndicator()
-                      : const Text('安装'),
-                ),
-              ],
-            ),
-          ),
-          _SettingsPanel(
-            title: _dinoStatus?.healthy == true
-                ? '${_dinoStatus!.displayName}（${_dinoStatus!.architecture}）'
-                : '联合模型（DINOv3 ViT-B/16）',
+            title: '官方模型组件',
+            scrollSubtitle: !_loadingDinoStatus && component?.healthy == true,
             subtitle: _loadingDinoStatus
                 ? widget.backendReady
                       ? '正在检查组件...'
                       : '等待后端就绪...'
-                : _dinoStatus == null
+                : component == null
                 ? '无法读取 DINOv3 组件状态。'
-                : _dinoStatus!.healthy && _dinoStatus!.classCount != null
-                ? '${_dinoStatus!.message} · ${_dinoStatus!.classCount} 类 · ${_dinoStatus!.featureDim} 维'
-                : _dinoStatus!.message,
+                : component.healthy && component.classCount != null
+                ? [
+                    component.displayName,
+                    '${component.classCount} 类',
+                    if (component.featureDim != null)
+                      '${component.featureDim} 维',
+                    if (componentEdition != null) componentEdition,
+                  ].join(' · ')
+                : component.message,
             icon: Icons.hub_rounded,
             child: Builder(
               builder: (context) {
@@ -2391,7 +2383,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                   return Semantics(
                     liveRegion: true,
                     child: const SizedBox.square(
-                      dimension: 44,
+                      dimension: 48,
                       key: Key('dino-component-loading'),
                       child: Center(child: SettingsProgressIndicator()),
                     ),
@@ -2406,29 +2398,16 @@ class SettingsScreenState extends State<SettingsScreen> {
                     label: const Text('重试'),
                   );
                 }
-                final runtimeChoice = _dinoRuntimeChoice();
+                final runtimeChoice = plan.runtime;
                 final canSwitchHealthyVersion =
                     status.healthy &&
                     _shouldOfferDinoVersionSwitch(status, runtimeChoice);
-                return _MaintenanceActions(
-                  field: _SettingsMenuButton<String>(
-                    key: const Key('dino-runtime-choice'),
-                    value: runtimeChoice,
-                    enabled: !_maintenanceBusy,
-                    options: const [
-                      _SettingsOption<String>(value: 'auto', label: '自动检测'),
-                      _SettingsOption<String>(
-                        value: 'cpu',
-                        label: 'CPU（LiteRT FP32）',
-                      ),
-                      _SettingsOption<String>(
-                        value: 'gpu',
-                        label: 'GPU（PyTorch）',
-                      ),
-                    ],
-                    onChanged: _selectDinoRuntimeChoice,
-                  ),
-                  actions: [
+
+                return Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
                     if (status.healthy) ...[
                       if (canSwitchHealthyVersion) ...[
                         FilledButton(
@@ -2443,6 +2422,17 @@ class SettingsScreenState extends State<SettingsScreen> {
                               ? null
                               : () => _installDinoV3(checkUpdate: true),
                           child: const Text('检查更新'),
+                        ),
+                        FilledButton.tonal(
+                          key: const Key('dino-environment-repair'),
+                          onPressed: _maintenanceBusy
+                              ? null
+                              : () => _installDinoV3(repair: true),
+                          child: Text(
+                            plan.acceleration == modelAccelerationTensorrtFp16
+                                ? '准备 TensorRT'
+                                : '修复环境',
+                          ),
                         ),
                       ],
                       OutlinedButton(
@@ -2469,29 +2459,187 @@ class SettingsScreenState extends State<SettingsScreen> {
               },
             ),
           ),
-          _SettingsPanel(
-            title: '重新安装单个 Python 包',
-            subtitle: '使用 toolkit\\python.exe 强制重新安装指定包',
-            icon: Icons.extension_rounded,
-            lastInGroup: true,
-            child: _MaintenanceActions(
-              field: TextField(
-                controller: _packageController,
-                decoration: const InputDecoration(
-                  labelText: '包名',
-                  hintText: '例如 numpy 或 numpy==1.26.4',
-                  border: OutlineInputBorder(),
-                ),
-                onChanged: (value) => _draft['package'] = value.trim(),
+
+          if (!_loadingDinoStatus && component != null)
+            _SettingsPanel(
+              title: '安装方案',
+              subtitle: details,
+              icon: Icons.tune_rounded,
+              lastInGroup: true,
+              child: _SettingsMenuButton<String>(
+                key: const Key('dino-runtime-choice'),
+                value: _dinoRuntimeChoice(),
+                enabled: !_maintenanceBusy,
+                options: const [
+                  _SettingsOption<String>(value: 'auto', label: '自动检测'),
+                  _SettingsOption<String>(
+                    value: 'cpu',
+                    label: 'CPU（LiteRT FP32）',
+                  ),
+                  _SettingsOption<String>(value: 'gpu', label: 'GPU（PyTorch）'),
+                  _SettingsOption<String>(
+                    value: modelAccelerationTensorrtFp16,
+                    label: 'TensorRT FP16',
+                  ),
+                ],
+                onChanged: _selectDinoRuntimeChoice,
               ),
-              actions: [
-                FilledButton(
-                  onPressed: _maintenanceBusy ? null : _reinstallPythonPackage,
-                  child:
-                      _maintenancePreparationOperation == 'reinstall_package' ||
-                          _reinstallingPackage
-                      ? const SettingsProgressIndicator()
-                      : const Text('重新安装'),
+            ),
+          const SizedBox(height: 12),
+          Material(
+            color: colors.surface,
+            borderRadius: BorderRadius.circular(20),
+            child: ExpansionTile(
+              key: const PageStorageKey('environment-advanced'),
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.all(Radius.circular(20)),
+              ),
+              collapsedShape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.all(Radius.circular(20)),
+              ),
+              leading: Icon(
+                Icons.settings_suggest_outlined,
+                color: colors.primary,
+              ),
+              title: const Text('高级选项'),
+              subtitle: const Text('安装源、PyTorch 版本和单个 Python 包'),
+              onExpansionChanged: (_) => HapticFeedback.lightImpact(),
+              children: [
+                // Keep text-field scroll offsets separate from the tile's open state.
+                Column(
+                  key: const PageStorageKey('environment-advanced-fields'),
+                  children: [
+                    _SettingsPanel(
+                      title: 'Python 包安装源',
+                      firstInGroup: true,
+                      subtitle: '用于 PyTorch 依赖、ultralytics 和单个 Python 包安装',
+                      icon: Icons.travel_explore_rounded,
+                      child: _SettingsMenuButton<String>(
+                        value: _string('package_source', 'auto'),
+                        enabled: !_maintenanceBusy,
+                        options: const [
+                          _SettingsOption<String>(
+                            value: 'auto',
+                            label: '自动选择源',
+                          ),
+                          _SettingsOption<String>(
+                            value: 'official',
+                            label: '官方源',
+                          ),
+                          _SettingsOption<String>(
+                            value: 'aliyun',
+                            label: '阿里源',
+                          ),
+                          _SettingsOption<String>(
+                            value: 'tsinghua',
+                            label: '清华源',
+                          ),
+                          _SettingsOption<String>(value: 'nju', label: '南京大学源'),
+                        ],
+                        onChanged: (value) => _set('package_source', value),
+                      ),
+                    ),
+                    _SettingsPanel(
+                      title: '手动安装 PyTorch',
+                      subtitle: '仅在需要指定版本或单独修复时使用',
+                      icon: Icons.download_rounded,
+                      child: _MaintenanceActions(
+                        field: _SettingsMenuButton<String>(
+                          value: _string('pytorch_version', '自动检测'),
+                          enabled: !_maintenanceBusy,
+                          options: const [
+                            _SettingsOption<String>(
+                              value: '自动检测',
+                              label: '自动检测',
+                            ),
+                            _SettingsOption<String>(
+                              value: 'CUDA 13.2',
+                              label: 'CUDA 13.2',
+                            ),
+                            _SettingsOption<String>(
+                              value: 'CUDA 13.0',
+                              label: 'CUDA 13.0',
+                            ),
+                            _SettingsOption<String>(
+                              value: 'CUDA 12.8',
+                              label: 'CUDA 12.8',
+                            ),
+                            _SettingsOption<String>(
+                              value: 'CUDA 12.6',
+                              label: 'CUDA 12.6',
+                            ),
+                            _SettingsOption<String>(
+                              value: 'CUDA 12.4',
+                              label: 'CUDA 12.4',
+                            ),
+                            _SettingsOption<String>(
+                              value: 'CUDA 12.1',
+                              label: 'CUDA 12.1',
+                            ),
+                            _SettingsOption<String>(
+                              value: 'CUDA 11.8',
+                              label: 'CUDA 11.8',
+                            ),
+                            if (_xpuEnabled)
+                              _SettingsOption<String>(
+                                value: 'Intel XPU',
+                                label: 'Intel XPU',
+                              ),
+                            _SettingsOption<String>(
+                              value: 'CPU Only',
+                              label: 'CPU Only',
+                            ),
+                          ],
+                          onChanged: (value) => _set('pytorch_version', value),
+                        ),
+                        actions: [
+                          FilledButton(
+                            onPressed: _maintenanceBusy
+                                ? null
+                                : _installPytorch,
+                            child:
+                                _maintenancePreparationOperation ==
+                                        'install_pytorch' ||
+                                    _installingPytorch
+                                ? const SettingsProgressIndicator()
+                                : const Text('安装'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    _SettingsPanel(
+                      title: '重新安装单个 Python 包',
+                      subtitle: '使用 toolkit\\python.exe 强制重新安装指定包',
+                      icon: Icons.extension_rounded,
+                      lastInGroup: true,
+                      child: _MaintenanceActions(
+                        field: TextField(
+                          controller: _packageController,
+                          enabled: !_maintenanceBusy,
+                          decoration: const InputDecoration(
+                            labelText: '包名',
+                            hintText: '例如 numpy 或 numpy==1.26.4',
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (value) =>
+                              _draft['package'] = value.trim(),
+                        ),
+                        actions: [
+                          FilledButton(
+                            onPressed: _maintenanceBusy
+                                ? null
+                                : _reinstallPythonPackage,
+                            child:
+                                _maintenancePreparationOperation ==
+                                        'reinstall_package' ||
+                                    _reinstallingPackage
+                                ? const SettingsProgressIndicator()
+                                : const Text('重新安装'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -4010,6 +4158,24 @@ class SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  ({String runtime, String acceleration}) _installationPlan([String? guide]) {
+    final choice = guide ?? _dinoRuntimeChoice();
+    final mode = switch (choice) {
+      'cpu' => modelAccelerationLitert,
+      'gpu' => modelAccelerationPytorch,
+      modelAccelerationTensorrtFp16 => modelAccelerationTensorrtFp16,
+      _ => normalizeModelAcceleration(_draft[modelAccelerationSettingKey]),
+    };
+    return (
+      runtime: switch (mode) {
+        modelAccelerationLitert => 'cpu',
+        modelAccelerationPytorch || modelAccelerationTensorrtFp16 => 'gpu',
+        _ => 'auto',
+      },
+      acceleration: mode,
+    );
+  }
+
   void _selectDinoRuntimeChoice(String value) {
     final normalized = _normalizedDinoRuntimeChoice(value);
     _localDinoRuntimeChoice = normalized;
@@ -4025,6 +4191,14 @@ class SettingsScreenState extends State<SettingsScreen> {
     if (backend == 'pytorch' || resolved == 'gpu') {
       return 'GPU（PyTorch）';
     }
+    return null;
+  }
+
+  String? _dinoComponentEditionLabel(DinoComponentStatus status) {
+    final backend = status.encoderBackend?.trim().toLowerCase();
+    final resolved = status.resolvedRuntimeChoice?.trim().toLowerCase();
+    if (backend == 'litert' || resolved == 'cpu') return 'CPU 版（LiteRT）';
+    if (backend == 'pytorch' || resolved == 'gpu') return 'GPU 版';
     return null;
   }
 
@@ -4055,12 +4229,15 @@ class SettingsScreenState extends State<SettingsScreen> {
 
   String _dinoRuntimeChoiceHint(String runtimeChoice) {
     return switch (runtimeChoice) {
+      modelAccelerationTensorrtFp16 =>
+        'TensorRT FP16 用于 Larch 探测；兼容的 DINOv3 TGEF 特征提取使用 TensorRT FP16，否则回退 PyTorch 或 LiteRT。',
       'cpu' => 'CPU（LiteRT FP32）不要求安装 PyTorch，可在无 PyTorch 环境下运行。',
       'gpu' =>
         widget.settings?.gpuAvailable == false
             ? 'GPU（PyTorch）需要 PyTorch 环境；安装或修复时若缺失将自动补齐（当前未检测到可用 GPU）。'
             : 'GPU（PyTorch）需要 PyTorch 环境；安装或修复时若缺失将自动补齐。',
-      _ => '自动检测将按当前硬件与环境选择 GPU（PyTorch）或 CPU（LiteRT FP32）；仅 GPU 模式要求 PyTorch。',
+      _ =>
+        '自动检测优先使用兼容的 TensorRT FP16（Larch 探测与 DINOv3 特征），不兼容时选择 GPU（PyTorch）或 CPU（LiteRT FP32）；仅 GPU 模式要求 PyTorch。',
     };
   }
 
@@ -4512,11 +4689,7 @@ class _SettingsMenuButton<T> extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    child: OverflowMarquee(label),
                   ),
                   const SizedBox(width: 6),
                   Icon(
@@ -4551,6 +4724,7 @@ class _SettingsPanel extends StatelessWidget {
     this.firstInGroup = false,
     this.lastInGroup = false,
     this.stackControl = false,
+    this.scrollSubtitle = false,
   });
 
   final String title;
@@ -4560,6 +4734,7 @@ class _SettingsPanel extends StatelessWidget {
   final bool firstInGroup;
   final bool lastInGroup;
   final bool stackControl;
+  final bool scrollSubtitle;
 
   @override
   Widget build(BuildContext context) {
@@ -4580,6 +4755,9 @@ class _SettingsPanel extends StatelessWidget {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final narrow = constraints.maxWidth < 420 * scale;
+            final subtitleStyle = theme.textTheme.bodyMedium?.copyWith(
+              color: scheme.onSurfaceVariant,
+            );
             final label = Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -4597,12 +4775,10 @@ class _SettingsPanel extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 4),
-                      Text(
-                        subtitle,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
+                      if (scrollSubtitle)
+                        OverflowMarquee(subtitle, style: subtitleStyle)
+                      else
+                        Text(subtitle, style: subtitleStyle),
                     ],
                   ),
                 ),
@@ -5553,11 +5729,13 @@ class _DebugFactRow extends StatelessWidget {
             const SizedBox(width: 5),
           ],
           Expanded(
-            child: SelectableText(
+          child: SelectionArea(
+            child: OverflowMarquee(
               value,
               style: theme.textTheme.bodyMedium?.copyWith(
                 fontWeight: FontWeight.w600,
               ),
+            ),
             ),
           ),
         ],
@@ -5596,15 +5774,21 @@ class _DebugDetailsState extends State<_DebugDetails> {
             minimumSize: const Size(48, 40),
           ),
         ),
-        if (expanded)
-          SelectableText(
-            [
-              if (widget.devices.isEmpty) '未读取到显卡信息',
-              ...widget.devices,
-              if (widget.error.isNotEmpty) '诊断信息：${widget.error}',
-            ].join('\n'),
-            style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
-          ),
+        if (expanded) ...[
+          if (widget.devices.isEmpty) const Text('未读取到显卡信息'),
+          for (final device in widget.devices)
+            SelectionArea(
+              child: OverflowMarquee(
+                device,
+                style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
+              ),
+            ),
+          if (widget.error.isNotEmpty)
+            SelectableText(
+              '诊断信息：${widget.error}',
+              style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
+            ),
+        ],
       ],
     );
   }

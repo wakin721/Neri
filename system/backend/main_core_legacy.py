@@ -344,6 +344,12 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
 
     gpu = detect_gpu_available() if probe_gpu else False
     nvidia = gpu and acceleration.trt.nvidia_available()
+    from system.dinov3 import tensorrt_encoder
+    encoder_weights = tensorrt_encoder.available_weights() if nvidia else None
+    profile_weights = encoder_weights if probe_gpu else tensorrt_encoder.profile_weights()
+    if profile_weights:
+        for model in available_classification_models:
+            model.tensorrt_encoder_compatible = tensorrt_encoder.compatible_model(model, profile_weights)
     engine_path = (
         acceleration.trt.compatible_detector(available_models, selected_model)
         if nvidia and not missing_yolo else None
@@ -371,6 +377,7 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
         gpu_available=gpu,
         nvidia_gpu_available=nvidia,
         tensorrt_available=bool(engine_path),
+        tensorrt_encoder_available=bool(encoder_weights),
         tensorrt_model_path=engine_path,
         missing_yolo_dependencies=missing_yolo,
         pytorch_available=pytorch_available,

@@ -71,6 +71,7 @@ class StartupBackend {
   List<Map<String, dynamic>> jobResults = const [];
   bool pytorchAvailable = false;
   bool gpuAvailable = false;
+  bool tensorrtEncoderAvailable = false;
   String? acceleratorModel;
   Completer<void>? settingsWriteGate;
   List<Map<String, dynamic>> availableModels = const <Map<String, dynamic>>[];
@@ -152,8 +153,8 @@ class StartupBackend {
       if (path == '/api/settings') {
         if (offline) throw http.ClientException('Backend offline');
         settingsRequests++;
+        final probeGpu = request.url.queryParameters['probe_gpu'] != 'false';
         if (request.method == 'GET') {
-          final probeGpu = request.url.queryParameters['probe_gpu'] != 'false';
           gpuProbeRequests.add(probeGpu);
           if (probeGpu && gpuSettingsResponse != null) {
             return gpuSettingsResponse!.future;
@@ -171,20 +172,26 @@ class StartupBackend {
         return http.Response(
           jsonEncode({
             'settings': savedSettings,
-            'gpu_available':
-                gpuAvailable &&
-                request.url.queryParameters['probe_gpu'] != 'false',
+            'gpu_available': gpuAvailable && probeGpu,
             if (acceleratorModel != null) ...{
               'litert_available': true,
-              if (request.url.queryParameters['probe_gpu'] != 'false') ...{
+              if (probeGpu) ...{
                 'nvidia_gpu_available': true,
                 'tensorrt_available': true,
                 'tensorrt_model_path': acceleratorModel,
               },
             },
+            'tensorrt_encoder_available': tensorrtEncoderAvailable && probeGpu,
             'pytorch_available': pytorchAvailable,
             'available_models': availableModels,
-            'available_classification_models': availableClassificationModels,
+            'available_classification_models': [
+              for (final model in availableClassificationModels)
+                {
+                  ...model,
+                  if (!probeGpu)
+                    'tensorrt_encoder_compatible': false,
+                },
+            ],
           }),
           200,
           headers: {'content-type': 'application/json; charset=utf-8'},
@@ -834,6 +841,61 @@ void main() {
     await cleanup(tester, backend);
   });
 
+  testWidgets(
+    'delayed GPU probe publishes encoder and per-model TensorRT compatibility',
+    (tester) async {
+      final backend = StartupBackend()
+        ..gpuSettingsResponse = Completer<http.Response>()
+        ..tensorrtEncoderAvailable = true
+        ..availableClassificationModels = <Map<String, dynamic>>[
+          {
+            'name': 'TGEF',
+            'path': 'res/model/cls/tgef.neri.json',
+            'kind': 'cls',
+            'backend': 'dinov3',
+            'encoder_backend': 'pytorch',
+            'inference_recipe': 'tgef',
+            'tensorrt_encoder_compatible': true,
+          },
+        ];
+      await mount(tester, backend);
+      final initial = tester
+          .widget<StartScreen>(find.byType(StartScreen))
+          .settings!;
+      expect(initial.tensorrtEncoderAvailable, isFalse);
+      expect(
+        initial.availableClassificationModels.single
+            .tensorrtEncoderCompatible,
+        isFalse,
+      );
+
+      backend.gpuSettingsResponse!.complete(
+        http.Response(
+          jsonEncode({
+            'gpu_available': true,
+            'nvidia_gpu_available': true,
+            'tensorrt_available': false,
+            'tensorrt_encoder_available': true,
+            'available_classification_models':
+                backend.availableClassificationModels,
+          }),
+          200,
+        ),
+      );
+      await settleStartup(tester);
+
+      final probed = tester
+          .widget<StartScreen>(find.byType(StartScreen))
+          .settings!;
+      expect(probed.tensorrtEncoderAvailable, isTrue);
+      expect(
+        probed.availableClassificationModels.single.tensorrtEncoderCompatible,
+        isTrue,
+      );
+      await cleanup(tester, backend);
+    },
+  );
+
   testWidgets('NVIDIA probe promotes Larch and respects saved manual modes', (
     tester,
   ) async {
@@ -948,6 +1010,43 @@ void main() {
     expect(modelAccelerationModeFromSettings(start().settings), 'litert');
     await cleanup(tester, reopened);
   });
+
+  for (final entry in [
+    ('auto', 'larch.pt', 'TensorRT FP16'),
+    ('litert', 'MDV6.tflite', 'LiteRT'),
+    ('pytorch', 'MDV6.pt', 'PyTorch'),
+    ('tensorrt_fp16', 'larch.pt', 'TensorRT FP16'),
+  ]) {
+    testWidgets('NVIDIA probe respects the saved acceleration preference $entry', (tester) async {
+      const lite = 'MDV6.tflite';
+      const pt = 'MDV6.pt';
+      const larch = 'larch.pt';
+      final backend = StartupBackend()
+        ..gpuAvailable = true
+        ..pytorchAvailable = true
+        ..acceleratorModel = larch
+        ..availableModels = [
+          {'name': 'MDV6', 'path': lite, 'backend': 'litert', 'supports_video_all': false},
+          {'name': 'MDV6', 'path': pt, 'backend': 'yolo'},
+          {'name': 'Larch', 'path': larch, 'backend': 'yolo'},
+        ];
+      backend.savedSettings.addAll({
+        'selected_model': lite,
+        'model_acceleration': entry.$1,
+        'imgsz': 1920,
+        'use_fp16': false,
+        'video_mode': 'fast',
+      });
+      await mount(tester, backend);
+      final start = tester.widget<StartScreen>(find.byType(StartScreen));
+      expect(start.selectedModelPath, entry.$2);
+      expect(find.text('当前后端 · ${entry.$3}'), findsOneWidget);
+      expect(find.byKey(const ValueKey('model-acceleration-selector')), findsNothing);
+      expect(backend.savedSettings['use_fp16'], isFalse);
+      expect(backend.savedSettings['imgsz'], 1920);
+      await cleanup(tester, backend);
+    });
+  }
 
   testWidgets(
     'FP16 persists the last start-page choice and restores it after the GPU probe',
