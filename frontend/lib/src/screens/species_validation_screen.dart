@@ -6250,6 +6250,9 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
           continue;
         }
       }
+      // Match _groupComplete: a fast-sampled video without targets is covered
+      // by the burst's reviewed photo instead of needing its own review.
+      if (item.sampledWithoutTarget) continue;
       final visibleBoxes = _confidenceFilteredBoxes(item);
       final relevantBoxes = isCombinedDinoBucket
           ? visibleBoxes

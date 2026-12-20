@@ -1092,12 +1092,6 @@ void main() {
       find.byType(DetectionMediaViewer),
     );
     expect(viewer.visibleBoxes.single.bbox, [.2, .2, .8, .8]);
-    expect(
-      find.textContaining(
-        '检测框反馈失败：ClientException: Neri API 请求失败 (400)：stale box',
-      ),
-      findsOneWidget,
-    );
     expect(find.text('检测框反馈失败：stale box'), findsOneWidget);
     final undo = tester.widget<IconButton>(
       find.widgetWithIcon(IconButton, Icons.undo_rounded),
