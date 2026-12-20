@@ -49,7 +49,7 @@ class LocalMaintenanceStatusStore {
             : ' -and \$_.ProcessId -eq ${status.maintenancePid}';
         final script =
             r'$process = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | '
-            r'''Where-Object { $_.CommandLine -match '[\\/]maintenance\.py' '''
+            r'''Where-Object { $_.CommandLine -match '[\\/]maintenance\.py|system\.backend\.dinov3_maintenance\s+--operation' '''
             '$pidFilter }; '
             r'if ($null -ne $process) { exit 0 }; exit 1';
         final result = await Process.run('powershell', [
@@ -69,7 +69,9 @@ class LocalMaintenanceStatusStore {
       if (result.exitCode != 0) return true;
       final expectedPid = status.maintenancePid;
       return result.stdout.toString().split('\n').any((line) {
-        if (!line.contains('maintenance.py') || !line.contains('--operation')) {
+        if ((!line.contains('maintenance.py') &&
+                !line.contains('system.backend.dinov3_maintenance')) ||
+            !line.contains('--operation')) {
           return false;
         }
         if (expectedPid == null) return true;

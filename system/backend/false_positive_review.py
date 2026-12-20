@@ -18,8 +18,8 @@ from uuid import uuid4
 from system.detection_db import get_db_path
 from system.dinov3.observation_support import (
     _box_bbox, _box_observation_ids, _confirmed_empty_feedback, _locate_raw_box,
-    _same_geometry, _sync_empty_training_contribution, is_dinov3_observation_id,
-    make_dinov3_observation_id, parse_dinov3_observation_id,
+    _same_geometry, _sync_empty_training_contribution, decode_saved_box_id,
+    is_dinov3_box_mapping, make_dinov3_observation_id, make_local_box_id,
 )
 from . import dinov3_learning as learning
 from .dino_feedback_service import _path_identity, _recompute_detection_summary
@@ -27,6 +27,7 @@ from .false_positive import _is_manual, _load
 from .false_positive_match import _MatchContext, _is_video, find_candidates
 from . import false_positive_index as index_storage
 from .false_positive_index import camera_index, media_stamps
+from . import duplicate_recommender
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ class Proposal:
     created: float
     camera: Path
     root: Path
-    model: str
+    model: str | None
     burst_id: str | None
     # The client can select proposed IDs, never submit arbitrary paths or boxes.
     entries: dict[str, tuple[Path, int, str]]
@@ -45,6 +46,13 @@ class Proposal:
 
 _proposals: dict[str, Proposal] = {}
 _lock = Lock()
+
+
+def _learning_model(model):
+    if model is None:
+        return None
+    value = str(model)
+    return value.strip() or None
 
 
 def _camera_db(directory):
@@ -401,7 +409,7 @@ def _validate_seed(request, seed_path, records, validated):
         raise ValueError("此文件有标注冲突或疑似误标，请先核对标注再使用联动标空")
     boxes = records.get(seed_path, {}).get("检测框") or []
     obs = request.observation_id
-    decoded = parse_dinov3_observation_id(obs) if is_dinov3_observation_id(obs) else None
+    decoded = decode_saved_box_id(obs)
     if decoded and _path_identity(decoded[0]) != _path_identity(seed_path):
         raise ValueError("目标框与照片不匹配")
     box = _locate_raw_box(boxes, obs, decoded)
@@ -477,6 +485,10 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
                                   photos_only=photos_only)
     check()
     candidates, entries = [], {}
+    recommendation_connection = learning._connect()
+    recommendation_booster = duplicate_recommender.load_model(
+        recommendation_connection
+    )
     frames = None
     for position, match in enumerate(matches):
         check()
@@ -493,7 +505,14 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
         if len(coords) != 4 or b.get("物种") == "空":
             continue
         ids = _box_observation_ids(b)
-        identifier = obs if is_seed else ids[0] if ids else make_dinov3_observation_id(path, index, coords)
+        if is_seed:
+            identifier = obs
+        elif ids:
+            identifier = ids[0]
+        elif is_dinov3_box_mapping(b, records[path]):
+            identifier = make_dinov3_observation_id(path, index, coords)
+        else:
+            identifier = make_local_box_id(path, index, coords)
         if identifier in entries:
             raise ValueError("存在重复检测框标识，请重新识别后再复核")
         preview_path = None
@@ -507,11 +526,24 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
                 continue
         entries[identifier] = path, index, revisions[path]
         others = _companion_boxes(records[path], index)
+        recommendation = duplicate_recommender.recommend_keep(
+            coords,
+            others,
+            dinov3_score=float(match["score"]),
+            connection=recommendation_connection,
+            booster=recommendation_booster,
+        )
         candidates.append(dict(path=str(path), observation_id=identifier, bbox=coords,
                                other_boxes=others, only_box=not any(not b["auto_excluded"] for b in others),
                                preview_path=preview_path,
                                frame_index=b.get("frame_index"), species=b.get("物种") or b.get("species") or "未知",
-                               score=float(match["score"]), reason=match["reason"], seed=is_seed))
+                               score=float(match["score"]), reason=match["reason"], seed=is_seed,
+                               **({
+                                   "recommended_keep": recommendation["keep"],
+                                   "recommendation_model": recommendation["model"],
+                                   "recommendation_confidence": recommendation["confidence"],
+                               } if recommendation is not None else {})))
+    recommendation_connection.close()
     check()
     if photos_only and photos_only():
         # A request can arrive while video thumbnails are being generated.
@@ -528,7 +560,8 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
             _proposals.pop(next(iter(_proposals)))
         burst_id = sha256("\0".join(sorted(path.name for path in allowed)).encode()).hexdigest() if burst else None
         _proposals[review_id] = Proposal(time.monotonic(), directory, root,
-                                         request.classification_model_path, burst_id, entries, frames)
+                                         _learning_model(getattr(request, "classification_model_path", None)),
+                                         burst_id, entries, frames)
     return {"review_id": review_id, "candidates": candidates}
 
 
@@ -588,6 +621,7 @@ def apply_review(request):
         grouped[path].append((index, identifier, revision))
     op = "fp:" + uuid4().hex
     changes, notifications = [], []
+    learning_feedback_count = 0
     with learning._write_lock() as conn:
         _journal(conn)
         conn.execute("ATTACH DATABASE ? AS camera", (str(_camera_db(proposal.camera)),))
@@ -604,6 +638,14 @@ def apply_review(request):
             )
             for index, identifier, _ in targets:
                 box = data["检测框"][index]
+                if request.keep_size is not None:
+                    learning_feedback_count += duplicate_recommender.record_feedback(
+                        conn,
+                        current_bbox=_box_bbox(box),
+                        other_boxes=_companion_boxes(data, index),
+                        keep_size=request.keep_size,
+                        dinov3_score=float(request.recommendation_scores.get(identifier, 0.0)),
+                    )
                 save_empty_original_snapshot(box, operation_id=op, observation_id=identifier)
                 box.update(物种="空", feedback_status="confirmed", label_source="box_annotation",
                            observation_id=identifier, learning_eligible=False, learning_excluded=False)
@@ -611,7 +653,8 @@ def apply_review(request):
                 box.pop("false_positive_protected", None)
                 if proposal.burst_id:
                     box["empty_burst_id"] = proposal.burst_id
-                learning.stage_feedback(proposal.model, proposal.root, path, box, "empty", op, connection=conn)
+                if proposal.model:
+                    learning.stage_feedback(proposal.model, proposal.root, path, box, "empty", op, connection=conn)
             if not _is_manual(data):
                 _recompute_detection_summary(data)
             after = json.dumps(data, ensure_ascii=False)
@@ -619,14 +662,16 @@ def apply_review(request):
             changes.append((path.name, raw, _fingerprint(path, after, flag)))
             notifications.append((path, data, was_empty, flag))
         conn.execute("INSERT INTO false_positive_batches VALUES(?,?,?,?)",
-                     (op, str(proposal.camera), proposal.model, json.dumps(changes, ensure_ascii=False)))
+                     (op, str(proposal.camera), proposal.model or "", json.dumps(changes, ensure_ascii=False)))
     with _lock:
         _proposals.pop(request.review_id, None)
     for path, data, was_empty, _ in notifications:
         _sync_empty_training_contribution(path, data, was_empty=was_empty)
-    learning.schedule_learning(proposal.model)
+    if proposal.model:
+        learning.schedule_learning(proposal.model)
     return {"operation_id": op, "paths": [str(path) for path in grouped],
-            "count": len(selected), "items": _saved_items(notifications)}
+            "count": len(selected), "learning_feedback_count": learning_feedback_count,
+            "items": _saved_items(notifications)}
 
 
 def revert_review(operation_id):
@@ -636,7 +681,7 @@ def revert_review(operation_id):
         row = conn.execute("SELECT * FROM false_positive_batches WHERE operation=?", (operation_id,)).fetchone()
         if not row:
             raise ValueError("该批标空记录不存在或已撤销")
-        directory, model = Path(row["camera"]), row["model"]
+        directory, model = Path(row["camera"]), _learning_model(row["model"])
         conn.execute("ATTACH DATABASE ? AS camera", (str(_camera_db(directory)),))
         for name, original, revision in json.loads(row["changes"]):
             path = directory / name
@@ -645,12 +690,13 @@ def revert_review(operation_id):
                 raise ValueError(f"{name} 已有新的标注，请先撤销更新的操作")
             _replace(conn, path, original)
             notifications.append((path, json.loads(original), _confirmed_empty_feedback(json.loads(raw)), flag))
-        if not learning._is_fixed_dual_evidence(model):
+        if model and not learning._is_fixed_dual_evidence(model):
             learning.revert_staged_feedback(model, operation_id, connection=conn)
         conn.execute("DELETE FROM false_positive_batches WHERE operation=?", (operation_id,))
     for path, data, was_empty, _ in notifications:
         _sync_empty_training_contribution(path, data, was_empty=was_empty)
-    learning.schedule_learning(model)
+    if model:
+        learning.schedule_learning(model)
     return {
         "operation_id": operation_id,
         "affected_species": [],

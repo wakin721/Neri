@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 class FalsePositiveOtherBox {
   const FalsePositiveOtherBox({
     this.bbox = const <double>[],
@@ -37,8 +39,12 @@ class FalsePositiveCandidate {
     this.seed = false,
     this.frameIndex,
     this.previewPath,
+    this.previewBytes,
     this.otherBoxes = const <FalsePositiveOtherBox>[],
     this.onlyBox = false,
+    this.recommendedKeep,
+    this.recommendationModel,
+    this.recommendationConfidence,
   });
 
   factory FalsePositiveCandidate.fromJson(Map<String, dynamic> json) {
@@ -58,6 +64,13 @@ class FalsePositiveCandidate {
       previewPath: _optionalStringFromJson(json['preview_path']),
       otherBoxes: _otherBoxesFromJson(json['other_boxes']),
       onlyBox: _boolFromJson(json['only_box']),
+      recommendedKeep: _optionalStringFromJson(json['recommended_keep']),
+      recommendationModel: _optionalStringFromJson(
+        json['recommendation_model'],
+      ),
+      recommendationConfidence: _doubleFromJson(
+        json['recommendation_confidence'],
+      ),
     );
   }
 
@@ -70,8 +83,14 @@ class FalsePositiveCandidate {
   final bool seed;
   final int? frameIndex;
   final String? previewPath;
+
+  /// Optional in-memory source for local previews. Never sent to the backend.
+  final Uint8List? previewBytes;
   final List<FalsePositiveOtherBox> otherBoxes;
   final bool onlyBox;
+  final String? recommendedKeep;
+  final String? recommendationModel;
+  final double? recommendationConfidence;
 
   String get filename {
     final normalized = path.replaceAll('\\', '/');
@@ -95,6 +114,9 @@ class FalsePositiveCandidate {
         for (final box in otherBoxes) box.toJson(),
       ],
       'only_box': onlyBox,
+      'recommended_keep': recommendedKeep,
+      'recommendation_model': recommendationModel,
+      'recommendation_confidence': recommendationConfidence,
     };
   }
 }
@@ -142,4 +164,10 @@ String? _optionalStringFromJson(Object? value) {
   final text = value?.toString();
   if (text == null || text.trim().isEmpty) return null;
   return text;
+}
+
+double? _doubleFromJson(Object? value) {
+  if (value is num && value.isFinite) return value.toDouble();
+  final parsed = double.tryParse(value?.toString() ?? '');
+  return parsed != null && parsed.isFinite ? parsed : null;
 }

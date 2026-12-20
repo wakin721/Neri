@@ -33,12 +33,16 @@ ENV/
 !/tests/test_model_services_bridge.py
 !/tests/test_model_distribution.py
 !/tests/test_local_component_distribution.py
+!/tests/test_classifier_updates.py
+!/tests/test_litert_classifiers.py
+!/tests/test_partzoom_litert.py
 !/tests/test_model_sync_client.py
 !/tests/test_model_sync_manager.py
 !/tests/test_model_sync_api.py
 !/tests/test_model_resource_paths.py
 !/tests/test_dinov3_*.py
 !/tests/test_litert_detection.py
+!/tests/test_photo_preprocessing.py
 !/tests/test_job_dependency_gate.py
 !/tests/test_classification_export_results.py
 !/tests/test_csv_export_integration.py
@@ -62,6 +66,10 @@ ENV/
 /res/model/cls/user/dinov3-experiment-local.neri.json
 /res/model/cls/user/dinov3-experiment-local-assets-*/
 /res/model/.dinov3-download-cache/
+/res/model/.dinov3-stage-*/
+/res/model/DINOv3/
+/res/model/DINOv3.old/
+/res/model/DINOv3.old-*/
 
 # Build outputs
 build/
@@ -112,6 +120,7 @@ frontend/*
 !frontend/lib/**
 !frontend/test/
 frontend/test/*
+!frontend/test/onboarding_cluster_test.dart
 !frontend/test/media_display_order_test.dart
 !frontend/test/false_positive_dialogs_test.dart
 !frontend/test/validation_preparation_test.dart
@@ -122,6 +131,7 @@ frontend/test/*
 !frontend/test/task_history_dialog_test.dart
 !frontend/test/ui_performance_test.dart
 !frontend/test/model_selection_test.dart
+!frontend/test/model_acceleration_test.dart
 !frontend/test/species_validation_box_dialog_test.dart
 !frontend/test/package_source_resolution_test.dart
 !frontend/test/privacy_test.dart
@@ -177,6 +187,7 @@ frontend/windows/runner/*
 !/tests/test_host_memory_batching.py
 !/tests/test_adaptive_processing.py
 !/tests/test_adaptive_video.py
+!/tests/test_pyav_fast_video.py
 !/tests/test_example_writer.py
 !frontend/test/video_processing_settings_test.dart
 

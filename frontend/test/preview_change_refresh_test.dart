@@ -196,4 +196,546 @@ void main() {
       expect(items.single.detectionBoxes.single.falsePositive['number'], 1);
     },
   );
+
+  test('preview memory merges markers without overwriting manual fields', () {
+    const firstMarker = <String, dynamic>{
+      'number': 1,
+      'level': 'high',
+      'exclude': true,
+      'show': true,
+    };
+    const secondMarker = <String, dynamic>{
+      'number': 2,
+      'level': 'suspect',
+      'exclude': false,
+      'show': false,
+    };
+    const firstBbox = <double>[0.1, 0.2, 0.3, 0.4];
+    const secondBbox = <double>[0.5, 0.2, 0.8, 0.6];
+    final firstBox = DetectionBox(
+      species: '豹猫',
+      bbox: firstBbox,
+      confidence: 0.91,
+      observationId: 'obs-1',
+      predictedSpecies: '豹猫',
+      feedbackStatus: 'confirmed',
+      photoBoxNumber: 1,
+      falsePositive: firstMarker,
+      rejectionCluster: const {'id': 'cluster-1'},
+      candidates: const [
+        {'name': '豹猫', 'observation_id': 'obs-1'},
+      ],
+    );
+    final secondBox = DetectionBox(
+      species: '赤狐',
+      bbox: secondBbox,
+      confidence: 0.72,
+      observationId: 'obs-2',
+      photoBoxNumber: 2,
+      rejectionCluster: const {'id': 'cluster-2'},
+      candidates: const [
+        {'name': '赤狐', 'observation_id': 'obs-2'},
+      ],
+    );
+    final species = <String>['豹猫', '赤狐'];
+    final MediaGroupingTime groupingTime = (
+      dateTaken: '2026-10-10',
+      timeTaken: null,
+      modifiedAt: '2026-10-10T12:00:00',
+    );
+    final current = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-a/photo.jpg'),
+      fileType: 'jpg',
+      dateTaken: '2026-10-10',
+      modifiedAt: '2026-10-10T12:00:00',
+      width: 1920,
+      height: 1080,
+      sizeBytes: 1234,
+      species: species,
+      confidence: 0.72,
+      detectionBoxes: [firstBox, secondBox],
+      detectionData: {
+        '检测框': [
+          {
+            '物种': '豹猫',
+            '边界框': firstBbox,
+            'observation_id': 'obs-1',
+            'feedback_status': 'confirmed',
+            'false_positive': firstMarker,
+            'false_positive_protected': true,
+            'custom': 'keep-1',
+          },
+          {
+            '物种': '赤狐',
+            '边界框': secondBbox,
+            'observation_id': 'obs-2',
+            'custom': 'keep-2',
+          },
+        ],
+        '最低置信度': '人工校验',
+        'image_annotation': const {'kind': 'manual', 'species': '豹猫'},
+        'unrelated': 7,
+      },
+      validated: true,
+      reviewStatus: 'review',
+      previewGroupingTime: groupingTime,
+    );
+    final projection = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-a/photo.jpg'),
+      fileType: 'jpg',
+      detectionBoxes: [
+        const DetectionBox(
+          species: '服务端标签',
+          bbox: firstBbox,
+          confidence: 0.01,
+          observationId: 'obs-1',
+          feedbackStatus: 'image_label',
+          rejectionCluster: {'id': 'server-cluster'},
+        ),
+        const DetectionBox(
+          species: '服务端标签',
+          bbox: secondBbox,
+          confidence: 0.02,
+          observationId: 'obs-2',
+          falsePositive: secondMarker,
+        ),
+      ],
+      detectionData: const {
+        '检测框': [
+          {'物种': '服务端忽略', '边界框': firstBbox, 'observation_id': 'obs-1'},
+          {
+            '物种': '服务端忽略',
+            '边界框': secondBbox,
+            'observation_id': 'obs-2',
+            'false_positive': secondMarker,
+          },
+        ],
+        '最低置信度': '服务端忽略',
+        'new_server_field': 99,
+      },
+    );
+
+    final merged = mergePreviewMemory(current, projection);
+
+    expect(identical(merged, current), isFalse);
+    expect(merged.detectionBoxes[0].falsePositive, isEmpty);
+    expect(merged.detectionBoxes[1].falsePositive, secondMarker);
+    expect(merged.detectionBoxes[0].species, '豹猫');
+    expect(merged.detectionBoxes[0].confidence, 0.91);
+    expect(merged.detectionBoxes[0].predictedSpecies, '豹猫');
+    expect(merged.detectionBoxes[0].feedbackStatus, 'confirmed');
+    expect(merged.detectionBoxes[0].rejectionCluster, {'id': 'cluster-1'});
+    expect(
+      identical(merged.detectionBoxes[0].bbox, current.detectionBoxes[0].bbox),
+      isTrue,
+    );
+    expect(merged.detectionBoxes[1].species, '赤狐');
+    expect(merged.detectionBoxes[1].feedbackStatus, isNull);
+    expect(merged.detectionBoxes[1].rejectionCluster, {'id': 'cluster-2'});
+
+    final rawBoxes = merged.detectionData['检测框'] as List;
+    final firstRaw = rawBoxes[0] as Map;
+    final secondRaw = rawBoxes[1] as Map;
+    expect(firstRaw.containsKey('false_positive'), isFalse);
+    expect(firstRaw['false_positive_protected'], isTrue);
+    expect(firstRaw['feedback_status'], 'confirmed');
+    expect(firstRaw['custom'], 'keep-1');
+    expect(secondRaw['false_positive'], secondMarker);
+    expect(secondRaw['物种'], '赤狐');
+    expect(secondRaw['custom'], 'keep-2');
+    expect(merged.detectionData['最低置信度'], '人工校验');
+    expect(merged.detectionData['image_annotation'], {
+      'kind': 'manual',
+      'species': '豹猫',
+    });
+    expect(merged.detectionData['unrelated'], 7);
+    expect(merged.detectionData.containsKey('new_server_field'), isFalse);
+    expect(identical(merged.species, species), isTrue);
+    expect(merged.validated, isTrue);
+    expect(merged.reviewStatus, 'review');
+    expect(merged.previewGroupingTime, groupingTime);
+  });
+
+  test('preview memory maps projection boxes onto raw boxes when detectionData '
+      'is omitted', () {
+    const marker = <String, dynamic>{
+      'number': 3,
+      'level': 'high',
+      'exclude': true,
+    };
+    final invalidRaw = <String, dynamic>{
+      '物种': '无效框',
+      '边界框': <double>[],
+      'observation_id': 'obs-invalid',
+      'custom': 'invalid',
+    };
+    final current = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-a/photo.jpg'),
+      fileType: 'jpg',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '岩松鼠',
+          bbox: [0.2, 0.2, 0.6, 0.6],
+          observationId: 'obs-2',
+        ),
+      ],
+      detectionData: {
+        '检测框': [
+          invalidRaw,
+          'not-a-box',
+          {
+            '物种': '岩松鼠',
+            '边界框': [0.2, 0.2, 0.6, 0.6],
+            'observation_id': 'obs-2',
+            'box_known_score': 0.444,
+          },
+        ],
+        '拍摄时间': '2026-10-10 12:00:00',
+      },
+    );
+    final markedProjection = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-a/photo.jpg'),
+      fileType: 'jpg',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '服务端',
+          bbox: [0.2, 0.2, 0.6, 0.6],
+          observationId: 'obs-2',
+          falsePositive: marker,
+        ),
+      ],
+    );
+    final clearedProjection = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-a/photo.jpg'),
+      fileType: 'jpg',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '服务端',
+          bbox: [0.2, 0.2, 0.6, 0.6],
+          observationId: 'obs-2',
+        ),
+      ],
+    );
+
+    final marked = mergePreviewMemory(current, markedProjection);
+
+    expect(marked.detectionBoxes.single.falsePositive, marker);
+    expect(marked.detectionBoxes.single.species, '岩松鼠');
+    final markedRaw = marked.detectionData['检测框'] as List;
+    expect(identical(markedRaw[0], invalidRaw), isTrue);
+    expect(markedRaw[1], 'not-a-box');
+    final validRaw = markedRaw[2] as Map;
+    expect(validRaw['false_positive'], marker);
+    expect(validRaw['box_known_score'], 0.444);
+    expect(validRaw['物种'], '岩松鼠');
+    expect(marked.detectionData['拍摄时间'], '2026-10-10 12:00:00');
+
+    final cleared = mergePreviewMemory(marked, clearedProjection);
+    expect(cleared.detectionBoxes.single.falsePositive, isEmpty);
+    final clearedRaw = cleared.detectionData['检测框'] as List;
+    expect(identical(clearedRaw[0], invalidRaw), isTrue);
+    expect((clearedRaw[2] as Map).containsKey('false_positive'), isFalse);
+    expect(
+      identical(mergePreviewMemory(cleared, clearedProjection), cleared),
+      isTrue,
+    );
+  });
+
+  test('preview memory null projection clears old markers idempotently', () {
+    const oldMarker = <String, dynamic>{
+      'number': 4,
+      'level': 'high',
+      'exclude': true,
+    };
+    const bbox = <double>[0.15, 0.25, 0.55, 0.75];
+    final current = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-a/photo.jpg'),
+      fileType: 'jpg',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '豹猫',
+          bbox: bbox,
+          observationId: 'obs-1',
+          feedbackStatus: 'confirmed',
+          falsePositive: oldMarker,
+        ),
+      ],
+      detectionData: const {
+        '检测框': [
+          {
+            '物种': '豹猫',
+            '边界框': bbox,
+            'observation_id': 'obs-1',
+            'false_positive': oldMarker,
+            'false_positive_protected': true,
+            'custom': 'keep',
+          },
+        ],
+        'remark': 'keep',
+      },
+    );
+
+    final cleared = mergePreviewMemory(current, null);
+
+    expect(identical(cleared, current), isFalse);
+    expect(cleared.detectionBoxes.single.falsePositive, isEmpty);
+    expect(cleared.detectionBoxes.single.feedbackStatus, 'confirmed');
+    expect(cleared.detectionBoxes.single.species, '豹猫');
+    expect(identical(cleared.detectionBoxes.single.bbox, bbox), isTrue);
+    final raw = (cleared.detectionData['检测框'] as List).single as Map;
+    expect(raw.containsKey('false_positive'), isFalse);
+    expect(raw['false_positive_protected'], isTrue);
+    expect(raw['custom'], 'keep');
+    expect(cleared.detectionData['remark'], 'keep');
+    expect(identical(mergePreviewMemory(cleared, null), cleared), isTrue);
+
+    final unmarked = item('camera-a/unmarked.jpg');
+    expect(identical(mergePreviewMemory(unmarked, null), unmarked), isTrue);
+  });
+
+  test('preview memory returns identical when markers already match or path '
+      'differs', () {
+    const marker = <String, dynamic>{
+      'number': 5,
+      'level': 'suspect',
+      'exclude': false,
+    };
+    final current = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-a/photo.jpg'),
+      fileType: 'jpg',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '豹猫',
+          bbox: [0.1, 0.2, 0.6, 0.7],
+          observationId: 'obs-1',
+          falsePositive: marker,
+        ),
+      ],
+      detectionData: const {
+        '检测框': [
+          {
+            '物种': '豹猫',
+            '边界框': [0.1, 0.2, 0.6, 0.7],
+            'observation_id': 'obs-1',
+            'false_positive': marker,
+            'custom': 'keep',
+          },
+        ],
+      },
+    );
+    final matchingProjection = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-a/photo.jpg'),
+      fileType: 'jpg',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '不同标签',
+          bbox: [0.1, 0.2, 0.6, 0.7],
+          confidence: 0.01,
+          observationId: 'obs-1',
+          falsePositive: marker,
+        ),
+      ],
+    );
+    final otherPathProjection = DetectionItem(
+      filename: 'photo.jpg',
+      path: path('camera-b/photo.jpg'),
+      fileType: 'jpg',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '豹猫',
+          bbox: [0.1, 0.2, 0.6, 0.7],
+          observationId: 'obs-1',
+        ),
+      ],
+    );
+
+    expect(
+      identical(mergePreviewMemory(current, matchingProjection), current),
+      isTrue,
+    );
+    expect(
+      identical(mergePreviewMemory(current, otherPathProjection), current),
+      isTrue,
+    );
+
+    final clean = item('camera-a/clean.jpg');
+    final cleanProjection = DetectionItem(
+      filename: 'clean.jpg',
+      path: clean.path,
+      fileType: 'jpg',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '不同标签',
+          bbox: [0.1, 0.2, 0.6, 0.7],
+          observationId: 'obs-clean',
+        ),
+      ],
+    );
+    expect(
+      identical(mergePreviewMemory(clean, cleanProjection), clean),
+      isTrue,
+    );
+  });
+
+  test('preview memory rejects changed geometry, frame, and box identity', () {
+    const appliedMarker = <String, dynamic>{
+      'number': 6,
+      'level': 'high',
+      'exclude': true,
+    };
+    const oldMarker = <String, dynamic>{
+      'number': 1,
+      'level': 'suspect',
+      'exclude': false,
+    };
+    const bboxA = <double>[0.1, 0.1, 0.3, 0.3];
+    const bboxAChanged = <double>[0.15, 0.15, 0.35, 0.35];
+    const bboxB = <double>[0.4, 0.4, 0.6, 0.6];
+    const bboxC = <double>[0.7, 0.7, 0.9, 0.9];
+    final current = DetectionItem(
+      filename: 'video.mp4',
+      path: path('camera-a/video.mp4'),
+      fileType: 'mp4',
+      detectionBoxes: const [
+        DetectionBox(species: '豹猫', bbox: bboxA, observationId: 'same-obs'),
+        DetectionBox(
+          species: '赤狐',
+          bbox: bboxB,
+          frameIndex: 0,
+          observationId: 'obs-b',
+          falsePositive: oldMarker,
+        ),
+        DetectionBox(species: '岩松鼠', bbox: bboxC, observationId: 'obs-c'),
+      ],
+      detectionData: const {
+        '检测框': [
+          {'物种': '豹猫', '边界框': bboxA, 'observation_id': 'same-obs'},
+          {
+            '物种': '赤狐',
+            '边界框': bboxB,
+            'frame_index': 0,
+            'observation_id': 'obs-b',
+            'false_positive': oldMarker,
+          },
+          {'物种': '岩松鼠', '边界框': bboxC, 'observation_id': 'obs-c'},
+        ],
+      },
+    );
+    final projection = DetectionItem(
+      filename: 'video.mp4',
+      path: path('camera-a/video.mp4'),
+      fileType: 'mp4',
+      detectionBoxes: const [
+        DetectionBox(
+          species: '豹猫',
+          bbox: bboxAChanged,
+          observationId: 'same-obs',
+          falsePositive: appliedMarker,
+        ),
+        DetectionBox(
+          species: '赤狐',
+          bbox: bboxB,
+          frameIndex: 1,
+          observationId: 'obs-b',
+          falsePositive: appliedMarker,
+        ),
+        DetectionBox(
+          species: '岩松鼠',
+          bbox: bboxC,
+          observationId: 'obs-other',
+          falsePositive: appliedMarker,
+        ),
+      ],
+    );
+
+    final merged = mergePreviewMemory(current, projection);
+
+    expect(identical(merged, current), isFalse);
+    expect(
+      merged.detectionBoxes.every((box) => box.falsePositive.isEmpty),
+      isTrue,
+    );
+    final raw = merged.detectionData['检测框'] as List;
+    expect(
+      raw.whereType<Map>().every((box) => !box.containsKey('false_positive')),
+      isTrue,
+    );
+    expect(merged.detectionBoxes[0].bbox, bboxA);
+    expect(merged.detectionBoxes[1].frameIndex, 0);
+    expect(merged.detectionBoxes[2].observationId, 'obs-c');
+    expect(merged.detectionData['检测框'], hasLength(3));
+  });
+
+  test(
+    'preview memory matches reordered raw and normalized boxes by identity',
+    () {
+      const newMarker = <String, dynamic>{
+        'number': 7,
+        'level': 'high',
+        'exclude': true,
+      };
+      const oldMarker = <String, dynamic>{
+        'number': 2,
+        'level': 'suspect',
+        'exclude': false,
+      };
+      const bboxA = <double>[0.1, 0.1, 0.3, 0.3];
+      const bboxB = <double>[0.4, 0.4, 0.6, 0.6];
+      final current = DetectionItem(
+        filename: 'photo.jpg',
+        path: path('camera-a/photo.jpg'),
+        fileType: 'jpg',
+        detectionBoxes: const [
+          DetectionBox(species: '豹猫', bbox: bboxA, observationId: 'obs-a'),
+          DetectionBox(
+            species: '赤狐',
+            bbox: bboxB,
+            observationId: 'obs-b',
+            falsePositive: oldMarker,
+          ),
+        ],
+        detectionData: const {
+          '检测框': [
+            {'物种': '豹猫', '边界框': bboxA, 'observation_id': 'obs-a'},
+            {
+              '物种': '赤狐',
+              '边界框': bboxB,
+              'observation_id': 'obs-b',
+              'false_positive': oldMarker,
+            },
+          ],
+        },
+      );
+      final projection = DetectionItem(
+        filename: 'photo.jpg',
+        path: path('camera-a/photo.jpg'),
+        fileType: 'jpg',
+        detectionBoxes: const [
+          DetectionBox(
+            species: '赤狐',
+            bbox: bboxB,
+            observationId: 'obs-b',
+            falsePositive: newMarker,
+          ),
+          DetectionBox(species: '豹猫', bbox: bboxA, observationId: 'obs-a'),
+        ],
+      );
+
+      final merged = mergePreviewMemory(current, projection);
+
+      expect(merged.detectionBoxes[0].falsePositive, isEmpty);
+      expect(merged.detectionBoxes[1].falsePositive, newMarker);
+      final raw = merged.detectionData['检测框'] as List;
+      expect((raw[0] as Map).containsKey('false_positive'), isFalse);
+      expect((raw[1] as Map)['false_positive'], newMarker);
+    },
+  );
 }

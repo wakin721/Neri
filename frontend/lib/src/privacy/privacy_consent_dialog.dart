@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../widgets/expressive_dialog.dart';
+import '../widgets/rounded_scroll_viewport.dart';
 import '../widgets/settings_progress_indicator.dart';
 import 'privacy_status.dart';
 
@@ -122,46 +124,43 @@ class _PrivacyConsentDialogState extends State<PrivacyConsentDialog> {
       canPop: false,
       child: Material(
         key: privacyConsentDialogKey,
-        color: Colors.black54,
+        color: scheme.scrim.withValues(alpha: 0.46),
         child: SafeArea(
           minimum: const EdgeInsets.all(12),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 860, maxHeight: 760),
-              child: Card(
+              child: Material(
+                color: scheme.surfaceContainerHigh,
+                elevation: 6,
+                shadowColor: scheme.shadow.withValues(alpha: 0.28),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(28),
+                ),
                 clipBehavior: Clip.antiAlias,
-                elevation: 12,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 20, 24, 12),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.privacy_tip_rounded,
-                            color: scheme.primary,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(
-                              'Neri 用户协议与模型改进计划',
-                              style: Theme.of(context).textTheme.titleLarge,
-                            ),
-                          ),
-                        ],
+                      padding: const EdgeInsets.fromLTRB(24, 22, 24, 14),
+                      child: const NeriDialogTitle(
+                        icon: Icons.privacy_tip_rounded,
+                        title: 'Neri 用户协议与模型改进计划',
                       ),
                     ),
-                    const Divider(height: 1),
                     Expanded(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
+                      child: RoundedScrollViewport.singleChild(
+                        radius: 12,
+                        inset: const EdgeInsets.symmetric(horizontal: 24),
+                        padding: const EdgeInsets.only(top: 4, bottom: 12),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             Text(
                               '请先阅读协议，并单独决定是否参加模型改进计划。拒绝参加不会影响识别、校验或导出功能。',
-                              style: Theme.of(context).textTheme.bodyLarge,
+                              style: Theme.of(
+                                context,
+                              ).textTheme.bodyLarge?.copyWith(height: 1.5),
                             ),
                             const SizedBox(height: 14),
                             _DisclosureSummary(scheme: scheme),
@@ -175,15 +174,32 @@ class _PrivacyConsentDialogState extends State<PrivacyConsentDialog> {
                               )
                             else if (_agreementLoadError case final error?)
                               Container(
-                                padding: const EdgeInsets.all(14),
+                                padding: const EdgeInsets.all(12),
                                 decoration: BoxDecoration(
                                   color: scheme.errorContainer,
-                                  borderRadius: BorderRadius.circular(12),
+                                  borderRadius: BorderRadius.circular(16),
                                 ),
                                 child: Row(
                                   children: [
-                                    Expanded(child: Text('协议加载失败：$error')),
+                                    Icon(
+                                      Icons.error_outline_rounded,
+                                      color: scheme.onErrorContainer,
+                                      size: 20,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Text(
+                                        '协议加载失败：$error',
+                                        style: TextStyle(
+                                          color: scheme.onErrorContainer,
+                                        ),
+                                      ),
+                                    ),
                                     TextButton(
+                                      style: TextButton.styleFrom(
+                                        foregroundColor:
+                                            scheme.onErrorContainer,
+                                      ),
                                       onPressed: _loadAgreement,
                                       child: const Text('重试'),
                                     ),
@@ -192,24 +208,45 @@ class _PrivacyConsentDialogState extends State<PrivacyConsentDialog> {
                               )
                             else
                               Material(
-                                color: scheme.surfaceContainerLowest,
+                                color: scheme.surfaceContainerLow,
                                 shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
+                                  borderRadius: BorderRadius.circular(20),
                                   side: BorderSide(
-                                    color: scheme.outlineVariant,
+                                    color: scheme.outlineVariant.withValues(
+                                      alpha: 0.55,
+                                    ),
                                   ),
                                 ),
                                 clipBehavior: Clip.antiAlias,
                                 child: ListTile(
                                   key: privacyAgreementMenuKey,
-                                  leading: Icon(
-                                    Icons.description_outlined,
-                                    color: scheme.primary,
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 4,
+                                  ),
+                                  leading: Container(
+                                    width: 40,
+                                    height: 40,
+                                    decoration: BoxDecoration(
+                                      color: scheme.primaryContainer,
+                                      borderRadius: const BorderRadius.only(
+                                        topLeft: Radius.circular(16),
+                                        topRight: Radius.circular(16),
+                                        bottomLeft: Radius.circular(5),
+                                        bottomRight: Radius.circular(16),
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      Icons.description_outlined,
+                                      color: scheme.onPrimaryContainer,
+                                      size: 20,
+                                    ),
                                   ),
                                   title: const Text('用户协议与隐私政策'),
                                   subtitle: const Text('查看完整协议'),
-                                  trailing: const Icon(
+                                  trailing: Icon(
                                     Icons.chevron_right_rounded,
+                                    color: scheme.onSurfaceVariant,
                                   ),
                                   onTap: _saving
                                       ? null
@@ -238,56 +275,124 @@ class _PrivacyConsentDialogState extends State<PrivacyConsentDialog> {
                             const SizedBox(height: 4),
                             Text(
                               '是否参加模型改进计划（必须选择一项）',
-                              style: Theme.of(context).textTheme.titleMedium,
+                              style: Theme.of(context).textTheme.titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w700),
                             ),
-                            RadioGroup<bool>(
-                              key: privacyParticipationGroupKey,
-                              groupValue: _trainingEnabled,
-                              onChanged: (value) {
-                                if (!_saving) {
-                                  setState(() => _trainingEnabled = value);
-                                }
-                              },
-                              child: Column(
-                                children: [
-                                  RadioListTile<bool>(
-                                    key: privacyParticipateOptionKey,
-                                    contentPadding: EdgeInsets.zero,
-                                    value: true,
-                                    enabled: !_saving,
-                                    title: const Text('同意参加'),
-                                    subtitle: const Text('按上述范围自动提交后续确认的照片与标注'),
+                            const SizedBox(height: 8),
+                            Material(
+                              color: scheme.surfaceContainerLow,
+                              borderRadius: BorderRadius.circular(20),
+                              clipBehavior: Clip.antiAlias,
+                              child: Padding(
+                                padding: const EdgeInsets.all(4),
+                                child: RadioGroup<bool>(
+                                  key: privacyParticipationGroupKey,
+                                  groupValue: _trainingEnabled,
+                                  onChanged: (value) {
+                                    if (!_saving) {
+                                      setState(() => _trainingEnabled = value);
+                                    }
+                                  },
+                                  child: LayoutBuilder(
+                                    builder: (context, constraints) {
+                                      final sideBySide =
+                                          constraints.maxWidth >=
+                                          640 *
+                                              MediaQuery.textScalerOf(
+                                                context,
+                                              ).scale(14) /
+                                              14;
+                                      return Flex(
+                                        direction: sideBySide
+                                            ? Axis.horizontal
+                                            : Axis.vertical,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          for (final (
+                                                participate,
+                                                label,
+                                                description,
+                                              )
+                                              in const [
+                                                (
+                                                  true,
+                                                  '同意参加',
+                                                  '按上述范围自动提交后续确认的照片与标注',
+                                                ),
+                                                (
+                                                  false,
+                                                  '暂不参加',
+                                                  '继续使用 Neri 的全部核心功能，不重复提示',
+                                                ),
+                                              ])
+                                            Flexible(
+                                              flex: sideBySide ? 1 : 0,
+                                              child: RadioListTile<bool>(
+                                                key: participate
+                                                    ? privacyParticipateOptionKey
+                                                    : privacyDeclineOptionKey,
+                                                contentPadding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 6,
+                                                    ),
+                                                value: participate,
+                                                enabled: !_saving,
+                                                selected:
+                                                    _trainingEnabled ==
+                                                    participate,
+                                                selectedTileColor:
+                                                    scheme.secondaryContainer,
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(16),
+                                                ),
+                                                title: Text(label),
+                                                subtitle: Text(description),
+                                              ),
+                                            ),
+                                        ],
+                                      );
+                                    },
                                   ),
-                                  RadioListTile<bool>(
-                                    key: privacyDeclineOptionKey,
-                                    contentPadding: EdgeInsets.zero,
-                                    value: false,
-                                    enabled: !_saving,
-                                    title: const Text('暂不参加'),
-                                    subtitle: const Text(
-                                      '继续使用 Neri 的全部核心功能，不重复提示',
-                                    ),
-                                  ),
-                                ],
+                                ),
                               ),
                             ),
                             if (_error case final error?) ...[
                               const SizedBox(height: 8),
-                              MaterialBanner(
+                              Container(
                                 padding: const EdgeInsets.all(12),
-                                leading: Icon(
-                                  Icons.error_outline_rounded,
-                                  color: scheme.error,
+                                decoration: BoxDecoration(
+                                  color: scheme.errorContainer,
+                                  borderRadius: BorderRadius.circular(16),
                                 ),
-                                content: Text(error),
-                                actions: const [SizedBox.shrink()],
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.error_outline_rounded,
+                                      color: scheme.onErrorContainer,
+                                      size: 20,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Text(
+                                        error,
+                                        style: TextStyle(
+                                          color: scheme.onErrorContainer,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ],
                           ],
                         ),
                       ),
                     ),
-                    const Divider(height: 1),
+                    Divider(
+                      height: 1,
+                      color: scheme.outlineVariant.withValues(alpha: 0.55),
+                    ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
                       child: Wrap(
@@ -309,6 +414,9 @@ class _PrivacyConsentDialogState extends State<PrivacyConsentDialog> {
                             ),
                           FilledButton(
                             key: privacySaveButtonKey,
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(132, 48),
+                            ),
                             onPressed: _canSave
                                 ? () => unawaited(_save())
                                 : null,
@@ -333,39 +441,52 @@ class _PrivacyConsentDialogState extends State<PrivacyConsentDialog> {
 Future<void> showPrivacyAgreementDialog(BuildContext context, {String? text}) {
   return showDialog<void>(
     context: context,
-    builder: (dialogContext) => Dialog(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 860, maxHeight: 720),
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  IconButton(
-                    tooltip: '返回',
-                    onPressed: () => Navigator.of(dialogContext).pop(),
-                    icon: const Icon(Icons.arrow_back_rounded),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Neri 用户协议与隐私政策',
-                      style: Theme.of(dialogContext).textTheme.titleLarge,
+    builder: (dialogContext) {
+      final theme = Theme.of(dialogContext);
+      final compact = MediaQuery.sizeOf(dialogContext).width < 520;
+      return Dialog(
+        insetPadding: EdgeInsets.symmetric(
+          horizontal: compact ? 16 : 32,
+          vertical: 24,
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 860, maxHeight: 720),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 20, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    IconButton(
+                      tooltip: '返回',
+                      onPressed: () => Navigator.of(dialogContext).pop(),
+                      icon: const Icon(Icons.arrow_back_rounded),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: PrivacyAgreementDocument(text: text, maxHeight: 640),
-              ),
-            ],
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          'Neri 用户协议与隐私政策',
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: PrivacyAgreementDocument(text: text, maxHeight: 640),
+                ),
+              ],
+            ),
           ),
         ),
-      ),
-    ),
+      );
+    },
   );
 }
 
@@ -416,17 +537,24 @@ class _PrivacyAgreementDocumentState extends State<PrivacyAgreementDocument> {
     final scheme = Theme.of(context).colorScheme;
     return Container(
       constraints: BoxConstraints(minHeight: 140, maxHeight: widget.maxHeight),
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
       decoration: BoxDecoration(
-        color: scheme.surfaceContainerLowest,
-        border: Border.all(color: scheme.outlineVariant),
-        borderRadius: BorderRadius.circular(12),
+        color: scheme.surfaceContainerLow,
+        border: Border.all(
+          color: scheme.outlineVariant.withValues(alpha: 0.55),
+        ),
+        borderRadius: BorderRadius.circular(20),
       ),
       child: Scrollbar(
         controller: _scrollController,
         child: SingleChildScrollView(
           controller: _scrollController,
-          child: SelectableText(value),
+          child: SelectableText(
+            value,
+            style: Theme.of(
+              context,
+            ).textTheme.bodyMedium?.copyWith(height: 1.65),
+          ),
         ),
       ),
     );
@@ -449,20 +577,33 @@ class _DisclosureSummary extends StatelessWidget {
       '您可随时停止参加，或联系 wakin721@outlook.com 申请删除。详细范围和清理规则见完整协议。',
     ];
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: scheme.primaryContainer.withValues(alpha: 0.38),
-        borderRadius: BorderRadius.circular(12),
+        color: Color.alphaBlend(
+          scheme.primaryContainer.withValues(alpha: 0.42),
+          scheme.surfaceContainerLow,
+        ),
+        borderRadius: BorderRadius.circular(20),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('参加前请确认', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
+          Text(
+            '参加前请确认',
+            style: Theme.of(
+              context,
+            ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 10),
           for (final point in points)
             Padding(
-              padding: const EdgeInsets.only(bottom: 5),
-              child: Text('• $point'),
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                '• $point',
+                style: Theme.of(
+                  context,
+                ).textTheme.bodyMedium?.copyWith(height: 1.5),
+              ),
             ),
         ],
       ),

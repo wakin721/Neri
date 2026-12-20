@@ -106,6 +106,48 @@ void main() {
     input.dispose();
   });
 
+  testWidgets('responsive task panels preserve open history and folder edits', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: screen(
+            input,
+            jobs: [
+              job(),
+              job(id: 'done', state: 'completed'),
+            ],
+          ),
+        ),
+      ),
+    );
+    final source = find.byKey(const ValueKey('task-source'));
+    final parameters = find.byKey(const ValueKey('task-parameters'));
+    expect(
+      tester.getRect(source).right,
+      lessThan(tester.getRect(parameters).left),
+    );
+    expect(find.bySemanticsLabel(RegExp('排队或处理中：1 个任务')), findsOneWidget);
+    await tester.enterText(find.byType(TextField), r'C:\camera');
+    await openHistory(tester);
+    tester.view.physicalSize = const Size(580, 700);
+    await tester.pumpAndSettle();
+    expect(find.text('任务进度'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭任务历史'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getRect(source).bottom,
+      lessThan(tester.getRect(parameters).top),
+    );
+    expect(input.text, r'C:\camera');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'round history button sits beside start and opens an empty dialog',
     (tester) async {

@@ -159,6 +159,39 @@ void main() {
     expect(save.onPressed, isNull);
   });
 
+  testWidgets(
+    'participation choices share a row on desktop and stack on narrow screens',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1100, 820);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await pumpConsent(tester, onSave: (_) async => undecidedStatus);
+      final accept = find.byKey(privacyParticipateOptionKey);
+      final decline = find.byKey(privacyDeclineOptionKey);
+      expect(
+        tester.getCenter(accept).dy,
+        closeTo(tester.getCenter(decline).dy, 1),
+      );
+      expect(tester.getSize(accept).width, tester.getSize(decline).width);
+      tester.view.physicalSize = const Size(420, 660);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getBottomLeft(accept).dy,
+        lessThanOrEqualTo(tester.getTopLeft(decline).dy),
+      );
+      await tapVisible(tester, privacyDeclineOptionKey);
+      await tester.pump();
+      expect(
+        tester
+            .widget<RadioGroup<bool>>(find.byKey(privacyParticipationGroupKey))
+            .groupValue,
+        isFalse,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('agreement opens separately and returning preserves choices', (
     tester,
   ) async {

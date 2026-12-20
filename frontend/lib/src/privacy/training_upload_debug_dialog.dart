@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api_client.dart';
+import '../widgets/expressive_dialog.dart';
+import '../widgets/rounded_scroll_viewport.dart';
 import '../widgets/settings_progress_indicator.dart';
 import 'privacy_status.dart';
 import 'training_upload_diagnostics.dart';
@@ -78,48 +80,116 @@ class _TrainingUploadDebugDialogState extends State<TrainingUploadDebugDialog> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final details = _details;
+    final compact = MediaQuery.sizeOf(context).width < 520;
     return AlertDialog(
-      title: const Text('上传详细设置'),
-      scrollable: true,
+      insetPadding: EdgeInsets.symmetric(
+        horizontal: compact ? 16 : 32,
+        vertical: 24,
+      ),
+      title: const NeriDialogTitle(
+        icon: Icons.cloud_upload_rounded,
+        title: '上传详细设置',
+      ),
       content: SizedBox(
         width: 620,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Text('当前上传参数与状态 · 每 2 秒自动更新'),
-            if (_error case final error?)
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: Text(
-                  error,
-                  style: TextStyle(color: theme.colorScheme.error),
+        child: RoundedScrollViewport.singleChild(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '当前上传参数与状态 · 每 2 秒自动更新',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: scheme.onSurfaceVariant,
                 ),
               ),
-            if (details == null && _error == null)
-              const Padding(
-                padding: EdgeInsets.all(24),
-                child: Center(child: SettingsProgressIndicator()),
-              ),
-            if (details != null)
-              for (final entry in details.facts.entries)
+              if (_error case final error?)
                 Padding(
-                  padding: const EdgeInsets.only(top: 14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        entry.key,
-                        style: theme.textTheme.labelLarge?.copyWith(
-                          color: theme.colorScheme.primary,
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: scheme.errorContainer,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.error_outline_rounded,
+                          color: scheme.onErrorContainer,
+                          size: 20,
                         ),
-                      ),
-                      const SizedBox(height: 4),
-                      SelectableText(entry.value),
-                    ],
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            error,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: scheme.onErrorContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-          ],
+              if (details == null && _error == null)
+                const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(child: SettingsProgressIndicator()),
+                ),
+              if (details != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 14),
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final (index, entry)
+                            in details.facts.entries.indexed) ...[
+                          if (index > 0)
+                            Divider(
+                              height: 1,
+                              color: scheme.outlineVariant.withValues(
+                                alpha: 0.55,
+                              ),
+                            ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(
+                                  entry.key,
+                                  style: theme.textTheme.labelLarge?.copyWith(
+                                    color: scheme.primary,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                SelectableText(
+                                  entry.value,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    height: 1.5,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
       actions: [

@@ -74,6 +74,50 @@ def box(species, confidence, **kwargs):
     return {'物种': species, '置信度': confidence, '边界框': [0, 0, 8, 8], **kwargs}
 
 
+@pytest.mark.parametrize('name,count', [('fox,Unknown', '1,1'), ('Unknown，fox', '1，3')])
+def test_legacy_empty_box_is_not_an_extra_species_on_reload_or_export(media, name, count):
+    root, create = media
+    payload = {
+        '物种名称': name, '物种数量': count, '最低置信度': '人工校验',
+        '检测框': [
+            box('fox', .97),
+            box('空', .4, feedback_status='confirmed', label_source='box_annotation'),
+        ],
+    }
+    path = create('old.jpg', payload)
+    item = services.preview_media_item(str(path), str(root))
+    expected = '3' if count.endswith('3') else '1'
+    assert item.detection_data['物种名称'] == 'fox'
+    assert item.detection_data['物种数量'] == expected
+    assert item.detection_data['检测框'][1]['物种'] == '空'
+    row = export_rows(root)[0]
+    assert (row['物种名称'], str(row['物种数量'])) == ('fox', expected)
+    with closing(sqlite3.connect(root / 'detections.db')) as connection:
+        original = json.loads(connection.execute(
+            'SELECT detection_json FROM detections WHERE image_filename=?', (path.name,),
+        ).fetchone()[0])
+    assert original['物种名称'] == name
+    assert original['物种数量'] == count
+
+
+def test_keep_real_unknown_and_explicit_whole_image_counts(tmp_path):
+    from system.backend.dino_feedback_service import _recompute_detection_summary
+    from system.backend.dinov3_image_feedback import restore_frozen_image_labels
+
+    record = {
+        '最低置信度': '人工校验', '物种名称': 'fox,Unknown', '物种数量': '1,1',
+        '检测框': [box('fox', .97), box('空', .3, feedback_status='confirmed'), box('Unknown', .2)],
+    }
+    assert restore_frozen_image_labels(record, tmp_path / 'a.jpg') == record
+    _recompute_detection_summary(record)
+    assert (record['物种名称'], record['物种数量']) == ('fox,Unknown', '1,1')
+    record['检测框'].pop()
+    record['image_annotation'] = {'source': 'human', 'species': 'fox,Unknown', 'count': '3,1'}
+    _recompute_detection_summary(record)
+    reviewed = restore_frozen_image_labels(record, tmp_path / 'a.jpg')
+    assert (reviewed['物种名称'], reviewed['物种数量']) == ('fox,Unknown', '3,1')
+
+
 @pytest.mark.parametrize('batch', [False, True])
 def test_confirm_filters_reach_persisted_csv_for_single_and_batch(media, batch):
     root, create = media

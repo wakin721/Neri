@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../api_client.dart';
 import 'dino_species_learning_dialog.dart';
+import 'expressive_dialog.dart';
 import 'summary_dialog_button.dart';
 
 class DinoLearningStatus extends StatefulWidget {
@@ -195,7 +196,11 @@ class _DinoLearningStatusState extends State<DinoLearningStatus> {
       context: context,
       builder: (context) => AlertDialog(
         scrollable: true,
-        title: const Text('导入校准数据'),
+        insetPadding: const EdgeInsets.all(16),
+        title: NeriDialogTitle(
+          icon: Icons.upload_file_rounded,
+          title: '导入校准数据',
+        ),
         content: SizedBox(
           width: 480,
           child: Column(

@@ -99,3 +99,55 @@ def test_preview_requests_cancel_only_their_own_lane(
             assert pending.result(timeout=5).status_code == expected_status
     finally:
         client.close()
+
+
+def test_same_directory_joins_and_switch_cancels_without_waiting_for_another_get(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic, sleep
+    from fastapi.testclient import TestClient
+    from system.backend import main_core_legacy as backend
+
+    started, stopped = Event(), Event()
+    calls = []
+
+    def read(path, output_dir, *, include_cached, cancelled, progress, defer_false_positives):
+        assert defer_false_positives
+        calls.append(path)
+        progress("indexing", 23, 50)
+        started.set()
+        end = monotonic() + 5
+        while not cancelled() and monotonic() < end:
+            sleep(.005)
+        if cancelled():
+            stopped.set()
+            raise RuntimeError("cancelled")
+        return []
+
+    monkeypatch.setattr(backend, "preview_media_items", read)
+    with TestClient(backend.app) as client, ThreadPoolExecutor(2) as pool:
+        def fetch(token):
+            return client.get("/api/preview", params={
+                "input_path": "camera", "scan_id": token, "defer_false_positives": True,
+            })
+
+        status = "/api/preview/progress"
+        first = pool.submit(fetch, "first")
+        assert started.wait(2)
+        second = pool.submit(fetch, "second")
+        for _ in range(100):
+            response = client.get(status, params={"scan_id": "second"})
+            if response.status_code == 200:
+                break
+            sleep(.005)
+        assert response.json() == {"stage": "indexing", "processed": 23, "total": 50}
+        client.delete(status, params={"scan_id": "first"})
+        assert not stopped.is_set()
+        client.delete(status, params={"scan_id": "second"})
+        assert stopped.wait(2)
+        assert first.result(timeout=2).status_code == second.result(timeout=2).status_code == 409
+        assert calls == ["camera"]
+        assert client.get(status, params={"scan_id": "second"}).status_code == 204
+        client.delete(status, params={"scan_id": "late"})
+        assert fetch("late").status_code == 409
+        assert calls == ["camera"]

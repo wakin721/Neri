@@ -187,6 +187,25 @@ class NeriApiClient extends core.NeriApiClient {
     );
   }
 
+  Future<({bool available, int downloadBytes, String runtime})> checkDinoUpdate(
+    String runtimeChoice,
+  ) async {
+    final response = await _http
+        .get(
+          _dinoUri('/api/environment/dinov3-update', {
+            'runtime_choice': runtimeChoice,
+          }),
+        )
+        .timeout(const Duration(seconds: 45));
+    _ensureSuccess(response);
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    return (
+      available: data['available'] as bool,
+      downloadBytes: data['download_bytes'] as int,
+      runtime: data['runtime'] as String,
+    );
+  }
+
   Future<core.MaintenanceStartResponse> installDinoV3({
     required String envChoice,
     String packageSource = 'auto',
@@ -228,7 +247,7 @@ class NeriApiClient extends core.NeriApiClient {
   Future<DinoBoxFeedbackResult> markDinoBoxFeedback({
     required String inputPath,
     required String filePath,
-    required String classificationModelPath,
+    String? classificationModelPath,
     required String observationId,
     required String action,
     String? speciesName,
@@ -242,7 +261,9 @@ class NeriApiClient extends core.NeriApiClient {
       body: jsonEncode({
         'input_path': inputPath,
         'file_path': filePath,
-        'classification_model_path': classificationModelPath,
+        if (classificationModelPath != null &&
+            classificationModelPath.trim().isNotEmpty)
+          'classification_model_path': classificationModelPath.trim(),
         'observation_id': observationId,
         'action': action,
         if (bbox != null) 'bbox': bbox,
@@ -292,14 +313,16 @@ class NeriApiClient extends core.NeriApiClient {
 
   @override
   Future<DinoFeedbackRevertResult> revertDinoFeedback({
-    required String classificationModelPath,
+    String? classificationModelPath,
     required String feedbackOperationId,
   }) async {
     final response = await _http.post(
       _dinoUri('/api/dino/feedback/revert'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
-        'classification_model_path': classificationModelPath,
+        if (classificationModelPath != null &&
+            classificationModelPath.trim().isNotEmpty)
+          'classification_model_path': classificationModelPath.trim(),
         'feedback_operation_id': feedbackOperationId,
       }),
     );
@@ -341,10 +364,35 @@ class NeriApiClient extends core.NeriApiClient {
 
   void _ensureSuccess(http.Response response) {
     if (response.statusCode >= 200 && response.statusCode < 300) return;
-    throw http.ClientException(
-      'Neri API 请求失败 (${response.statusCode})',
-      response.request?.url,
-    );
+    var message = 'Neri API 请求失败 (${response.statusCode})';
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) {
+        final detail = decoded['detail'];
+        if (detail is String && detail.trim().isNotEmpty) {
+          message = '$message：${detail.trim()}';
+        } else if (detail is Map<String, dynamic>) {
+          final detailMessage = detail['message']?.toString().trim() ?? '';
+          if (detailMessage.isNotEmpty) {
+            message = '$message：$detailMessage';
+          }
+        } else if (detail is List && detail.isNotEmpty) {
+          final details = detail
+              .map(
+                (item) => item is Map
+                    ? (item['msg'] ?? item['message'] ?? item).toString()
+                    : item.toString(),
+              )
+              .map((item) => item.trim())
+              .where((item) => item.isNotEmpty)
+              .join('；');
+          if (details.isNotEmpty) message = '$message：$details';
+        }
+      }
+    } catch (_) {
+      // Keep the status-only message when the backend did not return JSON.
+    }
+    throw http.ClientException(message, response.request?.url);
   }
 }
 

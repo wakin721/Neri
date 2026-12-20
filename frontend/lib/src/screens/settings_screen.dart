@@ -13,6 +13,7 @@ import '../local_debug_logs.dart';
 import '../local_maintenance_status.dart';
 import '../models/close_behavior.dart';
 import '../models/export_result.dart';
+import '../models/model_acceleration.dart';
 import '../models/settings.dart';
 import '../models/theme_settings.dart';
 import '../models/video_processing_mode.dart';
@@ -22,7 +23,9 @@ import '../utils/quick_mark_sort.dart';
 import '../utils/preview_snapshot_cache.dart';
 import '../utils/species_search.dart';
 import '../widgets/app_menu_style.dart';
-import '../widgets/section_card.dart';
+import '../widgets/expressive_dialog.dart';
+import '../widgets/rounded_scroll_viewport.dart';
+import '../widgets/settings_section.dart';
 import '../widgets/settings_progress_indicator.dart';
 import '../widgets/dino_learning_status.dart';
 import '../widgets/species_autocomplete.dart';
@@ -116,6 +119,40 @@ ModelInfo? _modelInfoForPath(List<ModelInfo> models, String? path) {
   return null;
 }
 
+bool _supportsVideoAll(ModelInfo? detection, ModelInfo? classification) =>
+    (detection?.supportsVideoAll ?? true) &&
+    (classification?.supportsVideoAll ?? true);
+
+bool _supportsVideoFast(ModelInfo? detection, ModelInfo? classification) =>
+    (detection?.supportsVideoFast ?? true) &&
+    (classification?.supportsVideoFast ?? true);
+
+String _videoModeForAcceleration({
+  required String videoMode,
+  required ModelInfo? detection,
+  required ModelInfo? classification,
+  required bool tensorRtActive,
+}) {
+  final normalized = normalizeVideoProcessingMode(videoMode);
+  final supportsVideoAll = _supportsVideoAll(
+    tensorRtActive ? null : detection,
+    classification,
+  );
+  final supportsVideoFast = _supportsVideoFast(
+    tensorRtActive ? null : detection,
+    classification,
+  );
+  if (!supportsVideoAll && normalized == videoProcessingModeAll) {
+    return supportsVideoFast
+        ? videoProcessingModeFast
+        : videoProcessingModeSkip;
+  }
+  if (!supportsVideoFast && normalized == videoProcessingModeFast) {
+    return videoProcessingModeSkip;
+  }
+  return normalized;
+}
+
 typedef SoftwareUpdateCheckCallback =
     Future<void> Function({
       required String channel,
@@ -136,6 +173,7 @@ class SettingsScreen extends StatefulWidget {
     required this.onShowMessage,
     this.onOpenDinoCandidateValidation,
     this.onManageCameraMemory,
+    this.onOpenGuide,
     this.isActive = true,
     this.backendReady = true,
     this.backendGeneration = 0,
@@ -154,15 +192,16 @@ class SettingsScreen extends StatefulWidget {
   final ValueChanged<String> onShowMessage;
   final ValueChanged<Set<String>>? onOpenDinoCandidateValidation;
   final VoidCallback? onManageCameraMemory;
+  final VoidCallback? onOpenGuide;
   final bool isActive;
   final bool backendReady;
   final int backendGeneration;
 
   @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
+  State<SettingsScreen> createState() => SettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class SettingsScreenState extends State<SettingsScreen> {
   final _packageController = TextEditingController();
   final _maintenanceStatusStore = LocalMaintenanceStatusStore();
   Map<String, dynamic> _draft = <String, dynamic>{};
@@ -227,6 +266,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _resetDraft();
         _loadModelClassesForSelection();
       } else {
+        final oldAcceleration = modelAccelerationModeFromSettings(
+          oldWidget.settings,
+        );
+        final newAcceleration = modelAccelerationModeFromSettings(
+          widget.settings,
+        );
+        if (oldAcceleration != newAcceleration &&
+            normalizeModelAcceleration(_draft[modelAccelerationSettingKey]) ==
+                oldAcceleration) {
+          _draft[modelAccelerationSettingKey] = newAcceleration;
+        }
         if (oldWidget.settings?.settings['use_fp16'] !=
                 widget.settings?.settings['use_fp16'] &&
             _draft['use_fp16'] ==
@@ -280,6 +330,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     _draft = <String, dynamic>{
       ...saved,
+      modelAccelerationSettingKey: modelAccelerationModeFromSettings(settings),
       'selected_model': _stringSetting(
         saved,
         'selected_model',
@@ -366,21 +417,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
         saved[previewCacheLimitSettingKey],
       ),
     };
+    final accelerationMode = normalizeModelAcceleration(
+      _draft[modelAccelerationSettingKey],
+    );
+    _draft['selected_model'] = preferredDetectionModelPath(
+      settings: settings,
+      currentPath: _draft['selected_model']?.toString(),
+      requestedMode: accelerationMode,
+    );
     final selectedClassificationInfo = _modelInfoForPath(
       settings?.availableClassificationModels ?? const <ModelInfo>[],
       _draft['selected_classification_model']?.toString(),
     );
-    if (selectedClassificationInfo?.supportsVideoAll == false &&
-        _draft['video_mode'] == videoProcessingModeAll) {
-      _draft['video_mode'] =
-          selectedClassificationInfo?.supportsVideoFast == false
-          ? videoProcessingModeSkip
-          : videoProcessingModeFast;
-    }
-    if (selectedClassificationInfo?.supportsVideoFast == false &&
-        _draft['video_mode'] == videoProcessingModeFast) {
-      _draft['video_mode'] = videoProcessingModeSkip;
-    }
+    final selectedDetectionInfo = _modelInfoForPath(
+      detectionModelsForSelection(settings),
+      _draft['selected_model']?.toString(),
+    );
+    final accelerationPreview = resolveModelAccelerationPreview(
+      settings: settings,
+      configuredMode: accelerationMode,
+      selectedModelPath: _draft['selected_model']?.toString(),
+    );
+    _draft['video_mode'] = _videoModeForAcceleration(
+      videoMode: _draft['video_mode']?.toString() ?? defaultVideoProcessingMode,
+      detection: selectedDetectionInfo,
+      classification: selectedClassificationInfo,
+      tensorRtActive: accelerationPreview.tensorRtActive,
+    );
     _resettingDraft = true;
     _packageController.text = _stringSetting(saved, 'package', '');
     _resettingDraft = false;
@@ -397,16 +460,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _syncModelDraftFromSettings() {
     final settings = widget.settings;
     if (settings == null) return;
-    final detectionModel = _stringSetting(
+    final accelerationMode = normalizeModelAcceleration(
+      _draft[modelAccelerationSettingKey] ??
+          modelAccelerationModeFromSettings(settings),
+    );
+    _draft[modelAccelerationSettingKey] = accelerationMode;
+    final savedDetectionModel = _stringSetting(
       settings.settings,
       'selected_model',
       settings.selectedModel ?? '',
+    );
+    final detectionModel = preferredDetectionModelPath(
+      settings: settings,
+      currentPath: savedDetectionModel,
+      requestedMode: accelerationMode,
     );
     final classificationModel = _stringSetting(
       settings.settings,
       'selected_classification_model',
       settings.selectedClassificationModel ?? '',
     );
+    // A settings save echoes the same models. Do not schedule another save.
     if (_string('selected_model') == detectionModel &&
         _string('selected_classification_model') == classificationModel) {
       return;
@@ -417,17 +491,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
       settings.availableClassificationModels,
       classificationModel,
     );
-    if (selectedClassificationInfo?.supportsVideoAll == false &&
-        _draft['video_mode'] == videoProcessingModeAll) {
-      _draft['video_mode'] =
-          selectedClassificationInfo?.supportsVideoFast == false
-          ? videoProcessingModeSkip
-          : videoProcessingModeFast;
-    }
-    if (selectedClassificationInfo?.supportsVideoFast == false &&
-        _draft['video_mode'] == videoProcessingModeFast) {
-      _draft['video_mode'] = videoProcessingModeSkip;
-    }
+    final selectedDetectionInfo = _modelInfoForPath(
+      detectionModelsForSelection(settings),
+      detectionModel,
+    );
+    final accelerationPreview = resolveModelAccelerationPreview(
+      settings: settings,
+      configuredMode: accelerationMode,
+      selectedModelPath: detectionModel,
+    );
+    _draft['video_mode'] = _videoModeForAcceleration(
+      videoMode: _draft['video_mode']?.toString() ?? defaultVideoProcessingMode,
+      detection: selectedDetectionInfo,
+      classification: selectedClassificationInfo,
+      tensorRtActive: accelerationPreview.tensorRtActive,
+    );
     _markDraftChanged();
     _scheduleAutoSave();
     unawaited(_loadModelClassesForSelection());
@@ -568,51 +646,122 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _installDinoV3() async {
-    if (_maintenanceBusy) return;
+  // The preloaded settings tab owns the maintenance lock and progress watcher.
+  Future<({bool accepted, String message})> installFromGuide(String choice) =>
+      _installDinoV3(guideChoice: _normalizedDinoRuntimeChoice(choice));
+
+  Future<({bool accepted, String message})> _installDinoV3({
+    String? guideChoice,
+    bool checkUpdate = false,
+  }) async {
+    const busy = (accepted: false, message: '已有环境维护任务，请在「设置 → 环境维护」查看进度。');
+    if (_maintenanceBusy) return busy;
+    if (guideChoice != null &&
+        (!widget.backendReady || widget.settings == null || _saving)) {
+      return (accepted: false, message: '服务或设置还未就绪，请稍后重试。');
+    }
     _startMaintenancePreparation(
       operation: 'install_dinov3',
       message: '正在检查联合模型组件安装环境...',
     );
 
-    final runtimeChoice = _dinoRuntimeChoice();
+    final runtimeChoice = guideChoice ?? _dinoRuntimeChoice();
+    String? updateSummary;
     final envChoice = _normalizedPytorchVersion(
       _string('pytorch_version', '自动检测'),
     );
     PackageSourceResolution? packageSource;
     try {
-      if (await _resumeMaintenanceWatchIfActive(announce: true)) return;
+      if (await _resumeMaintenanceWatchIfActive(announce: true)) return busy;
+      if (checkUpdate) {
+        _updateMaintenancePreparation('正在检查 NeriCloud 上的联合模型更新...');
+        try {
+          final update = await widget.apiClient.checkDinoUpdate(runtimeChoice);
+          if (!mounted) return busy;
+          if (!update.available) {
+            const message = '联合模型已是最新版本。';
+            widget.onShowMessage(message);
+            return (accepted: true, message: message);
+          }
+          final size = (update.downloadBytes / (1024 * 1024)).ceil();
+          updateSummary =
+              '发现新的 ${update.runtime.toUpperCase()} 模型包，预计下载 $size MiB。'
+              '校验通过后将替换当前组件，保留本地学习记录和自定义模型。';
+        } catch (_) {
+          const message = '无法检查联合模型更新，请稍后再试。当前模型仍可使用。';
+          if (mounted) widget.onShowMessage(message);
+          return (accepted: false, message: message);
+        }
+      }
+      if (guideChoice != null) {
+        await _loadDinoStatus();
+        final status = _dinoStatus;
+        if (!mounted || status == null) {
+          return (accepted: false, message: '无法读取联合模型状态，请稍后重试。');
+        }
+        if (status.healthy &&
+            !_shouldOfferDinoVersionSwitch(status, runtimeChoice)) {
+          return (
+            accepted: true,
+            message:
+                '当前已安装 ${_dinoInstalledRuntimeLabel(status) ?? '联合模型'}，无需重复下载。',
+          );
+        }
+      }
       _updateMaintenancePreparation('正在检测 Python 包安装源...');
       packageSource = await _resolvePackageSource();
     } finally {
       _finishMaintenancePreparation();
     }
 
-    if (packageSource == null || !mounted) return;
+    if (packageSource == null || !mounted) {
+      return (accepted: false, message: '无法确定安装源，请检查网络后重试。');
+    }
     final repairing = _dinoStatus?.installed == true;
-    final title = repairing ? '修复联合模型组件' : '安装联合模型组件';
-    final message = switch (runtimeChoice) {
-      'cpu' =>
-        '将从 NeriCloud 下载 CPU（LiteRT FP32）版本，无需安装 PyTorch。\n\n'
-            '已保存的补图、新物种和校验等共享学习记录会保留。',
-      'gpu' =>
-        '将从 NeriCloud 下载 GPU（PyTorch）版本；若当前缺少 PyTorch 运行环境，将按设置自动补齐。\n\n'
-            '已保存的补图、新物种和校验等共享学习记录会保留。',
-      _ =>
-        '将从 NeriCloud 下载联合模型组件：检测到支持 GPU 的硬件时安装 GPU（PyTorch）版本并按需补齐 PyTorch 环境，'
-            '否则安装 CPU（LiteRT FP32）版本。\n\n'
-            '已保存的补图、新物种和校验等共享学习记录会保留。',
-    };
+    final title = checkUpdate
+        ? '更新联合模型'
+        : _dinoStatus?.healthy == true
+        ? '切换联合模型版本'
+        : repairing
+        ? '修复联合模型组件'
+        : '安装联合模型组件';
+    final message =
+        updateSummary ??
+        switch (runtimeChoice) {
+          'cpu' =>
+            '将从 NeriCloud 下载 CPU（LiteRT FP32）版本，无需安装 PyTorch。\n\n'
+                '已保存的补图、新物种和校验等共享学习记录会保留。',
+          'gpu' =>
+            '将从 NeriCloud 下载 GPU（PyTorch）版本；若当前缺少 PyTorch 运行环境，将按设置自动补齐。\n\n'
+                '已保存的补图、新物种和校验等共享学习记录会保留。',
+          _ =>
+            '将从 NeriCloud 下载联合模型组件：检测到支持 GPU 的硬件时安装 GPU（PyTorch）版本并按需补齐 PyTorch 环境，'
+                '否则安装 CPU（LiteRT FP32）版本。\n\n'
+                '已保存的补图、新物种和校验等共享学习记录会保留。',
+        };
     final confirmed = await _confirmPythonInstallation(
       title: title,
       message: message,
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted) {
+      return (accepted: false, message: '已取消安装。你可以重新选择版本或稍后下载。');
+    }
+    if (guideChoice != null) {
+      // Persist before the maintenance worker takes the backend offline.
+      await widget.onSaveSettings({_dinoRuntimeChoiceKey: runtimeChoice});
+      if (!mounted) return busy;
+      _localDinoRuntimeChoice = runtimeChoice;
+      _draft[_dinoRuntimeChoiceKey] = runtimeChoice;
+    }
 
     setState(() {
       _maintainingDino = true;
       _maintenanceOperation = 'install_dinov3';
-      _maintenanceMessage = repairing ? '正在启动联合模型组件修复...' : '正在启动联合模型组件安装...';
+      _maintenanceMessage = checkUpdate
+          ? '正在启动联合模型更新...'
+          : repairing
+          ? '正在启动联合模型组件修复...'
+          : '正在启动联合模型组件安装...';
     });
     try {
       final response = await widget.apiClient.installDinoV3(
@@ -620,7 +769,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         packageSource: packageSource.source,
         runtimeChoice: runtimeChoice,
       );
-      if (!mounted) return;
+      if (!mounted) return busy;
       _startMaintenanceWatch(
         operation: response.operation.isEmpty
             ? 'install_dinov3'
@@ -630,8 +779,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
         statusPath: response.statusPath,
       );
       widget.onShowMessage(response.message);
+      return (
+        accepted: true,
+        message: '安装任务已提交，可继续体验。请在「设置 → 环境维护」查看进度，安装完成后再开始处理。',
+      );
     } catch (error) {
       await _handleMaintenanceStartFailure(error, '启动联合模型组件安装失败');
+      return (accepted: false, message: '启动联合模型安装失败：$error');
     }
   }
 
@@ -775,9 +929,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return showDialog<bool?>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('同时安装 ultralytics？'),
-        content: Text(
-          '当前未安装 ultralytics。它是 YOLO 检测需要的运行库。\n\n是否在安装 PyTorch 后继续从$sourceLabel安装 ultralytics？',
+        scrollable: true,
+        insetPadding: _settingsDialogInsetPadding(context),
+        title: const NeriDialogTitle(
+          icon: Icons.extension_rounded,
+          title: '同时安装 ultralytics？',
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460),
+          child: Text(
+            '当前未安装 ultralytics。它是 YOLO 检测需要的运行库。\n\n是否在安装 PyTorch 后继续从$sourceLabel安装 ultralytics？',
+            style: Theme.of(
+              context,
+            ).textTheme.bodyMedium?.copyWith(height: 1.5),
+          ),
         ),
         actions: [
           TextButton(
@@ -1125,20 +1290,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }) {
     return showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: Text(message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
+      builder: (context) {
+        final theme = Theme.of(context);
+        final scheme = theme.colorScheme;
+        final danger = confirmLabel == '删除';
+        return AlertDialog(
+          scrollable: true,
+          insetPadding: _settingsDialogInsetPadding(context),
+          title: NeriDialogTitle(
+            icon: danger
+                ? Icons.delete_outline_rounded
+                : Icons.construction_rounded,
+            title: title,
+            danger: danger,
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: Text(confirmLabel),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Text(
+              message,
+              style: theme.textTheme.bodyMedium?.copyWith(height: 1.5),
+            ),
           ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: danger
+                  ? FilledButton.styleFrom(
+                      backgroundColor: scheme.error,
+                      foregroundColor: scheme.onError,
+                    )
+                  : null,
+              onPressed: () => Navigator.of(context).pop(true),
+              child: Text(confirmLabel),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -1204,9 +1394,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final debugModeEnabled = _bool(_debugModeKey);
-    final selectedIndex = _sectionIndex
-        .clamp(0, debugModeEnabled ? 7 : 6)
-        .toInt();
+    final sections = [
+      ('检测设置', Icons.tune_outlined, Icons.tune_rounded),
+      ('环境维护', Icons.construction_outlined, Icons.construction_rounded),
+      ('基础设置', Icons.fact_check_outlined, Icons.fact_check_rounded),
+      ('外观主题', Icons.palette_outlined, Icons.palette_rounded),
+      (
+        '软件更新',
+        Icons.system_update_alt_rounded,
+        Icons.system_update_alt_rounded,
+      ),
+      ('隐私与数据', Icons.privacy_tip_outlined, Icons.privacy_tip_rounded),
+      if (debugModeEnabled)
+        ('调试模式', Icons.bug_report_outlined, Icons.bug_report_rounded),
+      ('关于', Icons.info_outline_rounded, Icons.info_rounded),
+    ];
+    final selectedIndex = _sectionIndex.clamp(0, sections.length - 1).toInt();
+
+    void selectSection(int index) {
+      if (index == selectedIndex) return;
+      HapticFeedback.lightImpact();
+      setState(() => _sectionIndex = index);
+    }
 
     return ModelSyncSettingsHost(
       apiClient: widget.apiClient,
@@ -1214,74 +1423,190 @@ class _SettingsScreenState extends State<SettingsScreen> {
       onCatalogChanged: _refreshModelCatalog,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final drawerWidth = previewDistanceToLeadingDivider(
-            constraints.maxWidth,
+          final theme = Theme.of(context);
+          final scheme = theme.colorScheme;
+          final labelSize = MediaQuery.textScalerOf(context).scale(14);
+          final drawerWidth = math.max(
+            previewDistanceToLeadingDivider(constraints.maxWidth),
+            116 + 5 * labelSize,
+          );
+          final compact = constraints.maxWidth - drawerWidth < 520;
+          final labelStyle = theme.textTheme.labelLarge;
+          final tabs = DefaultTabController(
+            key: ValueKey(sections.length),
+            length: sections.length,
+            initialIndex: selectedIndex,
+            child: _SettingsTabs(
+              sections: sections,
+              selectedIndex: selectedIndex,
+              onSelected: selectSection,
+            ),
           );
 
-          return Row(
+          return Flex(
+            direction: compact ? Axis.vertical : Axis.horizontal,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              SizedBox(
-                width: drawerWidth,
-                child: NavigationDrawer(
-                  selectedIndex: selectedIndex,
-                  onDestinationSelected: (index) {
-                    setState(() => _sectionIndex = index);
-                  },
-                  children: [
-                    const Padding(
-                      padding: EdgeInsets.fromLTRB(28, 20, 16, 12),
-                      child: Text('设置', style: TextStyle(fontSize: 18)),
-                    ),
-                    const NavigationDrawerDestination(
-                      icon: Icon(Icons.tune_outlined),
-                      selectedIcon: Icon(Icons.tune_rounded),
-                      label: Text('检测设置'),
-                    ),
-                    const NavigationDrawerDestination(
-                      icon: Icon(Icons.construction_outlined),
-                      selectedIcon: Icon(Icons.construction_rounded),
-                      label: Text('环境维护'),
-                    ),
-                    const NavigationDrawerDestination(
-                      icon: Icon(Icons.fact_check_outlined),
-                      selectedIcon: Icon(Icons.fact_check_rounded),
-                      label: Text('基础设置'),
-                    ),
-                    const NavigationDrawerDestination(
-                      icon: Icon(Icons.palette_outlined),
-                      selectedIcon: Icon(Icons.palette_rounded),
-                      label: Text('外观主题'),
-                    ),
-                    const NavigationDrawerDestination(
-                      icon: Icon(Icons.system_update_alt_rounded),
-                      selectedIcon: Icon(Icons.system_update_alt_rounded),
-                      label: Text('软件更新'),
-                    ),
-                    const NavigationDrawerDestination(
-                      icon: Icon(Icons.privacy_tip_outlined),
-                      selectedIcon: Icon(Icons.privacy_tip_rounded),
-                      label: Text('隐私与数据'),
-                    ),
-                    if (debugModeEnabled)
-                      const NavigationDrawerDestination(
-                        icon: Icon(Icons.bug_report_outlined),
-                        selectedIcon: Icon(Icons.bug_report_rounded),
-                        label: Text('调试模式'),
+              if (compact)
+                Material(
+                  color: scheme.surfaceContainer,
+                  child: widget.onOpenGuide == null
+                      ? tabs
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(18, 10, 8, 0),
+                              child: SizedBox(
+                                width: double.infinity,
+                                child: Wrap(
+                                  alignment: WrapAlignment.spaceBetween,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    Semantics(
+                                      header: true,
+                                      child: Text(
+                                        '设置',
+                                        style: theme.textTheme.titleLarge
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                      ),
+                                    ),
+                                    _SettingsGuideButton(
+                                      onPressed: widget.onOpenGuide,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            tabs,
+                          ],
+                        ),
+                )
+              else
+                SizedBox(
+                  width: drawerWidth,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 18, 0, 18),
+                    child: Material(
+                      color: scheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(24),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: DrawerTheme(
+                          data: DrawerTheme.of(context).copyWith(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                          ),
+                          child: NavigationDrawerTheme(
+                            data: NavigationDrawerTheme.of(context).copyWith(
+                              indicatorShape: const StadiumBorder(),
+                              indicatorColor: scheme.secondaryContainer,
+                              tileHeight: math.max(52, 2 * labelSize + 22),
+                              iconTheme: WidgetStateProperty.resolveWith(
+                                (states) => IconThemeData(
+                                  size: 22,
+                                  color: states.contains(WidgetState.selected)
+                                      ? scheme.onSecondaryContainer
+                                      : scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              labelTextStyle: WidgetStateProperty.resolveWith((
+                                states,
+                              ) {
+                                final selected = states.contains(
+                                  WidgetState.selected,
+                                );
+                                return labelStyle?.copyWith(
+                                  color: selected
+                                      ? scheme.onSecondaryContainer
+                                      : scheme.onSurfaceVariant,
+                                  fontWeight: selected
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                );
+                              }),
+                            ),
+                            child: NavigationDrawer(
+                              tilePadding: EdgeInsets.zero,
+                              backgroundColor: scheme.surfaceContainerLow,
+                              elevation: 0,
+                              selectedIndex: selectedIndex,
+                              onDestinationSelected: selectSection,
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    16,
+                                    8,
+                                    4,
+                                    12,
+                                  ),
+                                  child: Semantics(
+                                    header: true,
+                                    child: Text(
+                                      '设置',
+                                      style: theme.textTheme.headlineSmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                    ),
+                                  ),
+                                ),
+                                if (widget.onOpenGuide case final onOpenGuide?)
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      4,
+                                      0,
+                                      4,
+                                      12,
+                                    ),
+                                    child: _SettingsGuideButton(
+                                      onPressed: onOpenGuide,
+                                      expanded: true,
+                                    ),
+                                  ),
+                                for (final (index, section)
+                                    in sections.indexed) ...[
+                                  if (index == 2 || index == 4)
+                                    Divider(
+                                      height: 20,
+                                      indent: 14,
+                                      endIndent: 14,
+                                      color: scheme.outlineVariant,
+                                    ),
+                                  NavigationDrawerDestination(
+                                    icon: Icon(section.$2, size: 22),
+                                    selectedIcon: Icon(section.$3, size: 22),
+                                    label: Text(section.$1),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
                       ),
-                    const NavigationDrawerDestination(
-                      icon: Icon(Icons.info_outline_rounded),
-                      selectedIcon: Icon(Icons.info_rounded),
-                      label: Text('关于'),
                     ),
-                  ],
+                  ),
                 ),
-              ),
-              const VerticalDivider(width: 1),
               Expanded(
-                child: ListView(
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  padding: const EdgeInsets.all(16),
-                  children: [_buildSelectedSection()],
+                child: Material(
+                  color: scheme.surface,
+                  child: Padding(
+                    key: PageStorageKey('settings-section-$selectedIndex'),
+                    padding: EdgeInsets.all(compact ? 14 : 18),
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1120),
+                        child: _buildSelectedSection(),
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ],
@@ -1313,9 +1638,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildDetectionSettings() {
     final settings = widget.settings;
+    final accelerationMode = normalizeModelAcceleration(
+      _draft[modelAccelerationSettingKey],
+    );
+    final detectionModels = detectionModelsForSelection(
+      settings,
+      mode: accelerationMode,
+    );
     final selectedModel = _validModelValue(
       _string('selected_model'),
-      settings?.availableModels ?? const <ModelInfo>[],
+      detectionModels,
       allowEmpty: true,
     );
     final selectedClassificationModel = _validModelValue(
@@ -1328,23 +1660,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
       selectedClassificationModel,
     );
     final selectedDetectionInfo = _modelInfoForPath(
-      settings?.availableModels ?? const <ModelInfo>[],
+      detectionModels,
       selectedModel,
     );
-    final videoInfo = selectedClassificationInfo ?? selectedDetectionInfo;
     final requestedVideoMode = normalizeVideoProcessingMode(
       _string('video_mode', defaultVideoProcessingMode),
     );
-    final fallbackVideoMode = videoInfo?.supportsVideoFast == false
-        ? videoProcessingModeSkip
-        : videoProcessingModeFast;
-    final videoMode =
-        (videoInfo?.supportsVideoAll == false &&
-                requestedVideoMode == videoProcessingModeAll) ||
-            (videoInfo?.supportsVideoFast == false &&
-                requestedVideoMode == videoProcessingModeFast)
-        ? fallbackVideoMode
-        : requestedVideoMode;
+    final accelerationPreview = resolveModelAccelerationPreview(
+      settings: settings,
+      configuredMode: accelerationMode,
+      selectedModelPath: _string('selected_model'),
+    );
+    final tensorRtActive = accelerationPreview.tensorRtActive;
+    final liteRtActive = accelerationPreview.effectiveBackend == 'litert';
+    final videoMode = _videoModeForAcceleration(
+      videoMode: requestedVideoMode,
+      detection: selectedDetectionInfo,
+      classification: selectedClassificationInfo,
+      tensorRtActive: tensorRtActive,
+    );
+    final supportsVideoAll = _supportsVideoAll(
+      tensorRtActive ? null : selectedDetectionInfo,
+      selectedClassificationInfo,
+    );
+    final supportsVideoFast = _supportsVideoFast(
+      tensorRtActive ? null : selectedDetectionInfo,
+      selectedClassificationInfo,
+    );
     final strideLabel = videoMode == videoProcessingModeAll ? '帧间隔' : '快速识别帧数';
     final detectionEnabled = _detectionDependenciesReady;
     final gpuAvailable = settings?.gpuAvailable == true;
@@ -1359,7 +1701,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ? _detectionConfidencePriority
         : _classificationConfidencePriority;
 
-    return SectionCard(
+    return SettingsSection(
       title: '检测设置',
       subtitle: '模型管理、识别物种、阈值、推理加速和视频检测',
       icon: Icons.tune_rounded,
@@ -1379,39 +1721,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           if (_maintenanceBusy) _buildMaintenanceProgress(),
           _SettingsPanel(
             title: '探测模型',
+            firstInGroup: true,
             subtitle: '选择目标探测模型，或设为不使用',
             icon: Icons.build_rounded,
             child: _SettingsMenuButton<String>(
               value: selectedModel,
               placeholder: '未发现探测模型',
               enabled: detectionEnabled,
-              options: _modelSettingsOptions(
-                settings?.availableModels ?? const <ModelInfo>[],
-              ),
-              onChanged: (value) {
-                _set('selected_model', value);
-                final info = _modelInfoForPath(
-                  settings?.availableModels ?? const <ModelInfo>[],
-                  value,
-                );
-                if (info?.supportsVideoAll == false &&
-                    _string('video_mode') == videoProcessingModeAll) {
-                  _set(
-                    'video_mode',
-                    info?.supportsVideoFast == false
-                        ? videoProcessingModeSkip
-                        : videoProcessingModeFast,
-                  );
-                }
-                if (info?.supportsVideoFast == false &&
-                    _string('video_mode') == videoProcessingModeFast) {
-                  _set('video_mode', videoProcessingModeSkip);
-                }
-                if (selectedClassificationModel?.isEmpty ?? true) {
-                  _set('selected_species_names', <String>[]);
-                  _loadModelClassesForSelection();
-                }
-              },
+              options: _modelSettingsOptions(detectionModels),
+              onChanged: _selectDetectionModel,
             ),
           ),
           _SettingsPanel(
@@ -1473,11 +1791,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
               selectedClassificationModel != null)
             _SettingsPanel(
               title: '当前模型学习状态',
-              subtitle: selectedClassificationInfo?.usesFrozenClassifier == true
+              subtitle: selectedClassificationInfo?.supportsDinoLearning != true
                   ? '当前模型不支持自动学习'
+                  : selectedClassificationInfo?.usesLocalCandidateLearning ==
+                        true
+                  ? '本机用已校验样本推荐拒识候选，模型阈值保持不变'
                   : '查看学习进度、物种补样和新物种记录',
               icon: Icons.psychology_rounded,
-              child: selectedClassificationInfo?.usesFrozenClassifier == true
+              child: selectedClassificationInfo?.supportsDinoLearning != true
                   ? Text(
                       '${selectedClassificationInfo?.inferenceRecipe == 'tgef' ? 'TGEF' : 'C1'} '
                       '使用固定模型。人工校验会保存，不会自动更新模型。',
@@ -1495,11 +1816,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           _SettingsPanel(
             title: '识别物种设置',
+            lastInGroup: true,
             subtitle: '不选择时默认识别全部物种',
             icon: Icons.pets_rounded,
             child: _buildSpeciesSelector(enabled: detectionEnabled),
           ),
+          const SizedBox(height: 12),
           _SettingsPanel(
+            firstInGroup: true,
             title: '检测阈值设置',
             subtitle: '控制目标检测的置信度和 IOU 阈值',
             icon: Icons.speed_rounded,
@@ -1525,12 +1849,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 _LabeledSlider(
                   label: '输入尺寸',
-                  value: _int('imgsz', 1920).toDouble(),
+                  value: tensorRtActive
+                      ? tensorRtInputSize.toDouble()
+                      : _int('imgsz', 1920).toDouble(),
                   min: 640,
                   max: 2560,
                   divisions: 12,
-                  valueLabel: _int('imgsz', 1920).toString(),
-                  enabled: detectionEnabled,
+                  valueLabel: tensorRtActive
+                      ? tensorRtInputSize.toString()
+                      : _int('imgsz', 1920).toString(),
+                  enabled: detectionEnabled && !tensorRtActive,
                   onChanged: (value) => _set('imgsz', value.round()),
                 ),
               ],
@@ -1538,11 +1866,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           _SettingsPanel(
             title: '模型加速选项',
+            subtitle: '仅影响探测后端。选择后自动保存，后续任务沿用此设置。',
+            icon: Icons.bolt_rounded,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                _SettingsMenuButton<String>(
+                  key: const ValueKey('model-acceleration-selector'),
+                  value: accelerationMode,
+                  options: [
+                    for (final option in modelAccelerationOptions(settings))
+                      _SettingsOption<String>(
+                        value: option.value,
+                        label: option.menuLabel,
+                        enabled: option.enabled,
+                      ),
+                  ],
+                  onChanged: _selectModelAcceleration,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  accelerationPreview.statusText,
+                  key: const ValueKey('model-acceleration-status'),
+                  textAlign: TextAlign.end,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          _SettingsPanel(
+            title: '批处理与精度',
             subtitle: gpuAvailable
                 ? '自动批处理按显存和输入尺寸选择；处理线程由软件根据硬件和任务自动安排'
                 : 'CPU 模式下批处理数锁定为自动（=1）；处理线程由软件自动安排',
-            icon: Icons.bolt_rounded,
+            icon: Icons.memory_rounded,
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _LabeledSlider(
                   label: '批处理数',
@@ -1561,18 +1922,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  value:
-                      detectionEnabled &&
-                      _bool('use_fp16') &&
-                      settings?.gpuAvailable == true,
-                  onChanged: detectionEnabled && settings?.gpuAvailable == true
+                  value: tensorRtActive
+                      ? true
+                      : liteRtActive
+                      ? false
+                      : detectionEnabled &&
+                            _bool('use_fp16') &&
+                            settings?.gpuAvailable == true,
+                  onChanged: tensorRtActive || liteRtActive
+                      ? null
+                      : detectionEnabled && settings?.gpuAvailable == true
                       ? (value) => _set('use_fp16', value)
                       : null,
                   title: const Text('使用 FP16 加速'),
                   subtitle: Text(
-                    settings?.gpuAvailable == true
+                    tensorRtActive
+                        ? 'TensorRT 固定使用 FP16，切回 PyTorch 后恢复原设置'
+                        : liteRtActive
+                        ? 'LiteRT 探测不使用 FP16'
+                        : settings?.gpuAvailable == true
                         ? 'GPU 检测使用半精度，拒识阈值保持原精度'
-                        : '当前为 CPU 模式，已禁用 FP16',
+                        : '当前未检测到可用 GPU，已禁用 FP16',
                   ),
                 ),
               ],
@@ -1580,6 +1950,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           _SettingsPanel(
             title: '高级检测选项',
+            lastInGroup: true,
             subtitle: 'TTA 可能提高准确率但会降低速度，NMS 控制跨类别框合并',
             icon: Icons.auto_awesome_rounded,
             child: Column(
@@ -1609,10 +1980,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             videoMode,
             strideLabel,
             enabled: detectionEnabled,
-            supportsVideoAll:
-                selectedClassificationInfo?.supportsVideoAll ?? true,
-            supportsVideoFast:
-                selectedClassificationInfo?.supportsVideoFast ?? true,
+            supportsVideoAll: supportsVideoAll,
+            supportsVideoFast: supportsVideoFast,
+            classifiesByTrack:
+                selectedClassificationInfo?.inferenceRecipe == 'tgef',
           ),
         ],
       ),
@@ -1682,10 +2053,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             final hasOptions = speciesNames.isNotEmpty;
             final visibleNames = searchIndex.search(nameQuery);
             return AlertDialog(
-              title: const Text('选择识别物种'),
+              insetPadding: _settingsDialogInsetPadding(context),
+              title: const NeriDialogTitle(
+                icon: Icons.pets_rounded,
+                title: '选择识别物种',
+              ),
               content: SizedBox(
                 width: 460,
-                height: hasOptions ? 480 : 120,
+                height: hasOptions ? _settingsDialogListHeight(context) : 130,
                 child: hasOptions
                     ? Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1729,28 +2104,47 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                           const Divider(height: 20),
                           Expanded(
-                            child: visibleNames.isEmpty
-                                ? const Center(child: Text('没有匹配的物种'))
-                                : ListView.builder(
-                                    itemCount: visibleNames.length,
-                                    itemBuilder: (context, index) {
-                                      final name = visibleNames[index];
-                                      return CheckboxListTile(
-                                        dense: true,
-                                        value: selected.contains(name),
-                                        title: Text(name),
-                                        onChanged: (value) {
-                                          setDialogState(() {
-                                            if (value == true) {
-                                              selected.add(name);
-                                            } else {
-                                              selected.remove(name);
-                                            }
-                                          });
-                                        },
-                                      );
-                                    },
-                                  ),
+                            child: Material(
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.surfaceContainerLow,
+                              borderRadius: BorderRadius.circular(16),
+                              clipBehavior: Clip.antiAlias,
+                              child: visibleNames.isEmpty
+                                  ? const Center(child: Text('没有匹配的物种'))
+                                  : ListView.builder(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 4,
+                                      ),
+                                      itemCount: visibleNames.length,
+                                      itemBuilder: (context, index) {
+                                        final name = visibleNames[index];
+                                        return CheckboxListTile(
+                                          dense: true,
+                                          contentPadding:
+                                              const EdgeInsets.symmetric(
+                                                horizontal: 8,
+                                              ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
+                                          ),
+                                          value: selected.contains(name),
+                                          title: Text(name),
+                                          onChanged: (value) {
+                                            setDialogState(() {
+                                              if (value == true) {
+                                                selected.add(name);
+                                              } else {
+                                                selected.remove(name);
+                                              }
+                                            });
+                                          },
+                                        );
+                                      },
+                                    ),
+                            ),
                           ),
                         ],
                       )
@@ -1793,13 +2187,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     bool enabled = true,
     bool supportsVideoAll = true,
     bool supportsVideoFast = true,
+    bool classifiesByTrack = false,
   }) {
     final minStride = videoMode == videoProcessingModeFast ? 3 : 1;
     final videoSubtitle = supportsVideoAll
-        ? '选择完整识别、快速识别，或在任务中忽略视频'
+        ? (classifiesByTrack ? '全部识别先追踪视频，再按轨迹分类' : '选择完整识别、快速识别，或在任务中忽略视频')
         : (supportsVideoFast ? '当前模型仅支持快速识别或跳过视频' : '当前模型暂不支持视频识别，请跳过视频');
     return [
+      const SizedBox(height: 12),
       _SettingsPanel(
+        firstInGroup: true,
         title: '视频处理模式',
         subtitle: videoSubtitle,
         icon: Icons.play_circle_outline_rounded,
@@ -1847,7 +2244,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: '检测过滤',
         subtitle: '设置检测到的最低帧数比例',
         icon: Icons.filter_alt_rounded,
-        showDivider: false,
+        lastInGroup: true,
         child: _LabeledSlider(
           label: '最低帧数比例',
           value: _double('min_frame_ratio'),
@@ -1890,7 +2287,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildEnvironmentMaintenance() {
-    return SectionCard(
+    return SettingsSection(
       title: '环境维护',
       subtitle: 'PyTorch、联合模型与单个 Python 包维护入口',
       icon: Icons.construction_rounded,
@@ -1899,6 +2296,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           if (_maintenanceBusy) _buildMaintenanceProgress(),
           _SettingsPanel(
             title: 'Python 包安装源',
+            firstInGroup: true,
             subtitle: '用于 PyTorch 依赖、ultralytics 和单个 Python 包安装',
             icon: Icons.travel_explore_rounded,
             child: _SettingsMenuButton<String>(
@@ -1918,56 +2316,50 @@ class _SettingsScreenState extends State<SettingsScreen> {
             title: '安装 PyTorch',
             subtitle: '选择安装环境后执行安装或修复',
             icon: Icons.download_rounded,
-            child: Row(
-              children: [
-                Expanded(
-                  child: _SettingsMenuButton<String>(
-                    value: _string('pytorch_version', '自动检测'),
-                    enabled: !_maintenanceBusy,
-                    options: const [
-                      _SettingsOption<String>(value: '自动检测', label: '自动检测'),
-                      _SettingsOption<String>(
-                        value: 'CUDA 13.2',
-                        label: 'CUDA 13.2',
-                      ),
-                      _SettingsOption<String>(
-                        value: 'CUDA 13.0',
-                        label: 'CUDA 13.0',
-                      ),
-                      _SettingsOption<String>(
-                        value: 'CUDA 12.8',
-                        label: 'CUDA 12.8',
-                      ),
-                      _SettingsOption<String>(
-                        value: 'CUDA 12.6',
-                        label: 'CUDA 12.6',
-                      ),
-                      _SettingsOption<String>(
-                        value: 'CUDA 12.4',
-                        label: 'CUDA 12.4',
-                      ),
-                      _SettingsOption<String>(
-                        value: 'CUDA 12.1',
-                        label: 'CUDA 12.1',
-                      ),
-                      _SettingsOption<String>(
-                        value: 'CUDA 11.8',
-                        label: 'CUDA 11.8',
-                      ),
-                      if (_xpuEnabled)
-                        _SettingsOption<String>(
-                          value: 'Intel XPU',
-                          label: 'Intel XPU',
-                        ),
-                      _SettingsOption<String>(
-                        value: 'CPU Only',
-                        label: 'CPU Only',
-                      ),
-                    ],
-                    onChanged: (value) => _set('pytorch_version', value),
+            child: _MaintenanceActions(
+              field: _SettingsMenuButton<String>(
+                value: _string('pytorch_version', '自动检测'),
+                enabled: !_maintenanceBusy,
+                options: const [
+                  _SettingsOption<String>(value: '自动检测', label: '自动检测'),
+                  _SettingsOption<String>(
+                    value: 'CUDA 13.2',
+                    label: 'CUDA 13.2',
                   ),
-                ),
-                const SizedBox(width: 10),
+                  _SettingsOption<String>(
+                    value: 'CUDA 13.0',
+                    label: 'CUDA 13.0',
+                  ),
+                  _SettingsOption<String>(
+                    value: 'CUDA 12.8',
+                    label: 'CUDA 12.8',
+                  ),
+                  _SettingsOption<String>(
+                    value: 'CUDA 12.6',
+                    label: 'CUDA 12.6',
+                  ),
+                  _SettingsOption<String>(
+                    value: 'CUDA 12.4',
+                    label: 'CUDA 12.4',
+                  ),
+                  _SettingsOption<String>(
+                    value: 'CUDA 12.1',
+                    label: 'CUDA 12.1',
+                  ),
+                  _SettingsOption<String>(
+                    value: 'CUDA 11.8',
+                    label: 'CUDA 11.8',
+                  ),
+                  if (_xpuEnabled)
+                    _SettingsOption<String>(
+                      value: 'Intel XPU',
+                      label: 'Intel XPU',
+                    ),
+                  _SettingsOption<String>(value: 'CPU Only', label: 'CPU Only'),
+                ],
+                onChanged: (value) => _set('pytorch_version', value),
+              ),
+              actions: [
                 FilledButton(
                   onPressed: _maintenanceBusy ? null : _installPytorch,
                   child:
@@ -1980,8 +2372,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           _SettingsPanel(
-            title:
-                '${_dinoStatus?.displayName ?? '联合模型'}（${_dinoStatus?.architecture ?? 'DINOv3 ViT-B/16'}）',
+            title: _dinoStatus?.healthy == true
+                ? '${_dinoStatus!.displayName}（${_dinoStatus!.architecture}）'
+                : '联合模型（DINOv3 ViT-B/16）',
             subtitle: _loadingDinoStatus
                 ? widget.backendReady
                       ? '正在检查组件...'
@@ -2017,28 +2410,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 final canSwitchHealthyVersion =
                     status.healthy &&
                     _shouldOfferDinoVersionSwitch(status, runtimeChoice);
-                return Row(
-                  children: [
-                    Expanded(
-                      child: _SettingsMenuButton<String>(
-                        key: const Key('dino-runtime-choice'),
-                        value: runtimeChoice,
-                        enabled: !_maintenanceBusy,
-                        options: const [
-                          _SettingsOption<String>(value: 'auto', label: '自动检测'),
-                          _SettingsOption<String>(
-                            value: 'cpu',
-                            label: 'CPU（LiteRT FP32）',
-                          ),
-                          _SettingsOption<String>(
-                            value: 'gpu',
-                            label: 'GPU（PyTorch）',
-                          ),
-                        ],
-                        onChanged: _selectDinoRuntimeChoice,
+                return _MaintenanceActions(
+                  field: _SettingsMenuButton<String>(
+                    key: const Key('dino-runtime-choice'),
+                    value: runtimeChoice,
+                    enabled: !_maintenanceBusy,
+                    options: const [
+                      _SettingsOption<String>(value: 'auto', label: '自动检测'),
+                      _SettingsOption<String>(
+                        value: 'cpu',
+                        label: 'CPU（LiteRT FP32）',
                       ),
-                    ),
-                    const SizedBox(width: 10),
+                      _SettingsOption<String>(
+                        value: 'gpu',
+                        label: 'GPU（PyTorch）',
+                      ),
+                    ],
+                    onChanged: _selectDinoRuntimeChoice,
+                  ),
+                  actions: [
                     if (status.healthy) ...[
                       if (canSwitchHealthyVersion) ...[
                         FilledButton(
@@ -2046,7 +2436,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           onPressed: _maintenanceBusy ? null : _installDinoV3,
                           child: const Text('安装/切换'),
                         ),
-                        const SizedBox(width: 8),
+                      ] else ...[
+                        FilledButton(
+                          key: const Key('dino-component-update'),
+                          onPressed: _maintenanceBusy
+                              ? null
+                              : () => _installDinoV3(checkUpdate: true),
+                          child: const Text('检查更新'),
+                        ),
                       ],
                       OutlinedButton(
                         key: const Key('dino-component-action'),
@@ -2060,7 +2457,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Text(status.installed ? '安装/修复' : '安装'),
                       ),
                       if (status.installed) ...[
-                        const SizedBox(width: 8),
                         OutlinedButton(
                           key: const Key('dino-component-remove'),
                           onPressed: _maintenanceBusy ? null : _removeDinoV3,
@@ -2077,21 +2473,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
             title: '重新安装单个 Python 包',
             subtitle: '使用 toolkit\\python.exe 强制重新安装指定包',
             icon: Icons.extension_rounded,
-            showDivider: false,
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _packageController,
-                    decoration: const InputDecoration(
-                      labelText: '包名',
-                      hintText: '例如 numpy 或 numpy==1.26.4',
-                      border: OutlineInputBorder(),
-                    ),
-                    onChanged: (value) => _draft['package'] = value.trim(),
-                  ),
+            lastInGroup: true,
+            child: _MaintenanceActions(
+              field: TextField(
+                controller: _packageController,
+                decoration: const InputDecoration(
+                  labelText: '包名',
+                  hintText: '例如 numpy 或 numpy==1.26.4',
+                  border: OutlineInputBorder(),
                 ),
-                const SizedBox(width: 10),
+                onChanged: (value) => _draft['package'] = value.trim(),
+              ),
+              actions: [
                 FilledButton(
                   onPressed: _maintenanceBusy ? null : _reinstallPythonPackage,
                   child:
@@ -2110,22 +2503,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildBasicSettings() {
     final undoSteps = _undoStepsSetting(_draft);
-    return SectionCard(
+    return SettingsSection(
       title: '基础设置',
       subtitle: '窗口关闭、校验辅助、缓存清理、快速标记和导出字段',
       icon: Icons.fact_check_rounded,
       child: Column(
         children: [
           _SettingsPanel(
+            firstInGroup: true,
             title: '物种校验界面自动分组',
             subtitle: '开启后，将根据视频文件自动对连续拍摄的照片和视频进行分组，并在文件列表中按所在组校验最多的物种统一归类显示。',
             icon: Icons.auto_awesome_motion_rounded,
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: Switch(
-                value: _bool('auto_group'),
-                onChanged: (value) => _set('auto_group', value),
-              ),
+            child: Switch(
+              value: _bool('auto_group'),
+              onChanged: (value) => _set('auto_group', value),
             ),
           ),
           if (_bool('auto_group')) ...[
@@ -2134,12 +2525,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               subtitle:
                   '开启后，物种校验界面的分组默认折叠，点击标记会直接标记该分组内的所有照片和视频；在文件列表中右键可展开或折叠分组。',
               icon: Icons.folder_copy_rounded,
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Switch(
-                  value: _bool('collapse_groups'),
-                  onChanged: (value) => _set('collapse_groups', value),
-                ),
+              child: Switch(
+                value: _bool('collapse_groups'),
+                onChanged: (value) => _set('collapse_groups', value),
               ),
             ),
             _SettingsPanel(
@@ -2178,32 +2566,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           _buildClearCachePanel(),
+          const SizedBox(height: 12),
           _buildQuickMarkEditor(),
-          Builder(
-            builder: (context) => Padding(
-              padding: const EdgeInsets.only(top: 16, bottom: 12),
-              child: Divider(
-                height: 1,
-                color: Theme.of(context).colorScheme.outlineVariant,
-              ),
-            ),
-          ),
-          _buildExportColumns(showDivider: true),
-          _buildExportFormatMode(showDivider: true),
-          _buildFavoritePhotoExportMode(showDivider: true),
-          _buildEmptyPhotoDeleteMode(showDivider: true),
+          const SizedBox(height: 12),
+          _buildExportColumns(),
+          _buildExportFormatMode(),
+          _buildFavoritePhotoExportMode(),
+          _buildEmptyPhotoDeleteMode(),
+          const SizedBox(height: 12),
           _buildCloseBehaviorSettings(),
         ],
       ),
     );
   }
 
-  Widget _buildCloseBehaviorSettings({bool showDivider = false}) {
+  Widget _buildCloseBehaviorSettings() {
     return _SettingsPanel(
       title: '关闭主窗口时',
       subtitle: '选择每次询问、隐藏到任务托盘或直接退出主程序',
       icon: Icons.close_rounded,
-      showDivider: showDivider,
+      firstInGroup: true,
+      lastInGroup: true,
       child: _SettingsMenuButton<String>(
         value: normalizeCloseBehavior(widget.closeBehavior),
         options: const [
@@ -2246,48 +2629,63 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return StatefulBuilder(
           builder: (context, setDialogState) {
             final currentBurstSize = _autoGroupDisplayBurstSize(burstSize);
+            final scheme = Theme.of(context).colorScheme;
             return AlertDialog(
-              title: const Text('自动分组规则'),
+              insetPadding: _settingsDialogInsetPadding(context),
+              title: const NeriDialogTitle(
+                icon: Icons.timelapse_rounded,
+                title: '自动分组规则',
+              ),
               content: SizedBox(
                 width: 460,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: detectBurst,
-                      onChanged: (value) =>
-                          setDialogState(() => detectBurst = value),
-                      title: const Text('自动识别连拍张数'),
-                      subtitle: Text(
-                        '开启后禁用手动连拍张数；当前分组连拍张数为 $currentBurstSize 张',
-                      ),
+                child: Material(
+                  color: scheme.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(20),
+                  clipBehavior: Clip.antiAlias,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          value: detectBurst,
+                          onChanged: (value) =>
+                              setDialogState(() => detectBurst = value),
+                          title: const Text('自动识别连拍张数'),
+                          subtitle: Text(
+                            '开启后禁用手动连拍张数；当前分组连拍张数为 $currentBurstSize 张',
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        _LabeledSlider(
+                          label: '连拍张数',
+                          stacked: true,
+                          value: (detectBurst ? currentBurstSize : burstSize)
+                              .toDouble(),
+                          min: 1,
+                          max: 20,
+                          divisions: 19,
+                          valueLabel:
+                              '${detectBurst ? currentBurstSize : burstSize} 张',
+                          enabled: !detectBurst,
+                          onChanged: (value) =>
+                              setDialogState(() => burstSize = value.round()),
+                        ),
+                        _LabeledSlider(
+                          label: '时间间隔',
+                          stacked: true,
+                          value: gapSeconds.toDouble(),
+                          min: 5,
+                          max: 120,
+                          divisions: 23,
+                          valueLabel: '$gapSeconds 秒',
+                          onChanged: (value) =>
+                              setDialogState(() => gapSeconds = value.round()),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 8),
-                    _LabeledSlider(
-                      label: '连拍张数',
-                      value: (detectBurst ? currentBurstSize : burstSize)
-                          .toDouble(),
-                      min: 1,
-                      max: 20,
-                      divisions: 19,
-                      valueLabel:
-                          '${detectBurst ? currentBurstSize : burstSize} 张',
-                      enabled: !detectBurst,
-                      onChanged: (value) =>
-                          setDialogState(() => burstSize = value.round()),
-                    ),
-                    _LabeledSlider(
-                      label: '时间间隔',
-                      value: gapSeconds.toDouble(),
-                      min: 5,
-                      max: 120,
-                      divisions: 23,
-                      valueLabel: '$gapSeconds 秒',
-                      onChanged: (value) =>
-                          setDialogState(() => gapSeconds = value.round()),
-                    ),
-                  ],
+                  ),
                 ),
               ),
               actions: [
@@ -2327,15 +2725,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     return _SettingsPanel(
       title: '清理缓存',
+      lastInGroup: true,
       subtitle: '可清除软件日志、目录扫描结果和运行状态等可再生缓存，不会删除设置和物种数据库。',
       icon: Icons.cleaning_services_rounded,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
             children: [
-              const Expanded(child: Text('扫描缓存容量上限')),
-              const SizedBox(width: 12),
+              const Text('扫描缓存容量上限'),
               _SettingsMenuButton<int>(
                 key: const ValueKey('preview-cache-limit-selector'),
                 value: limit,
@@ -2398,31 +2799,53 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return StatefulBuilder(
           builder: (context, setDialogState) {
             final canSubmit = clearLogs || clearSoftwareCache;
+            final scheme = Theme.of(context).colorScheme;
             return AlertDialog(
-              title: const Text('清理缓存'),
-              content: SizedBox(
-                width: 440,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: clearLogs,
-                      onChanged: (value) =>
-                          setDialogState(() => clearLogs = value ?? false),
-                      title: const Text('清除日志'),
-                      subtitle: const Text('清除 logs 目录中的软件日志。'),
+              insetPadding: _settingsDialogInsetPadding(context),
+              title: const NeriDialogTitle(
+                icon: Icons.cleaning_services_rounded,
+                title: '清理缓存',
+              ),
+              content: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 440),
+                child: Material(
+                  color: scheme.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(20),
+                  clipBehavior: Clip.antiAlias,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
                     ),
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: clearSoftwareCache,
-                      onChanged: (value) => setDialogState(
-                        () => clearSoftwareCache = value ?? false,
-                      ),
-                      title: const Text('清除软件缓存'),
-                      subtitle: const Text('清除目录扫描结果、运行状态、崩溃标记和 Python 缓存。'),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CheckboxListTile(
+                          value: clearLogs,
+                          onChanged: (value) =>
+                              setDialogState(() => clearLogs = value ?? false),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          title: const Text('清除日志'),
+                          subtitle: const Text('清除 logs 目录中的软件日志。'),
+                        ),
+                        CheckboxListTile(
+                          value: clearSoftwareCache,
+                          onChanged: (value) => setDialogState(
+                            () => clearSoftwareCache = value ?? false,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          title: const Text('清除软件缓存'),
+                          subtitle: const Text(
+                            '清除目录扫描结果、运行状态、崩溃标记和 Python 缓存。',
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
               actions: [
@@ -2476,7 +2899,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildAppearanceSettings() {
-    return SectionCard(
+    return SettingsSection(
       title: '外观与主题',
       subtitle: '主题模式、动态颜色和调色板',
       icon: Icons.palette_rounded,
@@ -2488,7 +2911,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildUpdateSettingsSection() {
-    return SectionCard(
+    return SettingsSection(
       title: '软件更新',
       subtitle: '选择更新通道',
       icon: Icons.system_update_alt_rounded,
@@ -2501,29 +2924,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final installed = status != null && status.installed
         ? _dinoInstalledRuntimeLabel(status)
         : null;
-    return SectionCard(
-      title: '调试模式',
-      subtitle: '当前环境、依赖、上传设置、已安装库和软件日志',
-      icon: Icons.bug_report_rounded,
-      child: _DebugInfoPanel(
-        settings: widget.settings,
-        apiClient: widget.apiClient,
-        dinoRuntimeDetails: status == null
-            ? null
-            : [
-                if (installed != null) '当前已安装：$installed',
-                _dinoRuntimeChoiceHint(_dinoRuntimeChoice()),
-              ].join('\n'),
-        debugModeSaving: _debugModeSaving,
-        onDebugModeChanged: _setDebugMode,
-        onShowMessage: widget.onShowMessage,
-      ),
+    return _DebugInfoPanel(
+      settings: widget.settings,
+      apiClient: widget.apiClient,
+      dinoRuntimeDetails: status == null
+          ? null
+          : [
+              if (installed != null) '当前已安装：$installed',
+              _dinoRuntimeChoiceHint(_dinoRuntimeChoice()),
+            ].join('\n'),
+      debugModeSaving: _debugModeSaving,
+      onDebugModeChanged: _setDebugMode,
+      onShowMessage: widget.onShowMessage,
     );
   }
 
   Widget _buildProjectSettings() {
     final debugModeEnabled = _bool(_debugModeKey);
-    return SectionCard(
+    return SettingsSection(
       title: '关于',
       subtitle: '版本、更新说明、官网和项目入口',
       icon: Icons.info_rounded,
@@ -2548,6 +2966,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       children: [
         _SettingsPanel(
           title: '物种按钮',
+          firstInGroup: true,
           subtitle: '设置校验界面右侧快速标记列显示的物种按钮',
           icon: Icons.bookmarks_rounded,
           child: SummaryDialogButton(
@@ -2559,7 +2978,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: '数量按钮',
           subtitle: '选择校验界面右侧数量列显示哪些数字快捷按钮',
           icon: Icons.format_list_numbered_rounded,
-          showDivider: false,
+          lastInGroup: true,
           child: SummaryDialogButton(
             summary: _quantityButtonsSummary(quantityButtons),
             onPressed: _showQuantityButtonsDialog,
@@ -2657,62 +3076,88 @@ class _SettingsScreenState extends State<SettingsScreen> {
               });
             }
 
+            final scheme = Theme.of(context).colorScheme;
             return AlertDialog(
-              title: const Text('物种按钮'),
+              insetPadding: _settingsDialogInsetPadding(context),
+              title: const NeriDialogTitle(
+                icon: Icons.bookmarks_rounded,
+                title: '物种按钮',
+              ),
               content: SizedBox(
                 width: 460,
-                height: 480,
+                // AlertDialog already constrains its flexible content. Leave
+                // room for the search controls and the newly appended rows.
+                height: 520,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const _MutedText('设置校验界面右侧快速标记列显示的物种按钮。拖拽可调整按钮顺序。'),
                     const SizedBox(height: 8),
-                    SwitchListTile(
-                      value: autoSort,
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('自动排序'),
-                      subtitle: const Text('开启后下方列表按校验页当前自动排序展示'),
-                      onChanged: (value) {
-                        setDialogState(() => autoSort = value);
-                      },
+                    Material(
+                      color: scheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(16),
+                      clipBehavior: Clip.antiAlias,
+                      child: SwitchListTile(
+                        value: autoSort,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                        ),
+                        title: const Text('自动排序'),
+                        subtitle: const Text('开启后下方列表按校验页当前自动排序展示'),
+                        onChanged: (value) {
+                          setDialogState(() => autoSort = value);
+                        },
+                      ),
                     ),
                     const Divider(height: 20),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: SpeciesAutocomplete(
-                            index: quickMarkIndex,
-                            controller: newMarkController,
-                            fieldKey: const ValueKey('settings-quick-mark-new'),
-                            decoration: const InputDecoration(
-                              labelText: '新增快速标记',
-                              isDense: true,
-                              border: OutlineInputBorder(),
-                            ),
-                            onChanged: (_) {
-                              if (resolveHint != null) {
-                                setDialogState(() => resolveHint = null);
-                              }
-                            },
-                            onSubmitted: (_) => addQuickMark(),
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final input = SpeciesAutocomplete(
+                          index: quickMarkIndex,
+                          controller: newMarkController,
+                          fieldKey: const ValueKey('settings-quick-mark-new'),
+                          decoration: const InputDecoration(
+                            labelText: '新增快速标记',
+                            isDense: true,
                           ),
-                        ),
-                        const SizedBox(width: 10),
-                        FilledButton.icon(
+                          onChanged: (_) {
+                            if (resolveHint != null) {
+                              setDialogState(() => resolveHint = null);
+                            }
+                          },
+                          onSubmitted: (_) => addQuickMark(),
+                        );
+                        final addButton = FilledButton.icon(
                           onPressed: addQuickMark,
                           icon: const Icon(Icons.add_rounded),
                           label: const Text('新增'),
-                        ),
-                      ],
+                        );
+                        if (constraints.maxWidth <
+                            340 * _settingsTextScale(context)) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              input,
+                              const SizedBox(height: 8),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: addButton,
+                              ),
+                            ],
+                          );
+                        }
+                        return Row(
+                          children: [
+                            Expanded(child: input),
+                            const SizedBox(width: 10),
+                            addButton,
+                          ],
+                        );
+                      },
                     ),
                     if (resolveHint != null) ...[
                       const SizedBox(height: 6),
-                      Text(
-                        resolveHint!,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.error,
-                        ),
-                      ),
+                      Text(resolveHint!, style: TextStyle(color: scheme.error)),
                     ],
                     const Divider(height: 20),
                     Expanded(
@@ -2721,7 +3166,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           : Builder(
                               builder: (context) {
                                 final displayItems = displayedControllers();
-                                return ReorderableListView.builder(
+                                final list = ReorderableListView.builder(
                                   buildDefaultDragHandles: false,
                                   itemCount: displayItems.length,
                                   onReorderItem: (oldIndex, newIndex) {
@@ -2738,73 +3183,95 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     return Padding(
                                       key: ObjectKey(controller),
                                       padding: const EdgeInsets.only(bottom: 8),
-                                      child: Row(
-                                        children: [
-                                          SizedBox(
-                                            width: 36,
-                                            child: Text('${index + 1}'),
+                                      child: Material(
+                                        color: scheme.surfaceContainerLow,
+                                        borderRadius: BorderRadius.circular(14),
+                                        clipBehavior: Clip.antiAlias,
+                                        child: Padding(
+                                          padding: const EdgeInsets.fromLTRB(
+                                            10,
+                                            2,
+                                            2,
+                                            2,
                                           ),
-                                          Expanded(
-                                            child: SpeciesAutocomplete(
-                                              index: quickMarkIndex,
-                                              controller: controller,
-                                              decoration: const InputDecoration(
-                                                isDense: true,
-                                                border: OutlineInputBorder(),
+                                          child: Row(
+                                            children: [
+                                              SizedBox(
+                                                width: 32,
+                                                child: Text('${index + 1}'),
                                               ),
-                                              onChanged: (_) {
-                                                if (autoSort ||
-                                                    resolveHint != null) {
-                                                  setDialogState(() {
-                                                    resolveHint = null;
-                                                  });
-                                                }
-                                              },
-                                            ),
-                                          ),
-                                          if (autoSort)
-                                            IconButton(
-                                              tooltip: '自动排序开启时由使用记录决定顺序',
-                                              onPressed: null,
-                                              icon: const Icon(
-                                                Icons.drag_handle_rounded,
-                                              ),
-                                            )
-                                          else
-                                            ReorderableDragStartListener(
-                                              index: index,
-                                              child: IconButton(
-                                                tooltip: '拖拽排序',
-                                                onPressed: () {},
-                                                icon: const Icon(
-                                                  Icons.drag_handle_rounded,
+                                              Expanded(
+                                                child: SpeciesAutocomplete(
+                                                  index: quickMarkIndex,
+                                                  controller: controller,
+                                                  decoration:
+                                                      const InputDecoration(
+                                                        isDense: true,
+                                                      ),
+                                                  onChanged: (_) {
+                                                    if (autoSort ||
+                                                        resolveHint != null) {
+                                                      setDialogState(() {
+                                                        resolveHint = null;
+                                                      });
+                                                    }
+                                                  },
                                                 ),
                                               ),
-                                            ),
-                                          IconButton(
-                                            tooltip: '删除',
-                                            onPressed: () {
-                                              setDialogState(() {
-                                                final removedIndex =
-                                                    markControllers.indexOf(
-                                                      controller,
+                                              if (autoSort)
+                                                IconButton(
+                                                  tooltip: '自动排序开启时由使用记录决定顺序',
+                                                  onPressed: null,
+                                                  icon: const Icon(
+                                                    Icons.drag_handle_rounded,
+                                                  ),
+                                                )
+                                              else
+                                                ReorderableDragStartListener(
+                                                  index: index,
+                                                  child: IconButton(
+                                                    tooltip: '拖拽排序',
+                                                    onPressed: () {},
+                                                    icon: const Icon(
+                                                      Icons.drag_handle_rounded,
+                                                    ),
+                                                  ),
+                                                ),
+                                              IconButton(
+                                                tooltip: '删除',
+                                                onPressed: () {
+                                                  setDialogState(() {
+                                                    final removedIndex =
+                                                        markControllers.indexOf(
+                                                          controller,
+                                                        );
+                                                    if (removedIndex < 0) {
+                                                      return;
+                                                    }
+                                                    final removed =
+                                                        markControllers
+                                                            .removeAt(
+                                                              removedIndex,
+                                                            );
+                                                    removedMarkControllers.add(
+                                                      removed,
                                                     );
-                                                if (removedIndex < 0) return;
-                                                final removed = markControllers
-                                                    .removeAt(removedIndex);
-                                                removedMarkControllers.add(
-                                                  removed,
-                                                );
-                                              });
-                                            },
-                                            icon: const Icon(
-                                              Icons.delete_outline_rounded,
-                                            ),
+                                                  });
+                                                },
+                                                icon: const Icon(
+                                                  Icons.delete_outline_rounded,
+                                                ),
+                                              ),
+                                            ],
                                           ),
-                                        ],
+                                        ),
                                       ),
                                     );
                                   },
+                                );
+                                return RoundedScrollViewport(
+                                  radius: 14,
+                                  child: list,
                                 );
                               },
                             ),
@@ -2947,6 +3414,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 });
               }
 
+              final scheme = Theme.of(context).colorScheme;
               Widget buildQuantityControls() {
                 final input = TextField(
                   controller: quantityController,
@@ -2955,7 +3423,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   decoration: const InputDecoration(
                     labelText: '数量按钮',
                     isDense: true,
-                    border: OutlineInputBorder(),
                   ),
                   onSubmitted: (_) => setQuantityButton(),
                 );
@@ -3009,76 +3476,99 @@ class _SettingsScreenState extends State<SettingsScreen> {
               }
 
               return AlertDialog(
-                title: const Text('数量按钮'),
+                insetPadding: _settingsDialogInsetPadding(context),
+                title: const NeriDialogTitle(
+                  icon: Icons.format_list_numbered_rounded,
+                  title: '数量按钮',
+                ),
                 content: SizedBox(
                   width: 460,
-                  height: 480,
+                  height: _settingsDialogListHeight(context),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const _MutedText('勾选校验界面右侧数量列要显示的数字按钮。拖拽可调整按钮顺序。'),
                       const SizedBox(height: 8),
-                      buildQuantityControls(),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: buildQuantityControls(),
+                      ),
                       const Divider(height: 20),
                       Expanded(
-                        child: ReorderableListView.builder(
-                          buildDefaultDragHandles: false,
-                          itemCount: items.length,
-                          onReorderItem: (oldIndex, newIndex) {
-                            setDialogState(() {
-                              final item = items.removeAt(oldIndex);
-                              items.insert(newIndex, item);
-                            });
-                          },
-                          itemBuilder: (context, index) {
-                            final quantity = items[index];
-                            final checked = selected.contains(quantity);
-                            return CheckboxListTile(
-                              key: ValueKey('quantity-button-$quantity'),
-                              dense: true,
-                              value: checked,
-                              title: Text(quantity),
-                              contentPadding: EdgeInsets.zero,
-                              controlAffinity: ListTileControlAffinity.leading,
-                              secondary: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  ReorderableDragStartListener(
-                                    index: index,
-                                    child: IconButton(
-                                      tooltip: '拖拽排序',
-                                      onPressed: () {},
-                                      icon: const Icon(
-                                        Icons.drag_handle_rounded,
+                        child: Material(
+                          color: scheme.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(16),
+                          clipBehavior: Clip.antiAlias,
+                          child: ReorderableListView.builder(
+                            buildDefaultDragHandles: false,
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            itemCount: items.length,
+                            onReorderItem: (oldIndex, newIndex) {
+                              setDialogState(() {
+                                final item = items.removeAt(oldIndex);
+                                items.insert(newIndex, item);
+                              });
+                            },
+                            itemBuilder: (context, index) {
+                              final quantity = items[index];
+                              final checked = selected.contains(quantity);
+                              return CheckboxListTile(
+                                key: ValueKey('quantity-button-$quantity'),
+                                dense: true,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                value: checked,
+                                title: Text(quantity),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                                controlAffinity:
+                                    ListTileControlAffinity.leading,
+                                secondary: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    ReorderableDragStartListener(
+                                      index: index,
+                                      child: IconButton(
+                                        tooltip: '拖拽排序',
+                                        onPressed: () {},
+                                        icon: const Icon(
+                                          Icons.drag_handle_rounded,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  IconButton(
-                                    tooltip: '删除',
-                                    onPressed: () {
-                                      setDialogState(() {
-                                        items.removeAt(index);
-                                        selected.remove(quantity);
-                                      });
-                                    },
-                                    icon: const Icon(
-                                      Icons.delete_outline_rounded,
+                                    IconButton(
+                                      tooltip: '删除',
+                                      onPressed: () {
+                                        setDialogState(() {
+                                          items.removeAt(index);
+                                          selected.remove(quantity);
+                                        });
+                                      },
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              ),
-                              onChanged: (value) {
-                                setDialogState(() {
-                                  if (value == true) {
-                                    selected.add(quantity);
-                                  } else {
-                                    selected.remove(quantity);
-                                  }
-                                  quantityController.text = quantity;
-                                });
-                              },
-                            );
-                          },
+                                  ],
+                                ),
+                                onChanged: (value) {
+                                  setDialogState(() {
+                                    if (value == true) {
+                                      selected.add(quantity);
+                                    } else {
+                                      selected.remove(quantity);
+                                    }
+                                    quantityController.text = quantity;
+                                  });
+                                },
+                              );
+                            },
+                          ),
                         ),
                       ),
                     ],
@@ -3115,7 +3605,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Widget _buildExportColumns({bool showDivider = false}) {
+  Widget _buildExportColumns() {
     final selected = _stringList('export_columns');
     final summary = selected.isEmpty
         ? '使用默认列'
@@ -3127,7 +3617,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       title: '导出表格列',
       subtitle: '选择校验数据导出时包含的字段',
       icon: Icons.view_column_rounded,
-      showDivider: showDivider,
+      firstInGroup: true,
       child: SummaryDialogButton(
         summary: summary,
         onPressed: _showExportColumnsDialog,
@@ -3135,12 +3625,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildFavoritePhotoExportMode({bool showDivider = false}) {
+  Widget _buildFavoritePhotoExportMode() {
     return _SettingsPanel(
       title: '同步导出收藏媒体',
       subtitle: '导出校验表格时，选择是否把收藏的照片和视频复制到单独文件夹。',
       icon: Icons.star_rounded,
-      showDivider: showDivider,
       child: _SettingsMenuButton<String>(
         value: _favoritePhotoExportMode(),
         options: const [
@@ -3162,12 +3651,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildExportFormatMode({bool showDivider = false}) {
+  Widget _buildExportFormatMode() {
     return _SettingsPanel(
       title: '导出格式',
       subtitle: '选择校验表格的格式，或在每次导出时询问。',
       icon: Icons.table_view_rounded,
-      showDivider: showDivider,
       child: _SettingsMenuButton<String>(
         value: normalizeExportFormatMode(_string('export_format_mode')),
         options: const [
@@ -3180,12 +3668,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildEmptyPhotoDeleteMode({bool showDivider = false}) {
+  Widget _buildEmptyPhotoDeleteMode() {
     return _SettingsPanel(
       title: '导出后删除空照片',
       subtitle: '导出校验表格成功后，选择是否删除本次结果中标记为空的照片。',
       icon: Icons.delete_sweep_rounded,
-      showDivider: showDivider,
+      lastInGroup: true,
       child: _SettingsMenuButton<String>(
         value: _emptyPhotoDeleteMode(),
         options: const [
@@ -3209,11 +3697,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
         final selected = initialSelection.toSet();
         return StatefulBuilder(
           builder: (context, setDialogState) {
+            final scheme = Theme.of(context).colorScheme;
             return AlertDialog(
-              title: const Text('选择导出表格列'),
+              insetPadding: _settingsDialogInsetPadding(context),
+              title: const NeriDialogTitle(
+                icon: Icons.view_column_rounded,
+                title: '选择导出表格列',
+              ),
               content: SizedBox(
                 width: 460,
-                height: 480,
+                height: _settingsDialogListHeight(context),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -3247,25 +3740,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     const Divider(height: 20),
                     Expanded(
-                      child: ListView.builder(
-                        itemCount: _defaultExportColumns.length,
-                        itemBuilder: (context, index) {
-                          final column = _defaultExportColumns[index];
-                          return CheckboxListTile(
-                            dense: true,
-                            value: selected.contains(column),
-                            title: Text(column),
-                            onChanged: (value) {
-                              setDialogState(() {
-                                if (value == true) {
-                                  selected.add(column);
-                                } else {
-                                  selected.remove(column);
-                                }
-                              });
-                            },
-                          );
-                        },
+                      child: Material(
+                        color: scheme.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(16),
+                        clipBehavior: Clip.antiAlias,
+                        child: ListView.builder(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          itemCount: _defaultExportColumns.length,
+                          itemBuilder: (context, index) {
+                            final column = _defaultExportColumns[index];
+                            return CheckboxListTile(
+                              dense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              value: selected.contains(column),
+                              title: Text(column),
+                              onChanged: (value) {
+                                setDialogState(() {
+                                  if (value == true) {
+                                    selected.add(column);
+                                  } else {
+                                    selected.remove(column);
+                                  }
+                                });
+                              },
+                            );
+                          },
+                        ),
                       ),
                     ),
                   ],
@@ -3309,6 +3814,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 12),
         _SettingsPanel(
           title: '更新通道',
+          firstInGroup: true,
           subtitle: '选择稳定版或预览版更新来源',
           icon: Icons.commit_rounded,
           child: _SettingsMenuButton<String>(
@@ -3338,7 +3844,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: '检查更新',
           subtitle: '立即扫描所选通道的最新 Windows 版本',
           icon: Icons.system_update_alt_rounded,
-          showDivider: false,
+          lastInGroup: true,
           child: Align(
             alignment: Alignment.centerRight,
             child: FilledButton(
@@ -3405,6 +3911,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _scheduleAutoSave();
   }
 
+  void _selectDetectionModel(String? value, {String? mode}) {
+    final settings = widget.settings;
+    final accelerationMode =
+        mode ?? normalizeModelAcceleration(_draft[modelAccelerationSettingKey]);
+    final selectedModel = preferredDetectionModelPath(
+      settings: settings,
+      currentPath: value ?? '',
+      requestedMode: accelerationMode,
+    );
+    final classificationModel = _string('selected_classification_model');
+    final classificationInfo = _modelInfoForPath(
+      settings?.availableClassificationModels ?? const <ModelInfo>[],
+      classificationModel,
+    );
+    final detectionInfo = _modelInfoForPath(
+      detectionModelsForSelection(settings),
+      selectedModel,
+    );
+    final accelerationPreview = resolveModelAccelerationPreview(
+      settings: settings,
+      configuredMode: accelerationMode,
+      selectedModelPath: selectedModel,
+    );
+    final nextVideoMode = _videoModeForAcceleration(
+      videoMode: _string('video_mode', defaultVideoProcessingMode),
+      detection: detectionInfo,
+      classification: classificationInfo,
+      tensorRtActive: accelerationPreview.tensorRtActive,
+    );
+    final clearSpecies =
+        classificationModel.isEmpty &&
+        selectedModel != _string('selected_model');
+    setState(() {
+      _draft[modelAccelerationSettingKey] = accelerationMode;
+      _draft['selected_model'] = selectedModel;
+      _draft['video_mode'] = nextVideoMode;
+      if (clearSpecies) _draft['selected_species_names'] = <String>[];
+      _markDraftChanged();
+    });
+    if (mode == null) {
+      _scheduleAutoSave();
+    } else {
+      // A user can return to Start and submit a job immediately after choosing.
+      unawaited(_save());
+    }
+    if (clearSpecies) _loadModelClassesForSelection();
+  }
+
+  void _selectModelAcceleration(String value) {
+    final mode = normalizeModelAcceleration(value);
+    if (mode == _draft[modelAccelerationSettingKey]) return;
+    _selectDetectionModel(_string('selected_model'), mode: mode);
+  }
+
   void _selectClassificationModel(String? value) {
     final models =
         widget.settings?.availableClassificationModels ?? const <ModelInfo>[];
@@ -3414,18 +3974,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     final modelInfo = _modelInfoForPath(models, value);
     _set('selected_classification_model', value);
-    if (modelInfo?.supportsVideoAll == false &&
-        _string('video_mode') == videoProcessingModeAll) {
-      _set(
-        'video_mode',
-        modelInfo?.supportsVideoFast == false
-            ? videoProcessingModeSkip
-            : videoProcessingModeFast,
-      );
-    }
-    if (modelInfo?.supportsVideoFast == false &&
-        _string('video_mode') == videoProcessingModeFast) {
-      _set('video_mode', videoProcessingModeSkip);
+    final detectionInfo = _modelInfoForPath(
+      detectionModelsForSelection(widget.settings),
+      _string('selected_model'),
+    );
+    final accelerationMode = normalizeModelAcceleration(
+      _draft[modelAccelerationSettingKey],
+    );
+    final accelerationPreview = resolveModelAccelerationPreview(
+      settings: widget.settings,
+      configuredMode: accelerationMode,
+      selectedModelPath: _string('selected_model'),
+    );
+    final nextVideoMode = _videoModeForAcceleration(
+      videoMode: _string('video_mode', defaultVideoProcessingMode),
+      detection: detectionInfo,
+      classification: modelInfo,
+      tensorRtActive: accelerationPreview.tensorRtActive,
+    );
+    if (_string('video_mode') != nextVideoMode) {
+      _set('video_mode', nextVideoMode);
     }
     final sameLearningFamily =
         previousInfo?.learningFamilyId != null &&
@@ -3657,7 +4225,11 @@ class _PreviewCacheLimitDialogState extends State<_PreviewCacheLimitDialog> {
     final valid =
         value != null && value >= 0 && value <= maximumPreviewCacheLimitMb;
     return AlertDialog(
-      title: const Text('扫描缓存容量上限'),
+      insetPadding: _settingsDialogInsetPadding(context),
+      title: const NeriDialogTitle(
+        icon: Icons.storage_rounded,
+        title: '扫描缓存容量上限',
+      ),
       content: SizedBox(
         width: 360,
         child: TextField(
@@ -3669,7 +4241,6 @@ class _PreviewCacheLimitDialogState extends State<_PreviewCacheLimitDialog> {
             labelText: '最大保留大小（MB）',
             helperText: '0表示不保留，最大$maximumPreviewCacheLimitMb MB',
             errorText: valid ? null : '请输入0到$maximumPreviewCacheLimitMb之间的整数',
-            border: const OutlineInputBorder(),
           ),
           onChanged: (_) => setState(() {}),
         ),
@@ -3684,6 +4255,149 @@ class _PreviewCacheLimitDialogState extends State<_PreviewCacheLimitDialog> {
           child: const Text('应用'),
         ),
       ],
+    );
+  }
+}
+
+class _SettingsGuideButton extends StatelessWidget {
+  const _SettingsGuideButton({required this.onPressed, this.expanded = false});
+
+  final VoidCallback? onPressed;
+  final bool expanded;
+
+  @override
+  Widget build(BuildContext context) {
+    if (onPressed == null) return const SizedBox.shrink();
+    final colors = Theme.of(context).colorScheme;
+    return FilledButton.tonalIcon(
+      onPressed: onPressed,
+      style: FilledButton.styleFrom(
+        backgroundColor: colors.surface,
+        foregroundColor: colors.primary,
+        side: BorderSide(color: colors.outlineVariant),
+        minimumSize: expanded ? const Size.fromHeight(48) : const Size(48, 48),
+        padding: EdgeInsets.symmetric(horizontal: expanded ? 20 : 16),
+      ),
+      icon: const Icon(Icons.help_outline_rounded, size: 20),
+      label: const Text('新手指引'),
+    );
+  }
+}
+
+class _SettingsTabs extends StatelessWidget {
+  const _SettingsTabs({
+    required this.sections,
+    required this.selectedIndex,
+    required this.onSelected,
+  });
+
+  final List<(String, IconData, IconData)> sections;
+  final int selectedIndex;
+  final ValueChanged<int> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final labelStyle = theme.textTheme.labelLarge;
+
+    return Row(
+      children: [
+        Expanded(
+          child: RoundedScrollViewport(
+            radius: 24,
+            inset: const EdgeInsets.all(8),
+            child: TabBar(
+              isScrollable: true,
+              tabAlignment: TabAlignment.start,
+              labelPadding: const EdgeInsets.symmetric(horizontal: 16),
+              dividerHeight: 0,
+              indicatorSize: TabBarIndicatorSize.tab,
+              indicator: ShapeDecoration(
+                color: scheme.secondaryContainer,
+                shape: const StadiumBorder(),
+              ),
+              labelColor: scheme.onSecondaryContainer,
+              unselectedLabelColor: scheme.onSurfaceVariant,
+              labelStyle: labelStyle?.copyWith(fontWeight: FontWeight.w700),
+              unselectedLabelStyle: labelStyle,
+              onTap: onSelected,
+              tabs: [
+                for (final (index, section) in sections.indexed)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          index == selectedIndex ? section.$3 : section.$2,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(section.$1),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        PopupMenuButton<int>(
+          tooltip: '切换设置分区',
+          style: IconButton.styleFrom(minimumSize: const Size(48, 48)),
+          icon: const Icon(Icons.expand_more_rounded),
+          initialValue: selectedIndex,
+          onSelected: (index) {
+            DefaultTabController.of(context).animateTo(index);
+            onSelected(index);
+          },
+          itemBuilder: (context) => [
+            for (final (index, section) in sections.indexed)
+              CheckedPopupMenuItem<int>(
+                value: index,
+                checked: index == selectedIndex,
+                child: Text(section.$1),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _MaintenanceActions extends StatelessWidget {
+  const _MaintenanceActions({required this.field, required this.actions});
+
+  final Widget field;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final minWidth = actions.length > 1 ? 440 : 340;
+        if (constraints.maxWidth < minWidth * _settingsTextScale(context)) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              field,
+              const SizedBox(height: 8),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 8,
+                children: actions,
+              ),
+            ],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: field),
+            for (final action in actions) ...[const SizedBox(width: 8), action],
+          ],
+        );
+      },
     );
   }
 }
@@ -3728,13 +4442,14 @@ class _SettingsMenuButton<T> extends StatelessWidget {
     final canOpen = enabled && options.isNotEmpty;
 
     return Align(
-      alignment: Alignment.centerRight,
+      widthFactor: 1,
+      alignment: AlignmentDirectional.centerEnd,
       child: MenuAnchor(
         style: appMenuStyle(context, minWidth: minMenuWidth),
         menuChildren: [
           ConstrainedBox(
             constraints: BoxConstraints(maxHeight: appMenuMaxHeight(context)),
-            child: SingleChildScrollView(
+            child: RoundedScrollViewport.singleChild(
               primary: false,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -3781,22 +4496,36 @@ class _SettingsMenuButton<T> extends StatelessWidget {
                 : null,
             style: TextButton.styleFrom(
               foregroundColor: scheme.primary,
+              backgroundColor: scheme.surfaceContainerLow,
               disabledForegroundColor: scheme.onSurfaceVariant,
-              minimumSize: Size.zero,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
-              alignment: Alignment.centerRight,
+              minimumSize: const Size(48, 48),
+              visualDensity: VisualDensity.standard,
+              shape: const StadiumBorder(),
+              padding: const EdgeInsetsDirectional.fromSTEB(16, 10, 12, 10),
               textStyle: Theme.of(
                 context,
-              ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700),
+              ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
             ),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 320),
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.end,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Icon(
+                    controller.isOpen
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 20,
+                  ),
+                ],
               ),
             ),
           );
@@ -3819,87 +4548,119 @@ class _SettingsPanel extends StatelessWidget {
     required this.subtitle,
     required this.icon,
     required this.child,
-    this.showDivider = true,
+    this.firstInGroup = false,
+    this.lastInGroup = false,
+    this.stackControl = false,
   });
 
   final String title;
   final String subtitle;
   final IconData icon;
   final Widget child;
-  final bool showDivider;
+  final bool firstInGroup;
+  final bool lastInGroup;
+  final bool stackControl;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final scale = _settingsTextScale(context);
+    const outer = Radius.circular(20);
+    const inner = Radius.circular(6);
 
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Column(
-        children: [
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final label = Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(icon, size: 20, color: scheme.primary),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title,
-                          style: textTheme.titleSmall?.copyWith(
-                            color: scheme.primary,
-                            fontWeight: FontWeight.w700,
-                          ),
+      padding: EdgeInsets.only(bottom: lastInGroup ? 0 : 3),
+      child: Material(
+        color: scheme.surface,
+        borderRadius: BorderRadius.vertical(
+          top: firstInGroup ? outer : inner,
+          bottom: lastInGroup ? outer : inner,
+        ),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final narrow = constraints.maxWidth < 420 * scale;
+            final label = Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(icon, size: 22, color: scheme.primary),
+                SizedBox(width: narrow ? 8 : 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          color: scheme.onSurface,
+                          fontWeight: FontWeight.w700,
                         ),
-                        const SizedBox(height: 6),
-                        Text(
-                          subtitle,
-                          style: textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        subtitle,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
-                ],
-              );
+                ),
+              ],
+            );
+            final inlineSwitch = child is Switch;
+            final stacked =
+                stackControl ||
+                constraints.maxWidth < (inlineSwitch ? 260 : 680) * scale;
+            final control = Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: child,
+            );
+            final row = stacked
+                ? Column(children: [label, const SizedBox(height: 12), control])
+                : Row(
+                    children: [
+                      Expanded(flex: 4, child: label),
+                      SizedBox(width: narrow ? 8 : 24),
+                      if (inlineSwitch)
+                        child
+                      else
+                        Expanded(flex: 5, child: control),
+                    ],
+                  );
 
-              if (constraints.maxWidth < 720) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [label, const SizedBox(height: 12), child],
-                );
-              }
-
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(flex: 4, child: label),
-                  const SizedBox(width: 28),
-                  Expanded(
-                    flex: 5,
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: child,
-                    ),
-                  ),
-                ],
-              );
-            },
-          ),
-          if (showDivider)
-            Padding(
-              padding: const EdgeInsets.only(top: 16),
-              child: Divider(height: 1, color: scheme.outlineVariant),
-            ),
-        ],
+            return Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: narrow ? 12 : 18,
+                vertical: 16,
+              ),
+              child: inlineSwitch ? MergeSemantics(child: row) : row,
+            );
+          },
+        ),
       ),
     );
   }
+}
+
+double _settingsTextScale(BuildContext context) {
+  return math.max(1.0, MediaQuery.textScalerOf(context).scale(14) / 14);
+}
+
+EdgeInsets _settingsDialogInsetPadding(BuildContext context) {
+  final compact = MediaQuery.sizeOf(context).width < 520;
+  return EdgeInsets.symmetric(horizontal: compact ? 16 : 32, vertical: 24);
+}
+
+double _settingsDialogListHeight(
+  BuildContext context, {
+  double preferred = 460,
+  double minimum = 220,
+}) {
+  final media = MediaQuery.of(context);
+  final available =
+      media.size.height - media.padding.vertical - media.viewInsets.bottom;
+  return math.min(preferred, math.max(minimum, available * 0.56));
 }
 
 class _LabeledSlider extends StatelessWidget {
@@ -3912,6 +4673,7 @@ class _LabeledSlider extends StatelessWidget {
     required this.onChanged,
     this.valueLabel,
     this.valueLabelWidth = 56,
+    this.stacked = false,
     this.enabled = true,
   });
 
@@ -3923,32 +4685,65 @@ class _LabeledSlider extends StatelessWidget {
   final ValueChanged<double> onChanged;
   final String? valueLabel;
   final double valueLabelWidth;
+  final bool stacked;
   final bool enabled;
 
   @override
   Widget build(BuildContext context) {
     final display = valueLabel ?? value.toStringAsFixed(2);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          SizedBox(width: 110, child: Text(label)),
-          Expanded(
-            child: Slider(
-              value: value.clamp(min, max).toDouble(),
-              min: min,
-              max: max,
-              divisions: divisions,
-              label: display,
-              onChanged: enabled ? onChanged : null,
-            ),
-          ),
-          SizedBox(
-            width: valueLabelWidth,
-            child: Text(display, textAlign: TextAlign.end),
-          ),
-        ],
+    final theme = Theme.of(context);
+    final scale = _settingsTextScale(context);
+    final valueText = Text(
+      display,
+      textAlign: TextAlign.end,
+      style: theme.textTheme.labelLarge?.copyWith(
+        color: enabled
+            ? theme.colorScheme.primary
+            : theme.colorScheme.onSurfaceVariant,
+        fontWeight: FontWeight.w700,
       ),
+    );
+    final slider = Semantics(
+      label: label,
+      child: Slider(
+        value: value.clamp(min, max).toDouble(),
+        min: min,
+        max: max,
+        divisions: divisions,
+        label: display,
+        semanticFormatterCallback: (_) => display,
+        onChanged: enabled ? onChanged : null,
+      ),
+    );
+    final vertical = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          children: [Text(label), valueText],
+        ),
+        slider,
+      ],
+    );
+    // A scrollable AlertDialog measures intrinsic height before layout.
+    if (stacked) return vertical;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final labelWidth = 110 * scale;
+        final numberWidth = valueLabelWidth * scale;
+        if (constraints.maxWidth < labelWidth + numberWidth + 150) {
+          return vertical;
+        }
+        return Row(
+          children: [
+            SizedBox(width: labelWidth, child: Text(label)),
+            Expanded(child: slider),
+            SizedBox(width: numberWidth, child: valueText),
+          ],
+        );
+      },
     );
   }
 }
@@ -3968,35 +4763,59 @@ class _AppearanceControls extends StatelessWidget {
       valueListenable: themeNotifier,
       builder: (context, settings, _) {
         final paletteDisabled = settings.useDynamicColor;
+        final scheme = Theme.of(context).colorScheme;
+        final scale = _settingsTextScale(context);
+
+        void updateTheme(ThemeSettings next) {
+          HapticFeedback.lightImpact();
+          onUpdateTheme(next);
+        }
+
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _SettingsPanel(
+              firstInGroup: true,
               title: '主题模式',
               subtitle: '选择浅色、深色或跟随系统',
               icon: Icons.brightness_6_rounded,
-              child: SegmentedButton<ThemeMode>(
-                segments: const [
-                  ButtonSegment(
-                    value: ThemeMode.light,
-                    icon: Icon(Icons.light_mode_rounded),
-                    label: Text('浅色'),
-                  ),
-                  ButtonSegment(
-                    value: ThemeMode.dark,
-                    icon: Icon(Icons.dark_mode_rounded),
-                    label: Text('深色'),
-                  ),
-                  ButtonSegment(
-                    value: ThemeMode.system,
-                    icon: Icon(Icons.brightness_auto_rounded),
-                    label: Text('自动'),
-                  ),
-                ],
-                selected: {settings.themeMode},
-                onSelectionChanged: (selection) {
-                  if (selection.isEmpty) return;
-                  onUpdateTheme(settings.copyWith(themeMode: selection.first));
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  return SegmentedButton<ThemeMode>(
+                    direction: constraints.maxWidth < 320 * scale
+                        ? Axis.vertical
+                        : Axis.horizontal,
+                    style: SegmentedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      visualDensity: VisualDensity.standard,
+                      selectedBackgroundColor: scheme.secondaryContainer,
+                      selectedForegroundColor: scheme.onSecondaryContainer,
+                    ),
+                    segments: const [
+                      ButtonSegment(
+                        value: ThemeMode.light,
+                        icon: Icon(Icons.light_mode_rounded),
+                        label: Text('浅色'),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.dark,
+                        icon: Icon(Icons.dark_mode_rounded),
+                        label: Text('深色'),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.system,
+                        icon: Icon(Icons.brightness_auto_rounded),
+                        label: Text('自动'),
+                      ),
+                    ],
+                    selected: {settings.themeMode},
+                    onSelectionChanged: (selection) {
+                      if (selection.isEmpty) return;
+                      updateTheme(
+                        settings.copyWith(themeMode: selection.first),
+                      );
+                    },
+                  );
                 },
               ),
             ),
@@ -4004,42 +4823,49 @@ class _AppearanceControls extends StatelessWidget {
               title: '使用系统动态颜色',
               subtitle: '开启后调色板由系统主题接管',
               icon: Icons.color_lens_rounded,
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Switch(
-                  value: settings.useDynamicColor,
-                  onChanged: (value) =>
-                      onUpdateTheme(settings.copyWith(useDynamicColor: value)),
-                ),
+              child: Switch(
+                value: settings.useDynamicColor,
+                onChanged: (value) =>
+                    updateTheme(settings.copyWith(useDynamicColor: value)),
               ),
             ),
             _SettingsPanel(
               title: paletteDisabled ? '调色板已由系统接管' : '调色板',
               subtitle: '选择应用主色调',
               icon: Icons.palette_rounded,
-              showDivider: false,
-              child: Wrap(
-                alignment: WrapAlignment.end,
-                spacing: 12,
-                runSpacing: 12,
-                children: kSeedColorOptions.map((option) {
-                  final selected =
-                      !paletteDisabled &&
-                      settings.seedColor.toARGB32() == option.color.toARGB32();
-                  return Tooltip(
-                    message: option.label,
-                    child: _ColorSwatch(
-                      color: option.color,
-                      selected: selected,
-                      disabled: paletteDisabled,
-                      onTap: paletteDisabled
-                          ? null
-                          : () => onUpdateTheme(
-                              settings.copyWith(seedColor: option.color),
-                            ),
-                    ),
+              lastInGroup: true,
+              stackControl: true,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  const gap = 8.0;
+                  final width = constraints.maxWidth;
+                  final columns = ((width + gap) / (92 * scale + gap))
+                      .floor()
+                      .clamp(1, kSeedColorOptions.length);
+                  final tileWidth = (width - (columns - 1) * gap) / columns;
+                  return Wrap(
+                    spacing: gap,
+                    runSpacing: gap,
+                    children: [
+                      for (final option in kSeedColorOptions)
+                        SizedBox(
+                          width: tileWidth,
+                          child: _ColorSwatch(
+                            option: option,
+                            selected:
+                                !paletteDisabled &&
+                                settings.seedColor.toARGB32() ==
+                                    option.color.toARGB32(),
+                            onTap: paletteDisabled
+                                ? null
+                                : () => updateTheme(
+                                    settings.copyWith(seedColor: option.color),
+                                  ),
+                          ),
+                        ),
+                    ],
                   );
-                }).toList(),
+                },
               ),
             ),
           ],
@@ -4220,20 +5046,35 @@ class _DebugInfoPanelState extends State<_DebugInfoPanel> {
   Future<void> _simulateFrontendCrash() async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('模拟前端崩溃'),
-        content: const Text('前端进程会以非零退出码结束，程序将记录日志并在重启后显示崩溃原因。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
+      builder: (context) {
+        final scheme = Theme.of(context).colorScheme;
+        return AlertDialog(
+          insetPadding: _settingsDialogInsetPadding(context),
+          title: const NeriDialogTitle(
+            icon: Icons.desktop_windows_outlined,
+            title: '模拟前端崩溃',
+            danger: true,
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('模拟崩溃'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: const Text('前端进程会以非零退出码结束，程序将记录日志并在重启后显示崩溃原因。'),
           ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: scheme.error,
+                foregroundColor: scheme.onError,
+              ),
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('模拟崩溃'),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
 
@@ -4252,20 +5093,35 @@ class _DebugInfoPanelState extends State<_DebugInfoPanel> {
     if (_simulatingBackendCrash) return;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('模拟后端崩溃'),
-        content: const Text('Python 后端会以非零退出码结束，程序将记录日志并显示崩溃原因。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
+      builder: (context) {
+        final scheme = Theme.of(context).colorScheme;
+        return AlertDialog(
+          insetPadding: _settingsDialogInsetPadding(context),
+          title: const NeriDialogTitle(
+            icon: Icons.dns_outlined,
+            title: '模拟后端崩溃',
+            danger: true,
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('模拟崩溃'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: const Text('Python 后端会以非零退出码结束，程序将记录日志并显示崩溃原因。'),
           ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: scheme.error,
+                foregroundColor: scheme.onError,
+              ),
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('模拟崩溃'),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
 
@@ -4296,172 +5152,460 @@ class _DebugInfoPanelState extends State<_DebugInfoPanel> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final missing =
-        widget.settings?.missingYoloDependencies ?? const <String>[];
-    final dependenciesLabel = missing.isEmpty ? '完整' : missing.join('、');
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          value: true,
-          onChanged: widget.debugModeSaving ? null : widget.onDebugModeChanged,
-          secondary: const Icon(Icons.bug_report_rounded),
-          title: const Text('调试模式'),
-          subtitle: const Text('已开启'),
-        ),
-        Divider(height: 1, color: scheme.outlineVariant),
-        const SizedBox(height: 12),
-        _DebugFactRow(label: '后端地址', value: widget.apiClient.baseUrl),
-        _DebugFactRow(
-          label: '运行平台',
-          value:
-              '${Platform.operatingSystem} ${Platform.operatingSystemVersion}',
-        ),
-        _DebugFactRow(label: '前端版本', value: frontendVersion),
-        FutureBuilder<RuntimeDiagnostics>(
-          future: _runtimeFuture,
-          builder: (context, snapshot) {
-            final fallback = widget.settings?.appVersion ?? '';
-            final value = switch (snapshot.connectionState) {
-              ConnectionState.done when snapshot.hasData =>
-                snapshot.data!.backendVersion.isNotEmpty
-                    ? snapshot.data!.backendVersion
-                    : fallback,
-              ConnectionState.done when snapshot.hasError =>
-                fallback.isEmpty ? '读取失败：${snapshot.error}' : fallback,
-              _ => fallback.isEmpty ? '正在读取后端版本...' : fallback,
-            };
-            return _DebugFactRow(label: '后端版本', value: value);
-          },
-        ),
-        FutureBuilder<RuntimeDiagnostics>(
-          future: _runtimeFuture,
-          builder: (context, snapshot) {
-            final value = switch (snapshot.connectionState) {
-              ConnectionState.done when snapshot.hasData => _runtimeGpuStatus(
-                snapshot.data!,
-              ),
-              ConnectionState.done when snapshot.hasError =>
-                '读取失败：${snapshot.error}',
-              _ => '正在读取显卡与 PyTorch 信息...',
-            };
-            return _DebugFactRow(
-              label: 'GPU 状态',
-              value: value,
-              trailing: IconButton(
-                tooltip: '刷新',
-                onPressed: _refreshRuntime,
-                icon: const Icon(Icons.refresh_rounded),
-              ),
-            );
-          },
-        ),
-        _DebugFactRow(label: 'YOLO 依赖', value: dependenciesLabel),
-        if (widget.dinoRuntimeDetails case final details?)
-          _DebugFactRow(label: '联合模型运行环境', value: details),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return SettingsSection(
+      title: '调试模式',
+      icon: Icons.bug_report_rounded,
+      subtitle: '查看系统与模型环境，收集故障排查信息',
+      grouped: false,
+      action: MergeSemantics(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            FilledButton.tonalIcon(
-              onPressed: _copyDebugInfo,
-              icon: const Icon(Icons.content_copy_rounded),
-              label: const Text('复制调试信息'),
+            Text(
+              widget.debugModeSaving ? '正在保存' : '已开启',
+              style: theme.textTheme.labelLarge,
             ),
-            OutlinedButton.icon(
-              onPressed: () => _showInstalledPackages(context),
-              icon: const Icon(Icons.inventory_2_outlined),
-              label: const Text('已安装库'),
+            const SizedBox(width: 8),
+            Semantics(
+              label: '调试模式',
+              child: Switch(
+                value: true,
+                onChanged: widget.debugModeSaving
+                    ? null
+                    : widget.onDebugModeChanged,
+              ),
             ),
-            OutlinedButton.icon(
-              onPressed: () => _showSoftwareLogs(context),
-              icon: const Icon(Icons.receipt_long_outlined),
-              label: const Text('软件日志'),
+          ],
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          FutureBuilder<RuntimeDiagnostics>(
+            future: _runtimeFuture,
+            builder: (context, snapshot) {
+              final fallback = widget.settings?.appVersion ?? '';
+              final backend = snapshot.data?.backendVersion ?? '';
+              final version = backend.isNotEmpty
+                  ? backend
+                  : fallback.isNotEmpty
+                  ? fallback
+                  : snapshot.hasError
+                  ? '读取失败'
+                  : '正在读取…';
+              final system = _DebugCard(
+                title: '系统信息',
+                icon: Icons.computer_rounded,
+                children: [
+                  _DebugFactRow(label: '前端版本', value: frontendVersion),
+                  _DebugFactRow(label: '后端版本', value: version),
+                  _DebugFactRow(label: '后端地址', value: widget.apiClient.baseUrl),
+                  _DebugFactRow(
+                    label: '运行平台',
+                    value: Platform.operatingSystemVersion,
+                  ),
+                ],
+              );
+              final hardware = _hardwareCard(context, snapshot);
+              return LayoutBuilder(
+                builder: (context, constraints) {
+                  if (constraints.maxWidth <
+                      680 * _settingsTextScale(context)) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [system, const SizedBox(height: 12), hardware],
+                    );
+                  }
+                  return IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(child: system),
+                        const SizedBox(width: 12),
+                        Expanded(child: hardware),
+                      ],
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+          if (widget.dinoRuntimeDetails case final details?) ...[
+            const SizedBox(height: 12),
+            _DebugCard(
+              title: '联合模型运行环境',
+              icon: Icons.hub_rounded,
+              children: [
+                SelectableText(
+                  details,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    height: 1.55,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
             ),
-            OutlinedButton.icon(
-              onPressed: () => showDialog<void>(
-                context: context,
-                builder: (_) => TrainingUploadDebugDialog(
-                  apiClient: widget.apiClient,
-                  onShowMessage: widget.onShowMessage,
+          ],
+          const SizedBox(height: 20),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              Text(
+                '诊断工具',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.bold,
                 ),
               ),
-              icon: const Icon(Icons.cloud_upload_outlined),
-              label: const Text('上传详细设置'),
-            ),
-          ],
+              FilledButton.tonalIcon(
+                onPressed: _copyDebugInfo,
+                icon: const Icon(Icons.content_copy_rounded, size: 18),
+                label: const Text('复制调试信息'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _tools(context),
+          const SizedBox(height: 16),
+          _crashTesting(context),
+        ],
+      ),
+    );
+  }
+
+  Widget _hardwareCard(
+    BuildContext context,
+    AsyncSnapshot<RuntimeDiagnostics> snapshot,
+  ) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final runtime = snapshot.data;
+    final loading = snapshot.connectionState != ConnectionState.done;
+    final missing = widget.settings?.missingYoloDependencies;
+    final devices = runtime == null
+        ? const <String>[]
+        : runtime.gpuDevices.isNotEmpty
+        ? runtime.gpuDevices
+        : runtime.hardwareGpus;
+    final error = runtime?.error?.trim() ?? '';
+    final cuda = runtime?.pytorchCudaVersion ?? '';
+    final version = runtime?.pytorchVersion ?? '';
+    final available = runtime?.gpuAvailable == true;
+    return _DebugCard(
+      title: '计算环境',
+      icon: Icons.memory_rounded,
+      trailing: IconButton(
+        tooltip: '刷新',
+        visualDensity: VisualDensity.compact,
+        color: colors.onSurfaceVariant,
+        onPressed: loading ? null : _refreshRuntime,
+        icon: const Icon(Icons.refresh_rounded, size: 21),
+      ),
+      children: [
+        if (loading)
+          const LinearProgressIndicator()
+        else if (snapshot.hasError)
+          SelectableText(
+            '读取失败：${snapshot.error}',
+            style: theme.textTheme.bodyMedium?.copyWith(color: colors.error),
+          )
+        else if (runtime != null) ...[
+          _DebugFactRow(
+            label: 'GPU 状态',
+            value: available ? '可用' : '不可用',
+            icon: available
+                ? Icons.check_circle_rounded
+                : Icons.info_outline_rounded,
+          ),
+          _DebugFactRow(
+            label: 'PyTorch',
+            value: !runtime.pytorchInstalled
+                ? '未安装'
+                : [
+                    version.isEmpty ? '已安装' : version,
+                    if (cuda.isNotEmpty) 'CUDA $cuda',
+                  ].join('  ·  '),
+          ),
+        ],
+        _DebugFactRow(
+          label: 'YOLO 依赖',
+          value: missing == null
+              ? '未读取'
+              : missing.isEmpty
+              ? '完整'
+              : '缺少 ${missing.join('、')}',
         ),
-        const SizedBox(height: 12),
-        Divider(height: 1, color: scheme.outlineVariant),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            OutlinedButton.icon(
-              onPressed: _simulateFrontendCrash,
-              icon: const Icon(Icons.warning_amber_rounded),
-              label: const Text('模拟前端崩溃'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _simulatingBackendCrash ? null : _simulateBackendCrash,
-              icon: _simulatingBackendCrash
-                  ? const SettingsProgressIndicator()
-                  : const Icon(Icons.dangerous_outlined),
-              label: const Text('模拟后端崩溃'),
-            ),
-          ],
-        ),
+        if (!loading && runtime != null)
+          _DebugDetails(devices: devices, error: error),
       ],
+    );
+  }
+
+  Widget _tools(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final tools = [
+      (
+        '已安装库',
+        Icons.inventory_2_outlined,
+        () => _showInstalledPackages(context),
+      ),
+      ('软件日志', Icons.receipt_long_outlined, () => _showSoftwareLogs(context)),
+      (
+        '上传详细设置',
+        Icons.cloud_upload_outlined,
+        () => showDialog<void>(
+          context: context,
+          builder: (_) => TrainingUploadDebugDialog(
+            apiClient: widget.apiClient,
+            onShowMessage: widget.onShowMessage,
+          ),
+        ),
+      ),
+    ];
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final stacked =
+            constraints.maxWidth < 578 * _settingsTextScale(context);
+        BorderRadius corners(int index) {
+          final start = Radius.circular(index == 0 ? 20 : 6);
+          final end = Radius.circular(index == tools.length - 1 ? 20 : 6);
+          return stacked
+              ? BorderRadius.vertical(top: start, bottom: end)
+              : BorderRadius.horizontal(left: start, right: end);
+        }
+
+        return Flex(
+          direction: stacked ? Axis.vertical : Axis.horizontal,
+          mainAxisSize: MainAxisSize.min,
+          spacing: 4,
+          children: [
+            for (final (index, (label, icon, onTap)) in tools.indexed)
+              Flexible(
+                flex: stacked ? 0 : 1,
+                child: Material(
+                  color: colors.surfaceContainerLow,
+                  borderRadius: corners(index),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: onTap,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 18,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(icon, color: colors.primary, size: 22),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              label,
+                              style: Theme.of(context).textTheme.titleSmall,
+                            ),
+                          ),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            color: colors.onSurfaceVariant,
+                            size: 20,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _crashTesting(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final style = OutlinedButton.styleFrom(foregroundColor: colors.error);
+    return Material(
+      color: colors.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(20),
+      clipBehavior: Clip.antiAlias,
+      child: ExpansionTile(
+        shape: const RoundedRectangleBorder(),
+        collapsedShape: const RoundedRectangleBorder(),
+        tilePadding: const EdgeInsets.symmetric(horizontal: 14),
+        leading: Icon(Icons.warning_amber_rounded, color: colors.error),
+        title: Text(
+          '崩溃测试',
+          style: theme.textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        expandedAlignment: Alignment.centerLeft,
+        childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                style: style,
+                onPressed: _simulateFrontendCrash,
+                icon: const Icon(Icons.desktop_windows_outlined),
+                label: const Text('模拟前端崩溃'),
+              ),
+              OutlinedButton.icon(
+                style: style,
+                onPressed: _simulatingBackendCrash
+                    ? null
+                    : _simulateBackendCrash,
+                icon: _simulatingBackendCrash
+                    ? const SettingsProgressIndicator()
+                    : const Icon(Icons.dns_outlined),
+                label: const Text('模拟后端崩溃'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DebugCard extends StatelessWidget {
+  const _DebugCard({
+    required this.title,
+    required this.icon,
+    required this.children,
+    this.trailing,
+  });
+  final String title;
+  final IconData icon;
+  final List<Widget> children;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 40),
+              child: Row(
+                children: [
+                  Icon(icon, size: 21, color: theme.colorScheme.primary),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  if (trailing != null) trailing!,
+                ],
+              ),
+            ),
+            const SizedBox(height: 6),
+            ...children,
+          ],
+        ),
+      ),
     );
   }
 }
 
 class _DebugFactRow extends StatelessWidget {
-  const _DebugFactRow({
-    required this.label,
-    required this.value,
-    this.trailing,
-  });
-
+  const _DebugFactRow({required this.label, required this.value, this.icon});
   final String label;
   final String value;
-  final Widget? trailing;
+  final IconData? icon;
 
   @override
   Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    final scheme = Theme.of(context).colorScheme;
-
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
+      padding: const EdgeInsets.symmetric(vertical: 5),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 96,
+            width: 86 * _settingsTextScale(context),
             child: Text(
               label,
-              style: textTheme.bodyMedium?.copyWith(
-                color: scheme.onSurfaceVariant,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: colors.onSurfaceVariant,
               ),
             ),
           ),
+          if (icon != null) ...[
+            Icon(icon, size: 18, color: colors.primary),
+            const SizedBox(width: 5),
+          ],
           Expanded(
             child: SelectableText(
               value,
-              style: textTheme.bodyMedium?.copyWith(
+              style: theme.textTheme.bodyMedium?.copyWith(
                 fontWeight: FontWeight.w600,
               ),
             ),
           ),
-          if (trailing != null) ...[const SizedBox(width: 8), trailing!],
         ],
       ),
+    );
+  }
+}
+
+class _DebugDetails extends StatefulWidget {
+  const _DebugDetails({required this.devices, required this.error});
+  final List<String> devices;
+  final String error;
+
+  @override
+  State<_DebugDetails> createState() => _DebugDetailsState();
+}
+
+class _DebugDetailsState extends State<_DebugDetails> {
+  bool expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextButton.icon(
+          onPressed: () => setState(() => expanded = !expanded),
+          icon: Icon(
+            expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+          ),
+          label: const Text('设备与诊断'),
+          style: TextButton.styleFrom(
+            foregroundColor: theme.colorScheme.primary,
+            padding: EdgeInsets.zero,
+            minimumSize: const Size(48, 40),
+          ),
+        ),
+        if (expanded)
+          SelectableText(
+            [
+              if (widget.devices.isEmpty) '未读取到显卡信息',
+              ...widget.devices,
+              if (widget.error.isNotEmpty) '诊断信息：${widget.error}',
+            ].join('\n'),
+            style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
+          ),
+      ],
     );
   }
 }
@@ -4499,11 +5643,16 @@ class _InstalledPackagesDialogState extends State<_InstalledPackagesDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return AlertDialog(
-      title: const Text('已安装库'),
+      insetPadding: _settingsDialogInsetPadding(context),
+      title: const NeriDialogTitle(
+        icon: Icons.inventory_2_rounded,
+        title: '已安装库',
+      ),
       content: SizedBox(
         width: 560,
-        height: 520,
+        height: _settingsDialogListHeight(context, preferred: 520),
         child: FutureBuilder<List<InstalledPackageInfo>>(
           future: _packagesFuture,
           builder: (context, snapshot) {
@@ -4530,7 +5679,14 @@ class _InstalledPackagesDialogState extends State<_InstalledPackagesDialog> {
               children: [
                 Row(
                   children: [
-                    Expanded(child: Text('${packages.length} 个库')),
+                    Expanded(
+                      child: Text(
+                        '${packages.length} 个库',
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
                     TextButton.icon(
                       onPressed: () => _copyPackages(packages),
                       icon: const Icon(Icons.copy_rounded),
@@ -4540,22 +5696,35 @@ class _InstalledPackagesDialogState extends State<_InstalledPackagesDialog> {
                 ),
                 const SizedBox(height: 8),
                 Expanded(
-                  child: ListView.separated(
-                    itemCount: packages.length,
-                    separatorBuilder: (_, _) => const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final package = packages[index];
-                      return ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(
-                          package.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: SelectableText(package.version),
-                      );
-                    },
+                  child: Material(
+                    color: scheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(16),
+                    clipBehavior: Clip.antiAlias,
+                    child: ListView.separated(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      itemCount: packages.length,
+                      separatorBuilder: (_, _) => Divider(
+                        height: 1,
+                        indent: 12,
+                        endIndent: 12,
+                        color: scheme.outlineVariant.withValues(alpha: 0.5),
+                      ),
+                      itemBuilder: (context, index) {
+                        final package = packages[index];
+                        return ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                          ),
+                          title: Text(
+                            package.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: SelectableText(package.version),
+                        );
+                      },
+                    ),
                   ),
                 ),
               ],
@@ -4638,11 +5807,16 @@ class _SoftwareLogsDialogState extends State<_SoftwareLogsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return AlertDialog(
-      title: const Text('软件日志'),
+      insetPadding: _settingsDialogInsetPadding(context),
+      title: const NeriDialogTitle(
+        icon: Icons.receipt_long_rounded,
+        title: '软件日志',
+      ),
       content: SizedBox(
         width: 820,
-        height: 560,
+        height: _settingsDialogListHeight(context, preferred: 560),
         child: FutureBuilder<List<DebugLogInfo>>(
           future: _logsFuture,
           builder: (context, snapshot) {
@@ -4671,33 +5845,72 @@ class _SoftwareLogsDialogState extends State<_SoftwareLogsDialog> {
               });
             }
 
-            return Row(
-              children: [
-                SizedBox(
-                  width: 260,
-                  child: ListView.separated(
-                    itemCount: logs.length,
-                    separatorBuilder: (_, _) => const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final log = logs[index];
-                      return ListTile(
-                        dense: true,
-                        selected: log.path == _selectedLog?.path,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(
-                          log.name,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(_formatBytes(log.sizeBytes)),
-                        onTap: () => _selectLog(log),
-                      );
-                    },
-                  ),
+            final logList = Material(
+              color: scheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(16),
+              clipBehavior: Clip.antiAlias,
+              child: ListView.separated(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                itemCount: logs.length,
+                separatorBuilder: (_, _) => Divider(
+                  height: 1,
+                  indent: 12,
+                  endIndent: 12,
+                  color: scheme.outlineVariant.withValues(alpha: 0.5),
                 ),
-                const VerticalDivider(width: 24),
-                Expanded(child: _buildSelectedLogContent()),
-              ],
+                itemBuilder: (context, index) {
+                  final log = logs[index];
+                  return ListTile(
+                    dense: true,
+                    selected: log.path == _selectedLog?.path,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                    title: Text(
+                      log.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(_formatBytes(log.sizeBytes)),
+                    onTap: () => _selectLog(log),
+                  );
+                },
+              ),
+            );
+            final contentPane = Container(
+              padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: _buildSelectedLogContent(),
+            );
+            return LayoutBuilder(
+              builder: (context, constraints) {
+                final stacked =
+                    constraints.maxWidth < 560 * _settingsTextScale(context);
+                if (stacked) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(
+                        height: math.min(150.0, constraints.maxHeight * 0.34),
+                        child: logList,
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(child: contentPane),
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    SizedBox(width: 260, child: logList),
+                    const SizedBox(width: 12),
+                    Expanded(child: contentPane),
+                  ],
+                );
+              },
             );
           },
         ),
@@ -4836,27 +6049,55 @@ class _SelectedLogHeader extends StatelessWidget {
           style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
         ),
         const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            FilledButton.tonalIcon(
-              onPressed: onPreview,
-              icon: const Icon(Icons.segment_rounded),
-              label: const Text('预览尾部'),
-            ),
-            OutlinedButton.icon(
-              onPressed: onOpenExternal,
-              icon: const Icon(Icons.open_in_new_rounded),
-              label: const Text('用系统打开'),
-            ),
-            if (onCopy != null)
-              TextButton.icon(
-                onPressed: onCopy,
-                icon: const Icon(Icons.copy_rounded),
-                label: const Text('复制预览'),
-              ),
-          ],
+        LayoutBuilder(
+          builder: (context, constraints) {
+            if (constraints.maxWidth < 360 * _settingsTextScale(context)) {
+              return Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  IconButton.filledTonal(
+                    tooltip: '预览尾部',
+                    onPressed: onPreview,
+                    icon: const Icon(Icons.segment_rounded),
+                  ),
+                  IconButton.outlined(
+                    tooltip: '用系统打开',
+                    onPressed: onOpenExternal,
+                    icon: const Icon(Icons.open_in_new_rounded),
+                  ),
+                  if (onCopy != null)
+                    IconButton(
+                      tooltip: '复制预览',
+                      onPressed: onCopy,
+                      icon: const Icon(Icons.copy_rounded),
+                    ),
+                ],
+              );
+            }
+            return Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: onPreview,
+                  icon: const Icon(Icons.segment_rounded),
+                  label: const Text('预览尾部'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: onOpenExternal,
+                  icon: const Icon(Icons.open_in_new_rounded),
+                  label: const Text('用系统打开'),
+                ),
+                if (onCopy != null)
+                  TextButton.icon(
+                    onPressed: onCopy,
+                    icon: const Icon(Icons.copy_rounded),
+                    label: const Text('复制预览'),
+                  ),
+              ],
+            );
+          },
         ),
       ],
     );
@@ -4876,9 +6117,19 @@ class _DebugDialogMessage extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 32, color: scheme.onSurfaceVariant),
+          NeriEmblem(icon, size: 44),
           const SizedBox(height: 12),
-          Text(message, textAlign: TextAlign.center),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
+            child: Text(
+              message,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+                height: 1.5,
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -4998,6 +6249,10 @@ class _AboutInfoState extends State<_AboutInfo> {
         ),
         Card.outlined(
           margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
           child: Column(
             children: [
               ListTile(
@@ -5108,152 +6363,141 @@ class _MutedText extends StatelessWidget {
 
 class _ColorSwatch extends StatelessWidget {
   const _ColorSwatch({
-    required this.color,
+    required this.option,
     required this.selected,
-    required this.disabled,
     required this.onTap,
   });
 
-  final Color color;
+  final SeedColorOption option;
   final bool selected;
-  final bool disabled;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = ColorScheme.fromSeed(
-      seedColor: color,
+    final scheme = theme.colorScheme;
+    final preview = ColorScheme.fromSeed(
+      seedColor: option.color,
       brightness: theme.brightness,
     );
-    final tileColor = selected
-        ? Color.alphaBlend(
-            scheme.primary.withValues(alpha: 0.10),
-            theme.colorScheme.surface,
-          )
-        : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5);
-    final checkColor =
-        ThemeData.estimateBrightnessForColor(scheme.primary) == Brightness.dark
-        ? Colors.white
-        : theme.colorScheme.onSurface;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
 
-    return GestureDetector(
-      onTap: onTap,
-      child: TweenAnimationBuilder<double>(
-        tween: Tween<double>(end: selected ? 1 : 0),
-        duration: const Duration(milliseconds: 260),
-        curve: Curves.easeOutBack,
-        builder: (context, selectedAmount, _) {
-          final selectedProgress = selectedAmount.clamp(0.0, 1.0).toDouble();
-          final ringAlpha = (0.12 + selectedProgress * 0.18)
-              .clamp(0.0, 1.0)
-              .toDouble();
-          final palette = Transform.scale(
-            scale: 1 + selectedProgress * 0.08,
-            child: SizedBox(
-              width: 46,
-              height: 46,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  CustomPaint(
-                    size: const Size.square(46),
-                    painter: _PaletteCirclePainter(scheme),
-                  ),
-                  Opacity(
-                    opacity: selectedProgress,
-                    child: Transform.scale(
-                      scale: 0.72 + selectedProgress * 0.28,
-                      child: Container(
-                        width: 29,
-                        height: 29,
-                        decoration: BoxDecoration(
-                          color: Color.alphaBlend(
-                            scheme.primary.withValues(alpha: 0.08),
-                            theme.colorScheme.surface,
+    return Semantics(
+      selected: selected,
+      inMutuallyExclusiveGroup: true,
+      child: Tooltip(
+        message: option.label,
+        excludeFromSemantics: true,
+        child: TextButton(
+          onPressed: onTap,
+          style: TextButton.styleFrom(
+            foregroundColor: selected
+                ? scheme.onSecondaryContainer
+                : scheme.onSurfaceVariant,
+            backgroundColor: selected
+                ? scheme.secondaryContainer
+                : scheme.surfaceContainerLow,
+            disabledBackgroundColor: scheme.surfaceContainerLow,
+            minimumSize: const Size(48, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(selected ? 24 : 14),
+            ),
+            animationDuration: reduceMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 220),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AnimatedScale(
+                scale: selected ? 1.08 : 1,
+                duration: reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 320),
+                curve: const Cubic(0.34, 1.56, 0.64, 1),
+                child: Opacity(
+                  opacity: onTap == null ? 0.38 : 1,
+                  child: SizedBox(
+                    width: 64,
+                    height: 42,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        CustomPaint(painter: _PaletteLandscapePainter(preview)),
+                        if (selected)
+                          Align(
+                            alignment: AlignmentDirectional.bottomEnd,
+                            child: CircleAvatar(
+                              radius: 11,
+                              backgroundColor: scheme.primary,
+                              foregroundColor: scheme.onPrimary,
+                              child: const Icon(Icons.check_rounded, size: 16),
+                            ),
                           ),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          Icons.check_rounded,
-                          color: checkColor,
-                          size: 20,
-                        ),
-                      ),
+                      ],
                     ),
                   ),
-                ],
-              ),
-            ),
-          );
-
-          return AnimatedOpacity(
-            duration: const Duration(milliseconds: 200),
-            opacity: disabled ? 0.35 : 1.0,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 180),
-              curve: Curves.easeOutCubic,
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                color: tileColor,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(
-                  color: scheme.primary.withValues(
-                    alpha: selectedProgress == 0 ? 0.0 : ringAlpha,
-                  ),
-                  width: 1 + selectedProgress * 2,
                 ),
-                boxShadow: [
-                  if (selectedProgress > 0)
-                    BoxShadow(
-                      color: scheme.primary.withValues(
-                        alpha: 0.10 * selectedProgress,
-                      ),
-                      blurRadius: 12 * selectedProgress,
-                      spreadRadius: 1 * selectedProgress,
-                    ),
-                ],
               ),
-              alignment: Alignment.center,
-              child: palette,
-            ),
-          );
-        },
+              const SizedBox(height: 8),
+              Text(
+                option.label,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
 }
 
-class _PaletteCirclePainter extends CustomPainter {
-  const _PaletteCirclePainter(this.scheme);
+class _PaletteLandscapePainter extends CustomPainter {
+  const _PaletteLandscapePainter(this.scheme);
 
   final ColorScheme scheme;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final rect = Offset.zero & size;
-    final paint = Paint()..isAntiAlias = true;
-
-    canvas.drawArc(
-      rect,
-      math.pi,
-      math.pi,
-      true,
-      paint..color = scheme.primaryContainer,
+    final paint = Paint();
+    final w = size.width;
+    final h = size.height;
+    canvas.save();
+    canvas.clipRRect(
+      RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(12)),
     );
-    canvas.drawArc(
-      rect,
-      math.pi / 2,
-      math.pi / 2,
-      true,
-      paint..color = scheme.tertiaryContainer,
+    canvas.drawColor(scheme.primaryContainer, BlendMode.srcOver);
+    canvas.drawCircle(
+      Offset(w * 0.72, h * 0.32),
+      h * 0.15,
+      paint..color = scheme.tertiary,
     );
-    canvas.drawArc(rect, 0, math.pi / 2, true, paint..color = scheme.primary);
+    canvas.drawPath(
+      Path()
+        ..moveTo(0, h * 0.66)
+        ..lineTo(w * 0.32, h * 0.24)
+        ..lineTo(w, h)
+        ..lineTo(0, h)
+        ..close(),
+      paint..color = scheme.secondary,
+    );
+    canvas.drawPath(
+      Path()
+        ..moveTo(0, h)
+        ..quadraticBezierTo(w * 0.52, h * 0.46, w, h * 0.58)
+        ..lineTo(w, h)
+        ..close(),
+      paint..color = scheme.primary,
+    );
+    canvas.restore();
   }
 
   @override
-  bool shouldRepaint(covariant _PaletteCirclePainter oldDelegate) {
+  bool shouldRepaint(covariant _PaletteLandscapePainter oldDelegate) {
     return oldDelegate.scheme != scheme;
   }
 }

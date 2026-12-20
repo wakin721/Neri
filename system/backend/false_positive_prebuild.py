@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from io import BytesIO
 import logging
+import math
 from pathlib import Path
 from threading import Lock
 
@@ -15,6 +16,8 @@ from .false_positive_index import camera_index
 from .false_positive_review import _camera_db, _sync_camera_index
 
 log = logging.getLogger(__name__)
+_FRAME_CACHE_LIMIT = 128
+_MAX_GRAB_GAP = 32
 
 
 class _Cancelled(Exception):
@@ -85,9 +88,15 @@ class ReviewPrebuilder:
 
     @_optional
     def remember_frame(self, path, frame_index, bgr):
-        self._frames[Path(path), frame_index] = match._reduce_frame(bgr)
-        if len(self._frames) > 128:
-            self._frames.popitem(last=False)
+        key = (Path(path), frame_index)
+        with self._lock:
+            if key not in self._frames and len(self._frames) >= _FRAME_CACHE_LIMIT:
+                return
+        image = match._reduce_frame(bgr)
+        with self._lock:
+            if key not in self._frames and len(self._frames) >= _FRAME_CACHE_LIMIT:
+                return
+            self._frames[key] = image
 
     @_optional
     def photos(self, items, collector):
@@ -107,7 +116,8 @@ class ReviewPrebuilder:
     @_optional
     def video(self, path, data, stamp):
         # Background masks include the other boxes in the whole video.
-        frames = {k: self._frames.pop(k) for k in list(self._frames) if k[0] == path}
+        with self._lock:
+            frames = {k: self._frames.pop(k) for k in list(self._frames) if k[0] == path}
         if frames and stamp and data.get("检测框"):
             self._submit({path.parent: [(path, tuple(stamp), data, frames)]})
 
@@ -156,6 +166,9 @@ class ReviewPrebuilder:
         # cameras with tens of thousands of frames.
         context = match._MatchContext({path: data})
         index.configure(context)
+        if images is None and match._is_video(path, data):
+            self._warm_video(index, context, path, data)
+            return
         for i, box in context.boxes(path, data):
             self._check()
             ref = match._BoxRef(path, i, box, data)
@@ -174,6 +187,75 @@ class ReviewPrebuilder:
                     continue
                 context._store_image(key, images[key])
             context._ensure_visual(ref)
+
+    def _warm_video(self, index, context, path, data):
+        # The feature key uses the mask from every box in the clip. Group
+        # missing observations only after the complete context is available.
+        missing = defaultdict(lambda: defaultdict(list))
+        for i, box in context.boxes(path, data):
+            self._check()
+            ref = match._BoxRef(path, i, box, data)
+            if match._manual_box(box) or context.geometry(ref) is None:
+                continue
+            if index.get(ref, index.feature_key(context, ref)) is not None:
+                continue
+            source, frame = context._image_cache_key(ref)
+            if frame is None or frame < 0:
+                context._ensure_visual(ref)
+                continue
+            missing[source][frame].append(ref)
+
+        for source, frames in missing.items():
+            self._warm_source(context, source, frames)
+
+    def _warm_source(self, context, source, frames):
+        """Decode dense misses once. Fall back to the ordinary reader on unreliable seeks."""
+        self._check()
+        capture = None
+        try:
+            import cv2
+            capture = cv2.VideoCapture(str(source))
+            position = 0
+            for point in sorted(frames):
+                self._check()
+                if point - position > _MAX_GRAB_GAP:
+                    if not capture.set(cv2.CAP_PROP_POS_FRAMES, point):
+                        break
+                    position = point
+                while position < point:
+                    self._check()
+                    if not capture.grab():
+                        break
+                    position += 1
+                if position != point:
+                    break
+                ok, frame = capture.read()
+                position += 1
+                actual = capture.get(cv2.CAP_PROP_POS_FRAMES)
+                if not ok or frame is None or not math.isfinite(actual) or abs(actual - position) >= 0.5:
+                    break
+                image = match._reduce_frame(frame)
+                self._apply_frame(context, (source, point), frames[point], image)
+                del frames[point]
+        except _Cancelled:
+            raise
+        except Exception:
+            log.debug("Cannot stream review frames for %s, using individual reads", source, exc_info=True)
+        finally:
+            if capture is not None:
+                capture.release()
+        for point, entries in frames.items():
+            self._apply_frame(context, (source, point), entries, None)
+
+    def _apply_frame(self, context, key, entries, image):
+        if image is not None:
+            context._store_image(key, image)
+        for ref in entries:
+            self._check()
+            context._ensure_visual(ref)
+            context.visual_cache.pop((ref.path, ref.index), None)
+        context.background_cache.pop(key, None)
+        context.image_cache.pop(key, None)
 
     @_optional
     def finish(self, paths, report=lambda *_: None):
@@ -231,4 +313,4 @@ class ReviewPrebuilder:
         with self._lock:
             self._photos.clear()
             self._bytes = 0
-        self._frames.clear()
+            self._frames.clear()

@@ -8,7 +8,9 @@ import pytest
 from system.backend import services
 from system.backend.dinov3_image_feedback import prepare_image_feedback
 from system.backend import dinov3_learning as learning
-from system.backend.models import ValidationExportRequest, ValidationMarkRequest
+from system.backend.models import (
+    ValidationBatchMarkRequest, ValidationExportRequest, ValidationMarkRequest,
+)
 from system.dinov3.observation_support import (
     apply_dinov3_box_feedback, make_dinov3_observation_id, _confirmed_empty_feedback,
 )
@@ -53,6 +55,66 @@ def test_bulk_admission_table(tmp_path, species, count, box_count, status, learn
     if status == "multiple_species":
         assert all(b["物种"] == "Unknown" for b in result["检测框"])
     assert original == data(species, count, box_count)
+
+
+def test_video_feedback_deduplicates_boxes_by_track_and_stages_one_representative(tmp_path):
+    result = data("C", "1", 0)
+    result["检测框"] = [
+        _box("Unknown", accepted=False, bbox=(10, 10, 70, 80),
+             frame_index=10, timestamp=.4, track_id="video:animal:7", 置信度=.55),
+        _box("Unknown", accepted=False, bbox=(12, 11, 72, 81),
+             frame_index=20, timestamp=.8, track_id="video:animal:7", 置信度=.91),
+        _box("Unknown", accepted=False, bbox=(13, 12, 73, 82),
+             frame_index=30, timestamp=1.2, track_id="video:animal:7", 置信度=.72),
+    ]
+
+    staged = prepare_image_feedback(result, tmp_path / "clip.mov", "update", "video")
+
+    assert result["learning_feedback"] == {
+        "status": "eligible",
+        "box_count": 1,
+        "manual_count": 1,
+        "learning_count": 1,
+        "message": "已按人工单物种标注更新检测框，符合数量条件的裁图将自动学习。",
+    }
+    assert len(staged) == 1
+    representative, action = staged[0]
+    assert action == "update"
+    assert representative["frame_index"] == 20
+    assert representative["learning_eligible"] is True
+    assert sum(box["learning_eligible"] is True for box in result["检测框"]) == 1
+
+
+def test_video_learning_crop_reads_the_selected_frame(tmp_path):
+    import cv2
+    import numpy as np
+
+    source = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(
+        str(source),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        10.0,
+        (64, 48),
+    )
+    try:
+        for value in (20, 180):
+            writer.write(np.full((48, 64, 3), value, dtype=np.uint8))
+    finally:
+        writer.release()
+
+    crop, sample_id, source_digest = learning._load_crop({
+        "file_path": str(source),
+        "bbox": [8, 8, 40, 40],
+        "frame_index": 1,
+        "size": source.stat().st_size,
+        "mtime_ns": source.stat().st_mtime_ns,
+    })
+
+    assert crop.size > 0
+    assert crop.shape[-1] == 3
+    assert sample_id
+    assert source_digest
+    assert float(crop.mean()) > 100
 
 
 def test_bulk_opt_out_and_false_positive_are_not_added_back(tmp_path):
@@ -120,8 +182,149 @@ def _photo(tmp_path):
 
 def _mark(manifest, source, species, count, operation="bulk", action="update"):
     return services.mark_validation_item(ValidationMarkRequest(input_path=str(source.parent), file_path=str(source),
-        classification_model_path=str(manifest), species_name=species, species_count=count,
+        classification_model_path=None if manifest is None else str(manifest),
+        species_name=species, species_count=count,
         feedback_operation_id=operation, action=action))
+
+
+def _reject_learning(monkeypatch):
+    def reject(*args, **kwargs):
+        pytest.fail("unselected model must not trigger learning")
+
+    monkeypatch.setattr(learning, "stage_feedback", reject)
+    monkeypatch.setattr(learning, "reconcile_image_samples", reject)
+    monkeypatch.setattr(learning, "schedule_learning", reject)
+
+
+@pytest.mark.parametrize("model_path", [None, "", "   "])
+def test_no_model_image_mark_empty_undo_and_export_use_non_learning_labels(tmp_path, monkeypatch, model_path):
+    from ast import literal_eval
+
+    import pandas as pd
+
+    _reject_learning(monkeypatch)
+    source = _photo(tmp_path)
+
+    marked = _mark(model_path, source, "C", "4")
+    data = marked.detection_data
+    assert (data["物种名称"], data["物种数量"]) == ("C", "4")
+    assert data["image_annotation"] == {
+        "species": "C", "count": "4", "source": "human", "operation_id": "bulk",
+    }
+    assert "learning_feedback" not in data
+    for box in data["检测框"]:
+        assert (box["物种"], box["feedback_status"], box["label_source"], box["learning_eligible"]) == (
+            "C", "image_label", "image_annotation", False,
+        )
+        assert box["image_annotation_original"]["物种"] == "Unknown"
+        assert box["候选项"][0]["name"] == "A"
+
+    exported = services.export_validation_data(ValidationExportRequest(
+        input_path=str(tmp_path), output_path=str(tmp_path / "no-model.csv"), file_format="csv",
+        columns_to_export=["物种名称", "物种数量", "检测框"],
+    ))
+    rows = pd.read_csv(exported.output_path, dtype=str, keep_default_na=False)
+    boxes = literal_eval(rows.pop("检测框").iloc[0])
+    assert rows.to_dict("records") == [{"物种名称": "C", "物种数量": "4"}]
+    assert [box["物种"] for box in boxes] == ["C", "C"]
+
+    emptied = _mark(model_path, source, None, None, operation="empty", action="empty")
+    data = emptied.detection_data
+    assert (data["物种名称"], data["物种数量"]) == ("空", "空")
+    assert data["image_annotation"]["species"] == "空"
+    assert "learning_feedback" not in data
+    assert all(
+        (box["物种"], box["feedback_status"], box["label_source"], box["learning_eligible"]) == (
+            "空", "confirmed", "image_annotation", False,
+        )
+        for box in data["检测框"]
+    )
+
+    undone = _mark(model_path, source, None, None, operation="undo", action="unverified")
+    data = undone.detection_data
+    assert "image_annotation" not in data
+    assert "learning_feedback" not in data
+    assert [(box["物种"], box.get("feedback_status")) for box in data["检测框"]] == [
+        ("Unknown", None), ("Unknown", None),
+    ]
+    assert all(box["learning_eligible"] is False for box in data["检测框"])
+
+
+def test_no_model_batch_leaves_yolo_and_summary_only_records_untouched(tmp_path, monkeypatch):
+    _reject_learning(monkeypatch)
+    joint = _photo(tmp_path)
+    yolo = tmp_path / "yolo.jpg"
+    _write_image(yolo, 80)
+    summary = tmp_path / "summary.jpg"
+    _write_image(summary, 110)
+    _write_detection_db(tmp_path, [
+        (joint, data("A", "2")),
+        (yolo, {
+            "物种名称": "A", "物种数量": "1",
+            "检测框": [{"物种": "A", "置信度": 0.8, "边界框": [10, 10, 80, 80]}],
+        }),
+        (summary, {"物种名称": "A", "物种数量": "3"}),
+    ])
+
+    results = services.mark_validation_items(ValidationBatchMarkRequest(
+        input_path=str(tmp_path), file_paths=[str(joint), str(yolo), str(summary)],
+        classification_model_path="", action="update", species_name="C", species_count="4",
+        feedback_operation_id="batch-no-model",
+    ))
+    joint_item, yolo_item, summary_item = results
+    assert joint_item.detection_data["image_annotation"]["operation_id"] == "batch-no-model"
+    assert all(
+        (box["物种"], box["feedback_status"], box["learning_eligible"]) == ("C", "image_label", False)
+        for box in joint_item.detection_data["检测框"]
+    )
+    assert "learning_feedback" not in joint_item.detection_data
+
+    yolo_data = yolo_item.detection_data
+    assert (yolo_data["物种名称"], yolo_data["物种数量"]) == ("C", "4")
+    assert yolo_data["检测框"][0]["物种"] == "A"
+    assert "image_annotation" not in yolo_data
+    assert "learning_feedback" not in yolo_data
+
+    summary_data = summary_item.detection_data
+    assert (summary_data["物种名称"], summary_data["物种数量"]) == ("C", "4")
+    assert "检测框" not in summary_data
+    assert "image_annotation" not in summary_data
+    assert "learning_feedback" not in summary_data
+
+
+def test_no_model_keeps_existing_image_count_and_box_annotation(tmp_path, monkeypatch):
+    _reject_learning(monkeypatch)
+    source = tmp_path / "reviewed.jpg"
+    _write_image(source)
+    payload = data("C", "4")
+    original = deepcopy(payload["检测框"][1])
+    payload["检测框"][0].update(
+        物种="空", feedback_status="confirmed", label_source="box_annotation",
+        learning_excluded=True,
+    )
+    payload["检测框"][1].update(
+        物种="C", feedback_status="image_label", label_source="image_annotation",
+        learning_eligible=False, image_annotation_original=original,
+    )
+    payload["image_annotation"] = {
+        "species": "C", "count": "4", "source": "human", "operation_id": "earlier",
+    }
+    _write_detection_db(tmp_path, [(source, payload)])
+
+    updated = _mark(None, source, None, None, operation="reapply")
+    reviewed = updated.detection_data
+    assert (reviewed["物种名称"], reviewed["物种数量"]) == ("C", "4")
+    assert reviewed["image_annotation"]["count"] == "4"
+    assert "learning_feedback" not in reviewed
+    first, second = reviewed["检测框"]
+    assert (first["物种"], first["feedback_status"], first["label_source"]) == (
+        "空", "confirmed", "box_annotation",
+    )
+    assert (second["物种"], second["feedback_status"],
+            second["label_source"], second["learning_eligible"]) == (
+        "C", "image_label", "image_annotation", False,
+    )
+    assert second["image_annotation_original"]["物种"] == "Unknown"
 
 
 def _frozen_photo(tmp_path, recipe, *, legacy=False):

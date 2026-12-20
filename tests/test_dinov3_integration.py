@@ -75,6 +75,33 @@ def test_dinov3_catalog_discovery_and_hiding_referenced_weights(tmp_path):
     assert pt_models == []
 
 
+@pytest.mark.parametrize("declared", [False, True])
+def test_tgef_catalog_and_full_video_validation_allow_existing_and_new_models(tmp_path, declared):
+    layout = get_model_layout(tmp_path)
+    manifest, _, _, payload = _make_fake_dinov3_assets(layout.cls_user)
+    payload.update(inference_recipe="tgef", head_type="tgef", supports_video_all=declared)
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    model, = discover_models(layout, "cls")
+    assert model.supports_video_all and model.supports_video_fast
+    services._validate_dino_job_options("larch.pt", str(manifest), "all")
+    with pytest.raises(ValueError, match="LiteRT"):
+        services._validate_dino_job_options("larch.tflite", str(manifest), "all")
+    with pytest.raises(ValueError, match="探测模型"):
+        services._validate_dino_job_options(None, str(manifest), "all")
+    assert json.loads(manifest.read_text(encoding="utf-8")) == payload
+
+
+def test_other_frozen_heads_do_not_inherit_tgef_video_support(tmp_path):
+    layout = get_model_layout(tmp_path)
+    manifest, _, _, payload = _make_fake_dinov3_assets(layout.cls_user)
+    payload.update(inference_recipe="dual_evidence_c1", head_type="dual_evidence_c1")
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    model, = discover_models(layout, "cls")
+    assert not model.supports_video_all
+    with pytest.raises(ValueError, match="快速识别"):
+        services._validate_dino_job_options("larch.pt", str(manifest), "all")
+
+
 def test_old_dinov3_manifest_is_hidden_from_catalog(tmp_path):
     layout = get_model_layout(tmp_path)
     old_pt = layout.cls_user / "old.pt"

@@ -1,20 +1,64 @@
 import json
 from pathlib import Path
+import sqlite3
 
 import numpy as np
 from PIL import Image, ImageDraw
 import pytest
 
+import system.backend.false_positive as false_positive_memory
 import system.backend.false_positive_match as false_positive_match
+from system.backend.false_positive import strip_false_positive_markers
 from system.backend.false_positive_match import (
     evaluate_camera,
     evidence_id,
     find_candidates,
 )
+from system.backend.duplicate_recommender import recommend_keep, record_feedback
 
 
 WIDTH = 320
 HEIGHT = 240
+
+
+def test_size_recommendation_requires_positive_area_overlap():
+    connection = sqlite3.connect(":memory:")
+    current = [0.1, 0.1, 0.2, 0.2]
+
+    assert recommend_keep(
+        current,
+        [{"bbox": [0.3, 0.3, 0.4, 0.4]}],
+        connection=connection,
+    ) is None
+    assert recommend_keep(
+        current,
+        [{"bbox": [0.2, 0.1, 0.3, 0.2]}],
+        connection=connection,
+    ) is None
+    assert recommend_keep(
+        current,
+        [{"bbox": [0.19, 0.1, 0.3, 0.2]}],
+        connection=connection,
+    ) == {
+        "keep": "larger",
+        "confidence": 0.5,
+        "model": "几何兜底",
+    }
+
+
+def test_size_feedback_ignores_non_overlapping_companions():
+    connection = sqlite3.connect(":memory:")
+    count = record_feedback(
+        connection,
+        current_bbox=[0.1, 0.1, 0.2, 0.2],
+        other_boxes=[{"bbox": [0.3, 0.3, 0.4, 0.4]}],
+        keep_size="larger",
+    )
+
+    assert count == 0
+    assert connection.execute(
+        "SELECT COUNT(*) FROM duplicate_i_feedback"
+    ).fetchone()[0] == 0
 
 
 def _background_draw(image, background, accent, style):
@@ -1260,3 +1304,286 @@ def test_match_context_image_cache_is_small_lru_and_video_frames_are_distinct(tm
         path.write_bytes(b"placeholder")
         context.reduced_image(box_ref(path, index))
     assert len(context.image_cache) <= 12
+
+
+def test_strip_false_positive_markers_is_copy_on_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    photo = tmp_path / "camera" / "one.jpg"
+    untouched = _box([10, 10, 50, 50])
+    original = {
+        "检测框": [
+            _box([10, 10, 50, 50], false_positive={"exclude": True}),
+            untouched,
+        ]
+    }
+    cleaned = strip_false_positive_markers(original)
+    assert cleaned is not original
+    assert cleaned["检测框"] is not original["检测框"]
+    assert "false_positive" not in cleaned["检测框"][0]
+    assert original["检测框"][0]["false_positive"] == {"exclude": True}
+    assert cleaned["检测框"][1] == untouched
+    assert cleaned["检测框"][1] is not untouched
+    plain = {"检测框": [_box([10, 10, 50, 50])]}
+    assert strip_false_positive_markers(plain) is plain
+
+    projected = false_positive_memory.annotate_records({photo: original}, set())
+    assert "false_positive" not in projected[photo]["检测框"][0]
+    assert "false_positive" in original["检测框"][0]
+
+
+def test_annotate_records_progress_uses_each_camera_file_count(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    records = {
+        **{first / f"{index}.jpg": _record() for index in range(2)},
+        **{second / f"{index}.jpg": _record() for index in range(3)},
+    }
+    calls = []
+    false_positive_memory.annotate_records(
+        records,
+        set(),
+        progress=lambda done, total: calls.append((done, total)),
+    )
+    assert (0, 2) in calls and (2, 2) in calls
+    assert (0, 3) in calls and (3, 3) in calls
+    assert all(total in {2, 3} for _, total in calls)
+
+
+def test_evaluate_camera_reports_file_progress(tmp_path):
+    box = [0.2, 0.2, 0.6, 0.6]
+    records = {}
+    for index in range(4):
+        path = tmp_path / f"evidence_{index}.jpg"
+        records[path] = {
+            "检测框": [
+                _empty_box(
+                    box,
+                    event_id=f"progress-{index}",
+                    empty_review_version=2,
+                    raw_embedding=[1.0, 0.0, 0.0],
+                    background_embedding=[0.0, 1.0, 0.0],
+                )
+            ]
+        }
+    candidate = tmp_path / "candidate.jpg"
+    records[candidate] = {
+        "检测框": [
+            _box(
+                box,
+                event_id="progress-candidate",
+                raw_embedding=[1.0, 0.0, 0.0],
+                background_embedding=[0.0, 1.0, 0.0],
+            )
+        ]
+    }
+    calls = []
+    results = evaluate_camera(
+        records,
+        settings=_settings(),
+        validated=set(),
+        progress=lambda done, total: calls.append((done, total)),
+    )
+    assert (candidate, 0) in results
+    assert calls
+    assert calls[0] == (0, len(records))
+    assert calls[-1] == (len(records), len(records))
+    assert all(isinstance(done, int) and isinstance(total, int) for done, total in calls)
+    assert all(total == len(records) for _, total in calls)
+    assert [done for done, _ in calls] == sorted(done for done, _ in calls)
+    assert any(0 < done < len(records) for done, _ in calls)
+
+
+def test_evaluate_camera_cancels_before_further_descriptor_images(tmp_path, monkeypatch):
+    box = [0.2, 0.2, 0.6, 0.6]
+    records = {}
+    for index in range(3):
+        path = tmp_path / f"visual_{index}.jpg"
+        path.write_bytes(b"placeholder")
+        records[path] = {
+            "检测框": [
+                _empty_box(
+                    box,
+                    event_id=f"visual-{index}",
+                    empty_review_version=2,
+                )
+            ]
+        }
+    state = {"cancelled": False}
+    reduced = []
+
+    def fake_reduce(source):
+        reduced.append(source)
+        state["cancelled"] = True
+        return (WIDTH, HEIGHT), np.zeros((8, 8, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(false_positive_match, "_reduce_photo", fake_reduce)
+    with pytest.raises(RuntimeError, match=r"^Preview scan superseded$"):
+        evaluate_camera(
+            records,
+            settings=_settings(),
+            validated=set(),
+            cancelled=lambda: state["cancelled"],
+        )
+    assert reduced == [sorted(records)[0]]
+
+
+def test_match_context_checks_cancellation_before_video_frame(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"placeholder")
+    record = {
+        "media_type": "video",
+        "检测框": [_box([0.2, 0.2, 0.6, 0.6], frame_index=0)],
+    }
+    context = false_positive_match._MatchContext({video: record})
+    context._cancelled = lambda: True
+    calls = []
+    monkeypatch.setattr(
+        context,
+        "_read_frame_image",
+        lambda *args: calls.append(args),
+    )
+    ref = false_positive_match._BoxRef(
+        video,
+        0,
+        record["检测框"][0],
+        record,
+    )
+    with pytest.raises(RuntimeError, match=r"^Preview scan superseded$"):
+        context.reduced_image(ref)
+    assert calls == []
+
+
+def test_annotate_records_cancellation_skips_rule_store_and_passes_callbacks(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    box = [0.2, 0.2, 0.6, 0.6]
+    records = {}
+    for index in range(3):
+        records[camera / f"empty_{index}.jpg"] = {
+            "检测框": [
+                _empty_box(
+                    box,
+                    event_id=f"stored-{index}",
+                    empty_review_version=2,
+                    raw_embedding=[1.0, 0.0, 0.0],
+                    background_embedding=[0.0, 1.0, 0.0],
+                )
+            ]
+        }
+    state = {"cancelled": False}
+    seen = {}
+    original_evaluate = false_positive_match.evaluate_camera
+    original_load = false_positive_memory._load
+    loads = []
+    stores = []
+
+    def evaluate_then_cancel(items, **kwargs):
+        seen.update(kwargs)
+        results = original_evaluate(items, **kwargs)
+        state["cancelled"] = True
+        return results
+
+    def tracked_load(path):
+        loads.append(path)
+        return original_load(path)
+
+    def tracked_store(*args, **kwargs):
+        stores.append((args, kwargs))
+        return True
+
+    cancelled = lambda: state["cancelled"]
+    progress_calls = []
+    progress = lambda done, total: progress_calls.append((done, total))
+    monkeypatch.setattr(false_positive_match, "evaluate_camera", evaluate_then_cancel)
+    monkeypatch.setattr(false_positive_memory, "_load", tracked_load)
+    monkeypatch.setattr(false_positive_memory, "_store", tracked_store)
+    with pytest.raises(RuntimeError, match=r"^Preview scan superseded$"):
+        false_positive_memory.annotate_records(
+            records,
+            set(),
+            cancelled=cancelled,
+            progress=progress,
+        )
+    assert seen["cancelled"] is cancelled
+    assert seen["progress"] is progress
+    assert loads == [camera]
+    assert stores == []
+    assert all(total == len(records) for _, total in progress_calls)
+    assert progress_calls[-1] == (len(records), len(records))
+
+
+def test_annotate_records_progress_total_uses_camera_files_for_sparse_matching(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    box = [0.2, 0.2, 0.6, 0.6]
+    records = {
+        camera / f"empty_{index}.jpg": {
+            "检测框": [
+                _empty_box(
+                    box,
+                    event_id=f"sparse-{index}",
+                    empty_review_version=2,
+                    raw_embedding=[1.0, 0.0, 0.0],
+                    background_embedding=[0.0, 1.0, 0.0],
+                )
+            ]
+        }
+        for index in range(3)
+    }
+    records[camera / "no_boxes.jpg"] = _record()
+    calls = []
+    false_positive_memory.annotate_records(
+        records,
+        set(),
+        progress=lambda done, total: calls.append((done, total)),
+    )
+    assert calls
+    assert all(total == len(records) for _, total in calls)
+    assert calls[-1] == (len(records), len(records))
+
+
+def test_annotate_records_does_not_swallow_superseded_check_current(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    box = [0.2, 0.2, 0.6, 0.6]
+    records = {
+        camera / f"empty_{index}.jpg": {
+            "检测框": [
+                _empty_box(
+                    box,
+                    event_id=f"superseded-{index}",
+                    empty_review_version=2,
+                    raw_embedding=[1.0, 0.0, 0.0],
+                    background_embedding=[0.0, 1.0, 0.0],
+                )
+            ]
+        }
+        for index in range(3)
+    }
+    checks = []
+    stores = []
+
+    def check_current():
+        checks.append(True)
+        raise RuntimeError("Preview scan superseded")
+
+    monkeypatch.setattr(
+        false_positive_memory,
+        "_store",
+        lambda *args, **kwargs: stores.append((args, kwargs)) or True,
+    )
+    with pytest.raises(RuntimeError, match=r"^Preview scan superseded$"):
+        false_positive_memory.annotate_records(
+            records,
+            set(),
+            check_current=check_current,
+        )
+    assert checks == [True]
+    assert stores == []

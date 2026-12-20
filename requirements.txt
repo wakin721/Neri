@@ -2,6 +2,8 @@
 -r requirements-privacy.txt
 pillow>=11.2.1
 opencv-python>=4.5.5
+lightgbm>=4.0.0
+av==19.1.0; python_version >= "3.12"
 openpyxl>=3.1.5
 pandas>=2.3.2
 lap>=0.5.12

@@ -6,6 +6,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -203,6 +204,17 @@ def _batch_table_count() -> int:
         return conn.execute(
             "SELECT count(*) FROM cluster_review_batches"
         ).fetchone()[0]
+
+
+def _batch_journal(operation_id: str) -> tuple[str, str]:
+    with closing(learning._connect()) as conn:
+        row = conn.execute(
+            "SELECT model, model_fingerprint FROM cluster_review_batches "
+            "WHERE operation_id = ?",
+            (operation_id,),
+        ).fetchone()
+    assert row is not None
+    return row[0], row[1]
 
 
 def test_tgef_mixed_cameras_subset_candidates_and_revert(api, tmp_path):
@@ -1098,4 +1110,321 @@ def test_same_file_batches_require_last_in_first_out_undo(api, tmp_path):
         },
     )
     assert first_undo.status_code == 200, first_undo.text
+    assert _snapshot(db_path) == before
+
+
+def test_model_less_cluster_review_labels_empties_and_reverts(
+    api,
+    tmp_path,
+    monkeypatch,
+):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("model-less cluster review must not load a model")
+
+    monkeypatch.setattr(review, "_load_model", forbidden)
+    model = tmp_path / "unused.neri.json"
+    _write_model(model)
+    root = tmp_path / "gallery"
+    camera_a = root / "camera-a"
+    camera_b = root / "camera-b"
+    camera_a.mkdir(parents=True)
+    camera_b.mkdir(parents=True)
+    image_a = camera_a / "same.jpg"
+    image_b = camera_b / "same.jpg"
+    _save_image(image_a)
+    _save_image(image_b)
+    oid_a = make_dinov3_observation_id(image_a, 0, [5, 5, 25, 25])
+    oid_b = make_dinov3_observation_id(image_b, 0, [10, 10, 30, 30])
+    cluster = _cluster(
+        "run-free:1",
+        TGEF_FINGERPRINT,
+        run_id="run-free",
+        number=1,
+    )
+    db_a = _write_db(
+        camera_a,
+        [
+            (
+                image_a,
+                {
+                    "检测框": [_reject_box(oid_a, [5, 5, 25, 25], cluster)],
+                    "sequence_completed": True,
+                    "sequence_pending": False,
+                },
+            )
+        ],
+    )
+    db_b = _write_db(
+        camera_b,
+        [
+            (
+                image_b,
+                {
+                    "检测框": [_reject_box(oid_b, [10, 10, 30, 30], cluster)],
+                    "sequence_completed": True,
+                    "sequence_pending": False,
+                },
+            )
+        ],
+    )
+    before = _snapshot(db_a, db_b)
+
+    applied = review.apply_cluster_review(
+        SimpleNamespace(
+            input_path=str(root),
+            cluster_id="run-free:1",
+            observation_ids=[oid_a, oid_b],
+            species_name="岩羊",
+            feedback_operation_id="cr:model-less-label",
+        )
+    )
+    assert applied["operation_id"] == "cr:model-less-label"
+    assert applied["count"] == 2
+    assert _batch_journal("cr:model-less-label") == ("", TGEF_FINGERPRINT)
+    for db_path, filename in ((db_a, image_a.name), (db_b, image_b.name)):
+        box = _read_data(db_path, filename)["检测框"][0]
+        assert box["物种"] == "岩羊"
+        assert box["label_source"] == "cluster_review"
+        assert box["learning_eligible"] is False
+
+    after_label = _snapshot(db_a, db_b)
+    with pytest.raises(ValueError, match="分类模型与本次簇标注不匹配"):
+        review.revert_cluster_review(
+            SimpleNamespace(
+                classification_model_path=str(model),
+                feedback_operation_id="cr:model-less-label",
+            )
+        )
+    assert _snapshot(db_a, db_b) == after_label
+
+    label_undo = review.revert_cluster_review(
+        SimpleNamespace(
+            classification_model_path="",
+            feedback_operation_id="cr:model-less-label",
+        )
+    )
+    assert label_undo["restored_count"] == 2
+    assert _snapshot(db_a, db_b) == before
+    assert _batch_table_count() == 0
+
+    emptied = review.apply_cluster_review(
+        SimpleNamespace(
+            input_path=str(root),
+            classification_model_path="",
+            cluster_id="run-free:1",
+            observation_ids=[oid_a],
+            species_name="空",
+            feedback_operation_id="cr:model-less-empty",
+        )
+    )
+    assert emptied["count"] == 1
+    empty_box = _read_data(db_a, image_a.name)["检测框"][0]
+    assert empty_box["物种"] == "空"
+    assert empty_box["empty_feedback_original"]["species"] == "Unknown"
+    assert _read_data(db_b, image_b.name)["检测框"][0]["物种"] == "Unknown"
+
+    empty_undo = review.revert_cluster_review(
+        SimpleNamespace(feedback_operation_id="cr:model-less-empty")
+    )
+    assert empty_undo["restored_count"] == 1
+    assert _snapshot(db_a, db_b) == before
+    with closing(learning._connect()) as conn:
+        assert conn.execute("SELECT count(*) FROM samples").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM operations").fetchone()[0] == 0
+
+
+def test_model_less_cluster_review_keeps_cluster_and_annotation_guards(
+    api,
+    tmp_path,
+    monkeypatch,
+):
+    loaded_models: list[str] = []
+    original_load_model = review._load_model
+
+    def record_model_load(path):
+        loaded_models.append(str(path))
+        return original_load_model(path)
+
+    monkeypatch.setattr(review, "_load_model", record_model_load)
+    root = tmp_path / "gallery"
+    camera = root / "camera"
+    camera.mkdir(parents=True)
+    image = camera / "photo.jpg"
+    _save_image(image)
+    oid = make_dinov3_observation_id(image, 0, [10, 10, 30, 30])
+    other_oid = make_dinov3_observation_id(image, 1, [40, 10, 60, 30])
+
+    def apply_without_model(**overrides):
+        body = {
+            "input_path": str(root),
+            "cluster_id": "run:1",
+            "observation_ids": [oid],
+            "species_name": "岩羊",
+            "feedback_operation_id": "cr:model-less-guard",
+            **overrides,
+        }
+        return review.apply_cluster_review(SimpleNamespace(**body))
+
+    def write_boxes(*boxes, data_extra=None):
+        return _write_db(
+            camera,
+            [
+                (
+                    image,
+                    {
+                        "检测框": list(boxes),
+                        "sequence_completed": True,
+                        "sequence_pending": False,
+                        **(data_extra or {}),
+                    },
+                )
+            ],
+        )
+
+    cluster_one = _cluster(
+        "run:1",
+        TGEF_FINGERPRINT,
+        run_id="run",
+        number=1,
+    )
+    db_path = write_boxes(_reject_box(oid, [10, 10, 30, 30], cluster_one))
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError, match="不属于当前拒识簇"):
+        apply_without_model(cluster_id="1")
+    assert _snapshot(db_path) == before
+
+    missing_fingerprint = _cluster("run:1", "", run_id="run", number=1)
+    db_path = write_boxes(
+        _reject_box(oid, [10, 10, 30, 30], missing_fingerprint)
+    )
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError, match="缺少模型标识"):
+        apply_without_model()
+    assert _snapshot(db_path) == before
+
+    wrong_run = _cluster("run:1", TGEF_FINGERPRINT, run_id="other", number=1)
+    db_path = write_boxes(_reject_box(oid, [10, 10, 30, 30], wrong_run))
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError, match="完整的聚类标识"):
+        apply_without_model()
+    assert _snapshot(db_path) == before
+
+    other_fingerprint = "c" * 64 + ":" + "d" * 64
+    cluster_two = _cluster(
+        "run:1",
+        other_fingerprint,
+        run_id="run",
+        number=1,
+    )
+    db_path = write_boxes(
+        _reject_box(oid, [10, 10, 30, 30], cluster_one),
+        _reject_box(other_oid, [40, 10, 60, 30], cluster_two),
+    )
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError, match="同一聚类运行"):
+        apply_without_model(observation_ids=[oid, other_oid])
+    assert _snapshot(db_path) == before
+
+    stale_oid = make_dinov3_observation_id(image, 0, [1, 1, 12, 12])
+    db_path = write_boxes(
+        _reject_box(stale_oid, [10, 10, 30, 30], cluster_one)
+    )
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError):
+        apply_without_model(observation_ids=[stale_oid])
+    assert _snapshot(db_path) == before
+
+    for extra in (
+        {"feedback_status": "confirmed"},
+        {"false_positive_protected": True},
+        {"false_positive": {"level": "high", "exclude": True}},
+        {"accepted": True},
+        {"物种": "赤狐"},
+    ):
+        db_path = write_boxes(
+            _reject_box(oid, [10, 10, 30, 30], cluster_one, **extra)
+        )
+        before = _snapshot(db_path)
+        with pytest.raises(ValueError):
+            apply_without_model()
+        assert _snapshot(db_path) == before
+
+    db_path = write_boxes(
+        _reject_box(oid, [10, 10, 30, 30], cluster_one),
+        data_extra={"image_annotation": {"species": "赤狐", "count": "1"}},
+    )
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError):
+        apply_without_model()
+    assert _snapshot(db_path) == before
+
+    db_path = write_boxes(_reject_box(oid, [10, 10, 30, 30], cluster_one))
+    _set_validated(db_path, image.name, 1)
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError):
+        apply_without_model()
+    assert _snapshot(db_path) == before
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "DELETE FROM validation WHERE image_filename = ?",
+            (image.name,),
+        )
+
+    wrong_model = tmp_path / "other.neri.json"
+    _write_model(wrong_model, checkpoint="f" * 64)
+    db_path = write_boxes(_reject_box(oid, [10, 10, 30, 30], cluster_one))
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError, match="不属于所选分类模型"):
+        apply_without_model(classification_model_path=str(wrong_model))
+    assert _snapshot(db_path) == before
+    assert loaded_models == [str(wrong_model)]
+
+
+def test_model_less_revert_restores_model_bound_batch(api, tmp_path):
+    model = tmp_path / "tgef.neri.json"
+    fingerprint = _write_model(model)
+    root = tmp_path / "gallery"
+    camera = root / "camera"
+    camera.mkdir(parents=True)
+    image = camera / "photo.jpg"
+    _save_image(image)
+    oid = make_dinov3_observation_id(image, 0, [10, 10, 30, 30])
+    cluster = _cluster("run:1", fingerprint, run_id="run", number=1)
+    db_path = _write_db(
+        camera,
+        [
+            (
+                image,
+                {
+                    "检测框": [_reject_box(oid, [10, 10, 30, 30], cluster)],
+                    "sequence_completed": True,
+                    "sequence_pending": False,
+                },
+            )
+        ],
+    )
+    before = _snapshot(db_path)
+    applied = api.post(
+        APPLY,
+        json={
+            "input_path": str(root),
+            "classification_model_path": str(model),
+            "cluster_id": "run:1",
+            "observation_ids": [oid],
+            "species_name": "岩羊",
+            "feedback_operation_id": "cr:model-bound",
+        },
+    )
+    assert applied.status_code == 200, applied.text
+    stored_model, stored_fingerprint = _batch_journal("cr:model-bound")
+    assert stored_model
+    assert stored_fingerprint == fingerprint
+
+    reverted = review.revert_cluster_review(
+        SimpleNamespace(
+            classification_model_path=None,
+            feedback_operation_id="cr:model-bound",
+        )
+    )
+    assert reverted["restored_count"] == 1
     assert _snapshot(db_path) == before

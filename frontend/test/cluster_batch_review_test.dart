@@ -410,6 +410,75 @@ void main() {
     },
   );
 
+  testWidgets('preview, selection and exclusion stay separate when resized', (
+    tester,
+  ) async {
+    _setScreen(tester, const Size(1216, 776));
+    Future<Uint8List> image(String _) async => base64Decode(_pngBase64);
+    await _openDialog(
+      tester,
+      targets: [
+        for (var i = 0; i < 11; i++)
+          _target(
+            'f$i',
+            filename: 'frame-$i.png',
+            membershipStrength: 1 - i / 20,
+          ),
+      ],
+      loadThumbnail: image,
+      loadContext: image,
+    );
+    Finder control(String name) => find.byKey(ValueKey('cr-$name'));
+    expect(find.text('当前框'), findsOneWidget);
+    expect(find.text('同帧其他框'), findsOneWidget);
+    final check = tester.getRect(control('checkbox-f1'));
+    final exclude = tester.getRect(control('exclude-f1'));
+    for (final rect in [check, exclude]) {
+      expect(rect.shortestSide, greaterThanOrEqualTo(48));
+    }
+    expect(check.overlaps(exclude), isFalse);
+    expect(
+      tester.getTopLeft(control('target-f0')).dy,
+      tester.getTopLeft(control('target-f4')).dy,
+    );
+    expect(
+      tester.getBottomRight(control('target-f10')).dy,
+      lessThanOrEqualTo(tester.getBottomRight(control('grid-scroll')).dy),
+    );
+    await tester.tap(control('target-f1'));
+    await tester.pumpAndSettle();
+    expect(control('context-f1'), findsOneWidget);
+    expect(find.text('已选 11 框'), findsOneWidget);
+    await tester.tap(control('checkbox-f2'));
+    await tester.pumpAndSettle();
+    expect(control('context-f1'), findsOneWidget);
+    expect(find.text('已选 10 框'), findsOneWidget);
+    await tester.tap(control('exclude-f3'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Checkbox>(control('checkbox-f3')).onChanged, isNull);
+    expect(find.text('已选 9 框'), findsOneWidget);
+
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    for (final (size, scale) in [
+      (const Size(960, 720), 1.0),
+      (const Size(760, 780), 1.0),
+      (const Size(640, 480), 1.3),
+      (const Size(390, 760), 1.0),
+      (const Size(360, 640), 1.0),
+      (const Size(1100, 720), 1.6),
+    ]) {
+      tester.view.physicalSize = size;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: '$size at $scale');
+      expect(control('context-f1'), findsOneWidget);
+      await tester.ensureVisible(control('mark-empty-button'));
+      await tester.pumpAndSettle();
+      expect(control('mark-empty-button').hitTestable(), findsOneWidget);
+      expect(find.text('已选 9 框'), findsOneWidget);
+    }
+  });
+
   testWidgets('thumbnail grid loads lazily and reuses cached requests', (
     tester,
   ) async {
@@ -733,376 +802,388 @@ void main() {
     },
   );
 
-  testWidgets(
-    'validation screen opens cluster review from audit button and box menu, collects widget.items, refreshes locally and undoes with cr:',
-    (tester) async {
-      _setScreen(tester, const Size(1500, 1050));
-      final requests = <http.Request>[];
-      final updatedBatches = <List<DetectionItem>>[];
-      final refreshedPaths = <String>{};
-      final fileA = File('${_tempDirectory.path}/a.png');
-      final fileB = File('${_tempDirectory.path}/b.png');
-      final fileC = File('${_tempDirectory.path}/c.png');
-      fileA.writeAsBytesSync(base64Decode(_pngBase64));
-      fileB.writeAsBytesSync(base64Decode(_pngBase64));
-      fileC.writeAsBytesSync(base64Decode(_pngBase64));
+  for (final model in <String?>['model.neri.json', null]) {
+    testWidgets(
+      'validation screen opens cluster review from audit button and box menu, collects widget.items, refreshes locally and undoes with cr: ($model)',
+      (tester) async {
+        _setScreen(tester, const Size(1500, 1050));
+        final requests = <http.Request>[];
+        final updatedBatches = <List<DetectionItem>>[];
+        final refreshedPaths = <String>{};
+        final fileA = File('${_tempDirectory.path}/a.png');
+        final fileB = File('${_tempDirectory.path}/b.png');
+        final fileC = File('${_tempDirectory.path}/c.png');
+        fileA.writeAsBytesSync(base64Decode(_pngBase64));
+        fileB.writeAsBytesSync(base64Decode(_pngBase64));
+        fileC.writeAsBytesSync(base64Decode(_pngBase64));
 
-      final aBox = _box('dinov3:a');
-      final protectedBox = _box(
-        'dinov3:protected',
-        bbox: const [0.02, 0.02, 0.14, 0.14],
-        species: '豹猫',
-        feedbackStatus: 'confirmed',
-      );
-      final a = DetectionItem(
-        filename: 'a.png',
-        path: fileA.path,
-        fileType: 'png',
-        width: 10,
-        height: 10,
-        dateTaken: '2026-11-14T12:00:00Z',
-        species: const ['Unknown'],
-        validated: false,
-        detectionBoxes: [aBox, protectedBox],
-        detectionData: const {'物种名称': 'Unknown', 'sequence_completed': true},
-      );
-      final bBox = _box(
-        null,
-        rejectionCluster: const {},
-        candidates: const [
-          {
-            'name': 'Unknown',
-            'accepted': false,
-            'source': 'dinov3_ridge_within',
-            'observation_id': 'dinov3:from-candidate',
-          },
-        ],
-      );
-      final b = DetectionItem(
-        filename: 'b.png',
-        path: fileB.path,
-        fileType: 'png',
-        width: 10,
-        height: 10,
-        dateTaken: '2026-11-14T12:01:00Z',
-        species: const ['Unknown'],
-        validated: false,
-        detectionBoxes: [bBox],
-        detectionData: {
-          '物种名称': 'Unknown',
-          'sequence_completed': true,
-          '检测框': [
+        final aBox = _box('dinov3:a');
+        final protectedBox = _box(
+          'dinov3:protected',
+          bbox: const [0.02, 0.02, 0.14, 0.14],
+          species: '豹猫',
+          feedbackStatus: 'confirmed',
+        );
+        final a = DetectionItem(
+          filename: 'a.png',
+          path: fileA.path,
+          fileType: 'png',
+          width: 10,
+          height: 10,
+          dateTaken: '2026-11-14T12:00:00Z',
+          species: const ['Unknown'],
+          validated: false,
+          detectionBoxes: [aBox, protectedBox],
+          detectionData: const {'物种名称': 'Unknown', 'sequence_completed': true},
+        );
+        final bBox = _box(
+          null,
+          rejectionCluster: const {},
+          candidates: const [
             {
-              'species': 'Unknown',
-              'bbox': const [0.2, 0.2, 0.8, 0.8],
-              'rejection_cluster': {
-                ..._cluster(1),
-                'review_unit': 'review-track-b',
-              },
+              'name': 'Unknown',
+              'accepted': false,
+              'source': 'dinov3_ridge_within',
+              'observation_id': 'dinov3:from-candidate',
             },
           ],
-        },
-      );
-      final c = DetectionItem(
-        filename: 'c.png',
-        path: fileC.path,
-        fileType: 'png',
-        width: 10,
-        height: 10,
-        dateTaken: '2026-11-14T12:02:00Z',
-        species: const ['Unknown'],
-        validated: true,
-        detectionBoxes: [_box('dinov3:c')],
-        detectionData: const {'物种名称': 'Unknown', 'sequence_completed': true},
-      );
-      final updatedA = DetectionItem(
-        filename: 'a.png',
-        path: fileA.path,
-        fileType: 'png',
-        width: 10,
-        height: 10,
-        species: const ['岩羊'],
-        validated: false,
-        detectionBoxes: [
-          _box(
-            'dinov3:a',
-            species: '岩羊',
-            feedbackStatus: 'confirmed',
-            rejectionCluster: _cluster(1),
-          ),
-          protectedBox,
-        ],
-        detectionData: const {'物种名称': '岩羊', 'sequence_completed': true},
-      );
-      final updatedB = DetectionItem(
-        filename: 'b.png',
-        path: fileB.path,
-        fileType: 'png',
-        width: 10,
-        height: 10,
-        dateTaken: '2026-11-14T12:01:00Z',
-        species: const ['岩羊'],
-        validated: false,
-        detectionBoxes: [
-          _box(
-            'dinov3:from-candidate',
-            species: '岩羊',
-            feedbackStatus: 'confirmed',
-            rejectionCluster: _cluster(1),
-          ),
-        ],
-        detectionData: const {'物种名称': '岩羊', 'sequence_completed': true},
-      );
-
-      final api = NeriApiClient(
-        httpClient: MockClient((request) async {
-          requests.add(request);
-          if (request.url.path.endsWith('/review-image')) {
-            return http.Response.bytes(base64Decode(_pngBase64), 200);
-          }
-          if (request.url.path.endsWith('/cluster-review')) {
-            return http.Response(
-              jsonEncode({
-                'operation_id': 'cr:backend-op',
-                'paths': [fileA.path, fileB.path],
-                'count': 2,
-                'items': [_itemJson(updatedA), _itemJson(updatedB)],
-                'affected_species': <String>[],
-              }),
-              200,
-              headers: {'content-type': 'application/json'},
-            );
-          }
-          if (request.url.path.endsWith('/revert')) {
-            return http.Response(
-              jsonEncode({
-                'operation_id': 'cr:backend-op',
-                'paths': [fileA.path, fileB.path],
-                'items': [_itemJson(a), _itemJson(b)],
-                'restored_count': 2,
-                'affected_species': <String>[],
-              }),
-              200,
-              headers: {'content-type': 'application/json'},
-            );
-          }
-          return http.Response('{}', 200);
-        }),
-      );
-      addTearDown(api.close);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SpeciesValidationScreen(
-              groupView: (
-                status: GroupValidationStatus.all,
-                order: SpeciesGroupOrder.standard,
-                targets: const ValidationTargets(),
-              ),
-              apiClient: api,
-              classificationModelPath: 'model.neri.json',
-              videoMode: 'fast',
-              inputPath: _tempDirectory.path,
-              rootInputPath: _tempDirectory.path,
-              rootItems: [a, b, c],
-              exportFormatMode: 'ask',
-              items: [a, b, c],
-              loading: false,
-              refreshVersion: 0,
-              speciesTypes: const {'豹猫': '兽类'},
-              useCombinedConfidence: false,
-              minFrameRatio: 0,
-              autoGroup: true,
-              collapseGroups: false,
-              autoGroupDetectBurst: false,
-              autoGroupBurstSize: 4,
-              autoGroupGapSeconds: 30,
-              autoSortQuickMarks: false,
-              undoSteps: 20,
-              quickMarkSpecies: const [],
-              quickMarkRecentHistory: const [],
-              quickMarkUsageCounts: const {},
-              quantityButtons: const ['1'],
-              exportColumns: const [],
-              favoritePhotoPaths: const [],
-              favoritePhotoExportMode: favoritePhotoExportAsk,
-              emptyPhotoDeleteMode: emptyPhotoDeleteAsk,
-              onRefresh: () async {},
-              onLoadMetadata: (_) async {},
-              onOpenExternal: (_) {},
-              onMarkItem:
-                  (
-                    item,
-                    action, {
-                    speciesName,
-                    speciesCount,
-                    speciesType,
-                    remark,
-                  }) async => item,
-              onMarkItems:
-                  (
-                    items,
-                    action, {
-                    speciesName,
-                    speciesCount,
-                    speciesType,
-                    remark,
-                  }) async => items,
-              onItemsUpdated: updatedBatches.add,
-              onRefreshChangedPaths: (paths) async {
-                refreshedPaths.addAll(paths);
+        );
+        final b = DetectionItem(
+          filename: 'b.png',
+          path: fileB.path,
+          fileType: 'png',
+          width: 10,
+          height: 10,
+          dateTaken: '2026-11-14T12:01:00Z',
+          species: const ['Unknown'],
+          validated: false,
+          detectionBoxes: [bBox],
+          detectionData: {
+            '物种名称': 'Unknown',
+            'sequence_completed': true,
+            '检测框': [
+              {
+                'species': 'Unknown',
+                'bbox': const [0.2, 0.2, 0.8, 0.8],
+                'rejection_cluster': {
+                  ..._cluster(1),
+                  'review_unit': 'review-track-b',
+                },
               },
-              onQuickMarkUsed: (_) async {},
-              onQuickMarkReverted: (_) async {},
-              onRedetectItems: (_, {required confidence}) async {},
-              onFavoritePhotoPathsChanged: (_) async {},
-              onFavoritePhotoExportModeChanged: (_) async {},
-              onExportFormatModeChanged: (_) async {},
-              onEmptyPhotoDeleteModeChanged: (_) async {},
-              onAutoGroupInferredBurstSizeChanged: (_) {},
+            ],
+          },
+        );
+        final c = DetectionItem(
+          filename: 'c.png',
+          path: fileC.path,
+          fileType: 'png',
+          width: 10,
+          height: 10,
+          dateTaken: '2026-11-14T12:02:00Z',
+          species: const ['Unknown'],
+          validated: true,
+          detectionBoxes: [_box('dinov3:c')],
+          detectionData: const {'物种名称': 'Unknown', 'sequence_completed': true},
+        );
+        final updatedA = DetectionItem(
+          filename: 'a.png',
+          path: fileA.path,
+          fileType: 'png',
+          width: 10,
+          height: 10,
+          species: const ['岩羊'],
+          validated: false,
+          detectionBoxes: [
+            _box(
+              'dinov3:a',
+              species: '岩羊',
+              feedbackStatus: 'confirmed',
+              rejectionCluster: _cluster(1),
+            ),
+            protectedBox,
+          ],
+          detectionData: const {'物种名称': '岩羊', 'sequence_completed': true},
+        );
+        final updatedB = DetectionItem(
+          filename: 'b.png',
+          path: fileB.path,
+          fileType: 'png',
+          width: 10,
+          height: 10,
+          dateTaken: '2026-11-14T12:01:00Z',
+          species: const ['岩羊'],
+          validated: false,
+          detectionBoxes: [
+            _box(
+              'dinov3:from-candidate',
+              species: '岩羊',
+              feedbackStatus: 'confirmed',
+              rejectionCluster: _cluster(1),
+            ),
+          ],
+          detectionData: const {'物种名称': '岩羊', 'sequence_completed': true},
+        );
+
+        final api = NeriApiClient(
+          httpClient: MockClient((request) async {
+            requests.add(request);
+            if (request.url.path.endsWith('/review-image')) {
+              return http.Response.bytes(base64Decode(_pngBase64), 200);
+            }
+            if (request.url.path.endsWith('/cluster-review')) {
+              return http.Response(
+                jsonEncode({
+                  'operation_id': 'cr:backend-op',
+                  'paths': [fileA.path, fileB.path],
+                  'count': 2,
+                  'items': [_itemJson(updatedA), _itemJson(updatedB)],
+                  'affected_species': <String>[],
+                }),
+                200,
+                headers: {'content-type': 'application/json'},
+              );
+            }
+            if (request.url.path.endsWith('/revert')) {
+              return http.Response(
+                jsonEncode({
+                  'operation_id': 'cr:backend-op',
+                  'paths': [fileA.path, fileB.path],
+                  'items': [_itemJson(a), _itemJson(b)],
+                  'restored_count': 2,
+                  'affected_species': <String>[],
+                }),
+                200,
+                headers: {'content-type': 'application/json'},
+              );
+            }
+            return http.Response('{}', 200);
+          }),
+        );
+        addTearDown(api.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SpeciesValidationScreen(
+                groupView: (
+                  status: GroupValidationStatus.all,
+                  order: SpeciesGroupOrder.standard,
+                  targets: const ValidationTargets(),
+                ),
+                apiClient: api,
+                classificationModelPath: model,
+                videoMode: 'fast',
+                inputPath: _tempDirectory.path,
+                rootInputPath: _tempDirectory.path,
+                rootItems: [a, b, c],
+                exportFormatMode: 'ask',
+                items: [a, b, c],
+                loading: false,
+                refreshVersion: 0,
+                speciesTypes: const {'豹猫': '兽类'},
+                useCombinedConfidence: false,
+                minFrameRatio: 0,
+                autoGroup: true,
+                collapseGroups: false,
+                autoGroupDetectBurst: false,
+                autoGroupBurstSize: 4,
+                autoGroupGapSeconds: 30,
+                autoSortQuickMarks: false,
+                undoSteps: 20,
+                quickMarkSpecies: const [],
+                quickMarkRecentHistory: const [],
+                quickMarkUsageCounts: const {},
+                quantityButtons: const ['1'],
+                exportColumns: const [],
+                favoritePhotoPaths: const [],
+                favoritePhotoExportMode: favoritePhotoExportAsk,
+                emptyPhotoDeleteMode: emptyPhotoDeleteAsk,
+                onRefresh: () async {},
+                onLoadMetadata: (_) async {},
+                onOpenExternal: (_) {},
+                onMarkItem:
+                    (
+                      item,
+                      action, {
+                      speciesName,
+                      speciesCount,
+                      speciesType,
+                      remark,
+                    }) async => item,
+                onMarkItems:
+                    (
+                      items,
+                      action, {
+                      speciesName,
+                      speciesCount,
+                      speciesType,
+                      remark,
+                    }) async => items,
+                onItemsUpdated: updatedBatches.add,
+                onRefreshChangedPaths: (paths) async {
+                  refreshedPaths.addAll(paths);
+                },
+                onQuickMarkUsed: (_) async {},
+                onQuickMarkReverted: (_) async {},
+                onRedetectItems: (_, {required confidence}) async {},
+                onFavoritePhotoPathsChanged: (_) async {},
+                onFavoritePhotoExportModeChanged: (_) async {},
+                onExportFormatModeChanged: (_) async {},
+                onEmptyPhotoDeleteModeChanged: (_) async {},
+                onAutoGroupInferredBurstSizeChanged: (_) {},
+              ),
             ),
           ),
-        ),
-      );
-      for (var i = 0; i < 20; i++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 10)),
         );
-        await tester.pump(const Duration(milliseconds: 20));
-      }
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
 
-      final speciesList = find.byKey(const ValueKey('validation-species-list'));
-      final clusterRow = find
-          .descendant(of: speciesList, matching: find.text('簇1'))
-          .first;
-      await tester.tapAt(
-        tester.getCenter(clusterRow),
-        kind: PointerDeviceKind.mouse,
-        buttons: kSecondaryMouseButton,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('按簇批量标注（簇1）'), findsOneWidget);
-      await tester.tap(find.text('按簇批量标注（簇1）'));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('cluster-batch-review-dialog')),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(const ValueKey('cr-cancel')));
-      await tester.pumpAndSettle();
-
-      final clusterTile = find.text('簇1').first;
-      await tester.tap(clusterTile);
-      await tester.pump();
-      for (var i = 0; i < 8; i++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        final speciesList = find.byKey(
+          const ValueKey('validation-species-list'),
         );
-        await tester.pump(const Duration(milliseconds: 20));
-      }
-      expect(find.byTooltip('按簇批量标注'), findsOneWidget);
-      await tester.tap(find.byTooltip('按簇批量标注'));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('cluster-batch-review-dialog')),
-        findsOneWidget,
-      );
-      final firstDialog = tester.widget<ClusterBatchReviewDialog>(
-        find.byType(ClusterBatchReviewDialog),
-      );
-      final targetA = firstDialog.targets.firstWhere(
-        (target) => target.observationId == 'dinov3:a',
-      );
-      final targetB = firstDialog.targets.firstWhere(
-        (target) => target.observationId == 'dinov3:from-candidate',
-      );
-      final targetC = firstDialog.targets.firstWhere(
-        (target) => target.observationId == 'dinov3:c',
-      );
-      expect(targetA.burstKey, startsWith('group:'));
-      expect(targetB.burstKey, startsWith('group:'));
-      expect(targetA.burstKey, isNot(targetB.burstKey));
-      expect(targetB.reviewUnit, 'review-track-b');
-      expect(targetB.burstKey, isNot(contains('review-track-b')));
-      expect(targetC.protectionReason, '文件已人工校验');
-      expect(find.text('已选 2 框'), findsOneWidget);
-      expect(find.text('已人工标注'), findsOneWidget);
-      expect(find.text('文件已人工校验'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('cr-cancel')));
-      await tester.pumpAndSettle();
+        final clusterRow = find
+            .descendant(of: speciesList, matching: find.text('簇1'))
+            .first;
+        await tester.tapAt(
+          tester.getCenter(clusterRow),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('按簇批量标注（簇1）'), findsOneWidget);
+        await tester.tap(find.text('按簇批量标注（簇1）'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('cluster-batch-review-dialog')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('cr-cancel')));
+        await tester.pumpAndSettle();
 
-      await tester.tapAt(
-        tester.getCenter(find.byType(DetectionMediaViewer)),
-        kind: PointerDeviceKind.mouse,
-        buttons: kSecondaryMouseButton,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('按簇批量标注（簇1）'), findsOneWidget);
-      await tester.tap(find.text('按簇批量标注（簇1）'));
-      await tester.pumpAndSettle();
-      expect(find.text('已选 2 框'), findsOneWidget);
+        final clusterTile = find.text('簇1').first;
+        await tester.tap(clusterTile);
+        await tester.pump();
+        for (var i = 0; i < 8; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(find.byTooltip('按簇批量标注'), findsOneWidget);
+        await tester.tap(find.byTooltip('按簇批量标注'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('cluster-batch-review-dialog')),
+          findsOneWidget,
+        );
+        final firstDialog = tester.widget<ClusterBatchReviewDialog>(
+          find.byType(ClusterBatchReviewDialog),
+        );
+        final targetA = firstDialog.targets.firstWhere(
+          (target) => target.observationId == 'dinov3:a',
+        );
+        final targetB = firstDialog.targets.firstWhere(
+          (target) => target.observationId == 'dinov3:from-candidate',
+        );
+        final targetC = firstDialog.targets.firstWhere(
+          (target) => target.observationId == 'dinov3:c',
+        );
+        expect(targetA.burstKey, startsWith('group:'));
+        expect(targetB.burstKey, startsWith('group:'));
+        expect(targetA.burstKey, isNot(targetB.burstKey));
+        expect(targetB.reviewUnit, 'review-track-b');
+        expect(targetB.burstKey, isNot(contains('review-track-b')));
+        expect(targetC.protectionReason, '文件已人工校验');
+        expect(find.text('已选 2 框'), findsOneWidget);
+        expect(find.text('已人工标注'), findsOneWidget);
+        expect(find.text('文件已人工校验'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('cr-cancel')));
+        await tester.pumpAndSettle();
 
-      await tester.enterText(
-        find.byKey(const ValueKey('cr-species-input')),
-        '岩羊',
-      );
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('cr-assign-species-button')));
-      await tester.pumpAndSettle();
-      expect(find.text('将把 2 个框标记为“岩羊”，涉及 2 个文件。'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('cr-confirm-submit')));
-      await tester.pumpAndSettle();
+        await tester.tapAt(
+          tester.getCenter(find.byType(DetectionMediaViewer)),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('按簇批量标注（簇1）'), findsOneWidget);
+        await tester.tap(find.text('按簇批量标注（簇1）'));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 2 框'), findsOneWidget);
 
-      final reviewRequest = requests.firstWhere(
-        (request) => request.url.path.endsWith('/cluster-review'),
-      );
-      final reviewBody = jsonDecode(reviewRequest.body) as Map<String, dynamic>;
-      expect(reviewBody['input_path'], _tempDirectory.path);
-      expect(reviewBody['classification_model_path'], 'model.neri.json');
-      expect(reviewBody['cluster_id'], 'run:1');
-      expect(reviewBody['species_name'], '岩羊');
-      expect(reviewBody['feedback_operation_id'] as String, startsWith('cr:'));
-      expect(reviewBody['observation_ids'], [
-        'dinov3:a',
-        'dinov3:from-candidate',
-      ]);
-      expect(reviewBody['previous_boxes'], {
-        'dinov3:a': [0.2, 0.2, 0.8, 0.8],
-        'dinov3:from-candidate': [0.2, 0.2, 0.8, 0.8],
-      });
-      expect(updatedBatches, isNotEmpty);
-      expect(
-        updatedBatches.last.map((item) => item.path),
-        containsAll([fileA.path, fileB.path]),
-      );
-      expect(refreshedPaths, containsAll([fileA.path, fileB.path]));
-      expect(
-        requests.where((request) => request.url.path.endsWith('/example')),
-        isEmpty,
-      );
-      expect(
-        requests
-            .where((request) => request.url.path.endsWith('/review-image'))
-            .every(
-              (request) =>
-                  request.url.queryParameters.containsKey('context') &&
-                  !request.url.queryParameters.containsKey(
-                    'classification_model_path',
-                  ),
-            ),
-        isTrue,
-      );
+        await tester.enterText(
+          find.byKey(const ValueKey('cr-species-input')),
+          '岩羊',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('cr-assign-species-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('将把 2 个框标记为“岩羊”，涉及 2 个文件。'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('cr-confirm-submit')));
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.byTooltip('撤回上一步校验'));
-      await tester.pumpAndSettle();
-      final revertRequest = requests.firstWhere(
-        (request) => request.url.path.endsWith('/revert'),
-      );
-      final revertBody = jsonDecode(revertRequest.body) as Map<String, dynamic>;
-      expect(revertBody['feedback_operation_id'], 'cr:backend-op');
-      expect(updatedBatches.length, greaterThanOrEqualTo(2));
-      expect(find.textContaining('已撤销按簇批量标注'), findsOneWidget);
-    },
-  );
+        final reviewRequest = requests.firstWhere(
+          (request) => request.url.path.endsWith('/cluster-review'),
+        );
+        final reviewBody =
+            jsonDecode(reviewRequest.body) as Map<String, dynamic>;
+        expect(reviewBody['input_path'], _tempDirectory.path);
+        expect(reviewBody['classification_model_path'], model);
+        expect(reviewBody['cluster_id'], 'run:1');
+        expect(reviewBody['species_name'], '岩羊');
+        expect(
+          reviewBody['feedback_operation_id'] as String,
+          startsWith('cr:'),
+        );
+        expect(reviewBody['observation_ids'], [
+          'dinov3:a',
+          'dinov3:from-candidate',
+        ]);
+        expect(reviewBody['previous_boxes'], {
+          'dinov3:a': [0.2, 0.2, 0.8, 0.8],
+          'dinov3:from-candidate': [0.2, 0.2, 0.8, 0.8],
+        });
+        expect(updatedBatches, isNotEmpty);
+        expect(
+          updatedBatches.last.map((item) => item.path),
+          containsAll([fileA.path, fileB.path]),
+        );
+        expect(refreshedPaths, containsAll([fileA.path, fileB.path]));
+        expect(
+          requests.where((request) => request.url.path.endsWith('/example')),
+          isEmpty,
+        );
+        expect(
+          requests
+              .where((request) => request.url.path.endsWith('/review-image'))
+              .every(
+                (request) =>
+                    request.url.queryParameters.containsKey('context') &&
+                    !request.url.queryParameters.containsKey(
+                      'classification_model_path',
+                    ),
+              ),
+          isTrue,
+        );
+
+        await tester.tap(find.byTooltip('撤回上一步校验'));
+        await tester.pumpAndSettle();
+        final revertRequest = requests.firstWhere(
+          (request) => request.url.path.endsWith('/revert'),
+        );
+        final revertBody =
+            jsonDecode(revertRequest.body) as Map<String, dynamic>;
+        expect(revertBody['feedback_operation_id'], 'cr:backend-op');
+        expect(revertBody['classification_model_path'], model);
+        expect(updatedBatches.length, greaterThanOrEqualTo(2));
+        expect(find.textContaining('已撤销按簇批量标注'), findsOneWidget);
+      },
+    );
+  }
 }

@@ -13,6 +13,15 @@ _SQLITE_IN_CHUNK = 400
 logger = logging.getLogger(__name__)
 
 
+def _raise_if_cancelled(cancelled) -> None:
+    if cancelled is not None and cancelled():
+        raise RuntimeError('Preview scan superseded')
+
+
+def _batch_count(count: int) -> int:
+    return (count + _SQLITE_IN_CHUNK - 1) // _SQLITE_IN_CHUNK
+
+
 def _chunks(values: Iterable[str], size: int = _SQLITE_IN_CHUNK):
     batch: list[str] = []
     for value in values:
@@ -33,6 +42,8 @@ def load_detection_index_for_filenames(
     filenames: set[str],
     *,
     key_by_filename: bool = False,
+    cancelled=None,
+    progress=None,
 ) -> dict[str, dict[str, Any]]:
     """Load detection payloads only for the requested media filenames."""
     if not filenames:
@@ -42,17 +53,26 @@ def load_detection_index_for_filenames(
     started = time.perf_counter()
     ordered_filenames = sorted(filenames)
     detection_index: dict[str, dict[str, Any]] = {}
+    total_batches = len(paths) * _batch_count(len(ordered_filenames))
+    completed_batches = 0
+    _raise_if_cancelled(cancelled)
+    if progress is not None and total_batches:
+        progress(0, total_batches)
     for raw_db_path in paths:
+        _raise_if_cancelled(cancelled)
         try:
             with closing(sqlite3.connect(str(raw_db_path))) as conn:
+                _raise_if_cancelled(cancelled)
                 for chunk in _chunks(ordered_filenames):
+                    _raise_if_cancelled(cancelled)
                     placeholders = _in_clause(len(chunk))
                     rows = conn.execute(
                         'SELECT base_name, image_filename, detection_json '
                         f'FROM detections WHERE image_filename IN ({placeholders})',
                         chunk,
-                    ).fetchall()
+                    )
                     for base_name, image_filename, detection_json in rows:
+                        _raise_if_cancelled(cancelled)
                         key = str(image_filename if key_by_filename else base_name)
                         if key in detection_index:
                             continue
@@ -62,6 +82,9 @@ def load_detection_index_for_filenames(
                             continue
                         if isinstance(data, dict):
                             detection_index[key] = data
+                    completed_batches += 1
+                    if progress is not None and total_batches:
+                        progress(completed_batches, total_batches)
         except (OSError, sqlite3.Error):
             continue
     logger.info(
@@ -76,6 +99,9 @@ def load_detection_index_for_filenames(
 def load_validation_index_for_filenames(
     db_paths: Iterable[Path],
     filenames: set[str],
+    *,
+    cancelled=None,
+    progress=None,
 ) -> dict[str, bool]:
     """Load validation flags only for the requested media filenames."""
     if not filenames:
@@ -85,21 +111,33 @@ def load_validation_index_for_filenames(
     started = time.perf_counter()
     ordered_filenames = sorted(filenames)
     validation_index: dict[str, bool] = {}
+    total_batches = len(paths) * _batch_count(len(ordered_filenames))
+    completed_batches = 0
+    _raise_if_cancelled(cancelled)
+    if progress is not None and total_batches:
+        progress(0, total_batches)
     for raw_db_path in paths:
+        _raise_if_cancelled(cancelled)
         try:
             with closing(sqlite3.connect(str(raw_db_path))) as conn:
+                _raise_if_cancelled(cancelled)
                 for chunk in _chunks(ordered_filenames):
+                    _raise_if_cancelled(cancelled)
                     placeholders = _in_clause(len(chunk))
                     rows = conn.execute(
                         'SELECT image_filename, is_validated '
                         f'FROM validation WHERE image_filename IN ({placeholders})',
                         chunk,
-                    ).fetchall()
+                    )
                     for image_filename, is_validated in rows:
+                        _raise_if_cancelled(cancelled)
                         validation_index.setdefault(
                             str(image_filename),
                             bool(is_validated),
                         )
+                    completed_batches += 1
+                    if progress is not None and total_batches:
+                        progress(completed_batches, total_batches)
         except (OSError, sqlite3.Error):
             continue
     logger.info(
@@ -128,6 +166,8 @@ def load_media_indexes(
     candidate_dbs: Callable[..., Iterable[Path]],
     *,
     include_validation: bool = True,
+    cancelled=None,
+    progress=None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, bool]]:
     """Index each camera directory separately and return full-path keys.
 
@@ -136,25 +176,90 @@ def load_media_indexes(
     Keep the legacy on-disk schema while retaining directory identity in memory.
     """
     grouped: dict[Path, list[Path]] = {}
+    total_files = 0
+    _raise_if_cancelled(cancelled)
     for path in files:
+        _raise_if_cancelled(cancelled)
         grouped.setdefault(path.parent, []).append(path)
+        total_files += 1
     detections: dict[str, dict[str, Any]] = {}
     validations: dict[str, bool] = {}
+    completed_files = 0
+    last_reported = 0
+    if progress is not None:
+        progress(0, total_files)
     for parent, paths in grouped.items():
+        _raise_if_cancelled(cancelled)
         databases = tuple(candidate_dbs([parent], recursive=False))
+        _raise_if_cancelled(cancelled)
         filenames = {path.name for path in paths}
+        parent_total = len(paths)
+        detection_batches = len(databases) * _batch_count(len(filenames))
+        total_batches = detection_batches * (2 if include_validation else 1)
+        batches_done = 0
+
+        def report_batch_progress() -> None:
+            nonlocal last_reported
+            if progress is None or total_batches <= 0:
+                return
+            parent_done = min(
+                parent_total,
+                parent_total * batches_done // total_batches,
+            )
+            done = completed_files + parent_done
+            if done == last_reported:
+                return
+            last_reported = done
+            progress(done, total_files)
+
+        def report_detection_progress(done: int, _total: int) -> None:
+            nonlocal batches_done
+            if done <= 0:
+                return
+            batches_done = done
+            report_batch_progress()
+
+        detection_kwargs = {}
+        if cancelled is not None:
+            detection_kwargs['cancelled'] = cancelled
+        if progress is not None:
+            detection_kwargs['progress'] = report_detection_progress
         local_detections = load_detection_index_for_filenames(
-            databases, filenames, key_by_filename=True,
+            databases,
+            filenames,
+            key_by_filename=True,
+            **detection_kwargs,
         )
-        local_validations = (
-            load_validation_index_for_filenames(databases, filenames)
-            if include_validation else {}
-        )
+        local_validations: dict[str, bool] = {}
+        if include_validation:
+            def report_validation_progress(done: int, _total: int) -> None:
+                nonlocal batches_done
+                if done <= 0:
+                    return
+                batches_done = detection_batches + done
+                report_batch_progress()
+
+            validation_kwargs = {}
+            if cancelled is not None:
+                validation_kwargs['cancelled'] = cancelled
+            if progress is not None:
+                validation_kwargs['progress'] = report_validation_progress
+            local_validations = load_validation_index_for_filenames(
+                databases,
+                filenames,
+                **validation_kwargs,
+            )
         for path in paths:
+            _raise_if_cancelled(cancelled)
             if path.name in local_detections:
                 detections[str(path)] = local_detections[path.name]
             if path.name in local_validations:
                 validations[str(path)] = local_validations[path.name]
+        _raise_if_cancelled(cancelled)
+        completed_files += parent_total
+        if progress is not None and completed_files != last_reported:
+            last_reported = completed_files
+            progress(completed_files, total_files)
     return detections, validations
 
 
@@ -167,41 +272,90 @@ def make_preview_media_items(services_module: Any):
         *,
         include_cached: bool = True,
         cancelled=None,
+        defer_false_positives: bool = False,
+        progress=None,
     ):
         input_path = Path(input_dir).expanduser().resolve()
         if not input_path.exists():
             raise ValueError(f'输入路径不存在: {input_path}')
 
+        _raise_if_cancelled(cancelled)
+        if progress is not None:
+            progress('listing', 0, 0)
         resolve_kwargs = {"cancelled": cancelled} if cancelled is not None else {}
-        files = list(services_module._resolve_supported_inputs(input_path, **resolve_kwargs))
+        files: list[Path] = []
+        listing_done = 0
+        try:
+            for path in services_module._resolve_supported_inputs(
+                input_path, **resolve_kwargs
+            ):
+                _raise_if_cancelled(cancelled)
+                files.append(path)
+                listing_done += 1
+                if progress is not None:
+                    progress('listing', listing_done, 0)
+        except RuntimeError as exc:
+            if str(exc) == 'Preview scan superseded':
+                raise
+            if cancelled is not None and cancelled():
+                raise RuntimeError('Preview scan superseded') from None
+            raise
+        _raise_if_cancelled(cancelled)
         if not files:
             return []
 
         detection_index: dict[str, dict[str, Any]] = {}
         validation_index: dict[str, bool] = {}
         if include_cached:
+            index_progress = None
+            if progress is not None:
+                def index_progress(done: int, total: int) -> None:
+                    progress('indexing', done, total)
+
+            index_kwargs = {}
+            if cancelled is not None:
+                index_kwargs['cancelled'] = cancelled
+            if index_progress is not None:
+                index_kwargs['progress'] = index_progress
             detection_index, validation_index = load_media_indexes(
-                files, services_module._candidate_detection_dbs_for_roots,
+                files,
+                services_module._candidate_detection_dbs_for_roots,
+                **index_kwargs,
             )
-            if detection_index:
+            _raise_if_cancelled(cancelled)
+            if detection_index and not defer_false_positives:
                 from .false_positive import annotate_records
                 projected = annotate_records(
                     {path: detection_index[str(path)] for path in files if str(path) in detection_index},
                     {path for path in files if validation_index.get(str(path)) is True},
+                    **({"cancelled": cancelled} if cancelled is not None else {}),
                 )
                 detection_index = {str(path): data for path, data in projected.items()}
+                _raise_if_cancelled(cancelled)
+
+        strip_markers = None
+        if defer_false_positives and detection_index:
+            from .false_positive import strip_false_positive_markers as strip_markers
 
         items = []
-        for path in files:
-            if cancelled is not None:
-                services_module._raise_if_cancelled(cancelled)
+        total_files = len(files)
+        if progress is not None:
+            progress('preparing', 0, total_files)
+        for index, path in enumerate(files, start=1):
+            _raise_if_cancelled(cancelled)
             item = services_module._build_fast_metadata_item(path)
             if include_cached:
                 item = services_module._apply_validation_state(item, str(path), validation_index)
                 data = detection_index.get(str(path))
                 if data:
+                    if strip_markers is not None:
+                        data = strip_markers(data)
                     item = services_module._apply_detection_data(item, data)
+            _raise_if_cancelled(cancelled)
             items.append(item)
+            if progress is not None:
+                progress('preparing', index, total_files)
+        _raise_if_cancelled(cancelled)
         return items
 
     setattr(preview_media_items, '_neri_filtered_preview_sql', True)

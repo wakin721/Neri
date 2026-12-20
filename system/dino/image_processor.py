@@ -19,6 +19,7 @@ class ImageProcessor:
         self.model = None
         self.cls_model = None
         self._legacy = None
+        self._image_reader_color = "bgr"
         self.dino_classifier = None
         self.dinov3_classifier = None
         self._dinov3_collector = None
@@ -47,6 +48,8 @@ class ImageProcessor:
 
         legacy = LegacyImageProcessor(self.model_path)
         legacy._image_reader = self._read_image
+        self._image_reader_color = getattr(legacy, "_static_image_color", "bgr")
+        legacy._image_reader_color = self._image_reader_color
         self._legacy = legacy
         self.model = legacy.model
         self.cls_model = legacy.cls_model
@@ -105,15 +108,22 @@ class ImageProcessor:
     def preload_batch_data(self, img_paths):
         legacy = self._ensure_legacy()
         legacy._photo_memory_guard = self._photo_memory_guard
+        legacy._defer_photo_rgb = self.dino_classifier is not None
         return legacy.preload_batch_data(img_paths)
 
     def _read_image(self, path):
         if self._dinov3_collector is not None:
             from system.dinov3.processor import read_image_with_digest
 
-            return read_image_with_digest(path, self._dinov3_collector)
+            return read_image_with_digest(
+                path,
+                self._dinov3_collector,
+                color=self._image_reader_color,
+            )
         import cv2
 
+        if self._image_reader_color == "rgb":
+            return self._legacy._read_static_image_rgb(path)
         return cv2.imread(path)
 
     def release_batch_images(self):
@@ -127,6 +137,7 @@ class ImageProcessor:
         *,
         source_indices=None,
         defer_sequence=False,
+        processed_imgs=None,
     ):
         if self.dino_classifier is None:
             return [{} for _ in det_results], [{} for _ in det_results]
@@ -139,19 +150,38 @@ class ImageProcessor:
             boxes = getattr(result, "boxes", None)
             if boxes is None:
                 continue
-            original_rgb = original_imgs_rgb[result_index]
+            source = original_imgs_rgb[result_index]
+            if source is None:
+                if processed_imgs is None or result_index >= len(processed_imgs):
+                    continue
+                source = processed_imgs[result_index]
+                if source is None:
+                    continue
             for box_index, box in enumerate(boxes):
                 crop_tasks.append(
-                    (result_index, box_index, box, original_rgb, True)
+                    (result_index, box_index, box, source, True)
                     if partzoom is not None or dual_evidence
-                    else (result_index, box_index, box, original_rgb)
+                    else (result_index, box_index, box, source)
                 )
 
         crops = []
         crop_map = []
         if crop_tasks:
+            import cv2
+
+            def crop_worker(task):
+                item = self._crop_single_box(task)
+                if item is None:
+                    return None
+                result_index, box_index, crop = item
+                # A missing RGB copy marks a BGR photo. Crop first so only
+                # detected regions need a new buffer and a channel swap.
+                if original_imgs_rgb[result_index] is None:
+                    crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                return result_index, box_index, crop
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-                for item in executor.map(self._crop_single_box, crop_tasks):
+                for item in executor.map(crop_worker, crop_tasks):
                     if item is None:
                         continue
                     result_index, box_index, crop = item
@@ -334,18 +364,37 @@ class ImageProcessor:
                 precision = {"quantize": 16 if use_fp16 else None}
         self._sync_device(device_name)
         detect_started = time.perf_counter()
-        det_results = self.model(
-            processed_imgs,
-            augment=kwargs.get("augment", True),
-            agnostic_nms=kwargs.get("agnostic_nms", True),
-            imgsz=kwargs.get("imgsz", 1920),
-            **precision,
-            device=device_name,
-            iou=kwargs.get("iou", 0.3),
-            conf=kwargs.get("conf", 0.25),
-            classes=kwargs.get("classes"),
-            save=False,
+        rgb_predict = getattr(self.model, "predict_rgb_images", None)
+        direct_rgb_inputs = (
+            callable(rgb_predict)
+            and len(original_imgs_rgb) == len(processed_imgs)
+            and all(
+                processed is original
+                for processed, original in zip(processed_imgs, original_imgs_rgb)
+            )
         )
+        if direct_rgb_inputs:
+            det_results = rgb_predict(
+                original_imgs_rgb,
+                conf=kwargs.get("conf", 0.25),
+                iou=kwargs.get("iou", 0.3),
+                classes=kwargs.get("classes"),
+            )
+        else:
+            from system.dinov3.tensorrt_video import predict_images
+            det_results = predict_images(
+                self,
+                processed_imgs,
+                augment=kwargs.get("augment", True),
+                agnostic_nms=kwargs.get("agnostic_nms", True),
+                imgsz=kwargs.get("imgsz", 1920),
+                **precision,
+                device=device_name,
+                iou=kwargs.get("iou", 0.3),
+                conf=kwargs.get("conf", 0.25),
+                classes=kwargs.get("classes"),
+                save=False,
+            )
         self._sync_device(device_name)
         detect_elapsed = time.perf_counter() - detect_started
         classify_started = time.perf_counter()
@@ -354,6 +403,7 @@ class ImageProcessor:
             original_imgs_rgb,
             source_indices=valid_indices,
             defer_sequence=bool(kwargs.get("defer_dinov3_sequence", False)),
+            processed_imgs=processed_imgs,
         )
         logger.info(
             "DINOv3 batch timing: images=%d detect=%.3fs classify=%.3fs detector_fp16=%s classifier_fp16=%s",

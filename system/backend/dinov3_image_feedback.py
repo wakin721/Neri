@@ -25,7 +25,7 @@ _REASONS = {
 
 def _valid_crop(box):
     bbox = box.get("边界框") or box.get("bbox") or []
-    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4 or box.get("frame_index") is not None:
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
         return False
     try:
         left, top, right, bottom = map(float, bbox)
@@ -34,15 +34,85 @@ def _valid_crop(box):
         return False
 
 
+def _video_track_key(box, index):
+    track_id = str(box.get("track_id") or "").strip()
+    if track_id:
+        return f"track:{track_id}"
+    observation = str(box.get("observation_id") or "").strip()
+    frame = box.get("frame_index")
+    return f"frame:{frame}:{observation or index}"
+
+
+def _video_representatives(candidates):
+    """Choose one clear frame per tracked animal for learning."""
+    groups = {}
+    for index, box in candidates:
+        groups.setdefault(_video_track_key(box, index), []).append((index, box))
+
+    def quality(entry):
+        _index, box = entry
+        try:
+            confidence = float(box.get("置信度") or box.get("confidence") or 0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        try:
+            sharpness = float(box.get("sharpness") or box.get("清晰度") or 0)
+        except (TypeError, ValueError):
+            sharpness = 0.0
+        return confidence, sharpness
+
+    representatives = {
+        max(entries, key=quality)[0]
+        for entries in groups.values()
+    }
+    return groups, representatives
+
+
 def _original(box):
     original = box.get("image_annotation_original")
     return deepcopy(original if isinstance(original, dict) else box)
+
+
+def _without_stale_unknown(data: dict) -> dict:
+    """Repair only unmatched Unknown slots in legacy manual summaries.
+
+    A confirmed empty box is retained for review and undo. It may still have
+    a count in a 3.1.1 summary. Never infer a human count from the box count.
+    """
+    raw = str(data.get("物种名称") or "")
+    if "unknown" not in raw.casefold():
+        return data
+    names = [s.strip() for s in re.split(r"[,，、]", raw)]
+    counts = [s.strip() for s in re.split(r"[,，、]", str(data.get("物种数量") or ""))]
+    if len(names) != len(counts) or not all(s.isdecimal() for s in counts):
+        return data
+    kept = [(s, n) for s, n in zip(names, counts) if s.casefold() not in {"unknown", "拒识/unknown"}]
+    if not kept or len(kept) == len(names):
+        return data
+    boxes = data.get("检测框")
+    if not isinstance(boxes, list) or not all(isinstance(b, dict) for b in boxes):
+        return data
+    remaining = set()
+    excluded = 0
+    for box in boxes:
+        species = str(box.get("物种") or box.get("species") or "").strip()
+        if species == "空" and box.get("feedback_status") == "confirmed":
+            excluded += 1
+        else:
+            remaining.add(species)
+    if not excluded or remaining != {s for s, _ in kept}:
+        return data
+    removed = sum(int(n) for s, n in zip(names, counts) if s.casefold() in {"unknown", "拒识/unknown"})
+    if removed > excluded:
+        return data
+    return dict(data, 物种名称=",".join(s for s, _ in kept), 物种数量=",".join(n for _, n in kept))
 
 
 def restore_frozen_image_labels(data: dict, path: Path) -> dict:
     """Project older summary-only TGEF/C1 labels without rewriting the source DB."""
     if data.get("最低置信度") != "人工校验" or isinstance(data.get("image_annotation"), dict):
         return data
+    data = _without_stale_unknown(data)
     from system.dinov3.dual_evidence import FROZEN_RECIPES
 
     boxes = data.get("检测框")
@@ -70,7 +140,9 @@ def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: st
                 and box.get("feedback_status") == "confirmed" and box.get("物种") == "空")
 
     candidates = [(index, box) for index, box in targets if not excluded(box)]
-    box_count = len(candidates)
+    is_video = any(box.get("frame_index") is not None for _, box in candidates)
+    video_groups, representatives = _video_representatives(candidates) if is_video else ({}, set())
+    box_count = len(video_groups) if is_video else len(candidates)
     if action == "unverified":
         status = "unverified"
     elif action == "empty" or species_text == "空" or count == 0:
@@ -116,13 +188,16 @@ def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: st
             queue_action = "unverified"
         else:
             box.setdefault("image_annotation_original", _original(box))
-            eligible = allow_learning and status == "eligible" and box.get("learning_excluded") is not True
+            representative = not is_video or index in representatives
+            eligible = (allow_learning and status == "eligible" and representative
+                        and box.get("learning_excluded") is not True)
             box.update(物种=names[0], feedback_status="confirmed" if eligible else "image_label",
                        label_source="image_annotation", learning_eligible=eligible)
             queue_action = "update" if eligible else "unverified"
         box["observation_id"] = box.get("observation_id") or make_dinov3_observation_id(
             path, index, box.get("边界框") or box.get("bbox"))
-        staged.append((box, queue_action))
+        if queue_action == "update":
+            staged.append((box, queue_action))
     data["检测框"] = boxes
     if not allow_learning:
         data.pop("learning_feedback", None)

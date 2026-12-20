@@ -228,7 +228,8 @@ def _validate_dino_job_options(
         return
     if not model_path:
         raise ValueError(f"{model_display_name(payload)} 分类模型必须同时选择探测模型。")
-    if video_mode == "all":
+    from system.dinov3.runtime import supports_tracked_video
+    if video_mode == "all" and not supports_tracked_video(payload):
         raise ValueError(
             f"{model_display_name(payload)} 暂不支持完整视频追踪，请使用快速识别或跳过视频。"
         )

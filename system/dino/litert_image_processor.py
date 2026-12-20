@@ -65,18 +65,26 @@ class _ModelHandle:
         self.path = path
         self.detector = detector
 
-    def __call__(self, images, *, conf=.25, iou=.5, classes=None, **_kwargs):
+    def _predict(self, images, *, rgb_input: bool, conf=.25, iou=.5, classes=None):
         """YOLO-shaped CPU detections for the shared DINOv3 photo adapter."""
         results = []
         for image in images:
-            rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            rgb = image if rgb_input else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
             detections = self.detector.predict(rgb, confidence=conf, iou=iou, classes=classes)
             results.append(_Result(_Boxes(detections), self.names, ""))
         return results
 
+    def __call__(self, images, *, conf=.25, iou=.5, classes=None, **_kwargs):
+        return self._predict(images, rgb_input=False, conf=conf, iou=iou, classes=classes)
+
+    def predict_rgb_images(self, images, *, conf=.25, iou=.5, classes=None, **_kwargs):
+        return self._predict(images, rgb_input=True, conf=conf, iou=iou, classes=classes)
+
 
 class LiteRtImageProcessor:
     """Photo/fast-video detector backed only by ``ai-edge-litert``."""
+
+    _static_image_color = "rgb"
 
     def __init__(
         self,
@@ -104,18 +112,37 @@ class LiteRtImageProcessor:
             image = image.astype(np.uint8)
         return np.ascontiguousarray(image)
 
+    @staticmethod
+    def _read_static_image_rgb(path):
+        rgb_flag = getattr(cv2, "IMREAD_COLOR_RGB", None)
+        if rgb_flag is not None:
+            return cv2.imread(str(path), rgb_flag)
+        image = cv2.imread(str(path))
+        if image is None:
+            return None
+        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
     def preload_batch_data(self, img_paths: List[str]):
         processed = []
         original_rgb = []
         valid_indices = []
+        reader = getattr(self, "_image_reader", None)
+        reader_returns_rgb = getattr(self, "_image_reader_color", "bgr") == "rgb"
         for index, path in enumerate(img_paths):
-            image = (getattr(self, "_image_reader", None) or cv2.imread)(str(path))
+            if reader is None:
+                image = self._read_static_image_rgb(path)
+                image_is_rgb = True
+            else:
+                image = reader(str(path))
+                image_is_rgb = reader_returns_rgb
             prepared = self._preprocess_image(image)
             if prepared is None:
                 continue
+            if not image_is_rgb:
+                prepared = cv2.cvtColor(prepared, cv2.COLOR_BGR2RGB)
             valid_indices.append(index)
             processed.append(prepared)
-            original_rgb.append(cv2.cvtColor(prepared, cv2.COLOR_BGR2RGB))
+            original_rgb.append(prepared)
         if not processed:
             return None
         return valid_indices, processed, original_rgb

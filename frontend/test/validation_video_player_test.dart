@@ -27,6 +27,7 @@ Widget _buildViewerHarness({
   ValidationVideoLogger? logger,
   bool visible = true,
   bool showDetections = true,
+  bool pauseVideo = false,
   viewer_impl.DetectionBoxFocus? scoreFocus,
   VoidCallback? onOpenExternal,
 }) {
@@ -41,6 +42,7 @@ Widget _buildViewerHarness({
             item: item,
             visibleBoxes: item.detectionBoxes,
             showDetections: showDetections,
+            pauseVideo: pauseVideo,
             scoreFocus: scoreFocus,
             onOpenExternal: onOpenExternal ?? () {},
             videoBackendFactory: backendFactory,
@@ -59,6 +61,44 @@ Future<void> _flushMicrotasks(WidgetTester tester, [int turns = 4]) async {
 }
 
 void main() {
+  testWidgets(
+    'modal playback suppression pauses and restores the original play state',
+    (tester) async {
+      final backend = FakeValidationVideoBackend();
+      Widget viewer(bool pauseVideo) => _buildViewerHarness(
+        item: _videoItem('clip.mp4'),
+        backendFactory: () => backend,
+        pauseVideo: pauseVideo,
+      );
+
+      await tester.pumpWidget(viewer(false));
+      await _flushMicrotasks(tester);
+      expect(backend.isPlaying, isTrue);
+
+      await tester.pumpWidget(viewer(true));
+      await _flushMicrotasks(tester);
+      expect(backend.isPlaying, isFalse);
+      expect(backend.operations, contains('pause'));
+
+      await tester.pumpWidget(viewer(false));
+      await _flushMicrotasks(tester);
+      expect(backend.isPlaying, isTrue);
+      expect(backend.operations, contains('play'));
+
+      await tester.tap(
+        find.byKey(const ValueKey('validation-video-play-pause')),
+      );
+      await _flushMicrotasks(tester);
+      expect(backend.isPlaying, isFalse);
+      await tester.pumpWidget(viewer(true));
+      await _flushMicrotasks(tester);
+      await tester.pumpWidget(viewer(false));
+      await _flushMicrotasks(tester);
+      expect(backend.isPlaying, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets(
     'frame-only score waits for video metadata and clears on file change',
     (tester) async {
@@ -205,7 +245,12 @@ void main() {
 
       expect(factoryCalls, 1);
       expect(backend.isPlaying, isTrue);
-      expect(backend.operations, ['open:video_a.mp4', 'play', 'open:video_b.mp4', 'play']);
+      expect(backend.operations, [
+        'open:video_a.mp4',
+        'play',
+        'open:video_b.mp4',
+        'play',
+      ]);
 
       // Even if a stale completed arrives with old media identity, ignore it.
       backend.currentMediaId = 'video_a.mp4';
@@ -263,7 +308,9 @@ void main() {
       expect(backend.isPlaying, isFalse);
       expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
 
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+      await tester.tap(
+        find.byKey(const ValueKey('validation-video-play-pause')),
+      );
       await _flushMicrotasks(tester);
       expect(backend.isPlaying, isTrue);
       expect(backend.operations.sublist(backend.operations.length - 2), [
@@ -324,7 +371,10 @@ void main() {
       await tester.pump();
 
       // Previous metadata and boxes must be cleared at transition.
-      expect(find.byKey(const ValueKey('validation-video-loading')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('validation-video-loading')),
+        findsOneWidget,
+      );
       expect(find.text('00:00 / 00:00'), findsOneWidget);
       expect(find.byType(viewer_impl.DinoVideoDetectionOverlay), findsNothing);
       expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
@@ -338,7 +388,10 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 250));
 
-      expect(find.byKey(const ValueKey('validation-video-loading')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('validation-video-loading')),
+        findsNothing,
+      );
       expect(find.text('00:02 / 00:08'), findsOneWidget);
       expect(
         find.byType(viewer_impl.DinoVideoDetectionOverlay),
@@ -381,7 +434,9 @@ void main() {
       await tester.pump();
 
       // Tap pause once while open is in flight -> should NOT call play when open finishes.
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+      await tester.tap(
+        find.byKey(const ValueKey('validation-video-play-pause')),
+      );
       await tester.pump();
       expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
 
@@ -399,10 +454,14 @@ void main() {
       );
       await tester.pump();
 
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+      await tester.tap(
+        find.byKey(const ValueKey('validation-video-play-pause')),
+      );
       await tester.pump();
       expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+      await tester.tap(
+        find.byKey(const ValueKey('validation-video-play-pause')),
+      );
       await tester.pump();
       expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
 
@@ -411,7 +470,9 @@ void main() {
       await _flushMicrotasks(tester);
 
       // play() is currently awaiting; tapping pause must serialize pause after play.
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+      await tester.tap(
+        find.byKey(const ValueKey('validation-video-play-pause')),
+      );
       await tester.pump();
       expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
 
@@ -521,71 +582,70 @@ void main() {
     },
   );
 
-  testWidgets(
-    'seek and replay after completion are serialized in order',
-    (tester) async {
-      final seekCompleter = Completer<void>();
-      final backend = FakeValidationVideoBackend(
-        onSeek: (position, b) async {
-          if (position.inSeconds == 5 && !seekCompleter.isCompleted) {
-            await seekCompleter.future;
-          }
-        },
-      );
+  testWidgets('seek and replay after completion are serialized in order', (
+    tester,
+  ) async {
+    final seekCompleter = Completer<void>();
+    final backend = FakeValidationVideoBackend(
+      onSeek: (position, b) async {
+        if (position.inSeconds == 5 && !seekCompleter.isCompleted) {
+          await seekCompleter.future;
+        }
+      },
+    );
 
-      await tester.pumpWidget(
-        _buildViewerHarness(
-          item: _videoItem('video_a.mp4'),
-          backendFactory: () => backend,
-        ),
-      );
-      await _flushMicrotasks(tester);
-      backend.emitMetadata(
-        duration: const Duration(seconds: 10),
-        position: const Duration(seconds: 2),
-      );
-      await tester.pump();
+    await tester.pumpWidget(
+      _buildViewerHarness(
+        item: _videoItem('video_a.mp4'),
+        backendFactory: () => backend,
+      ),
+    );
+    await _flushMicrotasks(tester);
+    backend.emitMetadata(
+      duration: const Duration(seconds: 10),
+      position: const Duration(seconds: 2),
+    );
+    await tester.pump();
 
-      // Trigger seek via slider change, then immediately tap pause before seek resolves.
-      final slider = tester.widget<Slider>(find.byType(Slider));
-      slider.onChangeStart?.call(2000);
-      slider.onChanged?.call(5000);
-      slider.onChangeEnd?.call(5000);
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
-      await tester.pump();
+    // Trigger seek via slider change, then immediately tap pause before seek resolves.
+    final slider = tester.widget<Slider>(find.byType(Slider));
+    slider.onChangeStart?.call(2000);
+    slider.onChanged?.call(5000);
+    slider.onChangeEnd?.call(5000);
+    await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+    await tester.pump();
 
-      seekCompleter.complete();
-      await _flushMicrotasks(tester);
+    seekCompleter.complete();
+    await _flushMicrotasks(tester);
 
-      expect(backend.maxConcurrentOperations, 1);
-      expect(backend.operations, [
-        'open:video_a.mp4',
-        'play',
-        'seek:5000',
-        'pause',
-      ]);
+    expect(backend.maxConcurrentOperations, 1);
+    expect(backend.operations, [
+      'open:video_a.mp4',
+      'play',
+      'seek:5000',
+      'pause',
+    ]);
 
-      // Resume, then complete video with position slightly behind duration.
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
-      await _flushMicrotasks(tester);
-      backend.emitMetadata(position: const Duration(seconds: 9));
-      backend.emitCompleted(true);
-      await _flushMicrotasks(tester);
-      expect(backend.isPlaying, isFalse);
-      expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+    // Resume, then complete video with position slightly behind duration.
+    await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+    await _flushMicrotasks(tester);
+    backend.emitMetadata(position: const Duration(seconds: 9));
+    backend.emitCompleted(true);
+    await _flushMicrotasks(tester);
+    expect(backend.isPlaying, isFalse);
+    expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
 
-      // Replay must seek to zero before playing.
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
-      await _flushMicrotasks(tester);
-      expect(backend.isPlaying, isTrue);
-      expect(backend.operations.sublist(backend.operations.length - 2), [
-        'seek:0',
-        'play',
-      ]);
+    // Replay must seek to zero before playing.
+    await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+    await _flushMicrotasks(tester);
+    expect(backend.isPlaying, isTrue);
+    expect(backend.operations.sublist(backend.operations.length - 2), [
+      'seek:0',
+      'play',
+    ]);
 
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'queued completed event arriving while replay seek is pending does not cancel replay',
@@ -621,7 +681,9 @@ void main() {
       // User clicks play to replay; seek(0) is pending while backend still
       // reports isCompleted=true and isPlaying=false.
       replaySeekCompleter = Completer<void>();
-      await tester.tap(find.byKey(const ValueKey('validation-video-play-pause')));
+      await tester.tap(
+        find.byKey(const ValueKey('validation-video-play-pause')),
+      );
       await tester.pump();
 
       // Another queued completed(true) arrives before seek(0) completes.
@@ -732,28 +794,33 @@ void main() {
     },
   );
 
-  test('controller redacts URI credentials and query secrets from logs', () async {
-    final logs = <String>[];
-    final backend = FakeValidationVideoBackend(
-      onOpen: (path, b) async {
-        throw StateError('network error');
-      },
-    );
-    final controller = ValidationVideoSessionController(
-      backend: backend,
-      logger: (message, {error, stackTrace}) {
-        logs.add('$message | $error');
-      },
-    );
-    addTearDown(controller.dispose);
+  test(
+    'controller redacts URI credentials and query secrets from logs',
+    () async {
+      final logs = <String>[];
+      final backend = FakeValidationVideoBackend(
+        onOpen: (path, b) async {
+          throw StateError('network error');
+        },
+      );
+      final controller = ValidationVideoSessionController(
+        backend: backend,
+        logger: (message, {error, stackTrace}) {
+          logs.add('$message | $error');
+        },
+      );
+      addTearDown(controller.dispose);
 
-    await controller.open('https://user:secret_pass@example.com/clip.mp4?token=xyz');
-    expect(logs, hasLength(1));
-    expect(logs.single, isNot(contains('secret_pass')));
-    expect(logs.single, isNot(contains('token=xyz')));
-    expect(logs.single, contains('https://example.com/clip.mp4'));
-    expect(logs.single, contains('requestId=1'));
-  });
+      await controller.open(
+        'https://user:secret_pass@example.com/clip.mp4?token=xyz',
+      );
+      expect(logs, hasLength(1));
+      expect(logs.single, isNot(contains('secret_pass')));
+      expect(logs.single, isNot(contains('token=xyz')));
+      expect(logs.single, contains('https://example.com/clip.mp4'));
+      expect(logs.single, contains('requestId=1'));
+    },
+  );
 
   test('default logger redacts URI secrets inside raw error strings', () async {
     final printed = <String>[];

@@ -340,6 +340,45 @@ void main() {
   );
 
   testWidgets(
+    'quick mark columns pair quantities in order and support repeats',
+    (tester) async {
+      configureView(tester);
+      final image = createPhoto('multi.jpg');
+      await tester.pumpWidget(
+        _RegressionHarness(
+          apiClient: apiClient,
+          initialInputPath: tempDir.path,
+          initialItems: [image],
+          quickMarkSpecies: const ['赤狐', '赤麻鸭', '大白鹭'],
+        ),
+      );
+      await settleFrames(tester);
+      Future<void> mark(String key) async {
+        final button = find.byKey(ValueKey(key));
+        await tester.ensureVisible(button);
+        await tester.pump();
+        await tester.tap(button);
+        await settleFrames(tester);
+      }
+
+      await mark('species-赤狐');
+      await mark('species-赤麻鸭');
+      await mark('species-大白鹭');
+      expect(find.text('#3'), findsOneWidget);
+      await mark('quantity-1');
+      expect(find.text('#1 · ×1'), findsOneWidget);
+      await mark('quantity-1');
+      expect(find.text('#2 · ×1'), findsOneWidget);
+      expect(find.text('×2'), findsOneWidget);
+      expect(find.textContaining('已标记'), findsNothing);
+      await mark('quantity-1');
+      expect(find.textContaining('已标记 ${image.filename}'), findsOneWidget);
+      expect(find.text('#3'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'reselecting a species keeps the expanded member and pending mark',
     (tester) async {
       configureView(tester);
@@ -796,6 +835,43 @@ void main() {
       expect(selectedBucketTitle(tester), '野猪');
       expect(isSelectedBucketValidated(tester), isTrue);
       expect(activeViewerPath(tester), anyOf(boar0.path, boar1.path));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'cluster-confirmed species bucket ignores unresolved boxes of other species',
+    (tester) async {
+      configureView(tester);
+      final item = createPhoto(
+        'cluster-confirmed.jpg',
+        species: '中亚兔',
+        boxes: [
+          const DetectionBox(
+            species: '中亚兔',
+            bbox: [0.1, 0.1, 0.4, 0.4],
+            confidence: 0.3,
+            feedbackStatus: 'confirmed',
+          ),
+          const DetectionBox(
+            species: 'Unknown',
+            bbox: [0.5, 0.5, 0.8, 0.8],
+            confidence: 0.3,
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        _RegressionHarness(
+          apiClient: apiClient,
+          initialInputPath: tempDir.path,
+          initialItems: [item],
+        ),
+      );
+      await settleFrames(tester);
+      await tapBucket(tester, '中亚兔');
+
+      expect(isSelectedBucketValidated(tester), isTrue);
       expect(tester.takeException(), isNull);
     },
   );

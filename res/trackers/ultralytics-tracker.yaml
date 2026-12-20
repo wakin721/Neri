@@ -1,0 +1,8 @@
+# Ultralytics 8.4.244 · Neri 视频按帧间隔追踪
+# 参考 https://github.com/ultralytics/ultralytics/blob/v8.4.244/ultralytics/cfg/trackers/ultralytics-tracker.yaml
+# 此文件随程序发布，和模型同步服务维护的 res/model/tracker.yaml 分开。
+tracker_type: ultralytics-tracker
+with_reid: true          # 使用检测网络自身的外观特征，无需另装 ReID 模型
+track_low_thresh: 0.10   # 追踪器的最低分数，输出仍受任务的检测置信度限制
+new_track_thresh: 0.55   # 新轨迹的初始置信度先验
+max_age: 10.0            # 未观测到目标时保留身份的秒数，与抽帧步长无关

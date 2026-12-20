@@ -29,7 +29,7 @@ BACKEND_HOST = "127.0.0.1"
 BACKEND_PORT = "721"
 BACKEND_APP = "system.backend.main:app"
 ACTIVE_STATES = {"starting", "waiting_for_backend", "running", "restarting"}
-ULTRALYTICS_PACKAGE_SPEC = "ultralytics>=8.4.13"
+ULTRALYTICS_PACKAGE_SPEC = "ultralytics==8.4.244"
 PYTORCH_CPU_INDEX_URL = "https://download.pytorch.org/whl/cpu"
 PYTORCH_XPU_INDEX_URL = "https://download.pytorch.org/whl/xpu"
 PYTORCH_CUDA_132_INDEX_URL = "https://download.pytorch.org/whl/cu132"
@@ -1691,7 +1691,16 @@ def _write_status(updates: dict[str, Any], *, replace: bool = False) -> None:
     status["updated_at"] = _utc_now()
     temp_path = path.with_suffix(".tmp")
     temp_path.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp_path.replace(path)
+    # Windows readers can briefly deny replacement while polling a download.
+    # Retain the last valid JSON until the new status is atomically published.
+    for attempt in range(8):
+        try:
+            temp_path.replace(path)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(min(0.02 * 2**attempt, 0.25))
 
 
 def _format_command(command: Sequence[str]) -> str:

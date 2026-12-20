@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import 'widgets/expressive_dialog.dart';
+
 class CrashReport {
   const CrashReport({
     required this.title,
@@ -452,7 +454,11 @@ class _CrashReportDialog extends StatelessWidget {
     final textTheme = Theme.of(context).textTheme;
     final colorScheme = Theme.of(context).colorScheme;
     return AlertDialog(
-      title: Text(report.title),
+      title: NeriDialogTitle(
+        icon: Icons.error_outline_rounded,
+        title: report.title,
+        danger: true,
+      ),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 620),
         child: SingleChildScrollView(
@@ -486,8 +492,8 @@ class _CrashReportDialog extends StatelessWidget {
                 const SizedBox(height: 6),
                 DecoratedBox(
                   decoration: BoxDecoration(
-                    color: colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(8),
+                    color: colorScheme.surface,
+                    borderRadius: BorderRadius.circular(18),
                   ),
                   child: Padding(
                     padding: const EdgeInsets.all(12),

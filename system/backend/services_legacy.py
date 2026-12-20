@@ -30,12 +30,16 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from system.config import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS, XPU_ENABLED
-from system.dinov3.observation_support import is_dinov3_box_mapping, make_dinov3_observation_id
+from system.dinov3.observation_support import (
+    is_dinov3_box_mapping, make_dinov3_observation_id, make_local_box_id,
+)
 from system.dinov3.display import model_display_name
 from system.metadata_extractor import ImageMetadataExtractor
 from system.utils import resource_path
 from .preview_fast import load_media_indexes
 from .inference_batching import InferenceBatcher, prefetched_path_batches
+from .acceleration import backend_summary, resolve_request
+from system.dinov3.tensorrt_video import ENGINE_MAX_BATCH, backend_metadata, configure_detector
 from system.host_memory import HostMemoryPressure, is_host_memory_error
 
 from .models import (
@@ -393,6 +397,7 @@ def _effective_processing_request(
 ) -> CreateJobRequest:
     if not request.options.enable_detection:
         return request
+    request = resolve_request(request, list_available_models)
     if (
         request.options.batch_size in (0, 1)
         and not request.options.use_fp16
@@ -877,7 +882,9 @@ class ProcessingJobManager:
             joint_media = bool(is_dinov3_job and video_count and request.options.video_mode == "fast")
             joint_model_name = model_display_name(joint_payload)
             if is_dinov3_job:
-                if video_count and request.options.video_mode not in {"fast", "skip"}:
+                from system.dinov3.runtime import supports_tracked_video
+                if (video_count and request.options.video_mode not in {"fast", "skip"}
+                        and not supports_tracked_video(joint_payload)):
                     raise ValueError(
                         f"{joint_model_name} 暂不支持完整视频追踪，请使用快速识别或跳过视频。"
                     )
@@ -1164,6 +1171,7 @@ class ProcessingJobManager:
                     request.options.model_path,
                     request.options.classification_model_path,
                 )
+                configure_detector(detector, request.options)
                 classifier = getattr(detector, "dinov3_classifier", None)
                 if getattr(classifier, "uses_partzoom", False) is True:
                     classifier.partzoom.set_precision(request.options.use_fp16)
@@ -1496,9 +1504,8 @@ class ProcessingJobManager:
                             item = _apply_detection_data(item, db_detection_data)
                         video_items.append(item)
 
-                    video_worker_count = _tracked_video_worker_count(
-                        len(video_files),
-                    )
+                    # TGEF keeps both the detector and the feature encoder on the device.
+                    video_worker_count = 1 if is_dinov3_job else _tracked_video_worker_count(len(video_files))
                     if video_worker_count <= 1:
                         for path, item in zip(video_files, video_items):
                             if self._is_cancelled(job_id):
@@ -1551,6 +1558,7 @@ class ProcessingJobManager:
                                 request.options.model_path,
                                 request.options.classification_model_path,
                             )
+                            configure_detector(worker_detector, request.options)
                             worker_state.detector = worker_detector
                             return worker_detector
 
@@ -1681,6 +1689,8 @@ class ProcessingJobManager:
                 if successful_results else None
             )
             message = "预扫描完成" if not request.options.enable_detection else "处理完成"
+            if request.options.enable_detection and (used := backend_summary(successful_results)):
+                message += f"，探测后端 {used}"
             if failed_count:
                 message += f"，{failed_count} 个文件失败"
             if exported_path is not None:
@@ -2077,7 +2087,8 @@ def _validate_dino_job_options(
         return
     if not model_path:
         raise ValueError(f"{model_display_name(payload)} 分类模型必须同时选择探测模型。")
-    if video_mode == "all":
+    from system.dinov3.runtime import supports_tracked_video
+    if video_mode == "all" and not supports_tracked_video(payload):
         raise ValueError(f"{model_display_name(payload)} 暂不支持视频完整识别，请选择跳过视频。")
 
 
@@ -2578,6 +2589,10 @@ def _normalize_detection_boxes(
             observation_id = make_dinov3_observation_id(file_path, box_index, bbox)
         if observation_id is not None:
             box_data["observation_id"] = str(observation_id)
+        elif file_path is not None and raw_boxes is data.get("检测框"):
+            # Use the original database index, before any filtering. Do not
+            # invent learning observations for YOLO boxes or derived tracks.
+            box_data["edit_id"] = make_local_box_id(file_path, box_index, bbox)
         if registry_id is not None:
             box_data["registry_id"] = registry_id
         if predicted_species is not None:
@@ -2757,6 +2772,7 @@ def _serialize_detector_output(detector, detection: dict[str, Any]) -> dict[str,
             boxes.append(box_data)
 
     detection_data = {
+        **backend_metadata(detector),
         "物种名称": species,
         "物种数量": detection.get("物种数量", ""),
         "最低置信度": confidence_raw,
@@ -2982,6 +2998,16 @@ def _detect_video_track(
 ) -> DetectionItem:
     output_dir: Path | None = None
     try:
+        if getattr(detector, "dinov3_classifier", None) is not None:
+            from system.dinov3.tracked_video import classify_tracked_video
+
+            data = classify_tracked_video(
+                detector, path, request.options, check_cancelled=lambda: _raise_if_cancelled(cancelled),
+            )
+            _raise_if_cancelled(cancelled)
+            _save_detection_data_for_path(path, data, input_path)
+            return _apply_detection_data(item, data)
+
         selected_class_ids = _selected_species_class_ids(
             detector,
             request.options.selected_species_names,
@@ -3165,9 +3191,19 @@ def _detect_video_fast_batch(
         persistence_elapsed = 0.0
         serialize_elapsed = 0.0
         inference_batcher = inference_batcher or InferenceBatcher(request.options)
+        # Feed the engine whole batches in file order. Larger host batches can
+        # split at the RAM limit and change which frames share an FP16 pass.
+        use_engine_batches = (
+            frame_stride is None and backend_metadata(detector).get("detector_backend") == "tensorrt"
+        )
+
+        def video_batch_size():
+            size = inference_batcher.batch_size
+            return min(size, ENGINE_MAX_BATCH) if use_engine_batches else size
+
         stream = prepared_video_batches(
             paths, sample_count=sample_count,
-            batch_size=lambda: inference_batcher.batch_size,
+            batch_size=video_batch_size,
             workers=sample_workers, decoder_threads=decoder_threads,
             preload=detector.preload_frame_data,
             frame_stride=frame_stride, cancelled=cancelled,
@@ -3361,6 +3397,7 @@ def _build_fast_video_detection_data(
     species_names = list(max_counts.keys())
     total_frames = int(video_info.get("total_frames") or 0)
     return {
+        **backend_metadata(detector),
         "video_source": str(path),
         "error": None,
         "video_mode": video_mode,

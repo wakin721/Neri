@@ -18,7 +18,7 @@ LOCAL_SCHEME = "neri-local-dinov3:"
 class LocalComponentOverlay:
     def __init__(self, upstream, root: Path, *, prefix: str = PREFIX):
         self.upstream = upstream
-        if prefix not in {PREFIX, PREFIX + '/cpu'}:
+        if prefix not in {PREFIX, PREFIX + '/cpu', PREFIX + '/current'}:
             raise StorageError("invalid_local_component_prefix")
         self.prefix = prefix
         # Resolve once: a release change requires restarting the service, so

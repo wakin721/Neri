@@ -37,6 +37,79 @@ def mark_empty(camera, index):
     ))
 
 
+def test_preview_publishes_saved_detections_before_camera_matching(camera, monkeypatch):
+    from system.backend.main_core_legacy import app
+    from system.backend import false_positive_match
+
+    _, folder, _, rows, db = camera
+    for i in range(3):
+        mark_empty(camera, i)
+    before = snapshot(db)
+    original = false_positive_match.evaluate_camera
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(false_positive_match, "evaluate_camera", track)
+    with TestClient(app) as client:
+        base = client.get("/api/preview", params={
+            "input_path": str(folder), "scan_id": "fast-read", "defer_false_positives": True,
+        })
+        assert base.status_code == 200
+        assert base.headers["x-neri-deferred-memory"] == "1"
+        assert len(base.json()) == len(rows)
+        assert all("false_positive" not in b for item in base.json() for b in item["detection_boxes"])
+        assert any(b.get("feedback_status") == "confirmed" for item in base.json()
+                   for b in item["detection_boxes"])
+        edited = client.post("/api/preview/changes", json={
+            "input_path": str(folder), "paths": [str(rows[0][0])], "defer_false_positives": True,
+        })
+        assert edited.status_code == 200 and len(edited.json()["items"]) == 1
+        assert calls == []
+        memory = client.post("/api/preview/memory", json={
+            "input_path": str(folder), "scan_id": "memory-check",
+        })
+        assert memory.status_code == 200, memory.text
+        assert calls == [True]
+        markers = {Path(v["path"]): v["detection_boxes"] for v in memory.json()}
+        assert set(markers) == {path for path, _ in rows[3:]}
+        assert markers[rows[3][0]][0]["false_positive"]["exclude"]
+        assert snapshot(db) == before
+
+
+def test_camera_comparison_cancels_before_publishing(camera, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic, sleep
+    from system.backend import preview_memory
+
+    _, folder, _, _, _ = camera
+    started = Event()
+
+    def blocking(records, flags, *, cancelled, progress, **kwargs):
+        progress(1, len(records))
+        started.set()
+        end = monotonic() + 5
+        while not cancelled() and monotonic() < end:
+            sleep(.005)
+        return records
+
+    monkeypatch.setattr(preview_memory, "annotate_records", blocking)
+    app = FastAPI()
+    app.include_router(preview_memory.router)
+    token = {"scan_id": "cancel-camera"}
+    with TestClient(app) as client, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(client.post, "/api/preview/memory",
+                             json=dict(token, input_path=str(folder)))
+        assert started.wait(2)
+        status = client.get("/api/preview/progress", params=token).json()
+        assert status["stage"] == "matching" and status["processed"] == 1
+        assert client.delete("/api/preview/progress", params=token).status_code == 204
+        assert future.result(timeout=2).status_code == 409
+
+
 def test_delta_is_camera_local_and_clears_previous_matches(camera, preview_client, monkeypatch):
     client, folder, model, rows, db = camera
     edited = rows[2][0]

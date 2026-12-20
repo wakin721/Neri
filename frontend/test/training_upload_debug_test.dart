@@ -78,7 +78,11 @@ void main() {
       );
     },
   );
-  Future<void> openDebug(WidgetTester tester, NeriApiClient client) async {
+  Future<void> openDebug(
+    WidgetTester tester,
+    NeriApiClient client, {
+    bool openUpload = true,
+  }) async {
     tester.view.physicalSize = const Size(1100, 850);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -110,9 +114,74 @@ void main() {
     await tester.tap(find.text('调试模式'));
     await tester.pumpAndSettle();
     expect(find.text('上传详细设置'), findsOneWidget);
+    if (!openUpload) return;
     await tester.tap(find.text('上传详细设置'));
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+    'debug settings adapt, refresh diagnostics and guard crash actions',
+    (tester) async {
+      var reads = 0;
+      final client = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/api/debug/runtime') {
+            reads++;
+            return http.Response(
+              jsonEncode({
+                'backend_version': 'test-runtime',
+                'pytorch_installed': reads > 1,
+                'pytorch_version': reads > 1 ? '2.8.0' : null,
+                'gpu_available': reads > 1,
+                'gpu_devices': ['Demo adapter'],
+                if (reads == 1) 'error': 'Missing torch',
+              }),
+              200,
+            );
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(client.close);
+      await openDebug(tester, client, openUpload: false);
+      final system = find.text('系统信息');
+      final hardware = find.text('计算环境');
+      expect(
+        tester.getTopLeft(system).dy,
+        closeTo(tester.getTopLeft(hardware).dy, 1),
+      );
+      expect(find.text('未安装'), findsOneWidget);
+      expect(find.textContaining('Missing torch'), findsNothing);
+      await tester.tap(find.text('设备与诊断'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Missing torch'), findsOneWidget);
+      await tester.tap(find.byTooltip('刷新'));
+      await tester.pumpAndSettle();
+      expect(reads, 2);
+      expect(find.text('2.8.0'), findsOneWidget);
+      expect(find.textContaining('Missing torch'), findsNothing);
+      tester.view.physicalSize = const Size(550, 800);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(hardware).dy,
+        greaterThan(tester.getTopLeft(system).dy),
+      );
+      expect(find.text('模拟前端崩溃'), findsNothing);
+      await tester.ensureVisible(find.text('崩溃测试'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('崩溃测试'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('模拟前端崩溃'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('模拟前端崩溃'));
+      await tester.pumpAndSettle();
+      expect(find.text('模拟崩溃'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('模拟崩溃'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'debug upload details poll, copy only visible facts and stop after closing',

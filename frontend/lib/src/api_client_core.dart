@@ -7,6 +7,7 @@ import 'models/dino_explanation.dart';
 import 'models/dino_feedback.dart';
 import 'models/export_result.dart';
 import 'models/job.dart';
+import 'models/model_acceleration.dart';
 import 'models/rejection_cluster.dart';
 import 'models/settings.dart';
 import 'models/video_processing_mode.dart';
@@ -87,7 +88,7 @@ class NeriApiClient {
 
   Future<ClusterLearningResult> labelPartZoomCluster({
     required String inputPath,
-    required String model,
+    String? model,
     required String clusterId,
     required List<String> observations,
     required List<String> confirmed,
@@ -99,7 +100,8 @@ class NeriApiClient {
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
         'input_path': inputPath,
-        'classification_model_path': model,
+        if (model != null && model.trim().isNotEmpty)
+          'classification_model_path': model.trim(),
         'cluster_id': clusterId,
         'observation_ids': observations,
         'confirmed_observation_ids': confirmed,
@@ -115,7 +117,7 @@ class NeriApiClient {
 
   Future<DinoClusterReviewResult> reviewDinoCluster({
     required String inputPath,
-    required String classificationModelPath,
+    String? classificationModelPath,
     required String clusterId,
     required List<String> observationIds,
     required Map<String, List<double>> previousBoxes,
@@ -128,7 +130,9 @@ class NeriApiClient {
           headers: const {'content-type': 'application/json'},
           body: jsonEncode({
             'input_path': inputPath,
-            'classification_model_path': classificationModelPath,
+            if (classificationModelPath != null &&
+                classificationModelPath.trim().isNotEmpty)
+              'classification_model_path': classificationModelPath.trim(),
             'cluster_id': clusterId,
             'observation_ids': observationIds,
             'previous_boxes': previousBoxes,
@@ -172,7 +176,7 @@ class NeriApiClient {
   Future<DinoBoxFeedbackResult> markDinoBoxFeedback({
     required String inputPath,
     required String filePath,
-    required String classificationModelPath,
+    String? classificationModelPath,
     required String observationId,
     required String action,
     String? speciesName,
@@ -186,7 +190,9 @@ class NeriApiClient {
       body: jsonEncode({
         'input_path': inputPath,
         'file_path': filePath,
-        'classification_model_path': classificationModelPath,
+        if (classificationModelPath != null &&
+            classificationModelPath.trim().isNotEmpty)
+          'classification_model_path': classificationModelPath.trim(),
         'observation_id': observationId,
         'action': action,
         if (bbox != null) 'bbox': bbox,
@@ -251,14 +257,16 @@ class NeriApiClient {
   }
 
   Future<DinoFeedbackRevertResult> revertDinoFeedback({
-    required String classificationModelPath,
+    String? classificationModelPath,
     required String feedbackOperationId,
   }) async {
     final response = await _httpClient.post(
       _uri('/api/dino/feedback/revert'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
-        'classification_model_path': classificationModelPath,
+        if (classificationModelPath != null &&
+            classificationModelPath.trim().isNotEmpty)
+          'classification_model_path': classificationModelPath.trim(),
         'feedback_operation_id': feedbackOperationId,
       }),
     );
@@ -504,6 +512,7 @@ class NeriApiClient {
     String? outputDir,
     String? modelPath,
     String? classificationModelPath,
+    String modelAcceleration = modelAccelerationAuto,
     required double confidence,
     required double iou,
     required bool useFp16,
@@ -541,6 +550,7 @@ class NeriApiClient {
               (classificationModelPath?.isEmpty ?? true)
               ? null
               : classificationModelPath,
+          'model_acceleration': normalizeModelAcceleration(modelAcceleration),
           'confidence': confidence,
           'iou': iou,
           'use_fp16': useFp16,
@@ -578,18 +588,71 @@ class NeriApiClient {
     String? outputDir,
     bool includeCached = true,
     bool background = false,
+    String? scanId,
+    Future<void>? abort,
+    void Function()? onDeferred,
   }) async {
     final uri = Uri.parse('$baseUrl/api/preview').replace(
       queryParameters: {
         'input_path': inputPath,
         'include_cached': includeCached.toString(),
         if (background) 'background': 'true',
+        if (scanId != null) ...{
+          'scan_id': scanId,
+          'defer_false_positives': 'true',
+        },
         if (outputDir != null && outputDir.isNotEmpty) 'output_dir': outputDir,
       },
     );
-    final response = await _httpClient.get(uri);
+    final response = await http.Response.fromStream(
+      await _httpClient.send(
+        http.AbortableRequest('GET', uri, abortTrigger: abort),
+      ),
+    );
+    _ensureSuccess(response);
+    if (response.headers['x-neri-deferred-memory'] == '1') onDeferred?.call();
+    return decodeDetectionItems(response.body);
+  }
+
+  Future<List<DetectionItem>> fetchPreviewMemory(
+    String camera,
+    String scanId,
+    Future<void> abort,
+  ) async {
+    final request =
+        http.AbortableRequest(
+            'POST',
+            _uri('/api/preview/memory'),
+            abortTrigger: abort,
+          )
+          ..headers['content-type'] = 'application/json'
+          ..body = jsonEncode({'input_path': camera, 'scan_id': scanId});
+    final response = await http.Response.fromStream(
+      await _httpClient.send(request),
+    );
     _ensureSuccess(response);
     return decodeDetectionItems(response.body);
+  }
+
+  Uri _previewProgressUri(String id) =>
+      _uri('/api/preview/progress').replace(queryParameters: {'scan_id': id});
+
+  Future<Map<String, dynamic>?> previewProgress(String id) async {
+    final response = await _httpClient
+        .get(_previewProgressUri(id))
+        .timeout(const Duration(seconds: 3));
+    if (response.statusCode != 200) return null;
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<void> cancelPreview(String id) async {
+    try {
+      await _httpClient
+          .delete(_previewProgressUri(id))
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // The backend may already have stopped during a restart.
+    }
   }
 
   Future<DetectionItem> fetchPreviewItem({
@@ -613,6 +676,7 @@ class NeriApiClient {
     required String inputPath,
     required List<String> paths,
     List<String> markedPaths = const <String>[],
+    bool deferFalsePositives = false,
   }) async {
     final response = await _httpClient.post(
       _uri('/api/preview/changes'),
@@ -621,6 +685,7 @@ class NeriApiClient {
         'input_path': inputPath,
         'paths': paths,
         'marked_paths': markedPaths,
+        if (deferFalsePositives) 'defer_false_positives': true,
       }),
     );
     _ensureSuccess(response);

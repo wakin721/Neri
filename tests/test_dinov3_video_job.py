@@ -31,6 +31,20 @@ def _photo_item(path: Path) -> DetectionItem:
     )
 
 
+def _completed_photo_item(item: DetectionItem) -> DetectionItem:
+    # Match finalize_photo_job: snapshots rebuild labels from saved detections.
+    data = {
+        **item.detection_data,
+        "物种名称": "deer",
+        "物种数量": "1",
+        "检测框": [{**box, "物种": "deer"} for box in item.detection_data["检测框"]],
+        "sequence_completed": True,
+        "sequence_pending": False,
+        "sequence_status": "complete",
+    }
+    return services._legacy._apply_detection_data(item, data)
+
+
 def _completed_video_item(path: Path, species: str = "fox") -> DetectionItem:
     return DetectionItem(
         filename=path.name,
@@ -186,20 +200,7 @@ def test_mixed_dinov3_fast_video_job_finalizes_photos_only_and_preserves_order(
 
     def fake_finalize_photos(det, results, root, **kwargs):
         finalized_photo_paths.append([item.path for item in results])
-        return [
-            item.model_copy(
-                update={
-                    "species": ["deer"],
-                    "detection_data": {
-                        **(item.detection_data or {}),
-                        "sequence_completed": True,
-                        "sequence_pending": False,
-                        "sequence_status": "complete",
-                    },
-                }
-            )
-            for item in results
-        ]
+        return [_completed_photo_item(item) for item in results]
 
     monkeypatch.setattr(processor, "finalize_photo_job", fake_finalize_photos)
 
@@ -347,20 +348,7 @@ def test_resume_after_video_cancel_restores_photo_cache_and_preserves_completed_
         finalized_inputs.append([item.path for item in results])
         for item in results:
             assert len(det._dinov3_collector.get_crops_for_path(item.path)) == 1
-        return [
-            item.model_copy(
-                update={
-                    "species": ["deer"],
-                    "detection_data": {
-                        **(item.detection_data or {}),
-                        "sequence_completed": True,
-                        "sequence_pending": False,
-                        "sequence_status": "complete",
-                    },
-                }
-            )
-            for item in results
-        ]
+        return [_completed_photo_item(item) for item in results]
 
     monkeypatch.setattr(processor, "finalize_photo_job", fake_finalize_photos)
 

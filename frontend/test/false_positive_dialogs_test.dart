@@ -664,7 +664,7 @@ void main() {
   });
 
   testWidgets(
-    'unique-box candidates stay unselected by bulk controls but allow manual confirmation',
+    'select-all dialog includes or preserves unique boxes and keeps final confirmation',
     (tester) async {
       final imagePath = _writeImage('unique/frame.png');
       final candidates = <FalsePositiveCandidate>[
@@ -719,37 +719,77 @@ void main() {
       expect(checkbox(0).value, isFalse);
       expect(checkbox(1).value, isFalse);
 
-      await tester.tap(find.byKey(const ValueKey('fp-select-all')));
-      await tester.pump();
-      expect(checkbox(0).value, isFalse);
-      expect(checkbox(1).value, isTrue);
+      Future<void> press(String key) async {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
 
-      await tester.tap(find.byKey(const ValueKey('fp-invert-selection')));
-      await tester.pump();
+      await press('fp-select-all');
+      expect(
+        find.byKey(const ValueKey('fp-select-all-dialog')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('fp-select-all-include')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('fp-select-all-preserve')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('fp-select-all-cancel')),
+        findsOneWidget,
+      );
+      await press('fp-select-all-cancel');
+      expect(find.byKey(const ValueKey('fp-select-all-dialog')), findsNothing);
       expect(checkbox(0).value, isFalse);
       expect(checkbox(1).value, isFalse);
 
-      await tester.tap(find.byKey(const ValueKey('fp-candidate-checkbox-0')));
-      await tester.pump();
-      expect(checkbox(0).value, isTrue);
-
-      await tester.tap(find.byKey(const ValueKey('fp-invert-selection')));
-      await tester.pump();
-      expect(checkbox(0).value, isTrue);
+      await press('fp-select-all');
+      await press('fp-select-all-preserve');
+      expect(checkbox(0).value, isFalse);
       expect(checkbox(1).value, isTrue);
 
-      await tester.tap(find.byKey(const ValueKey('fp-clear-selection')));
-      await tester.pump();
+      await press('fp-invert-selection');
       expect(checkbox(0).value, isFalse);
       expect(checkbox(1).value, isFalse);
 
-      await tester.tap(find.byKey(const ValueKey('fp-candidate-checkbox-0')));
-      await tester.pump();
+      await press('fp-candidate-checkbox-0');
+      expect(checkbox(0).value, isTrue);
+      expect(checkbox(1).value, isFalse);
+
+      await press('fp-invert-selection');
+      expect(checkbox(0).value, isTrue);
+      expect(checkbox(1).value, isTrue);
+
+      await press('fp-clear-selection');
+      expect(checkbox(0).value, isFalse);
+      expect(checkbox(1).value, isFalse);
+
+      await press('fp-candidate-checkbox-0');
+      expect(checkbox(0).value, isTrue);
+      expect(checkbox(1).value, isFalse);
+
+      await press('fp-select-all');
+      await press('fp-select-all-preserve');
+      expect(checkbox(0).value, isFalse);
+      expect(checkbox(1).value, isTrue);
+
+      await press('fp-select-all');
+      await press('fp-select-all-include');
+      expect(checkbox(0).value, isTrue);
+      expect(checkbox(1).value, isTrue);
+
+      await press('fp-clear-selection');
+      expect(checkbox(0).value, isFalse);
+      expect(checkbox(1).value, isFalse);
+
+      await press('fp-candidate-checkbox-0');
       expect(checkbox(0).value, isTrue);
       expect(find.text('批量标空（1 框）'), findsOneWidget);
 
-      await tester.tap(find.byKey(const ValueKey('fp-batch-submit')));
-      await tester.pumpAndSettle();
+      await press('fp-batch-submit');
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('fp-confirm-dialog')), findsOneWidget);
       expect(
@@ -770,14 +810,207 @@ void main() {
         isNotNull,
       );
 
-      await tester.tap(find.byKey(const ValueKey('fp-confirm-batch')));
-      await tester.pumpAndSettle();
+      await press('fp-confirm-batch');
       expect(completed, isTrue);
       expect(
         result!.map((candidate) => candidate.observationId).toList(),
         <String>['only-seed'],
       );
       expect(find.byKey(const ValueKey('fp-review-dialog')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'select-all remains available when every visible candidate is a unique box',
+    (tester) async {
+      final bytes = base64Decode(_pngBase64);
+      final candidates = <FalsePositiveCandidate>[
+        for (var index = 0; index < 3; index++)
+          FalsePositiveCandidate(
+            path: 'unique/only-$index.png',
+            previewBytes: bytes,
+            observationId: 'only-$index',
+            species: '獐',
+            reason: '当前唯一有效框',
+            bbox: <double>[0.1 + index * 0.2, 0.2, 0.3 + index * 0.2, 0.7],
+            score: 0.9 - index * 0.1,
+            seed: index == 0,
+            onlyBox: true,
+          ),
+      ];
+      List<FalsePositiveCandidate>? result;
+      var completed = false;
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: true,
+        onResult: (value) {
+          result = value;
+          completed = true;
+        },
+      );
+
+      expect(tester.takeException(), isNull);
+      Checkbox checkbox(int index) => tester.widget<Checkbox>(
+        find.byKey(ValueKey('fp-candidate-checkbox-$index')),
+      );
+      Future<void> press(String key) async {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+
+      for (var index = 0; index < 3; index++) {
+        expect(checkbox(index).value, isFalse);
+      }
+
+      await press('fp-select-all');
+      expect(
+        find.byKey(const ValueKey('fp-select-all-dialog')),
+        findsOneWidget,
+      );
+      await press('fp-select-all-preserve');
+      for (var index = 0; index < 3; index++) {
+        expect(checkbox(index).value, isFalse);
+      }
+
+      await press('fp-select-all');
+      await press('fp-select-all-cancel');
+      for (var index = 0; index < 3; index++) {
+        expect(checkbox(index).value, isFalse);
+      }
+
+      await press('fp-select-all');
+      await press('fp-select-all-include');
+      for (var index = 0; index < 3; index++) {
+        expect(checkbox(index).value, isTrue);
+      }
+
+      await press('fp-batch-submit');
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('fp-confirm-unique-box-warning')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('3 个唯一有效框'), findsOneWidget);
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('fp-confirm-batch')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      await press('fp-confirm-batch');
+
+      expect(completed, isTrue);
+      expect(
+        result!.map((candidate) => candidate.observationId).toList(),
+        <String>['only-0', 'only-1', 'only-2'],
+      );
+    },
+  );
+
+  testWidgets(
+    'select-all only considers visible candidates when deciding to warn',
+    (tester) async {
+      final bytes = base64Decode(_pngBase64);
+      final candidates = <FalsePositiveCandidate>[
+        FalsePositiveCandidate(
+          path: 'unique/visible-normal.png',
+          previewBytes: bytes,
+          observationId: 'visible-normal',
+          bbox: const <double>[0.1, 0.1, 0.3, 0.3],
+          score: 0.95,
+        ),
+        FalsePositiveCandidate(
+          path: 'unique/visible-unique.png',
+          previewBytes: bytes,
+          observationId: 'visible-unique',
+          bbox: const <double>[0.2, 0.2, 0.4, 0.4],
+          score: 0.8,
+          onlyBox: true,
+        ),
+        FalsePositiveCandidate(
+          path: 'unique/hidden-normal.png',
+          previewBytes: bytes,
+          observationId: 'hidden-normal',
+          bbox: const <double>[0.3, 0.3, 0.5, 0.5],
+          score: 0.6,
+        ),
+        FalsePositiveCandidate(
+          path: 'unique/hidden-unique.png',
+          previewBytes: bytes,
+          observationId: 'hidden-unique',
+          bbox: const <double>[0.4, 0.4, 0.6, 0.6],
+          score: 0.5,
+          onlyBox: true,
+        ),
+      ];
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: false,
+        onResult: (_) {},
+      );
+
+      expect(tester.takeException(), isNull);
+      Checkbox checkbox(int index) => tester.widget<Checkbox>(
+        find.byKey(ValueKey('fp-candidate-checkbox-$index')),
+      );
+      Future<void> press(String key) async {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> setThreshold(double value) async {
+        tester
+            .widget<Slider>(find.byKey(const ValueKey('fp-threshold-slider')))
+            .onChanged!(value);
+        await tester.pump();
+      }
+
+      await setThreshold(0.9);
+      expect(find.byKey(const ValueKey('fp-candidate-card-0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-candidate-card-1')), findsNothing);
+      await press('fp-select-all');
+      expect(find.byKey(const ValueKey('fp-select-all-dialog')), findsNothing);
+      expect(checkbox(0).value, isTrue);
+
+      await setThreshold(0);
+      expect(checkbox(0).value, isTrue);
+      expect(checkbox(1).value, isFalse);
+      expect(checkbox(2).value, isFalse);
+      expect(checkbox(3).value, isFalse);
+
+      await press('fp-clear-selection');
+      await setThreshold(0.8);
+      await press('fp-candidate-checkbox-1');
+      expect(checkbox(0).value, isFalse);
+      expect(checkbox(1).value, isTrue);
+
+      await press('fp-select-all');
+      expect(
+        find.byKey(const ValueKey('fp-select-all-dialog')),
+        findsOneWidget,
+      );
+      await press('fp-select-all-cancel');
+      expect(checkbox(0).value, isFalse);
+      expect(checkbox(1).value, isTrue);
+
+      await press('fp-select-all');
+      await press('fp-select-all-preserve');
+      expect(checkbox(0).value, isTrue);
+      expect(checkbox(1).value, isFalse);
+
+      await press('fp-select-all');
+      await press('fp-select-all-include');
+      expect(checkbox(0).value, isTrue);
+      expect(checkbox(1).value, isTrue);
+
+      await setThreshold(0);
+      expect(checkbox(2).value, isFalse);
+      expect(checkbox(3).value, isFalse);
+      expect(tester.takeException(), isNull);
     },
   );
 

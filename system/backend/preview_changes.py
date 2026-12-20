@@ -52,6 +52,7 @@ class PreviewChangesRequest(BaseModel):
     input_path: str = Field(min_length=1)
     paths: list[str] = Field(min_length=1)
     marked_paths: list[str] = Field(default_factory=list)
+    defer_false_positives: bool = False
 
 
 class PreviewChangesResponse(BaseModel):
@@ -150,13 +151,30 @@ def _camera_changes(directory, changes, previously_marked):
         yield services._apply_detection_data(item, deepcopy(record)) if record else item
 
 
-def preview_changes(input_path: str, paths: list[str], marked_paths: list[str]) -> list[DetectionItem]:
+def _saved_items(paths):
+    """Echo the actual edits immediately, without matching an entire camera."""
+    from . import services
+    from .false_positive import strip_false_positive_markers
+
+    data, flags = load_media_indexes(paths, services._candidate_detection_dbs_for_roots)
+    for path in paths:
+        if not path.is_file() or str(path) not in data:
+            raise ValueError("未能读取已保存的标注，请手动刷新目录")
+        item = services._build_fast_metadata_item(path)
+        item = services._apply_validation_state(item, str(path), flags)
+        yield services._apply_detection_data(item, strip_false_positive_markers(data[str(path)]))
+
+
+def preview_changes(input_path: str, paths: list[str], marked_paths: list[str], *,
+                    defer_false_positives=False) -> list[DetectionItem]:
     root = Path(input_path).expanduser().resolve()
     if not root.is_dir() or not paths:
         raise ValueError("请输入有效的目录和已修改文件")
     by_camera = defaultdict(set)
     for path in _local_paths(root, paths):
         by_camera[path.parent].add(path)
+    if defer_false_positives:
+        return list(_saved_items([p for group in by_camera.values() for p in sorted(group)]))
     marked = defaultdict(set)
     for path in _local_paths(root, marked_paths):
         if path.parent in by_camera:
@@ -177,7 +195,8 @@ def preview_changes(input_path: str, paths: list[str], marked_paths: list[str]) 
 @router.post("/api/preview/changes", response_model=PreviewChangesResponse)
 def refresh_preview_changes(request: PreviewChangesRequest):
     try:
-        return {"items": preview_changes(request.input_path, request.paths, request.marked_paths)}
+        return {"items": preview_changes(request.input_path, request.paths, request.marked_paths,
+                                         defer_false_positives=request.defer_false_positives)}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except (RuntimeError, OSError, sqlite3.Error) as exc:

@@ -133,7 +133,10 @@ def _update_candidate_memory(manifest, payload):
         if data["species"] and (blob is None or not encoder_compatible(data, payload)):
             if encoder is None:
                 encoder = load_manifest_encoder(manifest, payload)
-            crop, data["sample_id"], _ = _load_crop(data)
+            crop, data["sample_id"], _ = _load_crop(
+                data,
+                tight="partzoom" in payload or payload.get("inference_recipe") == "tgef",
+            )
             vector = np.asarray(encoder.encode([crop], array_color="rgb")[0], np.float32)
             if vector.shape != (768,) or not np.isfinite(vector).all() or not vector.any():
                 raise ValueError("本地确认样本特征无效。")
@@ -398,7 +401,11 @@ def _is_fixed_dual_evidence(model_path):
 
     try:
         payload = json.loads(Path(model_path).read_text("utf-8"))
-        return isinstance(payload, dict) and payload.get("inference_recipe") in FROZEN_RECIPES
+        return (
+            isinstance(payload, dict)
+            and payload.get("inference_recipe") in FROZEN_RECIPES
+            and not _candidate_mode(payload)
+        )
     except (OSError, ValueError, TypeError):
         return False
 
@@ -425,8 +432,6 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
     if action == "geometry" and (len(bbox) != 4 or not np.isfinite(bbox).all() or
                                  bbox[2] <= bbox[0] or bbox[3] <= bbox[1]):
         raise ValueError("几何更新需要有效的目标检测框。")
-    if eligible and box.get("frame_index") is not None:
-        raise ValueError("联合模型补图暂只支持照片。")
     stat = file_path.stat()
     primary = (box.get("候选项") or [{}])[0]
     camera = camera_id_for_path(file_path, root=input_path)
@@ -435,6 +440,12 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
     data = dict(file_path=str(file_path), bbox=bbox, species=species,
                 camera=camera, sequence=sequence, size=stat.st_size,
                 mtime_ns=stat.st_mtime_ns)
+    if box.get("frame_index") is not None:
+        data["frame_index"] = int(box["frame_index"])
+        if box.get("timestamp") is not None:
+            data["timestamp"] = float(box["timestamp"])
+    if box.get("track_id") is not None:
+        data["track_id"] = str(box["track_id"])
     model = _key(model_path)
     with (nullcontext(connection) if connection is not None else _write_lock()) as conn:
         old = conn.execute("SELECT * FROM samples WHERE model=? AND observation=?",
@@ -559,6 +570,8 @@ def _load_model(path):
 
     manifest = Path(path).expanduser().resolve()
     payload = read_manifest(manifest)
+    if _candidate_mode(payload):
+        raise ValueError("本地候选模式使用服务端模型内置门限。")
     if _is_fixed_dual_evidence(manifest):
         raise ValueError("冻结模型新增物种需离线建库、重新拟合并校准。")
     manifest,payload=prepare_shared_learning(manifest,payload)
@@ -659,7 +672,8 @@ def learning_status(model_path, include_species=False):
 
     manifest = Path(model_path).expanduser().resolve()
     payload = read_manifest(manifest)
-    if payload.get("inference_recipe") in FROZEN_RECIPES:
+    frozen = payload.get("inference_recipe") in FROZEN_RECIPES
+    if frozen:
         model = load_manifest_checkpoint(manifest, payload)
         label = "C1" if model.inference_recipe == RECIPE else "TGEF"
         classes = model.classes.tolist()
@@ -668,30 +682,32 @@ def learning_status(model_path, include_species=False):
                          inference_recipe=model.inference_recipe, direction="higher_is_known")
         if model.inference_recipe == RECIPE:
             rejection["target_unknown_recall"] = 0.90
-        return dict(pending_count=0, species_counts={}, calibration_available=False, state="blocked",
-                    message=f"{label} 使用冻结模型。新增物种由建库、重新拟合和校准后发布。",
-                    learned_count=0, learned_species_counts={}, class_count=len(classes), last_update=None,
-                    last_error=None, rejection=rejection, **details)
+        if not _candidate_mode(payload):
+            return dict(pending_count=0, species_counts={}, calibration_available=False, state="blocked",
+                        message=f"{label} 使用冻结模型。新增物种由建库、重新拟合和校准后发布。",
+                        learned_count=0, learned_species_counts={}, class_count=len(classes), last_update=None,
+                        last_error=None, rejection=rejection, **details)
+        info = {"classes": classes}
     manifest,payload=prepare_shared_learning(manifest,payload)
     with closing(_connect()) as conn:
         rows = conn.execute("SELECT data FROM samples WHERE model=? AND applied=0", (_key(manifest),)).fetchall()
         run = conn.execute("SELECT * FROM learning_runs WHERE model=?", (_key(manifest),)).fetchone()
     counts = Counter(name for row in rows if (name := json.loads(row["data"])["species"]))
     learned = {}
-    classes = []
-    rejection = {}
-    with zipfile.ZipFile(resolve_manifest_asset(manifest, payload["checkpoint"])) as archive:
-        info = json.loads(archive.read("manifest.json"))
-        learned = info.get("metadata", {}).get("human_learning_samples", {})
-        classes = info.get("classes", [])
-        if 'calibration.json' in archive.namelist():
-            calibration_info = json.loads(archive.read('calibration.json'))
-            experiment = info.get('inference_recipe') == 'experiment_full'
-            rejection = dict(box_threshold=None if experiment else calibration_info.get('box_threshold', calibration_info.get('threshold')),
-                             sequence_threshold=calibration_info.get('threshold'),
-                             gate_mode='sequence' if experiment else 'box_and_sequence',
-                             inference_recipe=info.get('inference_recipe', 'production_dual'),
-                             target_unknown_recall=calibration_info.get('target'), direction='higher_is_known')
+    if not frozen:
+        rejection = {}
+        with zipfile.ZipFile(resolve_manifest_asset(manifest, payload["checkpoint"])) as archive:
+            info = json.loads(archive.read("manifest.json"))
+            learned = info.get("metadata", {}).get("human_learning_samples", {})
+            classes = info.get("classes", [])
+            if 'calibration.json' in archive.namelist():
+                calibration_info = json.loads(archive.read('calibration.json'))
+                experiment = info.get('inference_recipe') == 'experiment_full'
+                rejection = dict(box_threshold=None if experiment else calibration_info.get('box_threshold', calibration_info.get('threshold')),
+                                 sequence_threshold=calibration_info.get('threshold'),
+                                 gate_mode='sequence' if experiment else 'box_and_sequence',
+                                 inference_recipe=info.get('inference_recipe', 'production_dual'),
+                                 target_unknown_recall=calibration_info.get('target'), direction='higher_is_known')
     try:
         if _candidate_mode(payload):
             learned = {sid: label for label, sid, _ in local_candidate_samples(payload)}
@@ -769,8 +785,6 @@ def import_calibration(model_path, calibration_path):
     from system.dinov3.deployment import publish_model
 
     manifest, payload, model = _load_model(model_path)
-    if _candidate_mode(payload):
-        raise ValueError("本地候选模式使用服务端模型内置门限。")
     data = _read_calibration(calibration_path, payload["encoder_sha256"])
     _recalibrate(model, data)
     with _write_lock():
@@ -782,36 +796,68 @@ def import_calibration(model_path, calibration_path):
     return learning_status(manifest)
 
 
-def _load_crop(data):
-    """Use the same 10% expansion and square RGB114 padding as inference."""
+def _load_crop(data, *, tight=False):
+    """Mirror ImageProcessor._crop_single_box for the active classifier."""
     import cv2
 
     path = Path(data["file_path"])
     stat = path.stat()
     if stat.st_size != data["size"] or stat.st_mtime_ns != data["mtime_ns"]:
         raise ValueError(f"补图源文件已改变，请重新人工确认：{path.name}")
-    image_bytes = path.read_bytes()
-    frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if frame is None:
-        raise ValueError(f"无法读取补图照片：{path.name}")
+    frame_index = data.get("frame_index")
+    if frame_index is not None:
+        try:
+            frame_index = int(frame_index)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"补图视频帧号无效：{path.name}") from exc
+        if frame_index < 0:
+            raise ValueError(f"补图视频帧号无效：{path.name}")
+        capture = cv2.VideoCapture(str(path))
+        try:
+            if not capture.isOpened():
+                raise ValueError(f"无法读取补图视频：{path.name}")
+            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+            ok, frame = capture.read()
+        finally:
+            capture.release()
+        if not ok or frame is None:
+            raise ValueError(f"无法读取补图视频第 {frame_index} 帧：{path.name}")
+        source_digest = hashlib.sha256(
+            f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{frame_index}".encode()
+        ).hexdigest()
+    else:
+        image_bytes = path.read_bytes()
+        frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError(f"无法读取补图照片：{path.name}")
+        source_digest = hashlib.sha256(image_bytes).hexdigest()
     height, width = frame.shape[:2]
     x1, y1, x2, y2 = map(int, data["bbox"])
-    pad_w, pad_h = int((x2-x1)*0.1), int((y2-y1)*0.1)
+    expansion = 0.05 if tight else 0.1
+    pad_w, pad_h = int((x2-x1)*expansion), int((y2-y1)*expansion)
     left, top = max(0, x1-pad_w), max(0, y1-pad_h)
     right, bottom = min(width, x2+pad_w), min(height, y2+pad_h)
     if right <= left or bottom <= top:
         raise ValueError(f"补图检测框超出照片范围：{path.name}")
     crop = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2RGB)
-    ch, cw = crop.shape[:2]
-    size = max(ch, cw)
-    pt, pl = (size-ch)//2, (size-cw)//2
-    crop = cv2.copyMakeBorder(crop, pt, size-ch-pt, pl, size-cw-pl,
-                              cv2.BORDER_CONSTANT, value=(114,114,114))
+    if not tight:
+        ch, cw = crop.shape[:2]
+        size = max(ch, cw)
+        pt, pl = (size-ch)//2, (size-cw)//2
+        crop = cv2.copyMakeBorder(crop, pt, size-ch-pt, pl, size-cw-pl,
+                                  cv2.BORDER_CONSTANT, value=(114,114,114))
     sample_id = hashlib.sha256(str(crop.shape).encode()+crop.tobytes()).hexdigest()
-    return crop, sample_id, hashlib.sha256(image_bytes).hexdigest()
+    return crop, sample_id, source_digest
 
 
 def update_model(model_path):
+    from system.dinov3.runtime import read_manifest
+
+    payload = read_manifest(model_path)
+    if _candidate_mode(payload):
+        with _UPDATE_LOCK:
+            return _update_candidate_memory(Path(model_path), payload)
+
     from system.dinov3.deployment import publish_model
     from system.dinov3.encoder import sha256
     from system.dinov3.runtime import load_manifest_encoder, resolve_manifest_asset
@@ -820,11 +866,6 @@ def update_model(model_path):
 
     from system.dinov3.model import DinoV3RidgeWithinModel
     requested_model_path=str(Path(model_path).expanduser().resolve())
-    from system.dinov3.runtime import read_manifest
-    payload = read_manifest(model_path)
-    if _candidate_mode(payload):
-        with _UPDATE_LOCK:
-            return _update_candidate_memory(Path(model_path), payload)
 
     # Heavy encoding and calibration happen outside the annotation transaction.
     # Before publishing, compare the snapshot again so a correction can never

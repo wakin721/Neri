@@ -91,7 +91,10 @@ void main() {
       slider.onChanged!(0);
       await tester.pump(const Duration(seconds: 1));
       expect(saved?['batch_size'], 0);
-      expect(find.text('自动'), findsOneWidget);
+      // The backend selector also displays 自动. Check the batch slider itself.
+      expect(tester.widget<Slider>(find.byWidgetPredicate(
+        (widget) => widget is Slider && widget.max == 32,
+      )).label, '自动');
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -170,7 +173,10 @@ void main() {
           maxBytes: 0,
         );
         final theme = ValueNotifier(const ThemeSettings());
-        SharedPreferences.setMockInitialValues({'last_input_path': root.path});
+        SharedPreferences.setMockInitialValues({
+          'last_input_path': root.path,
+          'onboarding_seen': true,
+        });
         for (final channel in ['window_manager', 'neri/windows_shell']) {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
               .setMockMethodCallHandler(

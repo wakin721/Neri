@@ -34,6 +34,7 @@ def _to_model_info(item) -> ModelInfo:
         encoder_backend=item.encoder_backend,
         learning_family_id=item.learning_family_id,
         inference_recipe=item.inference_recipe,
+        local_learning_mode=item.local_learning_mode,
     )
 
 

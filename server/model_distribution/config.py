@@ -18,6 +18,7 @@ class DistributionConfig:
     dinov3_cpu_root: Path | None = None
     dinov3_gpu_drive_root: str | None = None
     dinov3_cpu_drive_root: str | None = None
+    dinov3_current_root: Path | None = None
 
     @classmethod
     def from_env(cls):
@@ -34,4 +35,6 @@ class DistributionConfig:
             dinov3_cpu_root=(Path(os.environ["NERI_DINOV3_CPU_ROOT"]) if os.environ.get("NERI_DINOV3_CPU_ROOT") else None),
             dinov3_gpu_drive_root=os.environ.get('NERI_DINOV3_GPU_DRIVE_ROOT') or None,
             dinov3_cpu_drive_root=os.environ.get('NERI_DINOV3_CPU_DRIVE_ROOT') or None,
+            dinov3_current_root=(Path(os.environ["NERI_DINOV3_CURRENT_ROOT"])
+                                  if os.environ.get("NERI_DINOV3_CURRENT_ROOT") else None),
         )

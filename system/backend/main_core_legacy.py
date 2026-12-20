@@ -9,7 +9,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -18,7 +18,7 @@ from system.settings_manager import SettingsManager
 from system.training import get_queue
 from system.training.api import privacy_router
 
-from . import __version__
+from . import __version__, acceleration
 from .crash_logging import configure_backend_crash_logging
 from .debug_info import clear_debug_storage, installed_packages, list_debug_logs, read_debug_log, runtime_diagnostics
 from .models import (
@@ -64,8 +64,9 @@ from .model_services import (
     list_available_models,
     model_directory,
 )
-from .preview_scan import PreviewScanCoordinator
+from .preview_scan import ScanSuperseded, foreground_scans, root_scans
 from .preview_changes import router as preview_changes_router
+from .preview_memory import router as preview_memory_router
 from .cluster_images import router as cluster_images_router
 from .preview_directories import preview_directories
 from .services import (
@@ -84,8 +85,6 @@ from .services import (
 
 configure_backend_crash_logging()
 logger = logging.getLogger(__name__)
-preview_scan_coordinator = PreviewScanCoordinator()
-background_preview_scan_coordinator = PreviewScanCoordinator()
 
 @asynccontextmanager
 async def app_lifespan(_app):
@@ -235,6 +234,8 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
     """Return Neri runtime settings and supported media formats."""
 
     stored_settings = settings_manager.load_settings() or {}
+    mode = acceleration.mode_of(stored_settings)
+    stored_settings["model_acceleration"] = mode
     stored_settings.setdefault("package_source", "auto")
     stored_settings.setdefault("update_source", "auto")
     stored_settings.setdefault("use_augment", True)
@@ -274,7 +275,11 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
     else:
         saved_classification_model = stored_settings.get("selected_cls_model")
     selected_model = None
-    from system.model_sync.catalog import resolve_saved_model_path
+    from system.model_sync.catalog import (
+        preferred_installed_dinov3_model,
+        resolve_classification_model_selection,
+        resolve_saved_model_path,
+    )
     if isinstance(saved_model, str) and saved_model:
         selected_model = resolve_saved_model_path(saved_model,available_models)
     if not has_saved_model:
@@ -282,7 +287,16 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
 
     selected_classification_model = None
     if isinstance(saved_classification_model, str) and saved_classification_model:
-        selected_classification_model = resolve_saved_model_path(saved_classification_model,available_classification_models)
+        # Migrate older bundled defaults only. Deliberately selecting Preview
+        # after installing the component must still be possible.
+        resolve_selection = (
+            resolve_saved_model_path
+            if stored_settings.get("classification_selection_version") == 1
+            else resolve_classification_model_selection
+        )
+        selected_classification_model = resolve_selection(
+            saved_classification_model, available_classification_models,
+        )
 
     pytorch_available = importlib.util.find_spec("torch") is not None
     litert_available = all(
@@ -299,7 +313,16 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
     lite_classifiers = [model for model in available_classification_models
                         if getattr(model, "encoder_backend", None) == "litert"]
     if not has_saved_classification and litert_available and lite_classifiers:
-        selected_classification_model = lite_classifiers[0].path
+        preferred_classifier = preferred_installed_dinov3_model(
+            available_classification_models
+        )
+        preferred_path = (
+            preferred_classifier.path
+            if preferred_classifier is not None
+            and any(model.path == preferred_classifier.path for model in lite_classifiers)
+            else None
+        )
+        selected_classification_model = preferred_path or lite_classifiers[0].path
     if missing_yolo:
         runnable_classifiers={model.path for model in available_classification_models
             if (getattr(model,'encoder_backend',None)=='litert' and litert_available)
@@ -311,7 +334,26 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
                 selected_classification_model = lite_classifiers[0].path
         if litert_models:
             selected_model = litert_models[0].path
+    if (
+        isinstance(saved_classification_model, str)
+        and saved_classification_model.strip()
+        and isinstance(selected_classification_model, str)
+        and selected_classification_model != saved_classification_model
+    ):
+        stored_settings["selected_classification_model"] = selected_classification_model
 
+    gpu = detect_gpu_available() if probe_gpu else False
+    nvidia = gpu and acceleration.trt.nvidia_available()
+    engine_path = (
+        acceleration.trt.compatible_detector(available_models, selected_model)
+        if nvidia and not missing_yolo else None
+    )
+    if selected_model or not has_saved_model:
+        selected_model = acceleration.detector_for(
+            mode, selected_model, available_models, engine_path,
+        ) or selected_model
+        if selected_model:
+            stored_settings["selected_model"] = selected_model
     return SettingsResponse(
         app_title=APP_TITLE,
         app_version=APP_VERSION,
@@ -326,7 +368,10 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
         species_types=load_species_types(),
         # The first screen must not import PyTorch just to display settings.
         # The client requests the full GPU status after the shell is ready.
-        gpu_available=detect_gpu_available() if probe_gpu else False,
+        gpu_available=gpu,
+        nvidia_gpu_available=nvidia,
+        tensorrt_available=bool(engine_path),
+        tensorrt_model_path=engine_path,
         missing_yolo_dependencies=missing_yolo,
         pytorch_available=pytorch_available,
         litert_available=litert_available,
@@ -351,8 +396,13 @@ def model_classes(model_path: str = Query(..., min_length=1)) -> list[ModelClass
 def update_settings(request: SettingsUpdateRequest) -> SettingsResponse:
     """Persist advanced settings and return the refreshed settings snapshot."""
 
+    if ("model_acceleration" in request.settings
+            and acceleration.mode_of(request.settings) != request.settings["model_acceleration"]):
+        raise HTTPException(status_code=400, detail="无法识别所选的模型加速方式。")
     current_settings = settings_manager.load_settings() or {}
     current_settings.update(request.settings)
+    if "selected_classification_model" in request.settings:
+        current_settings["classification_selection_version"] = 1
     if not settings_manager.save_settings(current_settings):
         raise HTTPException(status_code=500, detail="Failed to save settings")
     quick_mark_settings = settings_manager.load_quick_mark_species() or {}
@@ -538,6 +588,12 @@ def create_job(request: CreateJobRequest) -> JobSummary:
 
     if request.options.enable_detection:
         try:
+            if "model_acceleration" not in request.options.model_fields_set:
+                preference = acceleration.mode_of(settings_manager.load_settings() or {})
+                request = request.model_copy(update={
+                    "options": request.options.model_copy(update={"model_acceleration": preference}),
+                })
+            request = acceleration.resolve_request(request, list_available_models)
             missing = _missing_job_pytorch_dependencies(request)
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -609,6 +665,7 @@ def clear_jobs() -> None:
 
 
 app.include_router(preview_changes_router)
+app.include_router(preview_memory_router)
 app.include_router(cluster_images_router)
 
 
@@ -623,33 +680,34 @@ def preview_directory_list(input_path: str = Query(..., min_length=1)) -> list[s
 
 @app.get("/api/preview", response_model=list[DetectionItem])
 def preview(
+    response: Response,
     input_path: str = Query(..., min_length=1),
     output_dir: str | None = None,
     include_cached: bool = True,
     background: bool = False,
+    defer_false_positives: bool = False,
+    scan_id: str | None = Query(None, min_length=1, max_length=96),
 ) -> list[DetectionItem]:
     """List previewable media and cached DB detections without starting a job."""
 
     # Visible child scans can supersede each other without cancelling the
     # parent snapshot that continues to fill the directory cache.
-    coordinator = background_preview_scan_coordinator if background else preview_scan_coordinator
-    generation = coordinator.begin()
+    coordinator = root_scans if background else foreground_scans
+    key = (os.path.normcase(os.path.abspath(input_path)), output_dir, include_cached, defer_false_positives)
+    if defer_false_positives:
+        response.headers["X-Neri-Deferred-Memory"] = "1"
+
+    def read(cancelled, report):
+        options = {"defer_false_positives": True, "progress": report} if defer_false_positives else {}
+        return preview_media_items(input_path, output_dir, include_cached=include_cached,
+                                   cancelled=cancelled, **options)
+
     try:
-        return preview_media_items(
-            input_path,
-            output_dir,
-            include_cached=include_cached,
-            cancelled=lambda: not coordinator.is_current(generation),
-        )
+        return coordinator.run(key, scan_id, read)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        if not coordinator.is_current(generation):
-            raise HTTPException(
-                status_code=409,
-                detail="Preview scan superseded",
-            ) from exc
-        raise
+    except ScanSuperseded as exc:
+        raise HTTPException(409, "Preview scan superseded") from exc
 
 
 @app.get("/api/preview/item", response_model=DetectionItem)

@@ -77,15 +77,26 @@ def _image_file_digest(path: str | Path) -> str:
             return hashlib.sha256(os.path.normcase(os.path.abspath(str(path))).encode("utf-8")).hexdigest()
 
 
-def read_image_with_digest(path: str | Path, collector: DinoV3CropCollector):
+def read_image_with_digest(
+    path: str | Path,
+    collector: DinoV3CropCollector,
+    *,
+    color: str = "bgr",
+):
     """Decode and fingerprint the same file bytes during the initial read."""
     import cv2
 
+    if color not in {"bgr", "rgb"}:
+        raise ValueError(f"Unsupported image color order: {color}")
     with open(path, "rb") as source:
         before = os.fstat(source.fileno())
         encoded = source.read()
         after = os.fstat(source.fileno())
-    image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+    rgb_flag = getattr(cv2, "IMREAD_COLOR_RGB", None)
+    flag = rgb_flag if color == "rgb" and rgb_flag is not None else cv2.IMREAD_COLOR
+    image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), flag)
+    if image is not None and color == "rgb" and rgb_flag is None:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     if image is not None and (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
         collector.record_image_digest(
             path, hashlib.sha256(encoded).hexdigest(), (after.st_size, after.st_mtime_ns),

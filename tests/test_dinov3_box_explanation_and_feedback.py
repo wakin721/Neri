@@ -443,6 +443,64 @@ def _feedback_request(
     )
 
 
+@pytest.mark.parametrize("joint", [True, False], ids=["tgef", "plain-detector"])
+def test_saved_box_without_model_can_be_edited_relabelled_and_undone(tmp_path, monkeypatch, joint):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from system.backend import dinov3_learning as learning
+    from system.backend.dino_feedback_api import dino_feedback_router
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("an offline edit must not load or train a model")
+
+    for method in ("_load_model", "stage_feedback", "schedule_learning", "revert_staged_feedback"):
+        monkeypatch.setattr(learning, method, forbidden)
+    media = tmp_path / "media"
+    media.mkdir()
+    image = media / "animal.jpg"
+    _write_image(image)
+    box = {"物种": "中亚兔", "边界框": [10, 10, 80, 80], "置信度": .9}
+    if joint:
+        box["候选项"] = [{"name": "中亚兔", "known_score": 1.4, "inference_recipe": "tgef"}]
+    db = _write_detection_db(media, [(image, {
+        "物种名称": "中亚兔", "物种数量": "1", "检测框": [box],
+    })])
+    saved = services.preview_media_item(str(image), str(media))
+    target = saved.detection_boxes[0]
+    oid = target["observation_id" if joint else "edit_id"]
+    assert oid.startswith("dinov3:" if joint else "box:")
+    app = FastAPI()
+    app.include_router(dino_feedback_router())
+    with TestClient(app) as client:
+        def edit(action, **extra):
+            response = client.post("/api/dino/feedback/box", json=dict(
+                input_path=str(media), file_path=str(image), action=action,
+                observation_id=oid, feedback_operation_id=action, **extra,
+            ))
+            assert response.status_code == 200, response.text
+            return response.json()["item"]["detection_boxes"][0]
+
+        moved = [18, 12, 89, 96]
+        assert edit("geometry", bbox=moved, previous_bbox=box["边界框"])["bbox"] == moved
+        assert edit("update", species_name="赤狐", classification_model_path="  ")["species"] == "赤狐"
+        assert get_detection(str(db), image.stem)["检测框"][0]["learning_eligible"] is False
+        assert edit("empty", classification_model_path=None)["species"] == "空"
+        assert edit("restore", previous_bbox=moved)["species"] == "赤狐"
+        for action, expected in [
+            ("restore", "空"), ("empty", "赤狐"), ("update", "中亚兔"), ("geometry", "中亚兔"),
+        ]:
+            response = client.post("/api/dino/feedback/revert", json={"feedback_operation_id": action})
+            assert response.status_code == 200, response.text
+            assert response.json()["item"]["detection_boxes"][0]["species"] == expected
+        reloaded = services.preview_media_item(str(image), str(media))
+        assert reloaded.detection_boxes[0]["bbox"] == box["边界框"]
+        assert reloaded.detection_data["物种名称"] == "中亚兔"
+        assert client.get(f"/api/dino/feedback/observations/{oid}/explain").status_code == 422
+        assert client.post("/api/dino/learning/status", json={}).status_code == 422
+
+
 def test_dinov3_box_feedback_journals_and_reverts(
     deployed,
     tmp_path,
@@ -1036,6 +1094,62 @@ def test_dinov3_box_geometry_updates_only_matching_video_frame(
     assert reverted["item"].detection_data["检测框"][0]["边界框"] == [10, 20, 100, 90]
     assert reverted["item"].detection_data["检测框"][1]["边界框"] == [50, 30, 140, 100]
     assert reverted["item"].detection_data["检测框"][1]["frame_index"] == 12
+
+
+def test_dinov3_video_box_species_feedback_persists_and_stages_learning(
+    deployed,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "clip.mp4"
+    source.write_bytes(b"not-a-real-video")
+    raw_box = _box("A", bbox=(10, 20, 100, 90), frame_index=12, timestamp=0.48)
+    db_path = _write_detection_db(
+        media,
+        [(source, {
+            "width": 1920,
+            "height": 1080,
+            "检测框": [raw_box],
+            "物种名称": "A",
+            "物种数量": "1",
+            "sequence_completed": True,
+        })],
+    )
+    stage = []
+    monkeypatch.setattr(
+        "system.backend.dinov3_learning.stage_feedback",
+        lambda *args, **kwargs: stage.append(args),
+    )
+    observation_id = make_dinov3_observation_id(source, 0, raw_box["边界框"])
+
+    result = apply_dinov3_box_feedback(
+        _feedback_request(
+            deployed,
+            source,
+            observation_id,
+            "update",
+            species_name="B",
+            operation_id="video-update",
+        )
+    )
+
+    assert result["item"].detection_boxes[0]["species"] == "B"
+    assert len(stage) == 1
+    persisted = get_detection(str(db_path), source.stem)["检测框"][0]
+    assert persisted["物种"] == "B"
+    assert persisted["learning_eligible"] is True
+
+    reverted = revert_dinov3_feedback_operation(
+        SimpleNamespace(
+            classification_model_path=str(deployed),
+            feedback_operation_id="video-update",
+        )
+    )
+    assert reverted["item"].detection_boxes[0]["species"] == "A"
+    assert get_detection(str(db_path), source.stem)["检测框"][0]["物种"] == "A"
 
 
 def test_dinov3_box_geometry_http_endpoints_pass_through(

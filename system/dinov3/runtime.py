@@ -36,25 +36,40 @@ def resolve_manifest_asset(manifest, raw):
     return candidate
 
 
+def supports_tracked_video(payload):
+    """TGEF can pool tracker observations even for releases predating full video support."""
+    return (
+        isinstance(payload, dict)
+        and payload.get("backend") == "dinov3"
+        and payload.get("inference_recipe") == TGEF_RECIPE
+        and payload.get("encoder_backend", "pytorch") == "pytorch"
+    )
+
+
 def read_manifest(path):
     path = Path(path)
     payload = json.loads(path.read_text(encoding="utf-8"))
     expected = dict(schema_version=1, backend="dinov3", architecture=ARCHITECTURE,
                     feature_dim=FEATURE_DIM, preprocessing=PREPROCESSING,
-                    event_aggregation="complete_sequence", requires_detector=True,
-                    supports_video_all=False)
+                    event_aggregation="complete_sequence", requires_detector=True)
     if (
         not isinstance(payload, dict)
         or any(payload.get(k) != v for k, v in expected.items())
         or not isinstance(payload.get("supports_video_fast"), bool)
         or not isinstance(payload.get("supports_video_all"), bool)
+        or (payload.get("supports_video_all") and not supports_tracked_video(payload))
     ):
         raise ValueError("Unsupported DINOv3 Ridge/Within manifest contract")
     recipe = payload.get("inference_recipe", PRODUCTION_RECIPE)
     if recipe in FROZEN_RECIPES:
         expected_head = recipe
-        if any(key in payload for key in ("partzoom", "calibration", "calibration_sha256",
-                                          "local_learning_mode", "learning_family_id")):
+        if (
+            any(
+                key in payload
+                for key in ("partzoom", "calibration", "calibration_sha256", "learning_family_id")
+            )
+            or (recipe != TGEF_RECIPE and "local_learning_mode" in payload)
+        ):
             raise ValueError("Frozen models require a stand-alone calibrated checkpoint")
     else:
         expected_head = "partzoom_hybrid_with_history" if "partzoom" in payload else head_type(recipe)
@@ -79,9 +94,11 @@ def read_manifest(path):
     if not checkpoint.is_file():
         raise ValueError("DINOv3 checkpoint must be a file")
     weights = resolve_manifest_asset(path, payload.get("encoder_weights"))
-    if recipe in FROZEN_RECIPES and encoder_backend != "pytorch":
+    if recipe in FROZEN_RECIPES and recipe != TGEF_RECIPE and encoder_backend != "pytorch":
         raise ValueError("Frozen models require the calibrated PyTorch encoder")
     if encoder_backend == "litert":
+        if payload.get("encoder_precision") == "cuda_bfloat16":
+            raise ValueError("LiteRT requires float32 encoder precision")
         _validate_sha256(payload.get("encoder_litert_sha256"), "encoder_litert_sha256")
         if not weights.is_file() or weights.suffix.lower() not in {".tflite", ".litert"}:
             raise ValueError("DINOv3 LiteRT encoder_weights must be a .tflite or .litert file")
@@ -101,12 +118,14 @@ def read_manifest(path):
             raise ValueError("Unsafe DINOv3 calibration path")
     if "partzoom" in payload:
         assets = payload["partzoom"]
-        if encoder_backend != "pytorch" or not isinstance(assets, dict) or set(assets) != {"constants","localizer","network1","network2"}:
+        if not isinstance(assets, dict) or set(assets) != {"constants", "localizer", "network1", "network2"}:
             raise ValueError("Unsupported Part-Zoom assets")
         for key, entry in assets.items():
             if not isinstance(entry, dict) or not resolve_manifest_asset(path, entry.get("path")).is_file():
                 raise ValueError(f"Missing Part-Zoom {key}")
             _validate_sha256(entry.get("sha256"), key)
+            if encoder_backend == "litert" and not entry["path"].lower().endswith(".npz"):
+                raise ValueError("Part-Zoom LiteRT assets must be NumPy archives")
     return payload
 
 
@@ -161,6 +180,8 @@ class DinoV3Runtime:
 
     def close(self):
         self.classifier.encoder = None
+        if self.classifier.uses_partzoom:
+            self.classifier.partzoom.encoder = None
 
 
 def load_manifest_checkpoint(manifest_path, payload):

@@ -8,6 +8,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:neri_flutter/src/models/job.dart';
 import 'package:neri_flutter/src/screens/species_validation_screen.dart';
+import 'package:neri_flutter/src/widgets/preview_progress.dart';
+import 'package:neri_flutter/src/widgets/quick_mark_panel.dart';
 
 import 'startup_loading_test.dart' as startup;
 
@@ -98,6 +100,254 @@ void main() {
 
   SpeciesValidationScreen validationScreen(WidgetTester tester) => tester
       .widget<SpeciesValidationScreen>(find.byType(SpeciesValidationScreen));
+
+  http.Response snapshot(List<Map<String, dynamic>> items) => http.Response(
+    jsonEncode(items),
+    200,
+    headers: const {
+      'content-type': 'application/json; charset=utf-8',
+      'x-neri-deferred-memory': '1',
+    },
+  );
+
+  testWidgets(
+    'saved results are interactive while the memory task runs, and new edits win',
+    (tester) async {
+      const name = 'camera-a/fox.png';
+      const other = 'camera-a/other.png';
+      final jobs = <Completer<http.Response>>[];
+      final backend = startup.StartupBackend()..hasJobs = false;
+      backend.memoryHandler = (_) {
+        final job = Completer<http.Response>();
+        jobs.add(job);
+        return job.future;
+      };
+      await startup.mount(
+        tester,
+        backend,
+        preferences: {'last_input_path': rootDirectory.path},
+      );
+      await tester.tap(find.text('校验').first);
+      await tester.pump();
+      backend.preview.complete(snapshot([itemJson(name), itemJson(other)]));
+      await startup.settleStartup(tester);
+      await tester.pump(const Duration(milliseconds: 250));
+      await startup.settleStartup(tester);
+      expect(jobs, hasLength(1));
+      final version = validationScreen(tester).refreshVersion;
+      expect(validationScreen(tester).items, hasLength(2));
+      expect(validationScreen(tester).loading, isFalse);
+      expect(validationScreen(tester).interactionBlocked, isFalse);
+      final progress = find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byType(PreviewProgressStrip),
+      );
+      final filter = find.byKey(const ValueKey('validation-group-filter'));
+      final refresh = find.byWidgetPredicate(
+        (widget) => widget is IconButton && widget.tooltip == '重启 Python 后端并刷新',
+      );
+      void expectProgressBesideRefresh() {
+        final status = tester.getRect(progress);
+        final button = tester.getRect(refresh);
+        final spacing = tester
+            .widget<AppBar>(find.byType(AppBar))
+            .titleSpacing!;
+        expect(button.left - status.right, closeTo(spacing, 1));
+        expect(status.center.dy, closeTo(button.center.dy, 1));
+      }
+
+      List<Rect> layout() => [
+        tester.getRect(find.byType(SpeciesValidationScreen)),
+        tester.getRect(find.byKey(const ValueKey('validation-species-list'))),
+        tester.getRect(find.byType(QuickMarkPanel)),
+        tester.getRect(filter),
+        tester.getRect(refresh),
+      ];
+      expect(find.textContaining('后台比对误检记忆'), findsNothing);
+      final initialLayout = layout();
+      await tester.pump(const Duration(milliseconds: 650));
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: progress,
+          matching: find.textContaining('后台比对误检记忆'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('约 22%'), findsOneWidget);
+      expect(layout(), initialLayout);
+      expectProgressBesideRefresh();
+      expect(
+        tester.getTopLeft(progress).dx,
+        greaterThanOrEqualTo(tester.getTopRight(filter).dx),
+      );
+      tester.view.physicalSize = const Size(600, 750);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      final tooltip = tester.widget<Tooltip>(
+        find.descendant(of: progress, matching: find.byType(Tooltip)),
+      );
+      expect(tooltip.message, contains('后台比对误检记忆'));
+      expect(tooltip.message, contains('约 22%'));
+      expect(tooltip.message, contains('可继续校验'));
+      expect(filter.hitTestable(), findsOneWidget);
+      expectProgressBesideRefresh();
+      tester.view.physicalSize = const Size(1400, 1100);
+      await tester.pump();
+      await tester.tap(find.text('预览').first);
+      await startup.settleStartup(tester);
+      expect(
+        find.descendant(of: progress, matching: find.textContaining('约 22%')),
+        findsOneWidget,
+      );
+      expectProgressBesideRefresh();
+      await tester.tap(find.text('校验').first);
+      await startup.settleStartup(tester);
+      expect(backend.previewRequests, 1);
+      expect(jobs, hasLength(1));
+      validationScreen(tester).onItemUpdated!(
+        DetectionItem.fromJson(itemJson(name, species: '人工物种')),
+      );
+      await tester.pump();
+      await startup.settleStartup(tester);
+      expect(
+        backend.cancelledScans,
+        contains(backend.memoryRequests.first['scan_id']),
+      );
+      jobs.first.complete(
+        _jsonResponse([
+          itemJson(name, marked: true),
+          itemJson(other, marked: true),
+        ]),
+      );
+      await startup.settleStartup(tester);
+      expect(
+        validationScreen(
+          tester,
+        ).items.every((v) => !v.detectionBoxes.first.isSuspect),
+        isTrue,
+      );
+      await tester.pump(const Duration(milliseconds: 850));
+      await startup.settleStartup(tester);
+      expect(jobs, hasLength(2));
+      jobs.last.complete(_jsonResponse([itemJson(other, marked: true)]));
+      await startup.settleStartup(tester);
+      final screen = validationScreen(tester);
+      expect(screen.items.firstWhere((v) => v.path == path(name)).species, [
+        '人工物种',
+      ]);
+      expect(
+        screen.items
+            .firstWhere((v) => v.path == path(other))
+            .detectionBoxes
+            .first
+            .isSuspect,
+        isTrue,
+      );
+      expect(screen.refreshVersion, version);
+      expect(find.textContaining('后台比对误检记忆'), findsNothing);
+      expect(layout(), initialLayout);
+      await startup.cleanup(tester, backend);
+    },
+  );
+
+  testWidgets('a finished comparison waits for pending quick marks', (
+    tester,
+  ) async {
+    const name = 'camera/fox.png';
+    final request = Completer<http.Response>();
+    final backend = startup.StartupBackend()
+      ..hasJobs = false
+      ..memoryHandler = (_) => request.future;
+    backend.savedSettings['quick_mark_list'] = ['赤狐'];
+    await startup.mount(
+      tester,
+      backend,
+      preferences: {'last_input_path': rootDirectory.path},
+    );
+    await tester.tap(find.text('校验').first);
+    await tester.pump();
+    backend.preview.complete(snapshot([itemJson(name)]));
+    await startup.settleStartup(tester);
+    await tester.pump(const Duration(milliseconds: 300));
+    await startup.settleStartup(tester);
+    expect(backend.memoryRequests, hasLength(1));
+    final mark = find.byKey(const ValueKey('species-赤狐'));
+    await tester.tap(mark);
+    await tester.pump();
+    request.complete(_jsonResponse([itemJson(name, marked: true)]));
+    await startup.settleStartup(tester);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      validationScreen(tester).items.single.detectionBoxes.single.isSuspect,
+      isFalse,
+    );
+    expect(find.textContaining('物种: 赤狐'), findsOneWidget);
+    await tester.tap(mark);
+    await tester.pump(const Duration(milliseconds: 200));
+    await startup.settleStartup(tester);
+    expect(
+      validationScreen(tester).items.single.detectionBoxes.single.isSuspect,
+      isTrue,
+    );
+    await startup.cleanup(tester, backend);
+  });
+
+  testWidgets(
+    'duplicate child reads join, switching cancels and ignores late answers',
+    (tester) async {
+      final a = path('camera-a'), b = path('camera-b');
+      final backend = startup.StartupBackend()
+        ..hasJobs = false
+        ..directories = [a, b];
+      final first = backend.scopedPreviews[a] = Completer<http.Response>();
+      final last = backend.scopedPreviews[b] = Completer<http.Response>();
+      await startup.mount(
+        tester,
+        backend,
+        preferences: {'last_input_path': rootDirectory.path},
+      );
+      await tester.tap(find.text('校验').first);
+      await startup.settleStartup(tester);
+      Future<void> choose(String label) async {
+        await tester.tap(
+          find.byKey(const ValueKey('directory-scope-selector')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.tap(find.text(label).last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump(const Duration(milliseconds: 350));
+        await startup.settleStartup(tester);
+      }
+
+      await choose('camera-a');
+      expect(validationScreen(tester).inputPath, a);
+      final token = backend.previewScans.last;
+      final refresh = validationScreen(tester).onRefresh();
+      await startup.settleStartup(tester);
+      expect(backend.previewPaths.where((p) => p == a), hasLength(1));
+      await choose('camera-b');
+      expect(backend.cancelledScans, contains(token));
+      expect(
+        backend.cancelledScans,
+        isNot(contains(backend.previewScans.first)),
+      );
+      last.complete(_jsonResponse([itemJson('camera-b/fox.png')]));
+      await startup.settleStartup(tester);
+      first.complete(_jsonResponse([itemJson('camera-a/fox.png')]));
+      await startup.settleStartup(tester);
+      await refresh;
+      expect(validationScreen(tester).inputPath, b);
+      expect(
+        validationScreen(tester).items.single.path,
+        path('camera-b/fox.png'),
+      );
+      expect(validationScreen(tester).loading, isFalse);
+      await startup.cleanup(tester, backend);
+    },
+  );
 
   testWidgets('batch clears survive late job results and cached reloads', (
     tester,

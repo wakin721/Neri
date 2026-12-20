@@ -42,7 +42,10 @@ String redactValidationVideoLogText(String text) {
   return text.replaceAllMapped(_logUriPattern, (match) {
     final raw = match.group(0)!;
     final uri = Uri.tryParse(raw);
-    if (uri == null || !uri.hasScheme || uri.scheme.length <= 1 || uri.scheme == 'file') {
+    if (uri == null ||
+        !uri.hasScheme ||
+        uri.scheme.length <= 1 ||
+        uri.scheme == 'file') {
       return raw;
     }
     return uri.replace(userInfo: '', query: '', fragment: '').toString();
@@ -115,6 +118,8 @@ class ValidationVideoSessionController extends ChangeNotifier {
   int _replayToken = 0;
   bool _showControls = true;
   bool _isDragging = false;
+  bool _externallyPaused = false;
+  bool? _playIntentBeforeExternalPause;
   Duration _duration = Duration.zero;
   Size? _videoSize;
 
@@ -243,6 +248,35 @@ class ValidationVideoSessionController extends ChangeNotifier {
       _hideTimer = null;
       _showControls = true;
     }
+    notifyListeners();
+    await _applyPlaybackIntent(_openRequestId);
+  }
+
+  /// Temporarily pauses playback for a modal or other foreground interaction.
+  /// The previous play intent is restored when the suppression is removed.
+  Future<void> setExternalPause(bool paused) async {
+    if (_disposed || paused == _externallyPaused) return;
+    if (paused) {
+      _externallyPaused = true;
+      _playIntentBeforeExternalPause = _playIntent;
+      _playIntent = false;
+      _replayToken++;
+      _replayInProgress = false;
+      _isPlaying = false;
+      _stopPositionTimer();
+      _hideTimer?.cancel();
+      _hideTimer = null;
+      _showControls = true;
+      notifyListeners();
+      await _applyPlaybackIntent(_openRequestId);
+      return;
+    }
+
+    _externallyPaused = false;
+    final shouldResume = _playIntentBeforeExternalPause == true;
+    _playIntentBeforeExternalPause = null;
+    if (!shouldResume) return;
+    _playIntent = true;
     notifyListeners();
     await _applyPlaybackIntent(_openRequestId);
   }

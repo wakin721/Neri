@@ -2,16 +2,23 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+
+# Stored annotations need only the file and the identity of the saved box.
+# An empty dropdown must never turn into a filesystem path for learning.
+OptionalFeedbackModel = Annotated[
+    str | None, AfterValidator(lambda value: (value or "").strip() or None)
+]
 
 
 class DinoV3BoxFeedbackRequest(BaseModel):
     input_path: str = Field(..., min_length=1)
     file_path: str = Field(..., min_length=1)
-    classification_model_path: str = Field(..., min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
     observation_id: str = Field(..., min_length=1)
     action: str
     species_name: str | None = None
@@ -23,7 +30,7 @@ class DinoV3BoxFeedbackRequest(BaseModel):
 class FalsePositiveReviewRequest(BaseModel):
     input_path: str = Field(min_length=1)
     file_path: str = Field(min_length=1)
-    classification_model_path: str = Field(min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
     observation_id: str = Field(min_length=1)
     bbox: list[float] = Field(min_length=4, max_length=4)
     scope: Literal["burst", "camera"]
@@ -33,6 +40,8 @@ class FalsePositiveReviewRequest(BaseModel):
 class FalsePositiveApplyRequest(BaseModel):
     review_id: str = Field(min_length=1)
     observation_ids: list[str] = Field(min_length=1, max_length=10000)
+    keep_size: Literal["larger", "smaller"] | None = None
+    recommendation_scores: dict[str, float] = Field(default_factory=dict)
 
 
 class FalsePositiveSettings(BaseModel):
@@ -53,7 +62,7 @@ class CameraMemoryRequest(BaseModel):
 
 
 class DinoV3FeedbackRevertRequest(BaseModel):
-    classification_model_path: str = Field(..., min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
     feedback_operation_id: str = Field(..., min_length=1)
 
 
@@ -81,7 +90,11 @@ class DinoClusterFeedbackRequest(BaseModel):
     previous_boxes: dict[str, list[float]] | None = None
 
 
-class PartZoomClusterReviewRequest(DinoClusterFeedbackRequest):
+class DinoClusterReviewRequest(DinoClusterFeedbackRequest):
+    classification_model_path: OptionalFeedbackModel = None
+
+
+class PartZoomClusterReviewRequest(DinoClusterReviewRequest):
     confirmed_observation_ids: list[str] = Field(..., min_length=1, max_length=3)
 
 
@@ -130,7 +143,7 @@ def dino_feedback_router() -> APIRouter:
         return learning_call(label_selection,request)
 
     @router.post("/feedback/cluster-review")
-    def cluster_review(request: DinoClusterFeedbackRequest):
+    def cluster_review(request: DinoClusterReviewRequest):
         from .cluster_review import apply_cluster_review
         return learning_call(apply_cluster_review, request)
 

@@ -65,6 +65,21 @@ def is_dinov3_observation_id(observation_id: str | None) -> bool:
     return str(observation_id or "").startswith(_DINOV3_OBSERVATION_PREFIX)
 
 
+_LOCAL_BOX_PREFIX = "box:"
+
+
+def make_local_box_id(file_path: str | Path, box_index: int, bbox: Sequence[float]) -> str:
+    """Identify a persisted detector box without claiming it has DINO features."""
+    encoded = make_dinov3_observation_id(file_path, box_index, bbox)
+    return _LOCAL_BOX_PREFIX + encoded.removeprefix(_DINOV3_OBSERVATION_PREFIX)
+
+
+def decode_saved_box_id(identifier: str) -> tuple[Path, int, list[float]] | None:
+    if identifier.startswith(_LOCAL_BOX_PREFIX):
+        identifier = _DINOV3_OBSERVATION_PREFIX + identifier.removeprefix(_LOCAL_BOX_PREFIX)
+    return parse_dinov3_observation_id(identifier) if is_dinov3_observation_id(identifier) else None
+
+
 def parse_dinov3_observation_id(observation_id: str) -> tuple[Path, int, list[float]]:
     try:
         text = str(observation_id or "")
@@ -110,11 +125,15 @@ def _same_dinov3_observation_id(left: str | None, right: str | None) -> bool:
         return False
     if left_text == right_text:
         return True
-    if not (is_dinov3_observation_id(left_text) and is_dinov3_observation_id(right_text)):
+    if left_text.startswith(_LOCAL_BOX_PREFIX) != right_text.startswith(_LOCAL_BOX_PREFIX):
         return False
     try:
-        left_path, left_index, left_bbox = parse_dinov3_observation_id(left_text)
-        right_path, right_index, right_bbox = parse_dinov3_observation_id(right_text)
+        left_decoded = decode_saved_box_id(left_text)
+        right_decoded = decode_saved_box_id(right_text)
+        if left_decoded is None or right_decoded is None:
+            return False
+        left_path, left_index, left_bbox = left_decoded
+        right_path, right_index, right_bbox = right_decoded
     except KeyError:
         return False
     from system.backend.dino_feedback_service import _path_identity
@@ -149,12 +168,17 @@ def is_dinov3_box_mapping(
     """Recognize a detection box produced by the joint Ridge/Within path."""
     if not isinstance(raw_box, Mapping):
         return False
+    if raw_box.get("inference_recipe") in ("tgef", "dual_evidence_c1"):
+        return True
     if any(key in raw_box for key in _BOX_METRIC_KEYS):
         return True
     candidates = raw_box.get("候选项") or raw_box.get("candidates")
     if isinstance(candidates, list) and candidates:
         first = candidates[0]
-        if isinstance(first, Mapping) and any(key in first for key in _BOX_METRIC_KEYS):
+        if isinstance(first, Mapping) and (
+            first.get("inference_recipe") in ("tgef", "dual_evidence_c1")
+            or any(key in first for key in _BOX_METRIC_KEYS)
+        ):
             return True
     return bool(isinstance(detection_data, Mapping) and detection_data.get("sequence_completed") is True)
 
@@ -982,9 +1006,8 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
     if not input_path.exists():
         raise ValueError(f"输入路径不存在: {input_path}")
 
-    decoded: tuple[Path, int, list[float]] | None = None
-    if is_dinov3_observation_id(request.observation_id):
-        decoded = parse_dinov3_observation_id(request.observation_id)
+    decoded = decode_saved_box_id(request.observation_id)
+    if decoded is not None:
         if _path_identity(decoded[0]) != _path_identity(file_path):
             raise ValueError("DINOv3 observation does not belong to the selected file")
 
@@ -1004,6 +1027,9 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
     if not isinstance(boxes, list):
         raise KeyError(request.observation_id)
     target_box = _locate_raw_box(boxes, request.observation_id, decoded)
+    model_path = str(getattr(request, "classification_model_path", None) or "").strip()
+    if request.observation_id.startswith(_LOCAL_BOX_PREFIX):
+        model_path = ""
     was_empty = _confirmed_empty_feedback(detection_data)
     db_paths = services._candidate_detection_dbs_for_roots(roots, recursive=False)
     validation_index = load_validation_index_for_filenames(db_paths, {file_path.name})
@@ -1119,7 +1145,10 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
             raise ValueError(f"Unsupported DINOv3 feedback action: {action}")
 
         target_box["label_source"] = "box_annotation"
-        target_box["learning_eligible"] = action in {"correct", "update"}
+        # Video observations carry a frame index. Their box labels can still
+        # be saved and undone, but the current learning sample store only
+        # supports still-image crops.
+        target_box["learning_eligible"] = bool(model_path) and action in {"correct", "update"}
         target_box["learning_excluded"] = action == "unverified"
         annotation = detection_data.get("image_annotation")
         if action == "unverified" and isinstance(annotation, dict) and annotation.get("species") == target_box.get("物种"):
@@ -1127,11 +1156,14 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
 
         _recompute_detection_summary(detection_data)
     from system.backend.dinov3_learning import stage_feedback, _write_lock
+    learning_supported = bool(model_path)
+    learning_staged = False
 
     with _write_lock() as conn:
-        if action not in {"keep", "restore"}:
-            stage_feedback(request.classification_model_path, input_path, file_path,
+        if learning_supported and action not in {"keep", "restore"}:
+            stage_feedback(model_path, input_path, file_path,
                            target_box, action, request.feedback_operation_id, connection=conn)
+            learning_staged = True
         services._persist_validation_update(
             file_path,
             input_path,
@@ -1140,9 +1172,9 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
         )
     if geometry_update is None:
         _sync_empty_training_contribution(file_path, detection_data, was_empty=was_empty)
-    if action != "restore":
+    if learning_staged:
         from system.backend.dinov3_learning import schedule_learning
-        schedule_learning(request.classification_model_path)
+        schedule_learning(model_path)
     item = services._reload_validation_item(file_path, input_path)
     return {
         "item": item,
@@ -1160,7 +1192,7 @@ def revert_dinov3_feedback_operation(request: Any) -> dict[str, Any]:
         from system.backend.false_positive_review import revert_review
         return revert_review(request.feedback_operation_id)
 
-    model_path = getattr(request, "classification_model_path", None)
+    model_path = str(getattr(request, "classification_model_path", None) or "").strip()
     if model_path:
         from system.backend.dinov3_learning import revert_staged_feedback
         revert_staged_feedback(model_path, request.feedback_operation_id)

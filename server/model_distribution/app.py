@@ -113,11 +113,15 @@ def create_app(
         if config.dinov3_cpu_root:
             store = LocalComponentOverlay(store, config.dinov3_cpu_root,
                                           prefix='/Neri_Data/Model/DINOv3/cpu')
+        if config.dinov3_current_root:
+            store = LocalComponentOverlay(store, config.dinov3_current_root,
+                                          prefix='/Neri_Data/Model/DINOv3/current')
         if config.dinov3_gpu_drive_root or config.dinov3_cpu_drive_root:
             store = ComponentMirrorStore(store, drive,
                 gpu_root=config.dinov3_gpu_drive_root, cpu_root=config.dinov3_cpu_drive_root)
         service = DistributionService(config.state_dir, store,
-                                      ttl_seconds=config.capability_ttl_seconds)
+                                      ttl_seconds=config.capability_ttl_seconds,
+                                      current_classifiers=bool(config.dinov3_current_root))
     budget = budget or BudgetStore(
         config.state_dir,
         secret=_budget_secret(config),
@@ -179,6 +183,11 @@ def create_app(
             payload.path,
             payload.sha256,
         )
+
+    @app.get("/v1/dinov3/current/manifest")
+    def classifier_manifest(request: Request, runtime: Literal["cpu", "gpu"]):
+        consume_request_budget(request)
+        return snapshot_payload(service.classifier_manifest(runtime))
 
     # Preserve the live service's old protocol for clients which still use it.
     @app.get("/v1/dinov2/manifest")

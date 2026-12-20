@@ -1,0 +1,351 @@
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+
+from system.backend import services
+from system.backend.models import CreateJobRequest, ProcessingOptions
+from system.data_processor import select_track_detections
+from system.dino.image_processor import ImageProcessor
+from system.dinov3.classifier import DinoV3Prediction
+from system.dinov3.tracked_video import classify_tracked_video
+
+
+@pytest.fixture
+def clip(tmp_path):
+    path = tmp_path / "clip.avi"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (80, 64))
+    assert writer.isOpened()
+    try:
+        for i in range(10):
+            writer.write(np.full((64, 80, 3), [10, 50, i * 20], np.uint8))
+    finally:
+        writer.release()
+    return path
+
+
+class TrackBoxes:
+    def __init__(self, values):
+        self.values = values
+        self.id = [v[4] for v in values]
+        self.data = self
+
+    def __len__(self):
+        return len(self.values)
+
+    def cpu(self):
+        return np.asarray(self.values, dtype=np.float32)
+
+
+def stream(rows, *, closed=None):
+    try:
+        for values in rows:
+            yield SimpleNamespace(orig_shape=(64, 80), boxes=TrackBoxes(values),
+                                  names={0: "animal", 1: "person", 2: "vehicle"})
+    finally:
+        if closed is not None:
+            closed.append(True)
+
+
+def detector_for(rows, *, classify=None, closed=None):
+    def encode(crops, *, array_color):
+        assert array_color == "rgb" and 0 < len(crops) <= 16
+        return np.array([[crop[0, 0, 0]] for crop in crops], dtype=np.float32)
+
+    def open_stream(path, **kwargs):
+        assert kwargs["require_ultralytics_tracker"] and kwargs["vid_stride"] == 2
+        return stream(rows, closed=closed), "ultralytics-tracker.yaml", "8.4.244"
+
+    return SimpleNamespace(
+        video_track_stream=open_stream, model=object(), _crop_single_box=ImageProcessor._crop_single_box,
+        dinov3_classifier=SimpleNamespace(
+            model=SimpleNamespace(inference_recipe="tgef"), encoder=SimpleNamespace(encode=encode),
+            classify_features=classify or (lambda *_a, **_kw: pytest.fail("Unexpected animal classification")),
+        ),
+    )
+
+
+def prediction(name, accepted=True):
+    return DinoV3Prediction(
+        species=name, best_known_species=name, accepted=accepted, known_score=0.6 if accepted else -0.4,
+        threshold=0.0, embedding=np.zeros(768), candidates=(), ridge_score=0.8, within_score=0,
+        sequence_accepted=accepted, gate_mode="sequence", inference_recipe="tgef",
+    )
+
+
+def point(tid, category=0, conf=0.9):
+    return [10, 8, 32, 37, tid, conf, category]
+
+
+def run(clip, rows, fn=None):
+    return classify_tracked_video(
+        detector_for(rows, classify=fn), clip, ProcessingOptions(video_mode="all", vid_stride=2),
+        check_cancelled=lambda: None,
+    )
+
+
+def test_tracker_identity_controls_classification_and_export_even_if_box_order_changes(clip):
+    calls = []
+
+    def classify(features, *, sequence_ids, frame_order, **kwargs):
+        calls.append((sequence_ids, frame_order))
+        assert len(set(sequence_ids)) == 2
+        assert frame_order == [0, 4, 8, 0, 2]
+        assert features[:3, 0] == pytest.approx([0, 80, 160], abs=4)
+        return [prediction("鹿" if tid == sequence_ids[0] else "兔") for tid in sequence_ids]
+
+    rows = [[point(7), point(8)], [point(8), point(7)], [point(7)], [point(7)], [point(7)]]
+    data = run(clip, rows, classify)
+    assert len(calls) == 1 and len(data["tracks"]) == 2
+    assert data["sampled_frames"] == [0, 2, 4, 6, 8]
+    assert data["total_frames_processed"] == 5 and data["total_frames"] == 10
+    assert data["sequence_completed"] and data["video_mode"] == "all"
+    boxes = data["检测框"]
+    assert [b["物种"] for b in boxes[:4]] == ["鹿", "兔", "兔", "鹿"]
+    assert len({b["observation_id"] for b in boxes}) == 7
+    assert boxes[-1]["timestamp"] == pytest.approx(.8)
+    assert boxes[0]["候选项"][0]["track_id"] == boxes[-1]["track_id"]
+    assert select_track_detections(data, {"global": .99})[0] == {"鹿": 1, "兔": 1}
+    assert select_track_detections(data, {}, min_frame_ratio=.5)[0] == {"鹿": 1}
+
+
+def test_fragmented_tracks_do_not_double_count_and_clip_ids_are_isolated(clip):
+    rows = [[point(1)], [point(2)], [point(2), point(3)]]
+    classify = lambda features, **kw: [prediction("兔") for _ in features]
+    data = run(clip, rows, classify)
+    other = clip.with_name("next.avi")
+    other.write_bytes(clip.read_bytes())
+    second = run(other, rows, classify)
+    assert set(data["tracks"]).isdisjoint(second["tracks"])
+    assert len(data["tracks"]) == 3 and data["物种数量"] == "2"
+    assert select_track_detections(data, {})[0] == {"兔": 2}
+
+
+@pytest.mark.parametrize("alternative,accepted,expected", [
+    ("鹿", True, "鹿"), ("兔", True, "Unknown"), ("鹿", False, "Unknown"),
+])
+def test_second_view_cannot_switch_species_or_bypass_rejection(clip, alternative, accepted, expected):
+    calls = []
+
+    def classify(features, **kwargs):
+        calls.append(kwargs["frame_order"])
+        return [prediction("鹿", False) if len(calls) == 1 else prediction(alternative, accepted)
+                for _ in features]
+
+    data = run(clip, [[point(1, conf=c)] for c in [.3, .9, .85, .95, .2]], classify)
+    assert calls == [[0, 4, 8], [2, 4, 6]]
+    assert {box["物种"] for box in data["检测框"]} == {expected}
+    assert select_track_detections(data, {})[0] == {expected: 1}
+
+
+def test_empty_frames_and_generic_categories_never_use_tgef(clip):
+    empty = run(clip, [[], []])
+    assert empty["物种名称"] == "空" and empty["tracks"] == {} and empty["检测框"] == []
+    result = run(clip, [[point(5, 1), point(6, 2)]])
+    assert result["物种名称"] == "人员,车辆"
+    assert all(b["classification_source"] == "detector_category" for b in result["检测框"])
+
+
+def test_cancel_or_duplicate_id_does_not_write_partial_detection(clip, monkeypatch):
+    legacy = services._legacy
+    monkeypatch.setattr(legacy, "_save_detection_data_for_path", lambda *a: pytest.fail("partial write"))
+    request = CreateJobRequest(input_dir=str(clip.parent), options=ProcessingOptions(video_mode="all", vid_stride=2))
+    for rows, cancel, message in [([[point(1), point(1)]], False, "重复"), ([[], []], True, "取消")]:
+        closed = []
+        checks = iter([False, cancel])
+        item = legacy._detect_video_track(
+            detector_for(rows, closed=closed), clip, legacy._build_fast_metadata_item(clip),
+            request, clip.parent, cancelled=lambda: next(checks, cancel),
+        )
+        assert message in item.error
+        if not cancel:
+            assert closed == [True]
+
+
+def _with_tracked_pixels(detector, clip):
+    open_stream = detector.video_track_stream
+
+    def tracking(path, **kwargs):
+        results, config, version = open_stream(path, **kwargs)
+        cap = cv2.VideoCapture(str(clip))
+        try:
+            items = list(results)
+            for result in items:
+                ok, result.orig_img = cap.read()
+                assert ok
+                cap.grab()
+        finally:
+            cap.release()
+        return iter(items), config, version
+
+    detector.video_track_stream = tracking
+    return detector
+
+
+@pytest.mark.parametrize("budget", [0, 2048, 1024 * 1024])
+def test_cached_and_fallback_views_match_and_only_uncertain_tracks_need_a_retry(clip, monkeypatch, budget):
+    from system.dinov3 import tracked_video
+
+    rows = [[point(1, conf=c), point(2, conf=c)] for c in [.3, .9, .85, .95, .2]]
+    calls = []
+
+    def classify(features, *, frame_order, sequence_ids, **kwargs):
+        calls.append((frame_order, features[:, 0].tolist()))
+        return [prediction("鹿", accepted=not key.endswith(":2") or len(calls) == 2)
+                for key in sequence_ids]
+
+    detector = _with_tracked_pixels(detector_for(rows, classify=classify), clip)
+    monkeypatch.setattr(tracked_video, "_crop_budget", lambda: budget)
+    real_cap = cv2.VideoCapture
+    grabs = []
+
+    class Capture:
+        def __init__(self, *args):
+            self.cap = real_cap(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.cap, name)
+
+        def grab(self):
+            grabs.append(True)
+            return self.cap.grab()
+
+    monkeypatch.setattr(cv2, "VideoCapture", Capture)
+    counts = []
+    encode = detector.dinov3_classifier.encoder.encode
+
+    def counted(crops, **kwargs):
+        counts.append(len(crops))
+        return encode(crops, **kwargs)
+
+    detector.dinov3_classifier.encoder.encode = counted
+    data = classify_tracked_video(detector, clip, ProcessingOptions(video_mode="all", vid_stride=2),
+                                  check_cancelled=lambda: None)
+    assert data["物种数量"] == "2"
+    assert calls[0][0] == [0, 4, 8] * 2 and calls[1][0] == [2, 4, 6]
+    assert calls[0][1] == pytest.approx([0, 80, 160] * 2, abs=4)
+    assert calls[1][1] == pytest.approx([40, 80, 120], abs=4)
+    # Five grabs belong to the simulated tracking stream. Only fallback may reread.
+    assert len(grabs) == (5 if budget >= 1024 * 1024 else 14)
+    assert sum(counts) == (8 if budget >= 1024 * 1024 else 10)
+
+
+@pytest.mark.parametrize("free_gib,requested,side,expected", [
+    (None, 0, 640, 1), (None, 8, 640, 1), (1, 0, 640, 1),
+    (4, 0, 640, 4), (12, 0, 640, 8), (12, 0, 1920, 1),
+    (12, 1, 640, 1), (12, 3, 640, 3), (12, 32, 640, 8),
+])
+def test_auto_video_batch_uses_available_memory_and_respects_single_frame(
+        monkeypatch, free_gib, requested, side, expected):
+    from system.dinov3 import tracked_video
+
+    memory = SimpleNamespace(free=free_gib * 1024**3) if free_gib is not None else None
+    monkeypatch.setattr(tracked_video, "accelerator_memory", lambda: memory)
+    options = ProcessingOptions(video_mode="all", batch_size=requested, imgsz=side, use_augment=True)
+    assert tracked_video._tracking_batch_size(options) == expected
+
+
+def test_video_oom_restarts_from_frame_zero_and_remembers_limit(clip, monkeypatch):
+    from system.dinov3 import tracked_video
+
+    monkeypatch.setattr(tracked_video, "_tracking_batch_size", lambda _: 8)
+    detector = detector_for([])
+    attempts = []
+
+    def failing_stream(path, **kwargs):
+        attempts.append(kwargs["batch_size"])
+        if kwargs["batch_size"] > 2:
+            yield from stream([[point(77, 1)]])
+            raise RuntimeError("CUDA out of memory")
+        yield from stream([[point(5, 2)], []])
+
+    detector.video_track_stream = lambda path, **kwargs: (failing_stream(path, **kwargs), "cfg", "8.4.244")
+    for _ in range(2):
+        result = classify_tracked_video(detector, clip, ProcessingOptions(video_mode="all", vid_stride=2),
+                                        check_cancelled=lambda: None)
+        assert result["tracking_batch_size"] == 2
+        assert result["sampled_frames"] == [0, 2]
+        assert [b["物种"] for b in result["检测框"]] == ["车辆"]
+    assert attempts == [8, 4, 2, 2]
+
+
+def test_tensorrt_failure_discards_partial_ids_and_disables_engine_for_job(clip, monkeypatch):
+    from system.dinov3 import tracked_video, tensorrt_video
+
+    detector = detector_for([])
+    detector.model_path = "larch.pt"
+    engine = SimpleNamespace(version="10.16.1.11")
+    detector._neri_video_engine = engine
+    attempts = []
+    monkeypatch.setattr(tracked_video, "_tracking_batch_size", lambda _: 8)
+
+    def frames(**kwargs):
+        active = kwargs["video_engine"]
+        attempts.append(active)
+        if active is not None:
+            yield from stream([[point(91, 1)]])
+            raise tensorrt_video.EngineError("invalid input shape")
+        yield from stream([[point(2, 2)], []])
+
+    detector.video_track_stream = lambda path, **kwargs: (frames(**kwargs), "cfg", "8.4.244")
+    options = ProcessingOptions(video_mode="all", vid_stride=2, imgsz=640, use_fp16=True)
+    for _ in range(2):
+        data = classify_tracked_video(detector, clip, options, check_cancelled=lambda: None)
+        assert data["detector_backend"] == "pytorch" and data["tensorrt_version"] is None
+        assert data["sampled_frames"] == [0, 2] and data["物种名称"] == "车辆"
+        assert len(data["tracks"]) == 1
+    assert attempts == [engine, None, None]
+
+
+@pytest.mark.parametrize("size,half,batch,weights,expected", [
+    (640, True, 8, "larch.pt", True),
+    (640, True, 1, "larch.pt", False),
+    (640, False, 8, "larch.pt", False),
+    (1280, True, 8, "larch.pt", False),
+    (640, True, 8, "larch.tflite", False),
+])
+def test_only_eligible_fp16_video_jobs_use_the_cached_engine(size, half, batch, weights, expected):
+    from system.dinov3.tensorrt_video import video_engine
+    detector = SimpleNamespace(model_path=weights, _neri_video_engine=object())
+    options = ProcessingOptions(video_mode="all", imgsz=size, use_fp16=half)
+    assert (video_engine(detector, options, batch) is not None) == expected
+
+
+def test_missing_disabled_or_invalid_engine_never_replaces_pytorch(monkeypatch, tmp_path):
+    from system.dinov3 import tensorrt_video
+    monkeypatch.setattr(tensorrt_video, "_BUNDLE", tmp_path)
+    options = ProcessingOptions(video_mode="all", imgsz=640, use_fp16=True)
+    profile = tmp_path / "engine-info.json"
+    for contents in (None, '{"enabled":false}', '{', '{"enabled":true}'):
+        if contents:
+            profile.write_text(contents, encoding="utf8")
+        detector = SimpleNamespace(model_path="larch.pt")
+        assert tensorrt_video.video_engine(detector, options, 8) is None
+
+
+def test_tensor_engine_verifies_detector_and_engine_before_loading(tmp_path, monkeypatch):
+    import sys
+    from system.dinov3 import tensorrt_video as trt
+
+    monkeypatch.setattr(trt, "_BUNDLE", tmp_path)
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(__version__="8.4.244"))
+    cuda = SimpleNamespace(is_available=lambda: True, get_device_name=lambda: "test",
+                           get_device_capability=lambda: (12, 0))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, version=SimpleNamespace(cuda="13.2")))
+    weights = tmp_path / "larch.pt"
+    engine = tmp_path / "larch-fp16.engine"
+    weights.write_bytes(b"weights")
+    engine.write_bytes(b"engine")
+    detector = SimpleNamespace(model_path=str(weights), model=object())
+    profile = dict(ultralytics="8.4.244", engine=engine.name, imgsz=640, max_batch=8,
+                   cc=[12, 0], gpu="test", cuda="13.2", trt="10.16.1.11",
+                   weights=trt._sha256(weights), sha256=trt._sha256(engine))
+    monkeypatch.setattr(trt, "_runtime_version", lambda: "10.16.1.11")
+    monkeypatch.setattr(trt, "_Engine", lambda path, model, version: (path, model, version))
+    assert trt._load(detector, profile) == (engine, detector.model, profile["trt"])
+    assert trt._load(detector, dict(profile, gpu="different")) is None
+    assert trt._load(detector, dict(profile, weights="different")) is None
+    engine.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="checksum"):
+        trt._load(detector, profile)
