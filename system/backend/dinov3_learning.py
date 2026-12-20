@@ -450,6 +450,11 @@ def _is_fixed_dual_evidence(model_path):
 
     try:
         payload = json.loads(Path(model_path).read_text("utf-8"))
+        return (
+            isinstance(payload, dict)
+            and payload.get("inference_recipe") in FROZEN_RECIPES
+            and not _candidate_mode(payload)
+        )
         return (isinstance(payload, dict) and payload.get("inference_recipe") in FROZEN_RECIPES
                 and not _candidate_mode(payload))
     except (OSError, ValueError, TypeError):
@@ -498,6 +503,12 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
     data = dict(file_path=str(file_path), bbox=bbox, species=species,
                 camera=camera, sequence=sequence, size=stat.st_size,
                 mtime_ns=stat.st_mtime_ns)
+    if box.get("frame_index") is not None:
+        data["frame_index"] = int(box["frame_index"])
+        if box.get("timestamp") is not None:
+            data["timestamp"] = float(box["timestamp"])
+    if box.get("track_id") is not None:
+        data["track_id"] = str(box["track_id"])
     if video is not None:
         data.update(video)
     model = _key(model_path)
@@ -742,12 +753,15 @@ def _frozen_summary(manifest, serialized, mtime_ns, size):
 def learning_status(model_path, include_species=False):
     from . import tgef_adaptation
     from system.dinov3.dual_evidence import FROZEN_RECIPES, RECIPE
-    from system.dinov3.runtime import read_manifest, resolve_manifest_asset
+    from system.dinov3.runtime import load_manifest_checkpoint, read_manifest, resolve_manifest_asset
 
     manifest = Path(model_path).expanduser().resolve()
     payload = read_manifest(manifest)
     frozen = payload.get("inference_recipe") in FROZEN_RECIPES
     if frozen:
+        model = load_manifest_checkpoint(manifest, payload)
+        label = "C1" if model.inference_recipe == RECIPE else "TGEF"
+        classes = model.classes.tolist()
         stat = resolve_manifest_asset(manifest, payload["checkpoint"]).stat()
         names, threshold, recipe, screened = _frozen_summary(
             manifest, json.dumps(payload, sort_keys=True), stat.st_mtime_ns, stat.st_size)
@@ -896,6 +910,33 @@ def _load_crop(data, *, tight=False):
     stat = path.stat()
     if stat.st_size != data["size"] or stat.st_mtime_ns != data["mtime_ns"]:
         raise ValueError(f"补图源文件已改变，请重新人工确认：{path.name}")
+    frame_index = data.get("frame_index")
+    if frame_index is not None:
+        try:
+            frame_index = int(frame_index)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"补图视频帧号无效：{path.name}") from exc
+        if frame_index < 0:
+            raise ValueError(f"补图视频帧号无效：{path.name}")
+        capture = cv2.VideoCapture(str(path))
+        try:
+            if not capture.isOpened():
+                raise ValueError(f"无法读取补图视频：{path.name}")
+            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+            ok, frame = capture.read()
+        finally:
+            capture.release()
+        if not ok or frame is None:
+            raise ValueError(f"无法读取补图视频第 {frame_index} 帧：{path.name}")
+        source_digest = hashlib.sha256(
+            f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{frame_index}".encode()
+        ).hexdigest()
+    else:
+        image_bytes = path.read_bytes()
+        frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError(f"无法读取补图照片：{path.name}")
+        source_digest = hashlib.sha256(image_bytes).hexdigest()
     if "frame_index" in data:
         from .video_learning import read_frame
         try:

@@ -57,6 +57,66 @@ def test_bulk_admission_table(tmp_path, species, count, box_count, status, learn
     assert original == data(species, count, box_count)
 
 
+def test_video_feedback_deduplicates_boxes_by_track_and_stages_one_representative(tmp_path):
+    result = data("C", "1", 0)
+    result["检测框"] = [
+        _box("Unknown", accepted=False, bbox=(10, 10, 70, 80),
+             frame_index=10, timestamp=.4, track_id="video:animal:7", 置信度=.55),
+        _box("Unknown", accepted=False, bbox=(12, 11, 72, 81),
+             frame_index=20, timestamp=.8, track_id="video:animal:7", 置信度=.91),
+        _box("Unknown", accepted=False, bbox=(13, 12, 73, 82),
+             frame_index=30, timestamp=1.2, track_id="video:animal:7", 置信度=.72),
+    ]
+
+    staged = prepare_image_feedback(result, tmp_path / "clip.mov", "update", "video")
+
+    assert result["learning_feedback"] == {
+        "status": "eligible",
+        "box_count": 1,
+        "manual_count": 1,
+        "learning_count": 1,
+        "message": "已按人工单物种标注更新检测框，符合数量条件的裁图将自动学习。",
+    }
+    assert len(staged) == 1
+    representative, action = staged[0]
+    assert action == "update"
+    assert representative["frame_index"] == 20
+    assert representative["learning_eligible"] is True
+    assert sum(box["learning_eligible"] is True for box in result["检测框"]) == 1
+
+
+def test_video_learning_crop_reads_the_selected_frame(tmp_path):
+    import cv2
+    import numpy as np
+
+    source = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(
+        str(source),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        10.0,
+        (64, 48),
+    )
+    try:
+        for value in (20, 180):
+            writer.write(np.full((48, 64, 3), value, dtype=np.uint8))
+    finally:
+        writer.release()
+
+    crop, sample_id, source_digest = learning._load_crop({
+        "file_path": str(source),
+        "bbox": [8, 8, 40, 40],
+        "frame_index": 1,
+        "size": source.stat().st_size,
+        "mtime_ns": source.stat().st_mtime_ns,
+    })
+
+    assert crop.size > 0
+    assert crop.shape[-1] == 3
+    assert sample_id
+    assert source_digest
+    assert float(crop.mean()) > 100
+
+
 def test_bulk_opt_out_and_false_positive_are_not_added_back(tmp_path):
     result = data(count="2", boxes=3)
     result["检测框"][0].update(物种="空", feedback_status="confirmed", label_source="box_annotation")

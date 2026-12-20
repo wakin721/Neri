@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -63,6 +64,69 @@ class _CandidateEntry {
   final String pathKey;
   final int index;
   final FalsePositiveCandidate candidate;
+}
+
+enum FalsePositiveKeepSize { larger, smaller }
+
+class FalsePositiveReviewSelection extends ListBase<FalsePositiveCandidate> {
+  FalsePositiveReviewSelection({
+    required Iterable<FalsePositiveCandidate> candidates,
+    required this.keepSize,
+  }) : _items = List<FalsePositiveCandidate>.of(candidates);
+
+  final List<FalsePositiveCandidate> _items;
+  final FalsePositiveKeepSize keepSize;
+
+  @override
+  int get length => _items.length;
+
+  @override
+  set length(int value) => _items.length = value;
+
+  @override
+  FalsePositiveCandidate operator [](int index) => _items[index];
+
+  @override
+  void operator []=(int index, FalsePositiveCandidate value) {
+    _items[index] = value;
+  }
+}
+
+FalsePositiveKeepSize? falsePositiveKeepSizeOf(
+  List<FalsePositiveCandidate> selection,
+) {
+  return selection is FalsePositiveReviewSelection ? selection.keepSize : null;
+}
+
+double _bboxArea(List<double> bbox) {
+  if (bbox.length < 4) return 0;
+  final width = bbox[2] - bbox[0];
+  final height = bbox[3] - bbox[1];
+  if (!width.isFinite || !height.isFinite || width <= 0 || height <= 0) {
+    return 0;
+  }
+  return width * height;
+}
+
+List<FalsePositiveOtherBox> _validOtherBoxes(FalsePositiveCandidate candidate) {
+  return candidate.otherBoxes
+      .where((box) => !box.autoExcluded && _bboxArea(box.bbox) > 0)
+      .toList(growable: false);
+}
+
+FalsePositiveKeepSize? _recommendedKeepSize(FalsePositiveCandidate candidate) {
+  if (candidate.onlyBox || _bboxArea(candidate.bbox) <= 0) return null;
+  return candidate.recommendedKeep?.trim().toLowerCase() == 'smaller'
+      ? FalsePositiveKeepSize.smaller
+      : FalsePositiveKeepSize.larger;
+}
+
+bool _isCurrentBoxTheLargerOne(FalsePositiveCandidate candidate) {
+  final currentArea = _bboxArea(candidate.bbox);
+  final others = _validOtherBoxes(candidate);
+  if (currentArea <= 0 || others.isEmpty) return false;
+  return currentArea >=
+      others.map((box) => _bboxArea(box.bbox)).reduce(math.max);
 }
 
 class _FalsePositiveReviewDialog extends StatefulWidget {
@@ -162,6 +226,29 @@ class _FalsePositiveReviewDialogState
     return _entries
         .where((entry) => _selected.contains(entry.index))
         .toList(growable: false);
+  }
+
+  List<_CandidateEntry> _entriesToDiscardFor(FalsePositiveKeepSize keepSize) {
+    return _selectedEntries
+        .where((entry) {
+          if (_recommendedKeepSize(entry.candidate) == null) return false;
+          final currentSize = _isCurrentBoxTheLargerOne(entry.candidate)
+              ? FalsePositiveKeepSize.larger
+              : FalsePositiveKeepSize.smaller;
+          return currentSize != keepSize;
+        })
+        .toList(growable: false);
+  }
+
+  void _keepSize(FalsePositiveKeepSize keepSize) {
+    final discard = _entriesToDiscardFor(keepSize);
+    if (discard.isEmpty) return;
+    Navigator.of(context).pop<List<FalsePositiveCandidate>>(
+      FalsePositiveReviewSelection(
+        candidates: [for (final entry in discard) entry.candidate],
+        keepSize: keepSize,
+      ),
+    );
   }
 
   void _setThreshold(double value) {
@@ -330,6 +417,12 @@ class _FalsePositiveReviewDialogState
     final chosen = _selectedEntries;
     final count = _groupCount(chosen);
     final files = chosen.map((entry) => entry.pathKey).toSet().length;
+    final canKeepLarger = _entriesToDiscardFor(
+      FalsePositiveKeepSize.larger,
+    ).isNotEmpty;
+    final canKeepSmaller = _entriesToDiscardFor(
+      FalsePositiveKeepSize.smaller,
+    ).isNotEmpty;
     final originalDecodeWidth =
         (MediaQuery.sizeOf(context).width *
                 MediaQuery.devicePixelRatioOf(context))
@@ -414,7 +507,15 @@ class _FalsePositiveReviewDialogState
               cacheWidth: originalDecodeWidth,
               onOpenOriginal: () => _openOriginal(active.candidate),
             ),
-      footer: _buildFooter(context, chosen.length, files, count, guide),
+      footer: _buildFooter(
+        context,
+        chosen.length,
+        files,
+        count,
+        guide,
+        canKeepLarger: canKeepLarger,
+        canKeepSmaller: canKeepSmaller,
+      ),
     );
   }
 
@@ -611,8 +712,10 @@ class _FalsePositiveReviewDialogState
     int selectedCount,
     int fileCount,
     int? groupCount,
-    ReviewGuideStep? guide,
-  ) {
+    ReviewGuideStep? guide, {
+    required bool canKeepLarger,
+    required bool canKeepSmaller,
+  }) {
     final scheme = Theme.of(context).colorScheme;
     final selectedText = Text(
       selectedCount == 0
@@ -637,6 +740,41 @@ class _FalsePositiveReviewDialogState
         onPressed: () => Navigator.of(context).pop(),
         child: const Text('取消'),
       ),
+    );
+    Widget keepButton(
+      FalsePositiveKeepSize keepSize, {
+      required bool enabled,
+      required String key,
+      required String label,
+      required IconData icon,
+    }) {
+      return guideAction(
+        guide,
+        key,
+        FilledButton.icon(
+          key: ValueKey(key),
+          onPressed: selectedCount == 0 || !enabled
+              ? null
+              : () => _keepSize(keepSize),
+          icon: Icon(icon, size: 18),
+          label: Text(label),
+        ),
+      );
+    }
+
+    final keepLarger = keepButton(
+      FalsePositiveKeepSize.larger,
+      enabled: canKeepLarger,
+      key: 'fp-keep-larger',
+      label: '保留大框',
+      icon: Icons.crop_free_rounded,
+    );
+    final keepSmaller = keepButton(
+      FalsePositiveKeepSize.smaller,
+      enabled: canKeepSmaller,
+      key: 'fp-keep-smaller',
+      label: '保留小框',
+      icon: Icons.crop_square_rounded,
     );
     Widget submitButton({bool compact = false}) => guideAction(
       guide,
@@ -670,6 +808,10 @@ class _FalsePositiveReviewDialogState
                 Expanded(child: selectedText),
                 cancelButton,
                 const SizedBox(width: 8),
+                keepLarger,
+                const SizedBox(width: 8),
+                keepSmaller,
+                const SizedBox(width: 8),
                 submitButton(),
               ],
             );
@@ -684,6 +826,14 @@ class _FalsePositiveReviewDialogState
                   cancelButton,
                   const SizedBox(width: 8),
                   Expanded(child: submitButton(compact: true)),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(child: keepLarger),
+                  const SizedBox(width: 8),
+                  Expanded(child: keepSmaller),
                 ],
               ),
             ],
@@ -2725,12 +2875,6 @@ String _filenameFromPath(String path) {
   final trimmed = normalized.replaceFirst(RegExp(r'/+$'), '');
   final index = trimmed.lastIndexOf('/');
   return index >= 0 ? trimmed.substring(index + 1) : trimmed;
-}
-
-List<FalsePositiveOtherBox> _validOtherBoxes(FalsePositiveCandidate candidate) {
-  return candidate.otherBoxes
-      .where((box) => !box.autoExcluded)
-      .toList(growable: false);
 }
 
 Rect? _normalizedBoundingBox(List<double> bbox, {Size? imageSize}) {

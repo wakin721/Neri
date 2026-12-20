@@ -1145,6 +1145,9 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
             raise ValueError(f"Unsupported DINOv3 feedback action: {action}")
 
         target_box["label_source"] = "box_annotation"
+        # Video observations carry a frame index. Their box labels can still
+        # be saved and undone, but the current learning sample store only
+        # supports still-image crops.
         target_box["learning_eligible"] = bool(model_path) and action in {"correct", "update"}
         target_box["learning_excluded"] = action == "unverified"
         annotation = detection_data.get("image_annotation")

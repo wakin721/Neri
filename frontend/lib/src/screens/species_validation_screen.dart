@@ -545,6 +545,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
 
   // 临时状态（标记中、导出中不需要跨界面保存）
   bool _marking = false;
+  bool _pauseVideoForDialog = false;
   bool _boxRefreshRunning = false;
   bool _boxRefreshPending = false;
   final Set<String> _pendingBoxRefreshPaths = <String>{};
@@ -832,8 +833,8 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
             ? groupLabels.map((e) => e.title).join('、')
             : species;
         groupIndices[group.signature] = i;
-        final validated = _groupComplete(group);
         for (final label in _withReviewLabels(group, groupLabels)) {
+          final validated = _groupCompleteForBucket(group, label);
           final key = '${validated ? 1 : 0}::${label.key}';
           final bucket = bucketMap.putIfAbsent(
             key,
@@ -2122,6 +2123,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
               await _submitDinoBoxFeedback(box, 'geometry', bbox: bbox);
             },
           ),
+          pauseVideo: _pauseVideoForDialog,
           isFavorite: _isFavoritePhoto(item),
           onToggleFavorite: _isImage(item) || _isVideo(item)
               ? () => unawaited(_toggleFavoritePhoto(item))
@@ -2141,6 +2143,25 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     if (box.observationId?.startsWith('box:') == true) return null;
     final model = widget.classificationModelPath?.trim();
     return model == null || model.isEmpty ? null : model;
+  }
+
+  DetectionBox _authoritativeFeedbackBox(
+    DetectionItem item,
+    DetectionBox requested,
+  ) {
+    final requestedId = requested.observationId?.trim() ?? '';
+    for (final entry in item.detectionBoxes.indexed) {
+      final candidate = _withSynthesizedDinoV3ObservationId(
+        item,
+        entry.$2,
+        entry.$1,
+      );
+      if (requestedId.isNotEmpty && candidate.observationId == requestedId) {
+        return candidate;
+      }
+      if (_sameDetectionBoxSelection(candidate, requested)) return candidate;
+    }
+    return requested;
   }
 
   List<Widget> _buildBoxMenuChildren(
@@ -2303,9 +2324,19 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
           selected.isEmpty)
         return;
       setState(() => _reviewProgress = '正在保存选中的 ${selected.length} 个框…');
+      final keepSize = falsePositiveKeepSizeOf(selected);
       final result = await client.falsePositiveRequest('apply', {
         'review_id': response['review_id'],
         'observation_ids': selected.map((c) => c.observationId).toList(),
+        if (keepSize != null)
+          'keep_size': keepSize == FalsePositiveKeepSize.larger
+              ? 'larger'
+              : 'smaller',
+        if (keepSize != null)
+          'recommendation_scores': <String, double>{
+            for (final candidate in selected)
+              candidate.observationId: candidate.score,
+          },
       });
       pendingReview = null;
       if (!mounted || widget.inputPath != input) return;
@@ -2320,7 +2351,13 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         feedbackModel: model,
         boxFeedback: true,
       );
-      _showSnackBar('已将 ${paths.length} 个文件中的 ${result['count']} 个框标为空，可整批撤销');
+      final feedbackCount = result['learning_feedback_count'];
+      final learningText = feedbackCount is num && feedbackCount > 0
+          ? '，已加入自学习样本 $feedbackCount 条'
+          : '';
+      _showSnackBar(
+        '已将 ${paths.length} 个文件中的 ${result['count']} 个框标为空，可整批撤销$learningText',
+      );
       _publishBatchFeedback(saved, paths);
     } catch (error) {
       if (mounted &&
@@ -3563,15 +3600,16 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     List<double>? previousBbox,
   }) async {
     if (_marking || _interactionBlocked || widget.items.isEmpty) return;
-    final observationId = box.observationId?.trim() ?? '';
-    final classificationModelPath = _feedbackModelFor(box);
-    if (observationId.isEmpty) return;
     final item = widget.items.firstWhere(
       (candidate) => candidate.path == _selectedPath,
       orElse: () => widget.items.first,
     );
     final currentItem = _bucketCacheItemByPath[item.path] ?? item;
-    final restoreCoords = restorePreviousBbox(box);
+    final feedbackBox = _authoritativeFeedbackBox(currentItem, box);
+    final observationId = feedbackBox.observationId?.trim() ?? '';
+    final classificationModelPath = _feedbackModelFor(feedbackBox);
+    if (observationId.isEmpty) return;
+    final restoreCoords = restorePreviousBbox(feedbackBox);
     if (action == 'restore') {
       if (isConfirmedEmptyImage(currentItem)) {
         _showSnackBar('整图已确认为空，请先修改整图标注');
@@ -3590,7 +3628,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         ? List<double>.from(previousBbox ?? restoreCoords!)
         : bbox == null
         ? null
-        : List<double>.from(box.bbox);
+        : List<double>.from(feedbackBox.bbox);
 
     _setMarking(true);
     try {
@@ -3746,21 +3784,27 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   Future<void> _showDinoBoxSpeciesDialog(DetectionBox box) async {
     if (_marking) return;
     final initialSpecies = _feedbackSpecies(box);
-    final draft = await showDialog<_OtherSpeciesDraft>(
-      context: context,
-      builder: (context) {
-        return _OtherSpeciesDialog(
-          boxOnly: true,
-          initialSpecies: initialSpecies,
-          initialCount: '1',
-          initialType: widget.speciesTypes[initialSpecies] ?? '',
-          initialRemark: '',
-          speciesOptions: _speciesOptionsForEdit(box: box),
-          speciesTypes: _availableSpeciesTypes,
-          speciesUsageCounts: _speciesUsageCounts(),
-        );
-      },
-    );
+    if (mounted) setState(() => _pauseVideoForDialog = true);
+    _OtherSpeciesDraft? draft;
+    try {
+      draft = await showDialog<_OtherSpeciesDraft>(
+        context: context,
+        builder: (context) {
+          return _OtherSpeciesDialog(
+            boxOnly: true,
+            initialSpecies: initialSpecies,
+            initialCount: '1',
+            initialType: widget.speciesTypes[initialSpecies] ?? '',
+            initialRemark: '',
+            speciesOptions: _speciesOptionsForEdit(box: box),
+            speciesTypes: _availableSpeciesTypes,
+            speciesUsageCounts: _speciesUsageCounts(),
+          );
+        },
+      );
+    } finally {
+      if (mounted) setState(() => _pauseVideoForDialog = false);
+    }
     if (!mounted || draft == null) return;
     final speciesName = draft.speciesName.trim();
     if (speciesName.isEmpty) return;
@@ -5099,11 +5143,11 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       final species = widget.autoGroup
           ? _groupSpeciesLabel(group)
           : _bucketSpeciesForItem(group.items.first);
-      final isValidated = _groupComplete(group);
       for (final label in _withReviewLabels(
         group,
         _clusterBucketLabels(group, species),
       )) {
+        final isValidated = _groupCompleteForBucket(group, label);
         final key = '${isValidated ? 1 : 0}::${label.key}';
         map.putIfAbsent(
           key,
@@ -6162,6 +6206,50 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       }
     }
     return sampledVideo ? reviewedPhoto : reviewedFile;
+  }
+
+  /// A species bucket can contain a confirmed cluster target alongside other
+  /// unresolved targets from the same file. Count the bucket as confirmed when
+  /// every target box for that species is human-confirmed. The file-level
+  /// fallback keeps ordinary buckets and review buckets unchanged.
+  bool _groupCompleteForBucket(
+    _ValidationMediaGroup group,
+    _BucketLabel label,
+  ) {
+    final targetSpecies = label.targets.species
+        .map((name) => name.trim())
+        .where((name) => name.isNotEmpty)
+        .toSet();
+    if (targetSpecies.isEmpty) return _groupComplete(group);
+
+    var relevantBoxCount = 0;
+    var hasRelevantItemAnnotation = false;
+    for (final item in group.items) {
+      if (_isSkippedUnrecognizedVideo(item)) continue;
+      final relevantBoxes = _confidenceFilteredBoxes(
+        item,
+      ).where((box) => targetSpecies.contains(box.species.trim())).toList();
+      if (relevantBoxes.isNotEmpty) {
+        relevantBoxCount += relevantBoxes.length;
+        if (relevantBoxes.any((box) => !box.hasHumanLabel)) return false;
+        continue;
+      }
+
+      // A whole-image confirmation has no per-box target to inspect. Keep it
+      // eligible for the species bucket when its resolved species matches.
+      if (item.detectionBoxes.isEmpty && item.effectiveReview.completed) {
+        final itemSpecies = _splitGroupSpeciesNames(
+          _primarySpeciesAfterConfidenceFilter(item),
+        );
+        if (itemSpecies.any(targetSpecies.contains)) {
+          hasRelevantItemAnnotation = true;
+        }
+      }
+    }
+    if (relevantBoxCount == 0 && !hasRelevantItemAnnotation) {
+      return _groupComplete(group);
+    }
+    return true;
   }
 
   List<_ValidationMediaGroup> _buildAutoGroups(List<DetectionItem> items) {

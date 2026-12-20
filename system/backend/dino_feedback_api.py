@@ -40,6 +40,8 @@ class FalsePositiveReviewRequest(BaseModel):
 class FalsePositiveApplyRequest(BaseModel):
     review_id: str = Field(min_length=1)
     observation_ids: list[str] = Field(min_length=1, max_length=10000)
+    keep_size: Literal["larger", "smaller"] | None = None
+    recommendation_scores: dict[str, float] = Field(default_factory=dict)
 
 
 class FalsePositiveSettings(BaseModel):

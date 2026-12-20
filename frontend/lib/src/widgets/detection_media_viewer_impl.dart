@@ -64,6 +64,7 @@ class DetectionMediaViewer extends StatelessWidget {
     this.scoreFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
+    this.pauseVideo = false,
     @visibleForTesting this.videoBackendFactory,
     @visibleForTesting this.videoLogger,
     super.key,
@@ -79,6 +80,7 @@ class DetectionMediaViewer extends StatelessWidget {
   final DetectionBoxFocus? scoreFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final DetectionBoxEditing? boxEditing;
+  final bool pauseVideo;
   final ValidationVideoBackendFactory? videoBackendFactory;
   final ValidationVideoLogger? videoLogger;
 
@@ -108,6 +110,7 @@ class DetectionMediaViewer extends StatelessWidget {
                 scoreFocus: scoreFocus,
                 selectedObservationId: selectedObservationId,
                 boxEditing: boxEditing,
+                pauseVideo: pauseVideo,
                 onDetectionBoxSelected: onDetectionBoxSelected,
                 videoBackendFactory: videoBackendFactory,
                 videoLogger: videoLogger,
@@ -173,6 +176,7 @@ class _MediaContent extends StatelessWidget {
     this.scoreFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
+    this.pauseVideo = false,
     this.videoBackendFactory,
     this.videoLogger,
   });
@@ -185,6 +189,7 @@ class _MediaContent extends StatelessWidget {
   final DetectionBoxFocus? scoreFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final DetectionBoxEditing? boxEditing;
+  final bool pauseVideo;
   final ValidationVideoBackendFactory? videoBackendFactory;
   final ValidationVideoLogger? videoLogger;
 
@@ -204,6 +209,7 @@ class _MediaContent extends StatelessWidget {
         scoreFocus: scoreFocus,
         selectedObservationId: selectedObservationId,
         boxEditing: boxEditing,
+        pauseVideo: pauseVideo,
         onDetectionBoxSelected: onDetectionBoxSelected,
         backendFactory: videoBackendFactory,
         logger: videoLogger,
@@ -587,6 +593,7 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
     required this.position,
     required this.duration,
     required this.detectionData,
+    required this.isPlaying,
     this.selectedObservationId,
     this.focus,
     this.onDetectionBoxSelected,
@@ -601,6 +608,7 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
   final Duration position;
   final Duration duration;
   final Map<String, dynamic> detectionData;
+  final bool isPlaying;
   final String? selectedObservationId;
   final DetectionBoxFocus? focus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
@@ -617,11 +625,30 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
       detectionData: detectionData,
       index: index,
     );
+    // Keep the selected box available while editing a paused video. The
+    // frame window can otherwise replace it with a nearby observation during
+    // a position rebuild, which clears the active drag before saving.
+    var overlayBoxes = currentBoxes;
+    if (boxEditing != null && !isPlaying && selectedObservationId != null) {
+      DetectionBox? selected;
+      for (final box in boxes) {
+        if (box.observationId == selectedObservationId) {
+          selected = box;
+          break;
+        }
+      }
+      if (selected != null &&
+          !currentBoxes.any(
+            (box) => box.observationId == selectedObservationId,
+          )) {
+        overlayBoxes = [...currentBoxes, selected];
+      }
+    }
     return LayoutBuilder(
       builder: (context, constraints) {
         final viewport = Size(constraints.maxWidth, constraints.maxHeight);
         return _DetectionOverlay(
-          boxes: currentBoxes,
+          boxes: overlayBoxes,
           focus: focus,
           viewport: viewport,
           mediaSize: mediaSize,
@@ -737,6 +764,7 @@ class ValidationVideoPlayer extends StatefulWidget {
     this.scoreFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
+    this.pauseVideo = false,
     @visibleForTesting this.backendFactory,
     @visibleForTesting this.logger,
     super.key,
@@ -757,6 +785,7 @@ class ValidationVideoPlayer extends StatefulWidget {
   final DetectionBoxFocus? scoreFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final DetectionBoxEditing? boxEditing;
+  final bool pauseVideo;
   final ValidationVideoBackendFactory? backendFactory;
   final ValidationVideoLogger? logger;
 
@@ -862,6 +891,7 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
       backend: backend,
       logger: widget.logger,
     )..addListener(_onSessionChanged);
+    unawaited(_session.setExternalPause(widget.pauseVideo));
   }
 
   void _onSessionChanged() {
@@ -885,6 +915,9 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
   @override
   void didUpdateWidget(ValidationVideoPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.pauseVideo != widget.pauseVideo) {
+      unawaited(_session.setExternalPause(widget.pauseVideo));
+    }
     if (oldWidget.path != widget.path) {
       unawaited(_session.open(widget.path));
     }
@@ -980,6 +1013,7 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
                     position: position,
                     duration: _session.duration,
                     detectionData: widget.detectionData,
+                    isPlaying: _session.isPlaying,
                     index: _videoBoxIndex,
                     selectedObservationId: widget.selectedObservationId,
                     boxEditing: widget.boxEditing,

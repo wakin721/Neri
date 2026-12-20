@@ -840,6 +840,43 @@ void main() {
   );
 
   testWidgets(
+    'cluster-confirmed species bucket ignores unresolved boxes of other species',
+    (tester) async {
+      configureView(tester);
+      final item = createPhoto(
+        'cluster-confirmed.jpg',
+        species: '中亚兔',
+        boxes: [
+          const DetectionBox(
+            species: '中亚兔',
+            bbox: [0.1, 0.1, 0.4, 0.4],
+            confidence: 0.3,
+            feedbackStatus: 'confirmed',
+          ),
+          const DetectionBox(
+            species: 'Unknown',
+            bbox: [0.5, 0.5, 0.8, 0.8],
+            confidence: 0.3,
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        _RegressionHarness(
+          apiClient: apiClient,
+          initialInputPath: tempDir.path,
+          initialItems: [item],
+        ),
+      );
+      await settleFrames(tester);
+      await tapBucket(tester, '中亚兔');
+
+      expect(isSelectedBucketValidated(tester), isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'validating last remaining group with species change follows updated item to new species bucket',
     (tester) async {
       configureView(tester);

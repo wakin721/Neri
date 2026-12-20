@@ -20,6 +20,7 @@ class DetectionMediaViewer extends StatelessWidget {
     this.onDismissFocus,
     this.onDetectionBoxSelected,
     this.boxEditing,
+    this.pauseVideo = false,
     super.key,
   });
 
@@ -34,6 +35,7 @@ class DetectionMediaViewer extends StatelessWidget {
   final VoidCallback? onDismissFocus;
   final ValueChanged<DetectionBox?>? onDetectionBoxSelected;
   final impl.DetectionBoxEditing? boxEditing;
+  final bool pauseVideo;
 
   @override
   Widget build(BuildContext context) {
@@ -56,6 +58,7 @@ class DetectionMediaViewer extends StatelessWidget {
         onToggleFavorite: onToggleFavorite,
         selectedObservationId: selectedObservationId,
         boxEditing: boxEditing,
+        pauseVideo: pauseVideo,
         onDetectionBoxSelected: selectionCallback == null
             ? null
             : (box) {

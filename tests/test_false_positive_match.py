@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sqlite3
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -13,10 +14,51 @@ from system.backend.false_positive_match import (
     evidence_id,
     find_candidates,
 )
+from system.backend.duplicate_recommender import recommend_keep, record_feedback
 
 
 WIDTH = 320
 HEIGHT = 240
+
+
+def test_size_recommendation_requires_positive_area_overlap():
+    connection = sqlite3.connect(":memory:")
+    current = [0.1, 0.1, 0.2, 0.2]
+
+    assert recommend_keep(
+        current,
+        [{"bbox": [0.3, 0.3, 0.4, 0.4]}],
+        connection=connection,
+    ) is None
+    assert recommend_keep(
+        current,
+        [{"bbox": [0.2, 0.1, 0.3, 0.2]}],
+        connection=connection,
+    ) is None
+    assert recommend_keep(
+        current,
+        [{"bbox": [0.19, 0.1, 0.3, 0.2]}],
+        connection=connection,
+    ) == {
+        "keep": "larger",
+        "confidence": 0.5,
+        "model": "几何兜底",
+    }
+
+
+def test_size_feedback_ignores_non_overlapping_companions():
+    connection = sqlite3.connect(":memory:")
+    count = record_feedback(
+        connection,
+        current_bbox=[0.1, 0.1, 0.2, 0.2],
+        other_boxes=[{"bbox": [0.3, 0.3, 0.4, 0.4]}],
+        keep_size="larger",
+    )
+
+    assert count == 0
+    assert connection.execute(
+        "SELECT COUNT(*) FROM duplicate_i_feedback"
+    ).fetchone()[0] == 0
 
 
 def _background_draw(image, background, accent, style):

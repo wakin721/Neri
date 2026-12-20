@@ -1092,6 +1092,12 @@ void main() {
       find.byType(DetectionMediaViewer),
     );
     expect(viewer.visibleBoxes.single.bbox, [.2, .2, .8, .8]);
+    expect(
+      find.textContaining(
+        '检测框反馈失败：ClientException: Neri API 请求失败 (400)：stale box',
+      ),
+      findsOneWidget,
+    );
     expect(find.text('检测框反馈失败：stale box'), findsOneWidget);
     final undo = tester.widget<IconButton>(
       find.widgetWithIcon(IconButton, Icons.undo_rounded),
@@ -2095,6 +2101,7 @@ void main() {
                 position: Duration.zero,
                 duration: const Duration(seconds: 10),
                 detectionData: const {'total_frames_processed': 100},
+                isPlaying: false,
                 selectedObservationId: 'frame-0',
                 onBackgroundTap: () => backgroundTaps++,
                 boxEditing: DetectionBoxEditing(
@@ -2132,6 +2139,63 @@ void main() {
       expect(saved.single, [0, 0, 300, 150]);
       await tester.tapAt(origin + const Offset(5, 5));
       expect(backgroundTaps, 1);
+    },
+  );
+
+  testWidgets(
+    'paused video keeps the selected frame box editable across overlay rebuilds',
+    (tester) async {
+      const selected = DetectionBox(
+        species: '兔',
+        observationId: 'frame-0',
+        frameIndex: 0,
+        bbox: [100, 50, 300, 150],
+      );
+      const later = DetectionBox(
+        species: '兔',
+        observationId: 'frame-50',
+        frameIndex: 50,
+        bbox: [100, 50, 300, 150],
+      );
+      final saved = <List<double>>[];
+
+      Widget overlay(Duration position) => MaterialApp(
+        home: Center(
+          child: SizedBox(
+            width: 400,
+            height: 400,
+            child: DinoVideoDetectionOverlay(
+              boxes: const [selected, later],
+              mediaSize: const Size(800, 400),
+              position: position,
+              duration: const Duration(seconds: 10),
+              detectionData: const {'total_frames_processed': 100},
+              isPlaying: false,
+              selectedObservationId: 'frame-0',
+              boxEditing: DetectionBoxEditing(
+                canEdit: (_) => true,
+                showMenu: (_, _) {},
+                save: (box, coords) async {
+                  expect(box.observationId, 'frame-0');
+                  saved.add(coords);
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(overlay(Duration.zero));
+      await tester.pumpWidget(overlay(const Duration(seconds: 10)));
+      final origin = tester.getTopLeft(find.byType(DinoVideoDetectionOverlay));
+      await tester.dragFrom(
+        origin + const Offset(50, 125),
+        const Offset(-80, -60),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+
+      expect(saved, hasLength(1));
     },
   );
 

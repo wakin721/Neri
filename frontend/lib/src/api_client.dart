@@ -524,10 +524,35 @@ class NeriApiClient extends core.NeriApiClient {
 
   void _ensureSuccess(http.Response response) {
     if (response.statusCode >= 200 && response.statusCode < 300) return;
-    throw http.ClientException(
-      'Neri API 请求失败 (${response.statusCode})',
-      response.request?.url,
-    );
+    var message = 'Neri API 请求失败 (${response.statusCode})';
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) {
+        final detail = decoded['detail'];
+        if (detail is String && detail.trim().isNotEmpty) {
+          message = '$message：${detail.trim()}';
+        } else if (detail is Map<String, dynamic>) {
+          final detailMessage = detail['message']?.toString().trim() ?? '';
+          if (detailMessage.isNotEmpty) {
+            message = '$message：$detailMessage';
+          }
+        } else if (detail is List && detail.isNotEmpty) {
+          final details = detail
+              .map(
+                (item) => item is Map
+                    ? (item['msg'] ?? item['message'] ?? item).toString()
+                    : item.toString(),
+              )
+              .map((item) => item.trim())
+              .where((item) => item.isNotEmpty)
+              .join('；');
+          if (details.isNotEmpty) message = '$message：$details';
+        }
+      }
+    } catch (_) {
+      // Keep the status-only message when the backend did not return JSON.
+    }
+    throw http.ClientException(message, response.request?.url);
   }
 }
 

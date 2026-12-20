@@ -25,13 +25,47 @@ _REASONS = {
 
 def _valid_crop(box):
     bbox = box.get("边界框") or box.get("bbox") or []
-    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4 or box.get("frame_index") is not None:
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
         return False
     try:
         left, top, right, bottom = map(float, bbox)
         return all(math.isfinite(v) for v in (left, top, right, bottom)) and right > left and bottom > top
     except (TypeError, ValueError):
         return False
+
+
+def _video_track_key(box, index):
+    track_id = str(box.get("track_id") or "").strip()
+    if track_id:
+        return f"track:{track_id}"
+    observation = str(box.get("observation_id") or "").strip()
+    frame = box.get("frame_index")
+    return f"frame:{frame}:{observation or index}"
+
+
+def _video_representatives(candidates):
+    """Choose one clear frame per tracked animal for learning."""
+    groups = {}
+    for index, box in candidates:
+        groups.setdefault(_video_track_key(box, index), []).append((index, box))
+
+    def quality(entry):
+        _index, box = entry
+        try:
+            confidence = float(box.get("置信度") or box.get("confidence") or 0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        try:
+            sharpness = float(box.get("sharpness") or box.get("清晰度") or 0)
+        except (TypeError, ValueError):
+            sharpness = 0.0
+        return confidence, sharpness
+
+    representatives = {
+        max(entries, key=quality)[0]
+        for entries in groups.values()
+    }
+    return groups, representatives
 
 
 def _original(box):
@@ -106,7 +140,9 @@ def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: st
                 and box.get("feedback_status") == "confirmed" and box.get("物种") == "空")
 
     candidates = [(index, box) for index, box in targets if not excluded(box)]
-    box_count = len(candidates)
+    is_video = any(box.get("frame_index") is not None for _, box in candidates)
+    video_groups, representatives = _video_representatives(candidates) if is_video else ({}, set())
+    box_count = len(video_groups) if is_video else len(candidates)
     if action == "unverified":
         status = "unverified"
     elif action == "empty" or species_text == "空" or count == 0:
@@ -152,13 +188,16 @@ def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: st
             queue_action = "unverified"
         else:
             box.setdefault("image_annotation_original", _original(box))
-            eligible = allow_learning and status == "eligible" and box.get("learning_excluded") is not True
+            representative = not is_video or index in representatives
+            eligible = (allow_learning and status == "eligible" and representative
+                        and box.get("learning_excluded") is not True)
             box.update(物种=names[0], feedback_status="confirmed" if eligible else "image_label",
                        label_source="image_annotation", learning_eligible=eligible)
             queue_action = "update" if eligible else "unverified"
         box["observation_id"] = box.get("observation_id") or make_dinov3_observation_id(
             path, index, box.get("边界框") or box.get("bbox"))
-        staged.append((box, queue_action))
+        if queue_action == "update":
+            staged.append((box, queue_action))
     data["检测框"] = boxes
     if not allow_learning:
         data.pop("learning_feedback", None)

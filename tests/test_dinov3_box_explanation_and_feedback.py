@@ -1096,6 +1096,62 @@ def test_dinov3_box_geometry_updates_only_matching_video_frame(
     assert reverted["item"].detection_data["检测框"][1]["frame_index"] == 12
 
 
+def test_dinov3_video_box_species_feedback_persists_and_stages_learning(
+    deployed,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / "clip.mp4"
+    source.write_bytes(b"not-a-real-video")
+    raw_box = _box("A", bbox=(10, 20, 100, 90), frame_index=12, timestamp=0.48)
+    db_path = _write_detection_db(
+        media,
+        [(source, {
+            "width": 1920,
+            "height": 1080,
+            "检测框": [raw_box],
+            "物种名称": "A",
+            "物种数量": "1",
+            "sequence_completed": True,
+        })],
+    )
+    stage = []
+    monkeypatch.setattr(
+        "system.backend.video_learning.stage_review",
+        lambda *args, **kwargs: stage.append(args),
+    )
+    observation_id = make_dinov3_observation_id(source, 0, raw_box["边界框"])
+
+    result = apply_dinov3_box_feedback(
+        _feedback_request(
+            deployed,
+            source,
+            observation_id,
+            "update",
+            species_name="B",
+            operation_id="video-update",
+        )
+    )
+
+    assert result["item"].detection_boxes[0]["species"] == "B"
+    assert len(stage) == 1
+    persisted = get_detection(str(db_path), source.stem)["检测框"][0]
+    assert persisted["物种"] == "B"
+    assert persisted["learning_eligible"] is True
+
+    reverted = revert_dinov3_feedback_operation(
+        SimpleNamespace(
+            classification_model_path=str(deployed),
+            feedback_operation_id="video-update",
+        )
+    )
+    assert reverted["item"].detection_boxes[0]["species"] == "A"
+    assert get_detection(str(db_path), source.stem)["检测框"][0]["物种"] == "A"
+
+
 def test_dinov3_box_geometry_http_endpoints_pass_through(
     deployed,
     tmp_path,

@@ -27,6 +27,7 @@ from .false_positive import _is_manual, _load
 from .false_positive_match import _MatchContext, _is_video, find_candidates
 from . import false_positive_index as index_storage
 from .false_positive_index import camera_index, media_stamps
+from . import duplicate_recommender
 
 log = logging.getLogger(__name__)
 
@@ -484,6 +485,10 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
                                   photos_only=photos_only)
     check()
     candidates, entries = [], {}
+    recommendation_connection = learning._connect()
+    recommendation_booster = duplicate_recommender.load_model(
+        recommendation_connection
+    )
     frames = None
     for position, match in enumerate(matches):
         check()
@@ -521,11 +526,24 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
                 continue
         entries[identifier] = path, index, revisions[path]
         others = _companion_boxes(records[path], index)
+        recommendation = duplicate_recommender.recommend_keep(
+            coords,
+            others,
+            dinov3_score=float(match["score"]),
+            connection=recommendation_connection,
+            booster=recommendation_booster,
+        )
         candidates.append(dict(path=str(path), observation_id=identifier, bbox=coords,
                                other_boxes=others, only_box=not any(not b["auto_excluded"] for b in others),
                                preview_path=preview_path,
                                frame_index=b.get("frame_index"), species=b.get("物种") or b.get("species") or "未知",
-                               score=float(match["score"]), reason=match["reason"], seed=is_seed))
+                               score=float(match["score"]), reason=match["reason"], seed=is_seed,
+                               **({
+                                   "recommended_keep": recommendation["keep"],
+                                   "recommendation_model": recommendation["model"],
+                                   "recommendation_confidence": recommendation["confidence"],
+                               } if recommendation is not None else {})))
+    recommendation_connection.close()
     check()
     if photos_only and photos_only():
         # A request can arrive while video thumbnails are being generated.
@@ -603,6 +621,9 @@ def apply_review(request):
         grouped[path].append((index, identifier, revision))
     op = "fp:" + uuid4().hex
     changes, notifications = [], []
+    learning_feedback_count = 0
+    keep_size = getattr(request, "keep_size", None)
+    recommendation_scores = getattr(request, "recommendation_scores", {}) or {}
     with learning._write_lock() as conn:
         _journal(conn)
         conn.execute("ATTACH DATABASE ? AS camera", (str(_camera_db(proposal.camera)),))
@@ -619,6 +640,14 @@ def apply_review(request):
             )
             for index, identifier, _ in targets:
                 box = data["检测框"][index]
+                if keep_size is not None:
+                    learning_feedback_count += duplicate_recommender.record_feedback(
+                        conn,
+                        current_bbox=_box_bbox(box),
+                        other_boxes=_companion_boxes(data, index),
+                        keep_size=keep_size,
+                        dinov3_score=float(recommendation_scores.get(identifier, 0.0)),
+                    )
                 save_empty_original_snapshot(box, operation_id=op, observation_id=identifier)
                 box.update(物种="空", feedback_status="confirmed", label_source="box_annotation",
                            observation_id=identifier, learning_eligible=False, learning_excluded=False)
@@ -643,7 +672,8 @@ def apply_review(request):
     if proposal.model:
         learning.schedule_learning(proposal.model)
     return {"operation_id": op, "paths": [str(path) for path in grouped],
-            "count": len(selected), "items": _saved_items(notifications)}
+            "count": len(selected), "learning_feedback_count": learning_feedback_count,
+            "items": _saved_items(notifications)}
 
 
 def revert_review(operation_id):

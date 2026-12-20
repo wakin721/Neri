@@ -412,7 +412,10 @@ double reviewImageHeight(double size) => (size * .68).clamp(68.0, 136.0);
 SliverGridDelegate reviewGrid(double size) =>
     SliverGridDelegateWithMaxCrossAxisExtent(
       maxCrossAxisExtent: size + 16,
-      mainAxisExtent: reviewImageHeight(size) + 86,
+      // The card footer contains two metadata lines and up to two chips.
+      // Keep enough room for its vertical padding at compact test and window
+      // sizes instead of letting the footer overflow by a few pixels.
+      mainAxisExtent: reviewImageHeight(size) + 94,
       crossAxisSpacing: 10,
       mainAxisSpacing: 10,
     );
