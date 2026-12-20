@@ -145,13 +145,6 @@ void main() {
     );
   }
 
-  Finder groupValidationIcons() => find.byWidgetPredicate((widget) {
-    final key = widget.key;
-    return widget is Icon &&
-        key is ValueKey<String> &&
-        key.value.startsWith('validation-group-status-');
-  });
-
   void configureView(WidgetTester tester) {
     tester.view.physicalSize = const Size(1600, 1400);
     tester.view.devicePixelRatio = 1.0;
@@ -1454,16 +1447,10 @@ void main() {
           .icon,
       Icons.check_circle_rounded,
     );
-    final groupStatuses = groupValidationIcons();
-    expect(groupStatuses, findsOneWidget);
-    expect(
-      tester.widget<Icon>(groupStatuses).icon,
-      Icons.pending_actions_rounded,
-    );
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('human-confirmed mixed DINO groups show checks when unselected', (
+  testWidgets('human-confirmed mixed DINO groups count as confirmed', (
     tester,
   ) async {
     configureView(tester);
@@ -1501,14 +1488,6 @@ void main() {
           .icon,
       Icons.check_circle_rounded,
     );
-    final groupStatuses = groupValidationIcons();
-    expect(groupStatuses, findsNWidgets(2));
-    for (var index = 0; index < 2; index++) {
-      expect(
-        tester.widget<Icon>(groupStatuses.at(index)).icon,
-        Icons.check_circle_rounded,
-      );
-    }
     expect(tester.takeException(), isNull);
   });
 }

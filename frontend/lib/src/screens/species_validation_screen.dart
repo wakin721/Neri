@@ -1664,9 +1664,6 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     final selectedBucketIndex = buckets.indexWhere(
       (bucket) => bucket.key == _selectedBucketKey,
     );
-    final selectedBucket = selectedBucketIndex >= 0
-        ? buckets[selectedBucketIndex]
-        : null;
     final selectedPhotoIndex = _selectedPhotoRowIndex(visibleRows);
     final speciesRatio = switch (_activeList) {
       _ValidationListFocus.species => 0.66,
@@ -1964,6 +1961,12 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                               (candidate) => candidate.error != null,
                             )
                           : row.item.error != null;
+                      final showDownArrow =
+                          row.isGroupHeader && !row.groupExpanded && !selected;
+                      final showUpArrow =
+                          row.isGroupHeader && row.groupExpanded;
+                      final showSelectedCheck =
+                          selected && !(row.isGroupHeader && row.groupExpanded);
 
                       Widget groupToggleButton({
                         required IconData icon,
@@ -1983,48 +1986,18 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                         );
                       }
 
-                      if (row.isGroupHeader) {
-                        final validated = selectedBucket?.isValidated ?? false;
-                        return Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (hasError) ...[
-                              Icon(
-                                Icons.error_outline_rounded,
-                                semanticLabel: '错误',
-                                color: colorScheme.error,
-                                size: 20,
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            Tooltip(
-                              message: validated ? '该文件组已确认' : '该文件组待确认',
-                              child: Icon(
-                                validated
-                                    ? Icons.check_circle_rounded
-                                    : Icons.pending_actions_rounded,
-                                key: ValueKey(
-                                  'validation-group-status-${row.group.signature}',
-                                ),
-                                color: validated
-                                    ? colorScheme.primary
-                                    : colorScheme.onSurfaceVariant,
-                                size: 20,
-                                semanticLabel: validated ? '已确认' : '待确认',
-                              ),
-                            ),
-                            groupToggleButton(
-                              icon: row.groupExpanded
-                                  ? Icons.expand_less_rounded
-                                  : Icons.expand_more_rounded,
-                              color: colorScheme.onSurfaceVariant,
-                              tooltip: row.groupExpanded ? '折叠分组' : '展开分组',
-                            ),
-                          ],
+                      if (showUpArrow) {
+                        return groupToggleButton(
+                          icon: Icons.expand_less_rounded,
+                          color: colorScheme.onSurfaceVariant,
+                          tooltip: '折叠分组',
                         );
                       }
 
-                      if (!selected && !hasError) {
+                      if (!selected &&
+                          !hasError &&
+                          !showDownArrow &&
+                          !showSelectedCheck) {
                         return null;
                       }
                       return Row(
@@ -2037,13 +2010,30 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                               color: colorScheme.error,
                               size: 20,
                             ),
-                          if (selected) ...[
+                          if (showDownArrow) ...[
                             if (hasError) const SizedBox(width: 6),
-                            Icon(
-                              Icons.check_circle_rounded,
-                              color: colorScheme.onSecondaryContainer,
-                              size: 20,
+                            groupToggleButton(
+                              icon: Icons.expand_more_rounded,
+                              color: colorScheme.onSurfaceVariant,
+                              tooltip: '展开分组',
                             ),
+                          ],
+                          if (showSelectedCheck) ...[
+                            if (hasError || row.isGroupHeader)
+                              const SizedBox(width: 6),
+                            row.isGroupHeader
+                                ? groupToggleButton(
+                                    icon: Icons.check_circle_rounded,
+                                    color: colorScheme.onSecondaryContainer,
+                                    tooltip: row.groupExpanded
+                                        ? '折叠分组'
+                                        : '展开分组',
+                                  )
+                                : Icon(
+                                    Icons.check_circle_rounded,
+                                    color: colorScheme.onSecondaryContainer,
+                                    size: 20,
+                                  ),
                           ],
                         ],
                       );
