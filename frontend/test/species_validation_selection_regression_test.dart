@@ -99,6 +99,59 @@ void main() {
     );
   }
 
+  DetectionBox dinoKnownBox(String id, {bool confirmed = true}) {
+    return DetectionBox(
+      species: '中亚兔',
+      bbox: const [0.1, 0.1, 0.4, 0.4],
+      confidence: 0.9,
+      observationId: 'dinov3:$id-known',
+      feedbackStatus: confirmed ? 'confirmed' : null,
+    );
+  }
+
+  DetectionBox dinoNoiseBox(String id, {bool confirmed = false}) {
+    return DetectionBox(
+      species: '拒识/Unknown',
+      bbox: const [0.5, 0.5, 0.9, 0.9],
+      confidence: 0.3,
+      observationId: 'dinov3:$id-noise',
+      feedbackStatus: confirmed ? 'confirmed' : null,
+      rejectionCluster: const {
+        'cluster_id': 'fp:noise',
+        'candidate_number': 0,
+        'model_fingerprint': 'fp',
+        'event_count': 3,
+        'min_cluster_events': 5,
+        'is_noise': true,
+        'status': 'noise',
+      },
+    );
+  }
+
+  DetectionItem dinoMixedPhoto(
+    String name, {
+    required String dateTaken,
+    bool confirmKnown = true,
+    bool confirmNoise = false,
+  }) {
+    return createPhoto(
+      name,
+      dateTaken: dateTaken,
+      species: '中亚兔,拒识/Unknown',
+      boxes: [
+        dinoKnownBox(name, confirmed: confirmKnown),
+        dinoNoiseBox(name, confirmed: confirmNoise),
+      ],
+    );
+  }
+
+  Finder groupValidationIcons() => find.byWidgetPredicate((widget) {
+    final key = widget.key;
+    return widget is Icon &&
+        key is ValueKey<String> &&
+        key.value.startsWith('validation-group-status-');
+  });
+
   void configureView(WidgetTester tester) {
     tester.view.physicalSize = const Size(1600, 1400);
     tester.view.devicePixelRatio = 1.0;
@@ -840,24 +893,15 @@ void main() {
   );
 
   testWidgets(
-    'cluster-confirmed species bucket ignores unresolved boxes of other species',
+    'species-only DINO bucket ignores unconfirmed noise outside its bucket',
     (tester) async {
       configureView(tester);
       final item = createPhoto(
         'cluster-confirmed.jpg',
-        species: '中亚兔',
+        species: '中亚兔,拒识/Unknown',
         boxes: [
-          const DetectionBox(
-            species: '中亚兔',
-            bbox: [0.1, 0.1, 0.4, 0.4],
-            confidence: 0.3,
-            feedbackStatus: 'confirmed',
-          ),
-          const DetectionBox(
-            species: 'Unknown',
-            bbox: [0.5, 0.5, 0.8, 0.8],
-            confidence: 0.3,
-          ),
+          dinoKnownBox('cluster-confirmed', confirmed: true),
+          dinoNoiseBox('cluster-confirmed', confirmed: false),
         ],
       );
 
@@ -866,12 +910,15 @@ void main() {
           apiClient: apiClient,
           initialInputPath: tempDir.path,
           initialItems: [item],
+          autoGroup: false,
         ),
       );
       await settleFrames(tester);
       await tapBucket(tester, '中亚兔');
 
       expect(isSelectedBucketValidated(tester), isTrue);
+      await tapBucket(tester, '噪声');
+      expect(isSelectedBucketValidated(tester), isFalse);
       expect(tester.takeException(), isNull);
     },
   );
@@ -1375,6 +1422,95 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('unconfirmed DINO noise keeps a mixed file group unconfirmed', (
+    tester,
+  ) async {
+    configureView(tester);
+    final items = [
+      for (var index = 0; index < 4; index++)
+        dinoMixedPhoto(
+          'noise-$index.jpg',
+          dateTaken: '2026-11-10T12:00:0${index}Z',
+        ),
+    ];
+    await tester.pumpWidget(
+      _RegressionHarness(
+        apiClient: apiClient,
+        initialInputPath: tempDir.path,
+        initialItems: items,
+      ),
+    );
+    await settleFrames(tester);
+    await tapBucket(tester, '中亚兔、噪声');
+
+    expect(selectedBucketTitle(tester), '中亚兔、噪声');
+    expect(isSelectedBucketValidated(tester), isFalse);
+    expect(
+      tester
+          .widget<Icon>(
+            find.byKey(const ValueKey('selected-bucket-selection-mark')),
+          )
+          .icon,
+      Icons.check_circle_rounded,
+    );
+    final groupStatuses = groupValidationIcons();
+    expect(groupStatuses, findsOneWidget);
+    expect(
+      tester.widget<Icon>(groupStatuses).icon,
+      Icons.pending_actions_rounded,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('human-confirmed mixed DINO groups show checks when unselected', (
+    tester,
+  ) async {
+    configureView(tester);
+    final items = [
+      for (var index = 0; index < 4; index++)
+        dinoMixedPhoto(
+          'confirmed-a-$index.jpg',
+          dateTaken: '2026-11-10T12:00:0${index}Z',
+          confirmNoise: true,
+        ),
+      for (var index = 0; index < 4; index++)
+        dinoMixedPhoto(
+          'confirmed-b-$index.jpg',
+          dateTaken: '2026-11-10T12:05:0${index}Z',
+          confirmNoise: true,
+        ),
+    ];
+    await tester.pumpWidget(
+      _RegressionHarness(
+        apiClient: apiClient,
+        initialInputPath: tempDir.path,
+        initialItems: items,
+      ),
+    );
+    await settleFrames(tester);
+    await tapBucket(tester, '中亚兔、噪声');
+
+    expect(selectedBucketTitle(tester), '中亚兔、噪声');
+    expect(isSelectedBucketValidated(tester), isTrue);
+    expect(
+      tester
+          .widget<Icon>(
+            find.byKey(const ValueKey('selected-bucket-selection-mark')),
+          )
+          .icon,
+      Icons.check_circle_rounded,
+    );
+    final groupStatuses = groupValidationIcons();
+    expect(groupStatuses, findsNWidgets(2));
+    for (var index = 0; index < 2; index++) {
+      expect(
+        tester.widget<Icon>(groupStatuses.at(index)).icon,
+        Icons.check_circle_rounded,
+      );
+    }
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _RegressionHarness extends StatefulWidget {

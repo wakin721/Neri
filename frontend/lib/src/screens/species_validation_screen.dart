@@ -1664,6 +1664,9 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     final selectedBucketIndex = buckets.indexWhere(
       (bucket) => bucket.key == _selectedBucketKey,
     );
+    final selectedBucket = selectedBucketIndex >= 0
+        ? buckets[selectedBucketIndex]
+        : null;
     final selectedPhotoIndex = _selectedPhotoRowIndex(visibleRows);
     final speciesRatio = switch (_activeList) {
       _ValidationListFocus.species => 0.66,
@@ -1870,6 +1873,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                       }
                       return Icon(
                         Icons.check_circle_rounded,
+                        key: const ValueKey('selected-bucket-selection-mark'),
                         color: colorScheme.primary,
                         size: 20,
                       );
@@ -1960,12 +1964,6 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                               (candidate) => candidate.error != null,
                             )
                           : row.item.error != null;
-                      final showDownArrow =
-                          row.isGroupHeader && !row.groupExpanded && !selected;
-                      final showUpArrow =
-                          row.isGroupHeader && row.groupExpanded;
-                      final showSelectedCheck =
-                          selected && !(row.isGroupHeader && row.groupExpanded);
 
                       Widget groupToggleButton({
                         required IconData icon,
@@ -1985,18 +1983,48 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                         );
                       }
 
-                      if (showUpArrow) {
-                        return groupToggleButton(
-                          icon: Icons.expand_less_rounded,
-                          color: colorScheme.onSurfaceVariant,
-                          tooltip: '折叠分组',
+                      if (row.isGroupHeader) {
+                        final validated = selectedBucket?.isValidated ?? false;
+                        return Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (hasError) ...[
+                              Icon(
+                                Icons.error_outline_rounded,
+                                semanticLabel: '错误',
+                                color: colorScheme.error,
+                                size: 20,
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Tooltip(
+                              message: validated ? '该文件组已确认' : '该文件组待确认',
+                              child: Icon(
+                                validated
+                                    ? Icons.check_circle_rounded
+                                    : Icons.pending_actions_rounded,
+                                key: ValueKey(
+                                  'validation-group-status-${row.group.signature}',
+                                ),
+                                color: validated
+                                    ? colorScheme.primary
+                                    : colorScheme.onSurfaceVariant,
+                                size: 20,
+                                semanticLabel: validated ? '已确认' : '待确认',
+                              ),
+                            ),
+                            groupToggleButton(
+                              icon: row.groupExpanded
+                                  ? Icons.expand_less_rounded
+                                  : Icons.expand_more_rounded,
+                              color: colorScheme.onSurfaceVariant,
+                              tooltip: row.groupExpanded ? '折叠分组' : '展开分组',
+                            ),
+                          ],
                         );
                       }
 
-                      if (!selected &&
-                          !hasError &&
-                          !showDownArrow &&
-                          !showSelectedCheck) {
+                      if (!selected && !hasError) {
                         return null;
                       }
                       return Row(
@@ -2009,30 +2037,13 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                               color: colorScheme.error,
                               size: 20,
                             ),
-                          if (showDownArrow) ...[
+                          if (selected) ...[
                             if (hasError) const SizedBox(width: 6),
-                            groupToggleButton(
-                              icon: Icons.expand_more_rounded,
-                              color: colorScheme.onSurfaceVariant,
-                              tooltip: '展开分组',
+                            Icon(
+                              Icons.check_circle_rounded,
+                              color: colorScheme.onSecondaryContainer,
+                              size: 20,
                             ),
-                          ],
-                          if (showSelectedCheck) ...[
-                            if (hasError || row.isGroupHeader)
-                              const SizedBox(width: 6),
-                            row.isGroupHeader
-                                ? groupToggleButton(
-                                    icon: Icons.check_circle_rounded,
-                                    color: colorScheme.onSecondaryContainer,
-                                    tooltip: row.groupExpanded
-                                        ? '折叠分组'
-                                        : '展开分组',
-                                  )
-                                : Icon(
-                                    Icons.check_circle_rounded,
-                                    color: colorScheme.onSecondaryContainer,
-                                    size: 20,
-                                  ),
                           ],
                         ],
                       );
@@ -6007,7 +6018,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     }
 
     final memberships = <String, List<_BucketLabel>>{};
-    final completed = <String, bool>{};
+    final validatedLabels = <String, Map<String, bool>>{};
     for (final entry in affectedGroups.entries) {
       final group = entry.value;
       final nextGroup = _ValidationMediaGroup(<DetectionItem>[
@@ -6026,11 +6037,15 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
           !_usesDinoClusterGrouping(nextGroup)) {
         continue;
       }
-      memberships[entry.key] = _withReviewLabels(
+      final groupLabels = _withReviewLabels(
         nextGroup,
         _clusterBucketLabels(nextGroup, species),
       ).toList();
-      completed[entry.key] = isComplete;
+      memberships[entry.key] = groupLabels;
+      validatedLabels[entry.key] = {
+        for (final label in groupLabels)
+          label.key: _groupCompleteForBucket(nextGroup, label),
+      };
     }
 
     // All validation above used private working data. Publish item references
@@ -6059,8 +6074,8 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     }
     for (final entry in memberships.entries) {
       final group = affectedGroups[entry.key]!;
-      final validated = completed[entry.key]!;
       for (final label in entry.value) {
+        final validated = validatedLabels[entry.key]![label.key]!;
         final key = '${validated ? 1 : 0}::${label.key}';
         final bucket = bucketMap.putIfAbsent(
           key,
@@ -6208,10 +6223,10 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     return sampledVideo ? reviewedPhoto : reviewedFile;
   }
 
-  /// A species bucket can contain a confirmed cluster target alongside other
-  /// unresolved targets from the same file. Count the bucket as confirmed when
-  /// every target box for that species is human-confirmed. The file-level
-  /// fallback keeps ordinary buckets and review buckets unchanged.
+  /// A bucket can contain only some targets from a file or burst. Count it as
+  /// confirmed when every target represented by the bucket is human-confirmed;
+  /// unresolved targets in other species or clusters must not block it, and
+  /// unresolved targets inside the bucket must not be hidden.
   bool _groupCompleteForBucket(
     _ValidationMediaGroup group,
     _BucketLabel label,
@@ -6220,36 +6235,126 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         .map((name) => name.trim())
         .where((name) => name.isNotEmpty)
         .toSet();
-    if (targetSpecies.isEmpty) return _groupComplete(group);
+    final targetClusters = label.targets.clusters;
+    if (targetSpecies.isEmpty && targetClusters.isEmpty) {
+      return _groupComplete(group);
+    }
+    // Auto-grouped DINO buckets combine every label from the burst into one
+    // bucket (for example "中亚兔、噪声、簇1"). Their bucket owns all visible
+    // targets, including rejected boxes whose species is still Unknown/TGEF.
+    final isCombinedDinoBucket = label.key.startsWith('hdbscan::group::');
 
     var relevantBoxCount = 0;
     var hasRelevantItemAnnotation = false;
     for (final item in group.items) {
       if (_isSkippedUnrecognizedVideo(item)) continue;
-      final relevantBoxes = _confidenceFilteredBoxes(
-        item,
-      ).where((box) => targetSpecies.contains(box.species.trim())).toList();
+      final visibleBoxes = _confidenceFilteredBoxes(item);
+      final relevantBoxes = isCombinedDinoBucket
+          ? visibleBoxes
+          : visibleBoxes
+                .where(
+                  (box) => _boxBelongsToBucket(
+                    item,
+                    box,
+                    targetSpecies,
+                    targetClusters,
+                    label.key,
+                  ),
+                )
+                .toList();
       if (relevantBoxes.isNotEmpty) {
         relevantBoxCount += relevantBoxes.length;
         if (relevantBoxes.any((box) => !box.hasHumanLabel)) return false;
         continue;
       }
-
-      // A whole-image confirmation has no per-box target to inspect. Keep it
-      // eligible for the species bucket when its resolved species matches.
-      if (item.detectionBoxes.isEmpty && item.effectiveReview.completed) {
+      // A file without boxes still belongs to the burst bucket. It must be
+      // explicitly reviewed (for example as empty) before the bucket can be
+      // complete; otherwise a pending empty video would be hidden by photos
+      // that happen to have their own labels confirmed.
+      if (item.detectionBoxes.isEmpty) {
+        if (!item.effectiveReview.completed) return false;
+        if (isCombinedDinoBucket) continue;
+        // A whole-image confirmation has no per-box target to inspect. Keep it
+        // eligible when its resolved species matches this bucket.
         final itemSpecies = _splitGroupSpeciesNames(
           _primarySpeciesAfterConfidenceFilter(item),
         );
         if (itemSpecies.any(targetSpecies.contains)) {
           hasRelevantItemAnnotation = true;
         }
+        continue;
+      }
+
+      if (isCombinedDinoBucket) {
+        // All visible targets in a combined DINO bucket belong to the bucket.
+        // If filtering removed every box, the file still needs its own review.
+        if (!item.effectiveReview.completed) return false;
+        continue;
       }
     }
     if (relevantBoxCount == 0 && !hasRelevantItemAnnotation) {
       return _groupComplete(group);
     }
     return true;
+  }
+
+  /// Whether [box] is a concrete target represented by [label].
+  ///
+  /// Rejected DINO boxes keep `Unknown/TGEF` as their species while bucket
+  /// titles use labels such as `噪声` or cluster numbers. Comparing species
+  /// names alone would either ignore the rejected target or include every
+  /// unrelated rejected target in the same file.
+  bool _boxBelongsToBucket(
+    DetectionItem item,
+    DetectionBox box,
+    Set<String> targetSpecies,
+    Set<int> targetClusters,
+    String labelKey,
+  ) {
+    final species = box.species.trim();
+    if (!_isRejectedSpeciesName(species)) {
+      return targetSpecies.contains(species);
+    }
+    if (labelKey.startsWith('hdbscan::')) {
+      final cluster = _persistedCluster(item, box);
+      if (targetClusters.isNotEmpty) {
+        return cluster != null &&
+            cluster.isClustered &&
+            targetClusters.contains(cluster.number);
+      }
+      final title = item.isSequencePending
+          ? '拒识（待聚类）'
+          : cluster == null
+          ? '拒识（未聚类）'
+          : cluster.isFailed
+          ? '拒识（聚类失败）'
+          : cluster.isClustered
+          ? '拒识（簇${cluster.number}）'
+          : '噪声';
+      return targetSpecies.contains(title);
+    }
+    if (targetClusters.isEmpty &&
+        !targetSpecies.any(_isRejectedSpeciesName) &&
+        !labelKey.endsWith('::noise') &&
+        !labelKey.endsWith('::unassigned')) {
+      return false;
+    }
+    final observationId = box.observationId?.trim() ?? '';
+    final cluster = observationId.isEmpty
+        ? null
+        : _rejectionClusters[observationId];
+    if (targetClusters.isNotEmpty) {
+      return cluster != null &&
+          !cluster.isNoise &&
+          targetClusters.contains(cluster.number);
+    }
+    if (targetSpecies.contains('噪声') || labelKey.endsWith('::noise')) {
+      return cluster != null && cluster.isNoise;
+    }
+    if (labelKey.endsWith('::unassigned')) return cluster == null;
+    // Keep unknown legacy rejection buckets conservative: an unconfirmed
+    // rejected target must never make the bucket look complete.
+    return targetSpecies.any(_isRejectedSpeciesName);
   }
 
   List<_ValidationMediaGroup> _buildAutoGroups(List<DetectionItem> items) {
