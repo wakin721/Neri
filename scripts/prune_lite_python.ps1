@@ -18,12 +18,37 @@ $exactArtifacts = @(
     "torchaudio.lib",
     "torchaudio.libs",
     "functorch",
-    "torchgen"
+    "torchgen",
+    "sympy",
+    "mpmath",
+    "networkx",
+    "pytest",
+    "_pytest",
+    "pluggy",
+    "iniconfig",
+    "httpx",
+    "httpcore"
 )
 $metadataPatterns = @(
     "torch-*.dist-info",
     "torchvision-*.dist-info",
-    "torchaudio-*.dist-info"
+    "torchaudio-*.dist-info",
+    "sympy-*.dist-info",
+    "mpmath-*.dist-info",
+    "networkx-*.dist-info",
+    "pytest-*.dist-info",
+    "pluggy-*.dist-info",
+    "iniconfig-*.dist-info",
+    "httpx-*.dist-info",
+    "httpcore-*.dist-info"
+)
+$stdlibDirs = @(
+    "Lib\test",
+    "Lib\idlelib",
+    "Lib\turtledemo",
+    "Lib\tkinter",
+    "Lib\ensurepip",
+    "tcl"
 )
 
 foreach ($name in $exactArtifacts) {
@@ -41,6 +66,13 @@ foreach ($pattern in $metadataPatterns) {
         }
 }
 
+foreach ($relDir in $stdlibDirs) {
+    $path = Join-Path $ToolkitPath $relDir
+    if (Test-Path -LiteralPath $path) {
+        Remove-Item -LiteralPath $path -Recurse -Force
+    }
+}
+
 $remaining = @()
 foreach ($item in Get-ChildItem -LiteralPath $sitePackages -Force) {
     if ($exactArtifacts -contains $item.Name) {
@@ -55,7 +87,14 @@ foreach ($item in Get-ChildItem -LiteralPath $sitePackages -Force) {
     }
 }
 
+foreach ($relDir in $stdlibDirs) {
+    $path = Join-Path $ToolkitPath $relDir
+    if (Test-Path -LiteralPath $path) {
+        $remaining += $relDir
+    }
+}
+
 if ($remaining.Count -gt 0) {
-    $names = ($remaining | ForEach-Object { $_.Name }) -join ", "
-    throw "PyTorch artifacts remain in lite toolkit: $names"
+    $names = ($remaining | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.Name } }) -join ", "
+    throw "Pruned artifacts remain in lite toolkit: $names"
 }

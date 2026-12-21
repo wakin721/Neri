@@ -203,7 +203,7 @@ def test_missing_dino_dependencies_include_scipy_and_runtime_specific_packages(
     assert worker._missing_dino_dependencies(runtime="cpu") == [
         "numpy",
         "pillow>=11.2.1",
-        "opencv-python>=4.5.5",
+        "opencv-python-headless>=4.5.5",
         "scipy",
         "scikit-learn>=1.3,<2",
         "ai-edge-litert==2.3.0",
@@ -211,7 +211,7 @@ def test_missing_dino_dependencies_include_scipy_and_runtime_specific_packages(
     assert worker._missing_dino_dependencies(runtime="gpu") == [
         "numpy",
         "pillow>=11.2.1",
-        "opencv-python>=4.5.5",
+        "opencv-python-headless>=4.5.5",
         "scipy",
         "scikit-learn>=1.3,<2",
     ]

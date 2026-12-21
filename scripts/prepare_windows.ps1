@@ -15,11 +15,20 @@ foreach ($file in $customFiles) {
   Copy-Item "windows\runner\$file" $backup -Force
 }
 
+$hadWidgetTest = Test-Path -LiteralPath "test\widget_test.dart" -PathType Leaf
+if ($hadWidgetTest) {
+  Copy-Item "test\widget_test.dart" (Join-Path $backup "widget_test.dart") -Force
+}
+
 flutter config --enable-windows-desktop
 if ($LASTEXITCODE -ne 0) { throw "Flutter configuration failed." }
 flutter create --platforms=windows --project-name neri_flutter .
 if ($LASTEXITCODE -ne 0) { throw "Windows project generation failed." }
-Remove-Item "test\widget_test.dart" -Force -ErrorAction SilentlyContinue
+if ($hadWidgetTest) {
+  Copy-Item (Join-Path $backup "widget_test.dart") "test\widget_test.dart" -Force
+} else {
+  Remove-Item "test\widget_test.dart" -Force -ErrorAction SilentlyContinue
+}
 & (Join-Path $env:GITHUB_WORKSPACE "scripts\configure_windows_product.ps1")
 
 foreach ($file in $customFiles) {

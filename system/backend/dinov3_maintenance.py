@@ -39,7 +39,7 @@ TENSORRT_BUILD_TIMEOUT_SECONDS = 30 * 60
 DINO_OPTIONAL_DEPENDENCIES = {
     "numpy": "numpy",
     "PIL": "pillow>=11.2.1",
-    "cv2": "opencv-python>=4.5.5",
+    "cv2": "opencv-python-headless>=4.5.5",
     "scipy": "scipy",
     "sklearn": "scikit-learn>=1.3,<2",
 }

@@ -219,6 +219,52 @@ class LitePackageContractTests(unittest.TestCase):
                 "keep",
             )
 
+    def test_pruner_removes_dev_and_stdlib_gui_artifacts(self):
+        repository_root = Path(__file__).resolve().parents[1]
+        prune_script = repository_root / "scripts" / "prune_lite_python.ps1"
+        if os.name != "nt":
+            self.skipTest("PowerShell packaging regression runs on Windows")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            toolkit = Path(tmp) / "toolkit"
+            site_packages = toolkit / "Lib" / "site-packages"
+            site_packages.mkdir(parents=True)
+            for name in ("sympy", "sympy-1.13.dist-info", "pytest", "httpx", "httpcore"):
+                d = site_packages / name
+                d.mkdir(parents=True)
+                (d / "sentinel.txt").write_text("remove", encoding="utf-8")
+            for rel in ("Lib/test", "Lib/tkinter", "tcl"):
+                d = toolkit / rel
+                d.mkdir(parents=True)
+                (d / "sentinel.txt").write_text("remove", encoding="utf-8")
+            preserved = site_packages / "fastapi"
+            preserved.mkdir()
+            (preserved / "sentinel.txt").write_text("keep", encoding="utf-8")
+
+            result = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(prune_script),
+                    "-ToolkitPath",
+                    str(toolkit),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            for name in ("sympy", "sympy-1.13.dist-info", "pytest", "httpx", "httpcore"):
+                self.assertFalse((site_packages / name).exists(), name)
+            for rel in ("Lib/test", "Lib/tkinter", "tcl"):
+                self.assertFalse((toolkit / rel).exists(), rel)
+            self.assertTrue((preserved / "sentinel.txt").is_file())
+
     def test_package_windows_runs_pruner_after_copying_python(self):
         repository_root = Path(__file__).resolve().parents[1]
         package_script = (repository_root / "scripts" / "package_windows.ps1").read_text(
