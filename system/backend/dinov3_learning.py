@@ -941,6 +941,10 @@ def _load_crop(data, *, tight=False):
     return crop, sample_id, source_digest
 
 
+_UPDATE_CROP_BUFFER_BYTES = 64 * 1024**2
+_UPDATE_ENCODE_BATCH_SIZE = 32
+
+
 def update_model(model_path):
     from system.dinov3.runtime import read_manifest
 
@@ -995,11 +999,27 @@ def update_model(model_path):
                 raise ValueError('共享档案缺少已学样本记录，保留当前模型并停止更新，避免丢失学习成果。')
         unique = {}
         vectors = {}
-        cached_crops = {}
-        cached_crop_bytes = 0
-        crop_cache_limit = 64 * 1024**2
+        pending_encode = []
+        pending_ids = set()
+        pending_bytes = 0
+        encoder = None
         calibration_contents = {str(c).split(":")[0] for key in ("contents", "source_contents") for c in cal.get(key, [])}
         prepared = {}
+
+        def flush_pending():
+            nonlocal encoder, pending_bytes
+            if not pending_encode:
+                return
+            if encoder is None:
+                encoder = load_manifest_encoder(manifest, payload)
+            ids = [sid for sid, _ in pending_encode]
+            crops = [crop for _, crop in pending_encode]
+            features = encoder.encode(crops, array_color="rgb")
+            vectors.update(zip(ids, features))
+            pending_encode.clear()
+            pending_ids.clear()
+            pending_bytes = 0
+
         try:
             for row in rows:
                 data = json.loads(row["data"])
@@ -1035,29 +1055,21 @@ def update_model(model_path):
                 if (
                     loaded_crop is not None
                     and sample_id not in vectors
-                    and sample_id not in cached_crops
-                    and cached_crop_bytes + loaded_crop.nbytes <= crop_cache_limit
+                    and sample_id not in pending_ids
                 ):
-                    cached_crops[sample_id] = loaded_crop
-                    cached_crop_bytes += loaded_crop.nbytes
-            missing = [sid for sid in unique if sid not in vectors]
-            if missing:
-                encoder = load_manifest_encoder(manifest, payload)
-                try:
-                    for begin in range(0, len(missing), 32):
-                        ids = missing[begin:begin+32]
-                        crops = []
-                        for sid in ids:
-                            crop = cached_crops.pop(sid, None)
-                            if crop is None:
-                                crop = _load_crop(unique[sid])[0]
-                            crops.append(crop)
-                        features = encoder.encode(crops, array_color="rgb")
-                        vectors.update(zip(ids, features))
-                finally:
-                    del encoder
+                    pending_encode.append((sample_id, loaded_crop))
+                    pending_ids.add(sample_id)
+                    pending_bytes += loaded_crop.nbytes
+                    if (
+                        len(pending_encode) >= _UPDATE_ENCODE_BATCH_SIZE
+                        or pending_bytes >= _UPDATE_CROP_BUFFER_BYTES
+                    ):
+                        flush_pending()
+            flush_pending()
         finally:
-            cached_crops.clear()
+            pending_encode.clear()
+            pending_ids.clear()
+            del encoder
         if unique:
             values = list(unique.values())
             model.partial_fit(np.stack([vectors[sid] for sid in unique]), [d["species"] for d in values],

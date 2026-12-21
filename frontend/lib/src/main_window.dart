@@ -163,6 +163,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Timer? _previewRefreshTimer;
   Timer? _inputDirectoryChangeTimer;
   Timer? _startSettingsSaveTimer;
+  Timer? _quickMarkSaveTimer;
+  Map<String, dynamic>? _pendingQuickMarkSettings;
+  int _quickMarkSaveRevision = 0;
+  bool _windowHiddenToTray = false;
   StreamSubscription<FileSystemEvent>? _inputDirectoryWatcher;
   int _inputDirectoryWatcherGeneration = 0;
   Process? _backendProcess;
@@ -304,6 +308,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     _previewRefreshTimer?.cancel();
     _inputDirectoryChangeTimer?.cancel();
     _startSettingsSaveTimer?.cancel();
+    _quickMarkSaveTimer?.cancel();
+    if (_pendingQuickMarkSettings != null) {
+      unawaited(_flushQuickMarkSettingsSave());
+    }
     _inputDirectoryWatcherGeneration++;
     final inputDirectoryWatcher = _inputDirectoryWatcher;
     if (inputDirectoryWatcher != null) {
@@ -399,6 +407,11 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         await windowManager.restore();
       }
       await windowManager.focus();
+      final wasHidden = _windowHiddenToTray;
+      _windowHiddenToTray = false;
+      if (wasHidden && _backendReady && mounted) {
+        unawaited(_refresh(silent: true, coalesce: true));
+      }
     } catch (_) {}
   }
 
@@ -526,6 +539,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Future<void> _hideWindowToTray() async {
     try {
       await windowManager.hide();
+      _windowHiddenToTray = true;
     } catch (error) {
       if (mounted) _showSnackBar('隐藏到任务托盘失败：$error');
     }
@@ -843,7 +857,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (!mounted || _closeFlowBlocksBackendStartup) return;
       _timer ??= Timer.periodic(
         const Duration(seconds: 2),
-        (_) => _refresh(silent: true, coalesce: true),
+        (_) => _onPollTick(),
       );
     } catch (error) {
       if (!mounted) return;
@@ -902,8 +916,15 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     if (!mounted || _closeFlowBlocksBackendStartup) return;
     _timer ??= Timer.periodic(
       const Duration(seconds: 2),
-      (_) => _refresh(silent: true, coalesce: true),
+      (_) => _onPollTick(),
     );
+  }
+
+  void _onPollTick() {
+    if (_windowHiddenToTray && !_jobs.any((job) => job.isWorkerActive)) {
+      return;
+    }
+    unawaited(_refresh(silent: true, coalesce: true));
   }
 
   Future<void> _waitForActiveEnvironmentMaintenance() async {
@@ -1427,15 +1448,18 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   void _bindBackendProcessLogging(Process process, File logFile) {
+    IOSink? logSink;
+    try {
+      logSink = logFile.openWrite(mode: FileMode.append, encoding: utf8);
+    } catch (_) {
+      logSink = null;
+    }
+
     void writeOutput(String streamName, String data) {
       final formatted = _formatBackendOutput(streamName, data);
       _appendBackendOutputTail(formatted);
       try {
-        logFile.writeAsStringSync(
-          formatted,
-          encoding: utf8,
-          mode: FileMode.append,
-        );
+        logSink?.write(formatted);
       } catch (_) {}
     }
 
@@ -1464,12 +1488,18 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
                 '\n[${DateTime.now().toIso8601String()}] Backend process exited with code $exitCode\n';
             _appendBackendOutputTail(exitLine);
             try {
-              logFile.writeAsStringSync(
-                exitLine,
-                encoding: utf8,
-                mode: FileMode.append,
-                flush: true,
-              );
+              if (logSink != null) {
+                logSink.write(exitLine);
+                await logSink.flush();
+                await logSink.close();
+              } else {
+                logFile.writeAsStringSync(
+                  exitLine,
+                  encoding: utf8,
+                  mode: FileMode.append,
+                  flush: true,
+                );
+              }
             } catch (_) {}
 
             if (identical(_backendProcess, process)) {
@@ -3452,6 +3482,30 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         .toList();
   }
 
+  void _scheduleQuickMarkSettingsSave(Map<String, dynamic> nextSettings) {
+    _pendingQuickMarkSettings = Map<String, dynamic>.from(nextSettings);
+    _quickMarkSaveRevision++;
+    _quickMarkSaveTimer?.cancel();
+    _quickMarkSaveTimer = Timer(const Duration(milliseconds: 600), () {
+      unawaited(_flushQuickMarkSettingsSave());
+    });
+  }
+
+  Future<void> _flushQuickMarkSettingsSave() async {
+    final pending = _pendingQuickMarkSettings;
+    if (pending == null) return;
+    final revision = _quickMarkSaveRevision;
+    _pendingQuickMarkSettings = null;
+    try {
+      final saved = await widget.apiClient.saveSettings(pending);
+      if (mounted && revision == _quickMarkSaveRevision) {
+        setState(() => _settings = saved);
+      }
+    } catch (_) {
+      // Quick-mark preferences should never make the mark/undo action fail.
+    }
+  }
+
   Future<void> _recordQuickMarkUsage(String speciesName) async {
     try {
       final current = _settings;
@@ -3483,10 +3537,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (mounted) {
         setState(() => _settings = current.copyWith(settings: nextSettings));
       }
-      final saved = await widget.apiClient.saveSettings(nextSettings);
-      if (mounted) {
-        setState(() => _settings = saved);
-      }
+      _scheduleQuickMarkSettingsSave(nextSettings);
     } catch (_) {
       // Quick-mark preferences should never make the mark action fail.
     }
@@ -3530,10 +3581,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (mounted) {
         setState(() => _settings = current.copyWith(settings: nextSettings));
       }
-      final saved = await widget.apiClient.saveSettings(nextSettings);
-      if (mounted) {
-        setState(() => _settings = saved);
-      }
+      _scheduleQuickMarkSettingsSave(nextSettings);
     } catch (_) {
       // Undoing mark history must not make the undo action fail.
     }
@@ -4562,6 +4610,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   void _scheduleStartSettingsSave() {
     _startSettingsSaveTimer?.cancel();
+    _quickMarkSaveTimer?.cancel();
+    if (_pendingQuickMarkSettings != null) {
+      unawaited(_flushQuickMarkSettingsSave());
+    }
     _startSettingsSaveTimer = Timer(
       const Duration(milliseconds: 300),
       () => unawaited(_persistStartSettings()),
@@ -4620,6 +4672,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   Future<void> _persistStartSettings() {
     _startSettingsSaveTimer?.cancel();
+    _quickMarkSaveTimer?.cancel();
+    if (_pendingQuickMarkSettings != null) {
+      unawaited(_flushQuickMarkSettingsSave());
+    }
     _startSettingsSaveTimer = null;
     return _startSettingsWrite ??= _writeStartSettings().whenComplete(
       () => _startSettingsWrite = null,

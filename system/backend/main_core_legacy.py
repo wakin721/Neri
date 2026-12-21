@@ -229,9 +229,40 @@ def _exit_with_simulated_crash(delay: float) -> None:
     os._exit(86)
 
 
+_GPU_PROBE_LOCK = threading.Lock()
+_GPU_PROBE_CACHE: dict[str, object] | None = None
+_PREFERENCE_ONLY_SETTINGS_KEYS = frozenset({
+    "quick_mark_list",
+    "quick_mark_usage_counts",
+    "quick_mark_recent_history",
+    "auto_sort",
+    "auto_group",
+    "collapse_groups",
+    "auto_group_detect_burst",
+    "undo_steps",
+    "export_species_summary",
+    "export_detection_json",
+    "export_empty_photos",
+})
+
+
+def clear_gpu_probe_cache() -> None:
+    global _GPU_PROBE_CACHE
+    with _GPU_PROBE_LOCK:
+        _GPU_PROBE_CACHE = None
+
+
 @app.get("/api/settings", response_model=SettingsResponse)
 def settings(probe_gpu: bool = True) -> SettingsResponse:
     """Return Neri runtime settings and supported media formats."""
+    return _build_settings_response(probe_gpu=probe_gpu)
+
+
+def _build_settings_response(
+    probe_gpu: bool = True,
+    *,
+    reuse_cached_gpu_probe: bool = False,
+) -> SettingsResponse:
 
     stored_settings = settings_manager.load_settings() or {}
     mode = acceleration.mode_of(stored_settings)
@@ -342,10 +373,30 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
     ):
         stored_settings["selected_classification_model"] = selected_classification_model
 
-    gpu = detect_gpu_available() if probe_gpu else False
-    nvidia = gpu and acceleration.trt.nvidia_available()
+    global _GPU_PROBE_CACHE
     from system.dinov3 import tensorrt_encoder
-    encoder_weights = tensorrt_encoder.available_weights() if nvidia else None
+    cached_probe = None
+    if reuse_cached_gpu_probe:
+        with _GPU_PROBE_LOCK:
+            cached_probe = _GPU_PROBE_CACHE
+    if cached_probe is not None:
+        gpu = bool(cached_probe["gpu"])
+        nvidia = bool(cached_probe["nvidia"])
+        encoder_weights = cached_probe["encoder_weights"]
+    elif probe_gpu:
+        gpu = detect_gpu_available()
+        nvidia = gpu and acceleration.trt.nvidia_available()
+        encoder_weights = tensorrt_encoder.available_weights() if nvidia else None
+        with _GPU_PROBE_LOCK:
+            _GPU_PROBE_CACHE = {
+                "gpu": gpu,
+                "nvidia": nvidia,
+                "encoder_weights": encoder_weights,
+            }
+    else:
+        gpu = False
+        nvidia = False
+        encoder_weights = None
     profile_weights = encoder_weights if probe_gpu else tensorrt_encoder.profile_weights()
     if profile_weights:
         for model in available_classification_models:
@@ -427,6 +478,16 @@ def update_settings(request: SettingsUpdateRequest) -> SettingsResponse:
             if isinstance(value, (int, float)):
                 quick_mark_settings[str(key)] = int(value)
     settings_manager.save_quick_mark_species(quick_mark_settings)
+    changed_keys = set(request.settings.keys())
+    if changed_keys and changed_keys <= _PREFERENCE_ONLY_SETTINGS_KEYS:
+        with _GPU_PROBE_LOCK:
+            has_cached_probe = _GPU_PROBE_CACHE is not None
+        if has_cached_probe:
+            return _build_settings_response(
+                probe_gpu=True,
+                reuse_cached_gpu_probe=True,
+            )
+    clear_gpu_probe_cache()
     return settings()
 
 

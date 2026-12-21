@@ -453,11 +453,15 @@ def test_duplicate_recommender_preserves_transaction_and_fits_once(tmp_path, mon
     def counting_fit(read_conn):
         nonlocal fit_calls
         fit_calls += 1
-        return ("fake-model", 4)
+        return ("fake-model", 4, (4, 4))
 
     saved = []
     monkeypatch.setattr(duplicate_recommender, "fit_model_from_connection", counting_fit)
-    monkeypatch.setattr(duplicate_recommender, "save_fitted_model", lambda _c, m, n: saved.append((m, n)))
+    monkeypatch.setattr(
+        duplicate_recommender,
+        "save_fitted_model",
+        lambda _c, m, n, *, expected_version=None: saved.append((m, n, expected_version)) or True,
+    )
 
     review_id = "rev-1"
     entries = {}
@@ -486,7 +490,7 @@ def test_duplicate_recommender_preserves_transaction_and_fits_once(tmp_path, mon
     res = false_positive_review.apply_review(request)
     assert res["learning_feedback_count"] == 4
     assert fit_calls == 1
-    assert saved == [("fake-model", 4)]
+    assert saved == [("fake-model", 4, (4, 4))]
 
 
 def test_media_time_prefers_builtin_container_over_ffprobe(tmp_path, monkeypatch):
@@ -505,12 +509,193 @@ def test_media_time_prefers_builtin_container_over_ffprobe(tmp_path, monkeypatch
 
 def test_version_skips_git_subprocess_without_git_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(version, "_repo_root", lambda: tmp_path)
+    real_exists = Path.exists
+
+    def fake_exists(self):
+        if self.name == ".git":
+            return False
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", fake_exists)
     monkeypatch.setattr(
         version.subprocess, "run",
         lambda *_a, **_kw: pytest.fail("git should not be invoked when .git is absent"),
     )
     assert version._git_build_code() is None
     assert version._git_build_number() is None
+
+
+def test_duplicate_recommender_rejects_stale_version_and_retries(tmp_path, monkeypatch):
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    duplicate_recommender._ensure_tables(conn)
+    conn.execute(
+        "INSERT INTO duplicate_i_feedback(features,label,keep_size,created_at) VALUES('[0]',1,'larger',datetime('now'))"
+    )
+    v1 = duplicate_recommender._feedback_version(conn)
+    assert duplicate_recommender.save_fitted_model(conn, "model-v1", 1, expected_version=v1) is True
+    conn.execute(
+        "INSERT INTO duplicate_i_feedback(features,label,keep_size,created_at) VALUES('[1]',0,'larger',datetime('now'))"
+    )
+    # Stale v1 snapshot must NOT overwrite model-v1.
+    assert duplicate_recommender.save_fitted_model(conn, "stale-v1", 1, expected_version=v1) is False
+    row = conn.execute("SELECT model_text, sample_count FROM duplicate_i_models").fetchone()
+    assert tuple(row) == ("model-v1", 1)
+    v2 = duplicate_recommender._feedback_version(conn)
+    assert duplicate_recommender.save_fitted_model(conn, "model-v2", 2, expected_version=v2) is True
+    row = conn.execute("SELECT model_text, sample_count FROM duplicate_i_models").fetchone()
+    assert tuple(row) == ("model-v2", 2)
+    conn.close()
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr("system.training.get_queue", lambda: Mock())
+    monkeypatch.setattr(learning, "schedule_learning", lambda *_: None)
+    directory = tmp_path / "cam_retry"
+    directory.mkdir()
+    img = directory / "img0.jpg"
+    _write_image(img, 90)
+    b0 = _box("赤狐", bbox=[10, 10, 80, 80], observation_id="local:cam_retry:0:0")
+    b1 = _box("赤狐", bbox=[12, 12, 95, 95], observation_id="local:cam_retry:0:1")
+    data = {"检测框": [b0, b1], "物种名称": "赤狐", "物种数量": "2"}
+    db_path = _write_detection_db(directory, [(img, data)])
+    with closing(sqlite3.connect(db_path)) as db_conn:
+        raw, flag = db_conn.execute(
+            "SELECT d.detection_json, v.is_validated FROM detections d "
+            "LEFT JOIN validation v ON v.image_filename=d.image_filename "
+            "WHERE d.image_filename=?",
+            (img.name,),
+        ).fetchone()
+    rev = false_positive_review._fingerprint(img, raw, flag)
+    review_id = "rev-retry"
+    with false_positive_review._lock:
+        false_positive_review._proposals[review_id] = false_positive_review.Proposal(
+            created=time.monotonic(), camera=directory, root=directory, model="", burst_id="",
+            entries={"local:cam_retry:0:0": (img, 0, rev)}, frames=None,
+        )
+    attempts = []
+
+    def fake_fit(_conn):
+        idx = len(attempts) + 1
+        attempts.append(idx)
+        return (f"model-{idx}", idx * 2, (idx * 2, idx * 2))
+
+    save_results = iter([False, True])
+    saved_models = []
+
+    def fake_save(_conn, model_text, count, *, expected_version=None):
+        ok = next(save_results)
+        if ok:
+            saved_models.append((model_text, count, expected_version))
+        return ok
+
+    monkeypatch.setattr(duplicate_recommender, "fit_model_from_connection", fake_fit)
+    monkeypatch.setattr(duplicate_recommender, "save_fitted_model", fake_save)
+    res = false_positive_review.apply_review(SimpleNamespace(
+        review_id=review_id,
+        observation_ids=["local:cam_retry:0:0"],
+        keep_size="larger",
+        recommendation_scores={"local:cam_retry:0:0": 0.9},
+    ))
+    assert res["learning_feedback_count"] == 2
+    assert attempts == [1, 2]
+    assert saved_models == [("model-2", 4, (4, 4))]
+
+
+def test_update_model_streams_large_batches_without_rereading_crops(ready, tmp_path, monkeypatch):
+    manifest, _model, _cal, _encoder = ready
+    for i in range(4):
+        photo = tmp_path / f"stream_{i}.jpg"
+        _write_image(photo, 100 + i * 25)
+        stage(manifest, photo, "C", f"stream-{i}")
+
+    monkeypatch.setattr(learning, "_UPDATE_CROP_BUFFER_BYTES", 1024)
+    calls = 0
+    real_load_crop = learning._load_crop
+
+    def counting_load_crop(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_load_crop(*args, **kwargs)
+
+    monkeypatch.setattr(learning, "_load_crop", counting_load_crop)
+    result = learning.update_model(manifest)
+    assert result["updated_count"] == 4
+    assert calls == 4
+
+
+def test_photo_memory_guard_observe_decode_thread_safe_and_bounded(tmp_path):
+    files = []
+    for i in range(16):
+        p = tmp_path / f"obs_{i}.png"
+        Image.new("RGB", (32 + i, 24 + i)).save(p)
+        files.append(p)
+    guard = PhotoMemoryGuard()
+    dummy = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    def worker(i):
+        p = files[i % len(files)]
+        guard.estimate(p)
+        guard.observe_decode([p], ([0], [dummy], [dummy]))
+        return guard.estimate(p)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, range(64)))
+    assert all(val > 0 for val in results)
+    assert len(guard._sizes) <= 512
+
+
+def test_load_species_types_cached_by_stamp(tmp_path, monkeypatch):
+    from system.backend import services_legacy
+
+    db_path = tmp_path / "species.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("CREATE TABLE species(中文名 TEXT, 物种类型 TEXT)")
+        conn.execute("INSERT INTO species VALUES('赤狐', '兽类')")
+        conn.commit()
+    monkeypatch.setattr(services_legacy, "resource_path", lambda _p: str(db_path))
+    services_legacy.load_species_types.cache_clear()
+    first = services_legacy.load_species_types()
+    second = services_legacy.load_species_types()
+    assert first == {"赤狐": "兽类"}
+    assert second == {"赤狐": "兽类"}
+    assert first is not second
+    # Ensure caller mutation does not corrupt the cache.
+    first["伪造"] = "鸟类"
+    assert "伪造" not in services_legacy.load_species_types()
+
+
+def test_update_settings_reuses_gpu_probe_for_quick_mark_only(monkeypatch):
+    from system.backend import main_core_legacy
+
+    main_core_legacy.clear_gpu_probe_cache()
+    probe_calls = 0
+
+    def fake_detect_gpu():
+        nonlocal probe_calls
+        probe_calls += 1
+        return True
+
+    stored = {"model_acceleration": "auto"}
+    monkeypatch.setattr(main_core_legacy, "detect_gpu_available", fake_detect_gpu)
+    monkeypatch.setattr(main_core_legacy.acceleration.trt, "nvidia_available", lambda: False)
+    monkeypatch.setattr(main_core_legacy.settings_manager, "load_settings", lambda: dict(stored))
+    monkeypatch.setattr(main_core_legacy.settings_manager, "save_settings", lambda s: stored.update(s) or True)
+    monkeypatch.setattr(main_core_legacy.settings_manager, "load_quick_mark_species", lambda: {})
+    monkeypatch.setattr(main_core_legacy.settings_manager, "save_quick_mark_species", lambda _s: True)
+    monkeypatch.setattr(main_core_legacy, "list_available_models", lambda: [])
+    monkeypatch.setattr(main_core_legacy, "list_available_classification_models", lambda: [])
+    monkeypatch.setattr(main_core_legacy, "load_species_types", lambda: {})
+
+    main_core_legacy.settings(probe_gpu=True)
+    assert probe_calls == 1
+
+    # Preference-only update reuses cached GPU probe.
+    main_core_legacy.update_settings(SimpleNamespace(settings={"quick_mark_usage_counts": {"赤狐": 2}}))
+    assert probe_calls == 1
+
+    # Non-preference update clears cache and re-probes.
+    main_core_legacy.update_settings(SimpleNamespace(settings={"model_acceleration": "pytorch"}))
+    assert probe_calls == 2
 
 
 def test_photo_memory_guard_estimate_thread_safe(tmp_path):

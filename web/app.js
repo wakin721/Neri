@@ -746,6 +746,28 @@
     }
   }
 
+  let bundledModelsLoadPromise = null;
+
+  function loadBundledModelsScript() {
+    if (typeof window.getBundledTfliteArrayBuffer === 'function') {
+      return Promise.resolve();
+    }
+    if (!bundledModelsLoadPromise) {
+      bundledModelsLoadPromise = new Promise((resolve) => {
+        const script = document.createElement('script');
+        script.src = 'models/bundled_models.js';
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => {
+          bundledModelsLoadPromise = null;
+          resolve();
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return bundledModelsLoadPromise;
+  }
+
   async function ensureLiteRtModelLoaded(modelVariant) {
     const variant = modelVariant || settings.modelVariant || 'md_v1000.0.0-sorrel-litert';
     if (variant === 'custom-litert' && state.tfliteModelInstance) {
@@ -760,16 +782,29 @@
 
     if (variant === 'custom-litert' && state.customTfliteBuffer) {
       buffer = state.customTfliteBuffer;
-    } else if (typeof window.getBundledTfliteArrayBuffer === 'function') {
-      buffer = window.getBundledTfliteArrayBuffer(fname);
+    } else if (window.location.protocol !== 'file:') {
+      try {
+        const resp = await fetch(`models/${fname}`);
+        if (resp.ok) {
+          buffer = await resp.arrayBuffer();
+        }
+      } catch (_) {
+        buffer = null;
+      }
     }
 
     if (!buffer) {
-      const resp = await fetch(`models/${fname}`);
-      if (!resp.ok) {
-        throw new Error(`无法加载模型文件 models/${fname} (HTTP ${resp.status})`);
+      await loadBundledModelsScript();
+      if (typeof window.getBundledTfliteArrayBuffer === 'function') {
+        buffer = window.getBundledTfliteArrayBuffer(fname);
+        if (buffer && window.__NERI_BUNDLED_TFLITE_B64) {
+          delete window.__NERI_BUNDLED_TFLITE_B64[fname];
+        }
       }
-      buffer = await resp.arrayBuffer();
+    }
+
+    if (!buffer) {
+      throw new Error(`无法加载模型文件 models/${fname}`);
     }
 
     if (!window.LiteRTRuntime || !window.LiteRTRuntime.LiteRTInterpreter) {
@@ -1378,12 +1413,17 @@
     const startTime = performance.now() - (job.elapsedSeconds || 0) * 1000;
     const startIndex = job.processed || 0;
     const paths = job.targetPaths || [];
+    let pendingPersistItems = [];
 
     for (let idx = startIndex; idx < paths.length; idx++) {
       if (state.cancelRequestedJobIds.has(job.id)) {
         job.state = 'paused';
         job.message = `已暂停 (${job.processed}/${job.total})`;
         renderJobsList();
+        if (pendingPersistItems.length > 0) {
+          await persistItemsBatch(pendingPersistItems);
+          pendingPersistItems = [];
+        }
         await persistJobs();
         return;
       }
@@ -1392,6 +1432,7 @@
       if (item) {
         job.message = `正在探测: ${item.filename}`;
         await processSingleMediaItem(item, job.options || settings);
+        pendingPersistItems.push(item);
       }
 
       job.processed = idx + 1;
@@ -1406,7 +1447,10 @@
 
       // Persist every 4 items or on completion so accidental tab close loses nothing
       if (job.processed % 4 === 0 || job.processed === job.total) {
-        await persistItemsBatch(state.items);
+        if (pendingPersistItems.length > 0) {
+          await persistItemsBatch(pendingPersistItems);
+          pendingPersistItems = [];
+        }
         await persistJobs();
       }
 
@@ -1418,7 +1462,10 @@
     const detectedItems = paths.map((p) => state.itemsByPath.get(p)).filter((i) => i && i.detectionBoxes && i.detectionBoxes.length > 0).length;
     job.message = `处理完成 · 检出目标 ${detectedItems}/${job.total} 项`;
     state.activeJobId = null;
-    await persistItemsBatch(state.items);
+    if (pendingPersistItems.length > 0) {
+      await persistItemsBatch(pendingPersistItems);
+      pendingPersistItems = [];
+    }
     await persistJobs();
     refreshAllUI();
     showSnackbar(`本地探测完成！共处理 ${job.total} 个文件，检出目标 ${detectedItems} 项`);

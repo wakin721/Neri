@@ -1589,4 +1589,65 @@ void main() {
       expect(find.byKey(const ValueKey('fp-settings-dialog')), findsNothing);
     },
   );
+
+  testWidgets(
+    'shared preview image cache reuses identical bytes across cards and bounds thumbnail decode width',
+    (tester) async {
+      clearFalsePositiveImageCache();
+      final sharedPath = _writeImage('shared.png');
+      final candidates = [
+        FalsePositiveCandidate(
+          path: sharedPath,
+          observationId: 'dinov3:shared-1',
+          bbox: const [0, 0, 8, 8],
+          otherBoxes: const [],
+          onlyBox: true,
+          species: '赤狐',
+          score: 0.9,
+          reason: '相似背景',
+          seed: true,
+        ),
+        FalsePositiveCandidate(
+          path: sharedPath,
+          observationId: 'dinov3:shared-2',
+          bbox: const [1, 1, 9, 9],
+          otherBoxes: const [],
+          onlyBox: true,
+          species: '赤狐',
+          score: 0.85,
+          reason: '相似背景',
+          seed: false,
+        ),
+      ];
+      final thumbBytes = base64Decode(_pngBase64);
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: false,
+        loadThumbnail: (_) async => thumbBytes,
+        onResult: (_) {},
+      );
+
+      final resizeImages = tester
+          .widgetList<Image>(find.byType(Image))
+          .where((img) => img.image is ResizeImage)
+          .toList();
+      expect(resizeImages, isNotEmpty);
+      for (final img in resizeImages) {
+        final resized = img.image as ResizeImage;
+        expect(resized.width, isNotNull);
+        expect(resized.imageProvider, isA<MemoryImage>());
+      }
+      final detailImages = resizeImages
+          .where(
+            (img) => identical(
+              ((img.image as ResizeImage).imageProvider as MemoryImage).bytes,
+              thumbBytes,
+            ),
+          )
+          .toList();
+      expect(detailImages.length, greaterThanOrEqualTo(2));
+      clearFalsePositiveImageCache();
+    },
+  );
 }

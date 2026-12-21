@@ -666,12 +666,21 @@ def apply_review(request):
         conn.execute("INSERT INTO false_positive_batches VALUES(?,?,?,?)",
                      (op, str(proposal.camera), proposal.model or "", json.dumps(changes, ensure_ascii=False)))
     if learning_feedback_count > 0:
-        with closing(learning._connect()) as read_conn:
-            fitted = duplicate_recommender.fit_model_from_connection(read_conn)
-        if fitted is not None:
-            model_text, sample_count = fitted
+        for _ in range(3):
+            with closing(learning._connect()) as read_conn:
+                fitted = duplicate_recommender.fit_model_from_connection(read_conn)
+            if fitted is None:
+                break
+            model_text, sample_count, version = fitted
             with learning._write_lock() as conn:
-                duplicate_recommender.save_fitted_model(conn, model_text, sample_count)
+                saved = duplicate_recommender.save_fitted_model(
+                    conn,
+                    model_text,
+                    sample_count,
+                    expected_version=version,
+                )
+            if saved:
+                break
     with _lock:
         _proposals.pop(request.review_id, None)
     for path, data, was_empty, _ in notifications:

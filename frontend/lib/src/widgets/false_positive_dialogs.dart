@@ -550,6 +550,10 @@ class _FalsePositiveReviewDialogState
           child: Image.memory(
             snapshot.data!,
             fit: BoxFit.contain,
+            cacheWidth: math.max(
+              64,
+              (_thumbnailSize * MediaQuery.devicePixelRatioOf(context)).round(),
+            ),
             errorBuilder: (_, _, _) => fallback,
           ),
         );
@@ -1867,6 +1871,99 @@ class _OriginalImageInfo extends StatefulWidget {
   State<_OriginalImageInfo> createState() => _OriginalImageInfoState();
 }
 
+class _CachedPreviewImage {
+  const _CachedPreviewImage({required this.bytes, required this.size});
+
+  final Uint8List bytes;
+  final Size size;
+}
+
+class _SharedPreviewImageCache {
+  _SharedPreviewImageCache._();
+
+  static final _SharedPreviewImageCache instance = _SharedPreviewImageCache._();
+  static const int _maxEntries = 64;
+  static const int _maxBytes = 64 * 1024 * 1024;
+
+  final LinkedHashMap<String, _CachedPreviewImage> _entries = LinkedHashMap();
+  final Map<String, Future<_CachedPreviewImage>> _inflight = {};
+  int _totalBytes = 0;
+
+  void clear() {
+    _entries.clear();
+    _inflight.clear();
+    _totalBytes = 0;
+  }
+
+  _CachedPreviewImage? peek(String path) {
+    final entry = _entries.remove(path);
+    if (entry != null) {
+      _entries[path] = entry;
+    }
+    return entry;
+  }
+
+  Future<_CachedPreviewImage> load(String path) {
+    final cached = peek(path);
+    if (cached != null) return Future.value(cached);
+    final pending = _inflight[path];
+    if (pending != null) return pending;
+    final future = _readAndDecode(path).then((entry) {
+      _inflight.remove(path);
+      _put(path, entry);
+      return entry;
+    }).catchError((Object error, StackTrace stackTrace) {
+      _inflight.remove(path);
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+    _inflight[path] = future;
+    return future;
+  }
+
+  Future<_CachedPreviewImage> _readAndDecode(String path) async {
+    // Release the Windows file handle before displaying the preview. In
+    // particular, temporary video frames can be removed as soon as review ends.
+    final bytes = await File(path).readAsBytes();
+    final size = await _decodeEncodedImageSize(bytes);
+    return _CachedPreviewImage(bytes: bytes, size: size);
+  }
+
+  void _put(String path, _CachedPreviewImage entry) {
+    final existing = _entries.remove(path);
+    if (existing != null) {
+      _totalBytes -= existing.bytes.lengthInBytes;
+    }
+    if (entry.bytes.lengthInBytes > _maxBytes) return;
+    _entries[path] = entry;
+    _totalBytes += entry.bytes.lengthInBytes;
+    while (_entries.length > _maxEntries || _totalBytes > _maxBytes) {
+      final oldestKey = _entries.keys.first;
+      final removed = _entries.remove(oldestKey);
+      if (removed != null) {
+        _totalBytes -= removed.bytes.lengthInBytes;
+      }
+    }
+  }
+}
+
+Future<Size> _decodeEncodedImageSize(Uint8List bytes) async {
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
+  try {
+    buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    return Size(descriptor.width.toDouble(), descriptor.height.toDouble());
+  } finally {
+    descriptor?.dispose();
+    buffer?.dispose();
+  }
+}
+
+@visibleForTesting
+void clearFalsePositiveImageCache() {
+  _SharedPreviewImageCache.instance.clear();
+}
+
 class _OriginalImageInfoState extends State<_OriginalImageInfo> {
   int _requestId = 0;
   Uint8List? _imageBytes;
@@ -1896,6 +1993,16 @@ class _OriginalImageInfoState extends State<_OriginalImageInfo> {
 
   void _start() {
     final requestId = ++_requestId;
+    final previewBytes = widget.previewBytes;
+    if (previewBytes == null) {
+      final cached = _SharedPreviewImageCache.instance.peek(widget.path);
+      if (cached != null && !cached.size.isEmpty) {
+        _imageBytes = cached.bytes;
+        _originalSize = cached.size;
+        _failed = false;
+        return;
+      }
+    }
     _originalSize = null;
     _failed = false;
     _imageBytes = null;
@@ -1903,34 +2010,27 @@ class _OriginalImageInfoState extends State<_OriginalImageInfo> {
   }
 
   Future<void> _readSize(String path, int requestId) async {
-    ui.ImmutableBuffer? buffer;
-    ui.ImageDescriptor? descriptor;
     try {
-      // Release the Windows file handle before displaying the preview. In
-      // particular, temporary video frames can be removed as soon as review ends.
-      final bytes = widget.previewBytes ?? await File(path).readAsBytes();
+      final previewBytes = widget.previewBytes;
+      final _CachedPreviewImage entry;
+      if (previewBytes != null) {
+        final size = await _decodeEncodedImageSize(previewBytes);
+        entry = _CachedPreviewImage(bytes: previewBytes, size: size);
+      } else {
+        entry = await _SharedPreviewImageCache.instance.load(path);
+      }
       if (!mounted || requestId != _requestId) return;
-      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-      descriptor = await ui.ImageDescriptor.encoded(buffer);
-      final size = Size(
-        descriptor.width.toDouble(),
-        descriptor.height.toDouble(),
-      );
-      if (!mounted || requestId != _requestId) return;
-      if (size.isEmpty) {
+      if (entry.size.isEmpty) {
         setState(() => _failed = true);
         return;
       }
       setState(() {
-        _imageBytes = bytes;
-        _originalSize = size;
+        _imageBytes = entry.bytes;
+        _originalSize = entry.size;
       });
     } catch (_) {
       if (!mounted || requestId != _requestId) return;
       setState(() => _failed = true);
-    } finally {
-      descriptor?.dispose();
-      buffer?.dispose();
     }
   }
 

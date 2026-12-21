@@ -357,25 +357,41 @@ def _list_model_files(directory: Path, patterns: tuple[str, ...]) -> list[ModelI
     return models
 
 
+@lru_cache(maxsize=4)
+def _load_species_types_cached(
+    resolved_path: str, size: int, mtime_ns: int
+) -> tuple[tuple[str, str], ...]:
+    del size, mtime_ns
+    entries: list[tuple[str, str]] = []
+    with closing(sqlite3.connect(resolved_path)) as conn:
+        rows = conn.execute("SELECT 中文名, 物种类型 FROM species").fetchall()
+    for name, species_type in rows:
+        clean_name = str(name or "").strip()
+        clean_type = str(species_type or "").strip()
+        if clean_name and clean_type:
+            entries.append((clean_name, clean_type))
+    return tuple(entries)
+
+
 def load_species_types() -> dict[str, str]:
-    """Load species type labels from res/species_database.db."""
+    """Load species type labels from res/species_database.db with file-stamp caching."""
 
     db_path = Path(resource_path("res/species_database.db"))
-    if not db_path.exists():
-        return {}
-
-    species_types: dict[str, str] = {}
     try:
-        with sqlite3.connect(str(db_path)) as conn:
-            rows = conn.execute("SELECT 中文名, 物种类型 FROM species").fetchall()
-        for name, species_type in rows:
-            clean_name = str(name or "").strip()
-            clean_type = str(species_type or "").strip()
-            if clean_name and clean_type:
-                species_types[clean_name] = clean_type
+        resolved = db_path.resolve()
+        file_stat = resolved.stat()
+        return dict(
+            _load_species_types_cached(
+                os.path.normcase(str(resolved)),
+                file_stat.st_size,
+                file_stat.st_mtime_ns,
+            )
+        )
     except Exception:
         return {}
-    return species_types
+
+
+load_species_types.cache_clear = _load_species_types_cached.cache_clear
 
 
 def detect_gpu_available() -> bool:

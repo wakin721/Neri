@@ -769,9 +769,24 @@ class ImageProcessor:
                     final_confidences = []
 
                     if r.boxes:
+                        raw_confs = getattr(r.boxes, "conf", None)
+                        boxes_conf = (
+                            raw_confs.detach().float().cpu().tolist()
+                            if raw_confs is not None and hasattr(raw_confs, "detach")
+                            else None
+                        )
+                        raw_cls = getattr(r.boxes, "cls", None)
+                        boxes_cls = (
+                            raw_cls.detach().cpu().tolist()
+                            if raw_cls is not None and hasattr(raw_cls, "detach")
+                            else None
+                        )
                         for i, box in enumerate(r.boxes):
                             final_name = ""
-                            final_confidence = float(box.conf.item())
+                            if boxes_conf is not None and i < len(boxes_conf):
+                                final_confidence = float(boxes_conf[i])
+                            else:
+                                final_confidence = float(box.conf.item())
                             if self.cls_model is not None:
                                 selected_candidate = selected_candidates_map.get(i)
                                 if not hasattr(r, 'candidates_data'):
@@ -788,7 +803,10 @@ class ImageProcessor:
                                 final_name = selected_candidate['name']
                                 final_confidence = float(selected_candidate['conf'])
                             else:
-                                cls_id = int(box.cls.item())
+                                if boxes_cls is not None and i < len(boxes_cls):
+                                    cls_id = int(boxes_cls[i])
+                                else:
+                                    cls_id = int(box.cls.item())
                                 raw_name = r.names[cls_id]
                                 final_name = self.translation_dict.get(raw_name, raw_name)
 

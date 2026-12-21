@@ -180,8 +180,15 @@ class PhotoMemoryGuard:
         indices, bgr, rgb = loaded
         for index, left, right in zip(indices, bgr, rgb):
             measured = 2 * (getattr(left, "nbytes", 0) + getattr(right, "nbytes", 0))
-            key = str(paths[index])
-            self._sizes[key] = max(self.estimate(paths[index]), measured)
+            path = paths[index]
+            key = str(path)
+            estimated = self.estimate(path)
+            with self._lock:
+                self._sizes[key] = max(self._sizes.get(key, estimated), estimated, measured)
+                self._sizes.move_to_end(key)
+                if len(self._sizes) > 512:
+                    removed, _ = self._sizes.popitem(last=False)
+                    self._uncertain.discard(removed)
 
     def decode_workers(self, paths):
         largest = max((self.estimate(path) for path in paths), default=GIB)

@@ -140,21 +140,31 @@ def load_model(connection):
     return _load_booster(connection)
 
 
-def fit_model_from_connection(connection) -> tuple[str, int] | None:
+def _feedback_version(connection) -> tuple[int, int]:
+    row = connection.execute(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM duplicate_i_feedback"
+    ).fetchone()
+    if row is None:
+        return (0, 0)
+    return int(row[0]), int(row[1])
+
+
+def fit_model_from_connection(connection) -> tuple[str, int, tuple[int, int]] | None:
     """Read feedback rows and fit the LightGBM recommender without holding a write lock."""
     if lgb is None:
         return None
     _ensure_tables(connection)
     rows = connection.execute(
-        "SELECT features, label FROM duplicate_i_feedback ORDER BY id"
+        "SELECT id, features, label FROM duplicate_i_feedback ORDER BY id"
     ).fetchall()
-    if len(rows) < MIN_TRAINING_ROWS or len({int(row[1]) for row in rows}) < 2:
+    if len(rows) < MIN_TRAINING_ROWS or len({int(row[2]) for row in rows}) < 2:
         return None
+    version = (len(rows), int(rows[-1][0]))
     try:
         import numpy as np
 
-        features = np.asarray([json.loads(row[0]) for row in rows], dtype="float32")
-        labels = np.asarray([int(row[1]) for row in rows], dtype="int8")
+        features = np.asarray([json.loads(row[1]) for row in rows], dtype="float32")
+        labels = np.asarray([int(row[2]) for row in rows], dtype="int8")
         model = lgb.LGBMClassifier(
             objective="binary",
             n_estimators=48,
@@ -167,28 +177,38 @@ def fit_model_from_connection(connection) -> tuple[str, int] | None:
             random_state=20261120,
         )
         model.fit(features, labels)
-        return model.booster_.model_to_string(), len(rows)
+        return model.booster_.model_to_string(), len(rows), version
     except Exception:
         return None
 
 
-def save_fitted_model(connection, model_text: str, sample_count: int) -> None:
-    """Persist a fitted LightGBM booster string inside the caller's write transaction."""
+def save_fitted_model(
+    connection,
+    model_text: str,
+    sample_count: int,
+    *,
+    expected_version: tuple[int, int] | None = None,
+) -> bool:
+    """Persist a fitted LightGBM booster string if the feedback snapshot is still current."""
     _ensure_tables(connection)
+    if expected_version is not None and _feedback_version(connection) != expected_version:
+        return False
     connection.execute(
         "INSERT OR REPLACE INTO duplicate_i_models "
         "(model_key,version,model_text,sample_count,updated_at) VALUES(?,?,?,?,datetime('now'))",
         (MODEL_KEY, MODEL_VERSION, model_text, int(sample_count)),
     )
+    return True
 
 
 def _fit_if_ready(connection) -> bool:
     fitted = fit_model_from_connection(connection)
     if fitted is None:
         return False
-    model_text, sample_count = fitted
-    save_fitted_model(connection, model_text, sample_count)
-    return True
+    model_text, sample_count, version = fitted
+    return save_fitted_model(
+        connection, model_text, sample_count, expected_version=version
+    )
 
 
 def record_feedback(
