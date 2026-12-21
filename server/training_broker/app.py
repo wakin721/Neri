@@ -325,9 +325,13 @@ class Broker:
                        (data.sample_id, data.revision, signature, json.dumps(targets), self.clock()))
             db.execute('UPDATE samples SET latest=?,updated=?,deleted=0 WHERE id=?', (data.revision, self.clock(), data.sample_id))
             db.commit()
+            ensured_dirs = {device_folder}
             self.drive.mkdir(device_folder)
             for target in targets:
-                self.drive.mkdir(posixpath.dirname(target['path']))
+                parent_dir = posixpath.dirname(target['path'])
+                if parent_dir not in ensured_dirs:
+                    self.drive.mkdir(parent_dir)
+                    ensured_dirs.add(parent_dir)
                 capability = self.drive.create_session(target['path'], target['size'])
                 if not valid_upload_url(capability.get('upload_url')):
                     raise BrokerError(502, 'invalid_drive_capability')

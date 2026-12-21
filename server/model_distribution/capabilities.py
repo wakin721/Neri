@@ -97,18 +97,30 @@ class CapabilityStore:
             raise CapabilityError("invalid_capability")
         token_hash = self._hash(token)
         now = float(self.clock())
-        with closing(sqlite3.connect(self.db_path)) as db, db:
-            row = db.execute(
-                "SELECT path,sha256,size,expires_at,uses_remaining FROM capabilities WHERE token_hash=?",
-                (token_hash,),
-            ).fetchone()
-            if row is None or row[3] < now or row[4] <= 0:
-                db.execute("DELETE FROM capabilities WHERE token_hash=?", (token_hash,))
-                raise CapabilityError("expired_or_invalid_capability")
-            db.execute(
-                "UPDATE capabilities SET uses_remaining=uses_remaining-1 WHERE token_hash=?",
-                (token_hash,),
-            )
+        with closing(sqlite3.connect(self.db_path, timeout=10, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute(
+                    "DELETE FROM capabilities WHERE expires_at < ? OR uses_remaining <= 0",
+                    (now,),
+                )
+                row = db.execute(
+                    "SELECT path,sha256,size,expires_at,uses_remaining FROM capabilities WHERE token_hash=?",
+                    (token_hash,),
+                ).fetchone()
+                if row is None:
+                    db.execute("COMMIT")
+                    raise CapabilityError("expired_or_invalid_capability")
+                db.execute(
+                    "UPDATE capabilities SET uses_remaining=uses_remaining-1 WHERE token_hash=?",
+                    (token_hash,),
+                )
+                db.execute("COMMIT")
+            except CapabilityError:
+                raise
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
         return BoundCapability(row[0], row[1], int(row[2]), float(row[3]))
 
 

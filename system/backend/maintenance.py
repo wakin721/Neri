@@ -161,9 +161,10 @@ def intel_graphics_driver_status() -> dict[str, Any]:
         ):
             return dict(_intel_driver_status_cache[1])
 
-        status = _probe_intel_graphics_driver_status()
+    status = _probe_intel_graphics_driver_status()
+    with _intel_driver_status_cache_lock:
         _intel_driver_status_cache = (time.monotonic(), dict(status))
-        return status
+    return dict(status)
 
 
 def _reset_intel_driver_status_cache() -> None:

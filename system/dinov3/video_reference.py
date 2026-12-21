@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 import math
 import os
@@ -110,9 +111,20 @@ def _extract_photo_time(raw_item: Any, detection_data: Mapping[str, Any]) -> dat
     return _normalize_camera_clock(_get_field(raw_item, "date_taken"))
 
 
+@lru_cache(maxsize=256)
+def _resolve_dir_cached(raw_dir: str) -> Path:
+    try:
+        return Path(raw_dir).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return Path(os.path.abspath(raw_dir))
+
+
 def _normalize_parent_and_path(path_obj: Path) -> tuple[str, str]:
     try:
-        resolved_parent = path_obj.expanduser().parent.resolve()
+        if path_obj.is_symlink():
+            resolved_parent = path_obj.expanduser().resolve().parent
+        else:
+            resolved_parent = _resolve_dir_cached(str(path_obj.parent))
     except (OSError, RuntimeError, ValueError):
         resolved_parent = Path(os.path.abspath(str(path_obj.parent)))
     parent_key = os.path.normcase(str(resolved_parent)).replace("\\", "/")

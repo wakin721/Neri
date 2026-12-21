@@ -36,23 +36,6 @@ def _optional(fn):
     return run
 
 
-def _geometry_record(path, data):
-    # Keep box order (including invalid entries) and manual masks, without
-    # keeping every camera's model scores and embeddings in memory twice.
-    boxes = [None] * len(data["检测框"]) if isinstance(data["检测框"], list) else []
-    for i, box in match._record_box_entries(data):
-        boxes[i] = {
-            "边界框": match._raw_bbox_values(box),
-            "frame_index": match._frame_index(path, data, box),
-            "false_positive_protected": match._manual_box(box),
-        }
-    record = {"检测框": boxes, "is_video": match._is_video(path, data)}
-    size = match._MatchContext.record_dimensions(data)
-    if size:
-        record["width"], record["height"] = size
-    return record
-
-
 class ReviewPrebuilder:
     """One job, one bounded worker. Never write to the source database."""
 

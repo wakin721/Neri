@@ -34,6 +34,8 @@ _HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,128}$")
 PROXY_SEGMENT_BYTES = 1024 * 1024
 PROXY_SEGMENT_THRESHOLD = 8 * 1024 * 1024
+CHECKPOINT_INTERVAL_BYTES = 8 * 1024 * 1024
+CHECKPOINT_INTERVAL_SECONDS = 5.0
 PROXY_SEGMENT_ATTEMPTS = 5
 DIRECT_DOWNLOAD_ATTEMPTS = 3
 JSON_REQUEST_ATTEMPTS = 5
@@ -751,65 +753,92 @@ class DinoV3DistributionClient:
         try:
             with temp.open('r+b' if offset else 'wb') as output:
                 output.seek(offset)
+                last_checkpoint = offset
+                last_written = offset
+                last_checkpoint_time = time.monotonic()
+
+                def flush_checkpoint() -> None:
+                    nonlocal last_checkpoint, last_checkpoint_time
+                    if not persistent or last_written <= last_checkpoint:
+                        return
+                    output.flush()
+                    os.fsync(output.fileno())
+                    checkpoint_partial(
+                        metadata,
+                        size=entry.size,
+                        sha256=entry.sha256,
+                        segment_size=PROXY_SEGMENT_BYTES,
+                        offset=last_written,
+                        digest=digest,
+                    )
+                    last_checkpoint = last_written
+                    last_checkpoint_time = time.monotonic()
+
                 # Keep the existing resume granularity and reduce round trips for
                 # the larger multi-model packages served from local storage.
                 request_size = PROXY_SEGMENT_BYTES * (8 if self.current else 1)
-                for start in range(offset, entry.size, request_size):
-                    end = min(start + request_size, entry.size) - 1
-                    length = end - start + 1
-                    for attempt in range(PROXY_SEGMENT_ATTEMPTS):
-                        # Capabilities have a small, bounded use count and TTL.
-                        # Renew within the use count, and on every retry.
-                        try:
-                            if capability_uses >= 3 or attempt:
-                                capability = self._capability(manifest, entry)
-                                capability_uses = 0
-                            capability_uses += 1
-                            request = urllib.request.Request(
-                                self.origin + "/proxy/" + capability.proxy_token,
-                                headers={"User-Agent": "Neri DINOv3 installer",
-                                         "Range": f"bytes={start}-{end}"}, method="GET",
-                            )
-                            if use_native:
-                                data = self._native_proxy_segment(
-                                    request.full_url, start, end, entry.size, target.parent)
-                            else:
-                                with self.opener(request, timeout=90) as response:
-                                    if (response.status != 206 or response.headers.get("Content-Range")
-                                            != f"bytes {start}-{end}/{entry.size}"):
-                                        raise DinoV3DistributionError("dinov3_download_range_mismatch")
-                                    data = response.read(length + 1)
-                                    if len(data) != length:
-                                        raise DinoV3DistributionError("dinov3_download_size_mismatch")
-                            break
-                        except (OSError, http.client.HTTPException) as exc:
-                            self._event(**exception_details(exc), phase='segment',
-                                file=entry.relative_path, offset=start,
-                                attempt=attempt + 1, state='retrying')
-                            if self._native_fallback and shutil.which("curl.exe"):
-                                use_native = True
-                            if attempt + 1 == PROXY_SEGMENT_ATTEMPTS:
-                                raise
-                            time.sleep(min(8, 2 ** attempt))
-                        except DinoV3DistributionError as exc:
-                            # JSON requests already exhausted their own retry
-                            # budget, or received a permanent HTTP error.
-                            if exc.details.get('phase') == 'capability':
-                                raise
-                            self._event(**exception_details(exc), phase='segment',
-                                file=entry.relative_path, offset=start,
-                                attempt=attempt + 1, state='retrying')
-                            if attempt + 1 == PROXY_SEGMENT_ATTEMPTS:
-                                raise
-                    output.write(data)
-                    digest.update(data)
-                    if persistent:
-                        output.flush()
-                        os.fsync(output.fileno())
-                        checkpoint_partial(metadata, size=entry.size, sha256=entry.sha256,
-                            segment_size=PROXY_SEGMENT_BYTES, offset=end + 1, digest=digest)
-                    if on_progress is not None:
-                        on_progress(end + 1, entry.size)
+                try:
+                    for start in range(offset, entry.size, request_size):
+                        end = min(start + request_size, entry.size) - 1
+                        length = end - start + 1
+                        for attempt in range(PROXY_SEGMENT_ATTEMPTS):
+                            # Capabilities have a small, bounded use count and TTL.
+                            # Renew within the use count, and on every retry.
+                            try:
+                                if capability_uses >= 3 or attempt:
+                                    capability = self._capability(manifest, entry)
+                                    capability_uses = 0
+                                capability_uses += 1
+                                request = urllib.request.Request(
+                                    self.origin + "/proxy/" + capability.proxy_token,
+                                    headers={"User-Agent": "Neri DINOv3 installer",
+                                             "Range": f"bytes={start}-{end}"}, method="GET",
+                                )
+                                if use_native:
+                                    data = self._native_proxy_segment(
+                                        request.full_url, start, end, entry.size, target.parent)
+                                else:
+                                    with self.opener(request, timeout=90) as response:
+                                        if (response.status != 206 or response.headers.get("Content-Range")
+                                                != f"bytes {start}-{end}/{entry.size}"):
+                                            raise DinoV3DistributionError("dinov3_download_range_mismatch")
+                                        data = response.read(length + 1)
+                                        if len(data) != length:
+                                            raise DinoV3DistributionError("dinov3_download_size_mismatch")
+                                break
+                            except (OSError, http.client.HTTPException) as exc:
+                                self._event(**exception_details(exc), phase='segment',
+                                    file=entry.relative_path, offset=start,
+                                    attempt=attempt + 1, state='retrying')
+                                if self._native_fallback and shutil.which("curl.exe"):
+                                    use_native = True
+                                if attempt + 1 == PROXY_SEGMENT_ATTEMPTS:
+                                    raise
+                                time.sleep(min(8, 2 ** attempt))
+                            except DinoV3DistributionError as exc:
+                                # JSON requests already exhausted their own retry
+                                # budget, or received a permanent HTTP error.
+                                if exc.details.get('phase') == 'capability':
+                                    raise
+                                self._event(**exception_details(exc), phase='segment',
+                                    file=entry.relative_path, offset=start,
+                                    attempt=attempt + 1, state='retrying')
+                                if attempt + 1 == PROXY_SEGMENT_ATTEMPTS:
+                                    raise
+                        output.write(data)
+                        digest.update(data)
+                        last_written = end + 1
+                        if persistent and (
+                            last_written >= entry.size
+                            or (last_written - last_checkpoint) >= CHECKPOINT_INTERVAL_BYTES
+                            or (time.monotonic() - last_checkpoint_time) >= CHECKPOINT_INTERVAL_SECONDS
+                        ):
+                            flush_checkpoint()
+                        if on_progress is not None:
+                            on_progress(end + 1, entry.size)
+                except Exception:
+                    flush_checkpoint()
+                    raise
             if temp.stat().st_size != entry.size:
                 raise DinoV3DistributionError("dinov3_download_size_mismatch")
             if digest.hexdigest() != entry.sha256:

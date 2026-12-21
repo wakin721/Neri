@@ -64,13 +64,6 @@ class DinoV3UpdateResponse(BaseModel):
     manifest_id: str
 
 
-class DinoV3UpdateResponse(BaseModel):
-    available: bool
-    runtime: Literal["cpu", "gpu"]
-    download_bytes: int
-    manifest_id: str
-
-
 def dinov3_environment_router() -> APIRouter:
     router = APIRouter(prefix="/api/environment", tags=["environment", "dinov3"])
 

@@ -114,7 +114,10 @@ def make_mark_validation_items(services_module: Any):
             return []
 
         detection_indexes: dict[Path, dict[str, dict[str, Any]]] = {}
-        filenames = {path.name for path in paths}
+        filenames_by_dir: dict[Path, set[str]] = {}
+        for path in paths:
+            for root in services_module._unique_existing_dirs([path.parent]):
+                filenames_by_dir.setdefault(root, set()).add(path.name)
 
         def detection_data_for(path: Path) -> dict[str, Any]:
             for root in services_module._unique_existing_dirs([path.parent]):
@@ -123,7 +126,7 @@ def make_mark_validation_items(services_module: Any):
                     index = services_module._load_detection_index(
                         [root],
                         recursive=False,
-                        filenames=filenames,
+                        filenames=filenames_by_dir.get(root, {path.name}),
                     )
                     detection_indexes[root] = index
                 data = index.get(path.stem)

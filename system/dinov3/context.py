@@ -11,6 +11,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 from heapq import heapify, heappop, heappush
 import math
@@ -95,16 +96,26 @@ def parse_capture_time(value: Any) -> datetime | None:
     return None
 
 
+@lru_cache(maxsize=256)
+def _resolve_dir_cached(raw_dir: str) -> Path:
+    return Path(raw_dir).expanduser().resolve()
+
+
 def camera_id_for_path(path: str | Path, root: str | Path | None = None) -> str:
     """Derive stable camera ID from file directory relative to input root."""
     source = Path(path).expanduser()
-    camera_directory = source.parent.resolve()
+    camera_directory = (
+        source.resolve().parent
+        if source.is_symlink()
+        else _resolve_dir_cached(str(source.parent))
+    )
     if root is not None:
         try:
-            resolved_root = Path(root).expanduser().resolve()
-            relative = source.resolve().relative_to(resolved_root)
+            resolved_root = _resolve_dir_cached(str(root))
+            resolved_source = source.resolve() if source.is_symlink() else camera_directory / source.name
+            relative = resolved_source.relative_to(resolved_root)
             camera_directory = (
-                (resolved_root / relative.parts[0]).resolve()
+                _resolve_dir_cached(str(resolved_root / relative.parts[0]))
                 if len(relative.parts) > 1
                 else resolved_root
             )

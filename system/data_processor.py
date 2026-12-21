@@ -7,7 +7,6 @@ import math
 from pathlib import Path
 from typing import Dict, List, Optional
 from datetime import datetime
-import pandas as pd
 from collections import Counter
 
 from system.config import INDEPENDENT_DETECTION_THRESHOLD
@@ -74,7 +73,13 @@ def select_classification_candidate(
 
 def _clean_db_text(value: object) -> str:
     """Normalize SQL NULL / pandas NaN values into empty strings."""
-    if value is None or pd.isna(value):
+    if value is None:
+        return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    import pandas as pd
+
+    if pd.isna(value):
         return ""
     return str(value).strip()
 
@@ -111,10 +116,12 @@ def _resolve_confidence_settings(
     return resolved
 
 
-def _format_working_days_column(df: pd.DataFrame, *, blank_value: object) -> None:
+def _format_working_days_column(df: "pd.DataFrame", *, blank_value: object) -> None:
     """Keep integer working days as integers even when some rows lack dates."""
     if "工作天数" not in df.columns:
         return
+    import pandas as pd
+
     formatted = []
     for value in df["工作天数"].tolist():
         if value is None or pd.isna(value) or (isinstance(value, str) and not value.strip()):
@@ -423,6 +430,7 @@ class DataProcessor:
             logger.info(f"正在从 {species_db_path} 加载物种名录...")
             try:
                 import sqlite3
+                import pandas as pd
                 conn = sqlite3.connect(species_db_path)
 
                 # 直接通过 SQL 查询所有需要的列
@@ -566,6 +574,7 @@ class DataProcessor:
                     info['物种类型'] = ''
 
             # --- 导出到文件 ---
+            import pandas as pd
             df = pd.DataFrame(image_info_list)
 
             # 默认的完整列顺序

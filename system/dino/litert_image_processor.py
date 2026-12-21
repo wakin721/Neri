@@ -114,10 +114,18 @@ class LiteRtImageProcessor:
 
     @staticmethod
     def _read_static_image_rgb(path):
+        import numpy as np
+
+        try:
+            raw = np.fromfile(str(path), dtype=np.uint8)
+        except OSError:
+            return None
+        if raw.size == 0:
+            return None
         rgb_flag = getattr(cv2, "IMREAD_COLOR_RGB", None)
         if rgb_flag is not None:
-            return cv2.imread(str(path), rgb_flag)
-        image = cv2.imread(str(path))
+            return cv2.imdecode(raw, rgb_flag)
+        image = cv2.imdecode(raw, cv2.IMREAD_COLOR)
         if image is None:
             return None
         return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -172,12 +180,13 @@ class LiteRtImageProcessor:
         if not preloaded:
             return [dict(empty) for _ in img_paths]
         valid_indices, _processed, original_rgb = preloaded
+        index_to_pos = {index: pos for pos, index in enumerate(valid_indices)}
         output: List[Dict[str, Any]] = []
         for source_index in range(len(img_paths)):
-            if source_index not in valid_indices:
+            position = index_to_pos.get(source_index)
+            if position is None:
                 output.append(dict(empty))
                 continue
-            position = valid_indices.index(source_index)
             detections = self.detector.predict(
                 original_rgb[position],
                 confidence=confidence,

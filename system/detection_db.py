@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 DB_FILENAME = "detections.db"
 _WAL_LOCK = threading.Lock()
 _WAL_INITIALIZED_DBS: set[tuple[str, int, int]] = set()
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_INITIALIZED_DBS: set[tuple[str, int, int]] = set()
 
 
 def get_db_path(temp_photo_dir: str) -> str:
@@ -58,7 +60,12 @@ def _get_conn(db_path: str):
         conn.close()
 
 
-def _init_schema(conn):
+def _init_schema(conn, db_path: str | None = None):
+    db_id = _db_identity(db_path) if db_path is not None else None
+    if db_id is not None:
+        with _SCHEMA_LOCK:
+            if db_id in _SCHEMA_INITIALIZED_DBS:
+                return
     for statement in (
         """
             CREATE TABLE IF NOT EXISTS detections (
@@ -75,12 +82,19 @@ def _init_schema(conn):
                 ON detections(image_filename)""",
     ):
         conn.execute(statement)
+    if db_path is not None:
+        db_id = db_id or _db_identity(db_path)
+        if db_id is not None:
+            with _SCHEMA_LOCK:
+                if len(_SCHEMA_INITIALIZED_DBS) > 2048:
+                    _SCHEMA_INITIALIZED_DBS.clear()
+                _SCHEMA_INITIALIZED_DBS.add(db_id)
 
 
 def init_db(db_path: str):
     """初始化表结构（幂等）"""
     with _get_conn(db_path) as conn:
-        _init_schema(conn)
+        _init_schema(conn, db_path)
 
 
 def upsert_media_batch(db_path: str, payloads, validations):
@@ -91,7 +105,7 @@ def upsert_media_batch(db_path: str, payloads, validations):
     if not rows and not validation_rows:
         return
     with _get_conn(db_path) as conn:
-        _init_schema(conn)
+        _init_schema(conn, db_path)
         conn.executemany("""
             INSERT INTO detections (base_name, image_filename, detection_json, updated_at)
             VALUES (?, ?, ?, strftime('%s','now'))

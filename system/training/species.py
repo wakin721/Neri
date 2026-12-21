@@ -5,9 +5,22 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 
 from system.utils import resource_path
+
+
+@lru_cache(maxsize=4)
+def _load_scientific_name_map(db_path: str, size: int, mtime_ns: int) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    with closing(sqlite3.connect(db_path)) as db:
+        for chinese_name, scientific_name in db.execute("SELECT 中文名, 学名 FROM species"):
+            key = str(chinese_name or "").strip()
+            value = str(scientific_name or "").strip()
+            if key and value and key not in mapping:
+                mapping[key] = value
+    return mapping
 
 
 class SpeciesNameResolver:
@@ -51,17 +64,12 @@ class SpeciesNameResolver:
             return "unknown"
 
         scientific = ""
-        if self.db_path.exists():
-            try:
-                with closing(sqlite3.connect(str(self.db_path))) as db:
-                    row = db.execute(
-                        "SELECT 学名 FROM species WHERE 中文名=? LIMIT 1",
-                        (name,),
-                    ).fetchone()
-                if row:
-                    scientific = str(row[0] or "").strip()
-            except (sqlite3.Error, OSError):
-                scientific = ""
+        try:
+            stat = self.db_path.stat()
+            mapping = _load_scientific_name_map(str(self.db_path.resolve()), stat.st_size, stat.st_mtime_ns)
+            scientific = mapping.get(name, "")
+        except (sqlite3.Error, OSError):
+            scientific = ""
 
         safe_scientific = self._safe_name(scientific)
         if safe_scientific:

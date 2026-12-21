@@ -27,6 +27,7 @@ class ImageMetadataExtractor:
         Returns:
             包含元数据的字典和PIL图像对象
         """
+        img = None
         try:
             img = Image.open(img_path)
             file_type = filename.split('.')[-1].lower()
@@ -45,10 +46,24 @@ class ImageMetadataExtractor:
                 '独立探测首只': '',
             }
 
-            # 提取EXIF数据
-            exif = img._getexif()
-            if exif:
-                date_taken = ImageMetadataExtractor._get_date_from_exif(exif, filename)
+            # 提取EXIF数据（优先使用公共 getexif API，兼容旧 JPEG 的 _getexif）
+            exif_data: Dict[int, Any] = {}
+            getexif = getattr(img, "getexif", None)
+            if callable(getexif):
+                raw_exif = getexif()
+                if raw_exif:
+                    exif_data.update(raw_exif.items())
+                    get_ifd = getattr(raw_exif, "get_ifd", None)
+                    if callable(get_ifd):
+                        sub_ifd = get_ifd(0x8769)
+                        if sub_ifd:
+                            exif_data.update(sub_ifd.items())
+            if not exif_data and hasattr(img, "_getexif"):
+                legacy_exif = img._getexif()
+                if legacy_exif:
+                    exif_data = dict(legacy_exif)
+            if exif_data:
+                date_taken = ImageMetadataExtractor._get_date_from_exif(exif_data, filename)
                 if date_taken:
                     image_info['拍摄日期'] = date_taken.strftime('%Y-%m-%d')
                     image_info['拍摄时间'] = date_taken.strftime('%H:%M:%S')
@@ -56,6 +71,11 @@ class ImageMetadataExtractor:
 
             return image_info, img
         except Exception as e:
+            if img is not None:
+                try:
+                    img.close()
+                except Exception:
+                    pass
             logger.error(f"提取图像元数据失败 ({filename}): {e}")
             return {
                 '文件名': filename,

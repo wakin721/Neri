@@ -984,3 +984,226 @@ def test_photo_memory_guard_estimate_thread_safe(tmp_path):
         results = list(pool.map(guard.estimate, files * 4))
     assert len(results) == len(files) * 4
     assert all(val > 0 for val in results)
+
+
+def test_dinov3_package_lazy_exports():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, system.dinov3 as d; "
+        "assert 'system.dinov3.model' not in sys.modules; "
+        "assert 'DinoV3RidgeWithinModel' in dir(d); "
+        "assert 'DinoV3RidgeWithinModel' in d.__all__; "
+        "cls = d.WithinReferenceUpdater; "
+        "assert 'system.dinov3.model' in sys.modules; "
+        "assert cls is d.WithinReferenceUpdater"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_update_candidate_memory_batches_encoder_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    payload = {
+        "manifest_id": "m-batch",
+        "encoder_sha256": "enc-sha-1",
+    }
+    key = learning._candidate_key(payload)
+    photos = []
+    for i in range(5):
+        photo = tmp_path / f"cand_{i}.jpg"
+        _write_image(photo, 60 + i * 20)
+        photos.append(photo)
+    with closing(learning._connect()) as conn:
+        for i, photo in enumerate(photos):
+            stat = photo.stat()
+            data = {
+                "species": "赤狐",
+                "file_path": str(photo),
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "bbox": [2, 2, 24, 24],
+                "sample_id": f"sid-{i}",
+            }
+            conn.execute(
+                "INSERT INTO samples(model,observation,operation,data,feature,applied) VALUES(?,?,?,?,?,0)",
+                (key, f"obs-{i}", "confirm", json.dumps(data, ensure_ascii=False), None),
+            )
+        conn.commit()
+
+    encode_sizes = []
+
+    class FakeEncoder:
+        batch_size = 4
+
+        def encode(self, crops, array_color="rgb"):
+            assert array_color == "rgb"
+            encode_sizes.append(len(crops))
+            arr = np.ones((len(crops), 768), dtype=np.float32) * 0.1
+            return arr
+
+    monkeypatch.setattr(
+        "system.dinov3.runtime.load_manifest_encoder",
+        lambda *_a, **_kw: FakeEncoder(),
+    )
+    res = learning._update_candidate_memory(manifest, payload)
+    assert res["updated_count"] == 5
+    # 5 samples with batch_size=4 -> exactly 2 calls (4 + 1), not 5 calls.
+    assert encode_sizes == [4, 1]
+
+
+def test_litert_image_processor_unicode_path_and_sparse_indices(tmp_path):
+    from system.dino.litert_image_processor import LiteRtImageProcessor
+
+    folder = tmp_path / "测试中文目录"
+    folder.mkdir()
+    photo = folder / "样本图.jpg"
+    _write_image(photo, 120)
+    rgb = LiteRtImageProcessor._read_static_image_rgb(photo)
+    assert rgb is not None and rgb.ndim == 3 and rgb.shape[2] == 3
+
+    class FakeDetector:
+        def predict(self, image, confidence=0.25, iou=0.5, classes=None):
+            return []
+
+    proc = LiteRtImageProcessor.__new__(LiteRtImageProcessor)
+    proc.detector = FakeDetector()
+    proc.names = {0: "animal"}
+    proc.translation_dict = {"animal": "动物"}
+    results = proc.detect_batch_species(
+        ["missing.jpg", str(photo), "missing2.jpg"],
+        preloaded_data=([1], [rgb], [rgb]),
+    )
+    assert results[0]["物种名称"] == ""
+    assert results[1]["物种名称"] == "空"
+    assert results[2]["物种名称"] == ""
+
+
+def test_detection_db_schema_cache(tmp_path):
+    from system import detection_db
+
+    db_path = str(tmp_path / "detections.db")
+    detection_db.init_db(db_path)
+    db_id = detection_db._db_identity(db_path)
+    assert db_id is not None
+    assert db_id in detection_db._SCHEMA_INITIALIZED_DBS
+
+    class FailExecConn:
+        def execute(self, _sql):
+            raise AssertionError("Schema DDL should not re-run for initialized DB")
+
+    detection_db._init_schema(FailExecConn(), db_path)
+
+
+def test_species_name_resolver_caches_by_db_stamp(tmp_path, monkeypatch):
+    from system.training import species as species_mod
+
+    db_path = tmp_path / "species.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("CREATE TABLE species(中文名 TEXT, 学名 TEXT)")
+        conn.execute("INSERT INTO species VALUES('赤狐', 'Vulpes vulpes')")
+        conn.commit()
+
+    species_mod._load_scientific_name_map.cache_clear()
+    connect_calls = 0
+    real_connect = sqlite3.connect
+
+    def counting_connect(*args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(species_mod.sqlite3, "connect", counting_connect)
+    resolver = species_mod.SpeciesNameResolver(db_path)
+    assert resolver.resolve("赤狐") == "Vulpes_vulpes"
+    assert resolver.resolve("赤狐") == "Vulpes_vulpes"
+    assert connect_calls == 1
+
+
+def test_capability_store_consume_prunes_expired(tmp_path):
+    from server.model_distribution.capabilities import CapabilityError, CapabilityStore
+    from server.model_distribution.manifest import ManifestEntry
+
+    now = [1000.0]
+    store = CapabilityStore(tmp_path, ttl_seconds=10, clock=lambda: now[0])
+    entry = ManifestEntry(path="DINOv3/a.bin", sha256="a" * 64, size=12)
+    expired_tok, _ = store.issue(entry)
+    now[0] = 1020.0
+    valid_tok, _ = store.issue(entry)
+    bound = store.consume(valid_tok)
+    assert bound.path == "DINOv3/a.bin"
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        remaining = conn.execute("SELECT COUNT(*) FROM capabilities").fetchone()[0]
+    assert remaining == 1
+    with pytest.raises(CapabilityError):
+        store.consume(expired_tok)
+
+
+def test_training_broker_deduplicates_mkdir(tmp_path):
+    from server.training_broker.app import Broker, BrokerConfig, Submission
+
+    class FakeDrive:
+        def __init__(self):
+            self.mkdir_calls = []
+
+        def mkdir(self, path):
+            self.mkdir_calls.append(path)
+
+        def create_session(self, path, size):
+            return {"upload_url": "https://example.1drv.com/upload/" + path.replace("/", "_")}
+
+    cfg = BrokerConfig(
+        state_dir=tmp_path / "broker",
+        public_url="https://broker.example",
+        root_path="/training",
+        requests_per_minute=100,
+        daily_ip_bytes=10_000_000,
+        daily_total_bytes=10_000_000,
+    )
+    drive = FakeDrive()
+    broker = Broker(cfg, drive=drive)
+    secret = "s" * 32
+    device_secret = "d" * 32
+    import hashlib
+    device_id = hashlib.sha256(device_secret.encode()).hexdigest()[:32]
+    req = Submission(
+        sample_id="a" * 32,
+        secret=secret,
+        revision=1,
+        device_id=device_id,
+        device_secret=device_secret,
+        species=["vulpes_vulpes"],
+        image_bytes=1024,
+        annotation_bytes={"vulpes_vulpes": 16},
+        classes_bytes={"vulpes_vulpes": 16},
+    )
+    res = broker.create(req, "127.0.0.1")
+    assert len(res["targets"]) == 3
+    # 1 device folder + 1 species folder (not 1 + 3).
+    assert drive.mkdir_calls == [
+        f"/training/{device_id}",
+        f"/training/{device_id}/vulpes_vulpes",
+    ]
+
+
+def test_metadata_extractor_uses_public_getexif(tmp_path):
+    from system.metadata_extractor import ImageMetadataExtractor
+
+    photo = tmp_path / "exif.jpg"
+    img = Image.new("RGB", (32, 32), (10, 20, 30))
+    exif = img.getexif()
+    exif_ifd = exif.get_ifd(0x8769)
+    exif_ifd[36867] = "2026:05:12 08:30:45"
+    img.save(photo, exif=exif)
+
+    info, loaded = ImageMetadataExtractor.extract_metadata(str(photo), "exif.jpg")
+    try:
+        assert info["拍摄日期"] == "2026-05-12"
+        assert info["拍摄时间"] == "08:30:45"
+        assert loaded is not None
+    finally:
+        if loaded is not None:
+            loaded.close()

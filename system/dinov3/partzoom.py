@@ -403,12 +403,13 @@ class PartZoom:
             zooms, visibility, chunk_sharp = _extract_part_crops(images, probs, gv)
             sharp.extend(chunk_sharp)
             visible.extend(visibility)
+            zoom_batch = max(1, int(getattr(self.encoder, "batch_size", 16) or 16))
             zoom = np.concatenate(
                 [
                     torch_F.normalize(
-                        forward(zooms[i:i + 16])['x_norm_clstoken'].float()
+                        forward(zooms[i:i + zoom_batch])['x_norm_clstoken'].float()
                     ).cpu().numpy()
-                    for i in range(0, len(zooms), 16)
+                    for i in range(0, len(zooms), zoom_batch)
                 ]
             ).reshape(len(images), 4, -1)
             views.append(np.concatenate((full[:, None], zoom), axis=1))

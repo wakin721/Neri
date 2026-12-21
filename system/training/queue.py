@@ -99,12 +99,13 @@ class TrainingQueue:
             self.db_path.chmod(0o600)
 
     @contextmanager
-    def _connect(self):
+    def _connect(self, *, readonly: bool = False):
         db = sqlite3.connect(self.db_path, timeout=10)
         db.row_factory = sqlite3.Row
         try:
             with db:
-                db.execute('BEGIN IMMEDIATE')
+                if not readonly:
+                    db.execute('BEGIN IMMEDIATE')
                 yield db
         finally:
             db.close()
@@ -126,7 +127,7 @@ class TrainingQueue:
         return values.get("version") == AGREEMENT_VERSION and values.get("enabled") == "true"
 
     def status(self):
-        with self._lock, self._connect() as db:
+        with self._lock, self._connect(readonly=True) as db:
             values = dict(db.execute("SELECT key,value FROM consent"))
             counts = dict(db.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state"))
         return {
@@ -209,7 +210,7 @@ class TrainingQueue:
                 continue
 
     def enqueue(self, path, data: dict, validated=True):
-        with self._lock, self._connect() as db:
+        with self._lock, self._connect(readonly=True) as db:
             if not self._enabled(db):
                 return False
         resolved_path = Path(path).expanduser().resolve()
@@ -322,7 +323,7 @@ class TrainingQueue:
     def _current(self, job):
         if self._stop.is_set():
             return False
-        with self._lock, self._connect() as db:
+        with self._lock, self._connect(readonly=True) as db:
             row = db.execute("SELECT revision,state FROM jobs WHERE source_key=?", (job["source_key"],)).fetchone()
             return self._enabled(db) and row is not None and row["revision"] == job["revision"] and row["state"] == "uploading"
 

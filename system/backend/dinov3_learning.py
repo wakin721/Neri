@@ -154,32 +154,59 @@ def _update_candidate_memory(manifest, payload):
         pending = conn.execute("SELECT * FROM samples WHERE model=? AND applied=0", (key,)).fetchall()
     prepared = []
     unreadable = []
+    pending_encode = []
+    pending_bytes = 0
     encoder = None
-    for row in pending:
-        data = json.loads(row["data"])
-        blob = row["feature"]
-        if data["species"] and (blob is None or not encoder_compatible(data, payload)):
-            # TGEF and Part-Zoom use a tighter, unpadded crop at inference.
-            try:
-                crop, data["sample_id"], _ = _load_crop(
-                    data, tight="partzoom" in payload or payload.get("inference_recipe") == "tgef")
-            except (OSError, ValueError) as exc:
-                if "frame_index" not in data:
-                    raise
-                unreadable.append((row, str(exc)))
-                continue
-            if encoder is None:
-                encoder = load_manifest_encoder(manifest, payload)
-            vector = np.asarray(encoder.encode([crop], array_color="rgb")[0], np.float32)
+
+    def flush_pending():
+        nonlocal encoder, pending_bytes
+        if not pending_encode:
+            return
+        if encoder is None:
+            encoder = load_manifest_encoder(manifest, payload)
+        crops = [item[2] for item in pending_encode]
+        features = encoder.encode(crops, array_color="rgb")
+        if len(features) != len(pending_encode):
+            raise ValueError("本地确认样本特征无效。")
+        for (row, data, _crop), raw_vector in zip(pending_encode, features):
+            vector = np.asarray(raw_vector, np.float32)
             if vector.shape != (768,) or not np.isfinite(vector).all() or not vector.any():
                 raise ValueError("本地确认样本特征无效。")
-            blob = vector.tobytes()
             data["encoder_sha256"] = payload["encoder_sha256"]
             if payload.get("encoder_litert_sha256"):
                 data["encoder_litert_sha256"] = payload["encoder_litert_sha256"]
             else:
                 data.pop("encoder_litert_sha256", None)
-        prepared.append((row, data, blob))
+            prepared.append((row, data, vector.tobytes()))
+        pending_encode.clear()
+        pending_bytes = 0
+
+    try:
+        for row in pending:
+            data = json.loads(row["data"])
+            blob = row["feature"]
+            if data["species"] and (blob is None or not encoder_compatible(data, payload)):
+                # TGEF and Part-Zoom use a tighter, unpadded crop at inference.
+                try:
+                    crop, data["sample_id"], _ = _load_crop(
+                        data, tight="partzoom" in payload or payload.get("inference_recipe") == "tgef")
+                except (OSError, ValueError) as exc:
+                    if "frame_index" not in data:
+                        raise
+                    unreadable.append((row, str(exc)))
+                    continue
+                if encoder is None:
+                    encoder = load_manifest_encoder(manifest, payload)
+                batch_limit = max(1, int(getattr(encoder, "batch_size", _UPDATE_ENCODE_BATCH_SIZE) or _UPDATE_ENCODE_BATCH_SIZE))
+                pending_encode.append((row, data, crop))
+                pending_bytes += int(getattr(crop, "nbytes", 0))
+                if len(pending_encode) >= batch_limit or pending_bytes >= _UPDATE_CROP_BUFFER_BYTES:
+                    flush_pending()
+            else:
+                prepared.append((row, data, blob))
+        flush_pending()
+    finally:
+        pending_encode.clear()
     counts = Counter()
     applied = 0
     skipped = []
