@@ -1,3 +1,4 @@
+from functools import lru_cache
 import os
 import re
 import subprocess
@@ -37,8 +38,9 @@ def _has_git_dir(root: Path) -> bool:
     return any((parent / ".git").exists() for parent in (root, *root.parents))
 
 
-def _git_build_code() -> str | None:
-    root = _repo_root()
+@lru_cache(maxsize=8)
+def _git_build_code_for_root(root_str: str) -> str | None:
+    root = Path(root_str)
     if not _has_git_dir(root):
         return None
     try:
@@ -59,8 +61,13 @@ def _git_build_code() -> str | None:
     return _normalize_build_code(result.stdout)
 
 
-def _git_build_number() -> int | None:
-    root = _repo_root()
+def _git_build_code() -> str | None:
+    return _git_build_code_for_root(str(_repo_root()))
+
+
+@lru_cache(maxsize=8)
+def _git_build_number_for_root(root_str: str) -> int | None:
+    root = Path(root_str)
     if not _has_git_dir(root):
         return None
     try:
@@ -79,6 +86,10 @@ def _git_build_number() -> int | None:
     if result.returncode != 0:
         return None
     return _normalize_build_number(result.stdout)
+
+
+def _git_build_number() -> int | None:
+    return _git_build_number_for_root(str(_repo_root()))
 
 
 def get_build_code() -> str:

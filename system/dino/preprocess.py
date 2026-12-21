@@ -14,6 +14,9 @@ IMAGE_SIZE = 224
 LETTERBOX_RGB = (124, 116, 104)
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+_IMAGENET_MEAN = np.asarray(IMAGENET_MEAN, dtype=np.float32)[None, None, :]
+_IMAGENET_STD = np.asarray(IMAGENET_STD, dtype=np.float32)[None, None, :]
+_INV_255 = np.float32(1.0 / 255.0)
 ImageInput = str | Path | Image.Image | np.ndarray
 
 
@@ -79,10 +82,8 @@ def preprocess_image_nhwc(
     array_color: Literal["rgb", "bgr"] = "rgb",
 ) -> np.ndarray:
     image = letterbox_image(_as_rgb_image(value, array_color=array_color))
-    array = np.asarray(image, dtype=np.float32) / np.float32(255.0)
-    mean = np.asarray(IMAGENET_MEAN, dtype=np.float32)[None, None, :]
-    std = np.asarray(IMAGENET_STD, dtype=np.float32)[None, None, :]
-    return np.ascontiguousarray((array - mean) / std, dtype=np.float32)
+    array = np.asarray(image, dtype=np.float32) * _INV_255
+    return np.ascontiguousarray((array - _IMAGENET_MEAN) / _IMAGENET_STD, dtype=np.float32)
 
 
 def preprocess_batch_nhwc(

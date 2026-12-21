@@ -648,19 +648,29 @@ class ProcessingJobManager:
         """Return a snapshot of a job."""
 
         with self._lock:
-            return self._snapshot_unlocked(job_id)
+            raw_job, active, raw_results = self._collect_snapshot_unlocked(job_id)
+        return self._finalize_job_snapshot(raw_job, active, raw_results, include_results=True)
 
     def list_jobs(self, *, include_results: bool = True) -> list[JobSummary]:
         """Return all jobs with newest first."""
 
         with self._lock:
-            jobs = [
-                self._snapshot_unlocked(
+            collected = [
+                self._collect_snapshot_unlocked(
                     job_id,
                     include_results=include_results,
                 )
                 for job_id in self._jobs
             ]
+        jobs = [
+            self._finalize_job_snapshot(
+                raw_job,
+                active,
+                raw_results,
+                include_results=include_results,
+            )
+            for raw_job, active, raw_results in collected
+        ]
         return sorted(jobs, key=lambda item: item.created_at, reverse=True)
 
     def _get_job_unlocked(self, job_id: str, *, include_results: bool = True) -> JobSummary:
@@ -669,15 +679,25 @@ class ProcessingJobManager:
             raise JobNotFoundError(job_id)
         return job
 
-    def _snapshot_unlocked(
+    def _collect_snapshot_unlocked(
         self,
         job_id: str,
         *,
         include_results: bool = True,
-    ) -> JobSummary:
+    ) -> tuple[JobSummary, bool, list[DetectionItem]]:
         job = self._get_job_unlocked(job_id, include_results=include_results)
         results = list(job.results) if include_results else []
-        if include_results:
+        return job, job_id in self._active_job_ids, results
+
+    @staticmethod
+    def _finalize_job_snapshot(
+        job: JobSummary,
+        active: bool,
+        results: list[DetectionItem],
+        *,
+        include_results: bool = True,
+    ) -> JobSummary:
+        if include_results and results:
             from system.dinov3.detection_categories import normalize_detector_categories
             for index, item in enumerate(results):
                 data = normalize_detector_categories(item.detection_data, human_confirmed=item.validated is True)
@@ -689,10 +709,27 @@ class ProcessingJobManager:
                     )
         return job.model_copy(
             update={
-                "active": job_id in self._active_job_ids,
+                "active": active,
                 "results": results,
             },
             deep=False,
+        )
+
+    def _snapshot_unlocked(
+        self,
+        job_id: str,
+        *,
+        include_results: bool = True,
+    ) -> JobSummary:
+        job, active, results = self._collect_snapshot_unlocked(
+            job_id,
+            include_results=include_results,
+        )
+        return self._finalize_job_snapshot(
+            job,
+            active,
+            results,
+            include_results=include_results,
         )
 
     def _mutate_job(self, job_id: str, *, persist: bool = True, **changes: object) -> None:

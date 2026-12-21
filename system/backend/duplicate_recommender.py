@@ -17,10 +17,20 @@ import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-try:
-    import lightgbm as lgb
-except Exception:  # pragma: no cover - exercised on installations without it
-    lgb = None
+_LGB_UNSET = object()
+lgb: Any = _LGB_UNSET
+
+
+def _lightgbm():
+    global lgb
+    if lgb is _LGB_UNSET:
+        try:
+            import lightgbm as _lgb
+        except Exception:  # pragma: no cover - exercised on installations without it
+            lgb = None
+        else:
+            lgb = _lgb
+    return lgb
 
 MODEL_KEY = "duplicate_i_dinov3_lightgbm"
 MODEL_VERSION = 1
@@ -120,7 +130,8 @@ def _ensure_tables(connection) -> None:
 
 
 def _load_booster(connection):
-    if lgb is None:
+    lib = _lightgbm()
+    if lib is None:
         return None
     _ensure_tables(connection)
     row = connection.execute(
@@ -130,7 +141,7 @@ def _load_booster(connection):
     if row is None or int(row["version"]) != MODEL_VERSION:
         return None
     try:
-        return lgb.Booster(model_str=row["model_text"])
+        return lib.Booster(model_str=row["model_text"])
     except Exception:
         return None
 
@@ -151,7 +162,8 @@ def _feedback_version(connection) -> tuple[int, int]:
 
 def fit_model_from_connection(connection) -> tuple[str, int, tuple[int, int]] | None:
     """Read feedback rows and fit the LightGBM recommender without holding a write lock."""
-    if lgb is None:
+    lib = _lightgbm()
+    if lib is None:
         return None
     _ensure_tables(connection)
     rows = connection.execute(
@@ -165,7 +177,7 @@ def fit_model_from_connection(connection) -> tuple[str, int, tuple[int, int]] | 
 
         features = np.asarray([json.loads(row[1]) for row in rows], dtype="float32")
         labels = np.asarray([int(row[2]) for row in rows], dtype="int8")
-        model = lgb.LGBMClassifier(
+        model = lib.LGBMClassifier(
             objective="binary",
             n_estimators=48,
             learning_rate=0.06,

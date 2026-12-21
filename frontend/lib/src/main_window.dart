@@ -1556,9 +1556,13 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   Future<bool> _waitForBackendReady() async {
     final deadline = DateTime.now().add(const Duration(seconds: 30));
+    const delays = <int>[150, 250, 500];
+    var attempt = 0;
     while (DateTime.now().isBefore(deadline)) {
       if (await _backendResponds()) return true;
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+      final delayMs = delays[attempt < delays.length ? attempt : delays.length - 1];
+      attempt++;
+      await Future<void>.delayed(Duration(milliseconds: delayMs));
     }
     return false;
   }

@@ -212,43 +212,54 @@ def load_media_indexes(
             last_reported = done
             progress(done, total_files)
 
-        def report_detection_progress(done: int, _total: int) -> None:
-            nonlocal batches_done
-            if done <= 0:
-                return
-            batches_done = done
-            report_batch_progress()
-
-        detection_kwargs = {}
-        if cancelled is not None:
-            detection_kwargs['cancelled'] = cancelled
-        if progress is not None:
-            detection_kwargs['progress'] = report_detection_progress
-        local_detections = load_detection_index_for_filenames(
-            databases,
-            filenames,
-            key_by_filename=True,
-            **detection_kwargs,
-        )
+        ordered_filenames = sorted(filenames)
+        local_detections: dict[str, dict[str, Any]] = {}
         local_validations: dict[str, bool] = {}
-        if include_validation:
-            def report_validation_progress(done: int, _total: int) -> None:
-                nonlocal batches_done
-                if done <= 0:
-                    return
-                batches_done = detection_batches + done
-                report_batch_progress()
-
-            validation_kwargs = {}
-            if cancelled is not None:
-                validation_kwargs['cancelled'] = cancelled
-            if progress is not None:
-                validation_kwargs['progress'] = report_validation_progress
-            local_validations = load_validation_index_for_filenames(
-                databases,
-                filenames,
-                **validation_kwargs,
-            )
+        for raw_db_path in databases:
+            _raise_if_cancelled(cancelled)
+            try:
+                with closing(sqlite3.connect(str(raw_db_path))) as conn:
+                    _raise_if_cancelled(cancelled)
+                    for chunk in _chunks(ordered_filenames):
+                        _raise_if_cancelled(cancelled)
+                        placeholders = _in_clause(len(chunk))
+                        rows = conn.execute(
+                            'SELECT base_name, image_filename, detection_json '
+                            f'FROM detections WHERE image_filename IN ({placeholders})',
+                            chunk,
+                        )
+                        for _base_name, image_filename, detection_json in rows:
+                            _raise_if_cancelled(cancelled)
+                            key = str(image_filename)
+                            if key in local_detections:
+                                continue
+                            try:
+                                data = json.loads(detection_json)
+                            except (TypeError, json.JSONDecodeError):
+                                continue
+                            if isinstance(data, dict):
+                                local_detections[key] = data
+                        batches_done += 1
+                        report_batch_progress()
+                    if include_validation:
+                        for chunk in _chunks(ordered_filenames):
+                            _raise_if_cancelled(cancelled)
+                            placeholders = _in_clause(len(chunk))
+                            rows = conn.execute(
+                                'SELECT image_filename, is_validated '
+                                f'FROM validation WHERE image_filename IN ({placeholders})',
+                                chunk,
+                            )
+                            for image_filename, is_validated in rows:
+                                _raise_if_cancelled(cancelled)
+                                local_validations.setdefault(
+                                    str(image_filename),
+                                    bool(is_validated),
+                                )
+                            batches_done += 1
+                            report_batch_progress()
+            except (OSError, sqlite3.Error):
+                continue
         for path in paths:
             _raise_if_cancelled(cancelled)
             if path.name in local_detections:

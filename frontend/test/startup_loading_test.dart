@@ -74,6 +74,9 @@ class StartupBackend {
   bool tensorrtEncoderAvailable = false;
   String? acceleratorModel;
   Completer<void>? settingsWriteGate;
+  int activeSettingsWrites = 0;
+  int maxConcurrentSettingsWrites = 0;
+  final settingsPutPayloads = <Map<String, dynamic>>[];
   List<Map<String, dynamic>> availableModels = const <Map<String, dynamic>>[];
   List<Map<String, dynamic>> availableClassificationModels =
       const <Map<String, dynamic>>[];
@@ -161,13 +164,22 @@ class StartupBackend {
           }
         }
         if (request.method == 'PUT') {
-          await settingsWriteGate?.future;
-          final patch =
-              jsonDecode(request.body)['settings'] as Map<String, dynamic>;
-          if (patch.containsKey(modelAccelerationSettingKey)) {
-            accelerationWrites++;
+          activeSettingsWrites++;
+          if (activeSettingsWrites > maxConcurrentSettingsWrites) {
+            maxConcurrentSettingsWrites = activeSettingsWrites;
           }
-          savedSettings.addAll(patch);
+          try {
+            await settingsWriteGate?.future;
+            final patch =
+                jsonDecode(request.body)['settings'] as Map<String, dynamic>;
+            settingsPutPayloads.add(Map<String, dynamic>.from(patch));
+            if (patch.containsKey(modelAccelerationSettingKey)) {
+              accelerationWrites++;
+            }
+            savedSettings.addAll(patch);
+          } finally {
+            activeSettingsWrites--;
+          }
         }
         return http.Response(
           jsonEncode({
@@ -1411,6 +1423,40 @@ void main() {
       await settleStartup(tester);
       expect(backend.settingsRequests, settingsOffline + 1);
       expect(backend.dinoStatusRequests, dinoOffline + 1);
+
+      await cleanup(tester, backend);
+    },
+  );
+
+  testWidgets(
+    'settings saves serialize FIFO so slow responses cannot clobber newer edits',
+    (tester) async {
+      final backend = StartupBackend()
+        ..gpuAvailable = true
+        ..savedSettings.addAll(<String, dynamic>{
+          'use_fp16': false,
+          'video_mode': 'fast',
+        });
+      await mount(tester, backend);
+      StartScreen start() =>
+          tester.widget<StartScreen>(find.byType(StartScreen));
+
+      // Trigger two overlapping start-settings saves while the first PUT is blocked.
+      backend.settingsWriteGate = Completer<void>();
+      start().onUseFp16Changed(true);
+      await tester.pump();
+      start().onVideoModeChanged('skip');
+      await tester.pump();
+      expect(backend.activeSettingsWrites, 1);
+
+      backend.settingsWriteGate!.complete();
+      await settleStartup(tester);
+
+      expect(backend.maxConcurrentSettingsWrites, 1);
+      expect(backend.savedSettings['use_fp16'], isTrue);
+      expect(backend.savedSettings['video_mode'], 'skip');
+      expect(start().useFp16, isTrue);
+      expect(start().videoMode, 'skip');
 
       await cleanup(tester, backend);
     },

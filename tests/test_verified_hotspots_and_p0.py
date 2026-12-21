@@ -1337,3 +1337,170 @@ def test_update_settings_full_dict_preference_diff_reuses_gpu_probe_and_serializ
     assert stored["quick_mark_recent_history"] == ["赤狐"]
     assert stored["favorite_photo_paths"] == ["a.jpg"]
     assert probe_calls == 1
+
+
+def test_list_jobs_normalizes_outside_manager_lock(tmp_path, monkeypatch):
+    import threading
+    from system.backend import services_legacy
+    from system.backend.models import DetectionItem, JobState, JobSummary
+
+    monkeypatch.setattr(services_legacy, "job_state_path", lambda: tmp_path / "jobs.json")
+    manager = services_legacy.ProcessingJobManager(max_workers=1)
+    now = datetime.now(timezone.utc).isoformat()
+    item = DetectionItem(
+        path=str(tmp_path / "a.jpg"),
+        filename="a.jpg",
+        file_type="image",
+        species=["赤狐"],
+        counts=[1],
+        detection_data={"物种名称": "赤狐", "检测框": [{"物种": "赤狐"}]},
+    )
+    manager._jobs["j1"] = JobSummary(
+        id="j1",
+        input_dir=str(tmp_path),
+        state=JobState.COMPLETED,
+        message="ok",
+        created_at=now,
+        updated_at=now,
+        total=1,
+        processed=1,
+        results=[item],
+    )
+    lock_was_free = []
+
+    def fake_normalize(data, human_confirmed=False):
+        acquired = manager._lock.acquire(blocking=False)
+        lock_was_free.append(acquired)
+        if acquired:
+            manager._lock.release()
+        return data
+
+    monkeypatch.setattr(
+        "system.dinov3.detection_categories.normalize_detector_categories",
+        fake_normalize,
+    )
+    listed = manager.list_jobs(include_results=True)
+    assert len(listed) == 1
+    assert lock_was_free and all(lock_was_free)
+
+
+def test_preview_fast_load_media_indexes_opens_db_once(tmp_path, monkeypatch):
+    from system.backend import preview_fast
+    from system.detection_db import init_db, upsert_detections_bulk
+
+    cam = tmp_path / "cam"
+    cam.mkdir()
+    db_path = cam / "detections.db"
+    init_db(str(db_path))
+    p = cam / "a.jpg"
+    upsert_detections_bulk(str(db_path), [(p.stem, p.name, {"物种名称": "赤狐"})])
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.execute("INSERT INTO validation(image_filename, is_validated) VALUES(?, 1)", (p.name,))
+        conn.commit()
+
+    connect_calls = 0
+    real_connect = sqlite3.connect
+
+    def counting_connect(*args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(preview_fast.sqlite3, "connect", counting_connect)
+    det, val = preview_fast.load_media_indexes([p], lambda _roots, **_kw: [db_path])
+    assert str(p) in det and val[str(p)] is True
+    assert connect_calls == 1
+
+
+def test_training_broker_does_not_hold_sqlite_tx_during_remote_drive_call(tmp_path):
+    import hashlib
+    import threading
+    import time
+    from server.training_broker.app import Broker, BrokerConfig, Submission
+
+    entered_drive = threading.Event()
+    release_drive = threading.Event()
+
+    class SlowDrive:
+        def mkdir(self, _path):
+            return
+
+        def create_session(self, path, _size):
+            entered_drive.set()
+            release_drive.wait(timeout=5)
+            return {"upload_url": "https://example.1drv.com/upload/" + path.replace("/", "_")}
+
+    cfg = BrokerConfig(
+        state_dir=tmp_path / "broker",
+        public_url="https://broker.example",
+        root_path="/training",
+        requests_per_minute=100,
+        daily_ip_bytes=10_000_000,
+        daily_total_bytes=10_000_000,
+    )
+    broker = Broker(cfg, drive=SlowDrive(), clock=lambda: 1000.0)
+    device_secret = "d" * 32
+    device_id = hashlib.sha256(device_secret.encode()).hexdigest()[:32]
+    req = Submission(
+        sample_id="a" * 32,
+        secret="s" * 32,
+        revision=1,
+        device_id=device_id,
+        device_secret=device_secret,
+        species=["vulpes_vulpes"],
+        image_bytes=1024,
+        annotation_bytes={"vulpes_vulpes": 16},
+        classes_bytes={"vulpes_vulpes": 16},
+    )
+
+    errors = []
+
+    def do_create():
+        try:
+            broker.create(req, "client1")
+        except Exception as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=do_create)
+    t.start()
+    assert entered_drive.wait(timeout=2)
+    try:
+        t0 = time.perf_counter()
+        broker.budget("client2", 10)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 500.0
+    finally:
+        release_drive.set()
+        t.join(timeout=5)
+    assert not errors
+    assert broker._last_budget_prune_minute == int(1000.0 // 60)
+
+
+def test_duplicate_recommender_lazy_lightgbm_import():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, system.backend.duplicate_recommender as dr; "
+        "assert 'lightgbm' not in sys.modules; "
+        "assert dr._LGB_UNSET is dr.lgb"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_version_caches_git_subprocess_per_root(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(version, "_repo_root", lambda: tmp_path)
+    version._git_build_code_for_root.cache_clear()
+    calls = 0
+
+    def fake_run(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(returncode=0, stdout="abcdef\n")
+
+    monkeypatch.setattr(version.subprocess, "run", fake_run)
+    assert version._git_build_code() == "abcdef"
+    assert version._git_build_code() == "abcdef"
+    assert calls == 1
