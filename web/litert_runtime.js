@@ -397,6 +397,14 @@
       this.runtimeOps = runtimeOps;
 
       // Pre-pack CONV_2D weights from [C_out, kH, kW, C_in] -> [kH * kW * C_in, C_out] for contiguous L1-cache vectorization
+      const weightRefCounts = new Int32Array(this.tensors.length);
+      const packedWeightUses = new Int32Array(this.tensors.length);
+      for (let i = 0; i < this.runtimeOps.length; i++) {
+        const op = this.runtimeOps[i];
+        for (let j = 0; j < op.inputs.length; j++) {
+          weightRefCounts[op.inputs[j]]++;
+        }
+      }
       for (let i = 0; i < this.runtimeOps.length; i++) {
         const op = this.runtimeOps[i];
         if (op.builtinCode === BuiltinOperator.CONV_2D) {
@@ -405,17 +413,29 @@
           const wData = this.values[wIdx];
           const xShape = this.tensors[op.inputs[0]].shape;
           const [cOut, kH, kW, cInGroup] = wTensor.shape;
-          if (wData && cInGroup === xShape[3] && !wTensor._packedKC) {
-            const K = kH * kW * cInGroup;
-            const packed = new Float32Array(K * cOut);
-            for (let co = 0; co < cOut; co++) {
-              const coBase = co * K;
-              for (let k = 0; k < K; k++) {
-                packed[k * cOut + co] = wData[coBase + k];
+          if (wData && cInGroup === xShape[3]) {
+            if (!wTensor._packedKC) {
+              const K = kH * kW * cInGroup;
+              const packed = new Float32Array(K * cOut);
+              for (let co = 0; co < cOut; co++) {
+                const coBase = co * K;
+                for (let k = 0; k < K; k++) {
+                  packed[k * cOut + co] = wData[coBase + k];
+                }
               }
+              wTensor._packedKC = packed;
             }
-            wTensor._packedKC = packed;
+            packedWeightUses[wIdx]++;
           }
+        }
+      }
+      for (let tid = 0; tid < this.tensors.length; tid++) {
+        if (
+          this.tensors[tid]._packedKC &&
+          packedWeightUses[tid] > 0 &&
+          packedWeightUses[tid] === weightRefCounts[tid]
+        ) {
+          this.values[tid] = null;
         }
       }
 
@@ -498,6 +518,27 @@
       };
     }
 
+    _applyActivation(data, code) {
+      if (code === 1) {
+        // RELU
+        for (let i = 0; i < data.length; i++) {
+          if (data[i] < 0) data[i] = 0;
+        }
+      } else if (code === 2) {
+        // RELU_N1_TO_1
+        for (let i = 0; i < data.length; i++) {
+          if (data[i] < -1) data[i] = -1;
+          else if (data[i] > 1) data[i] = 1;
+        }
+      } else if (code === 3) {
+        // RELU6
+        for (let i = 0; i < data.length; i++) {
+          if (data[i] < 0) data[i] = 0;
+          else if (data[i] > 6) data[i] = 6;
+        }
+      }
+    }
+
     executeOp(op) {
       const ins = op.inputs;
       const outs = op.outputs;
@@ -570,6 +611,9 @@
                 }
               }
             }
+            if (opts.fusedActivationFunction) {
+              this._applyActivation(out, opts.fusedActivationFunction);
+            }
             this.values[out0] = out;
             break;
           }
@@ -583,7 +627,12 @@
           if (kH === 1 && kW === 1 && sH === 1 && sW === 1 && padTop === 0 && padLeft === 0) {
             A = x;
           } else {
-            A = new Float32Array(M * K);
+            const needed = M * K;
+            if (!this._im2colScratch || this._im2colScratch.length < needed) {
+              this._im2colScratch = new Float32Array(needed);
+            }
+            A = this._im2colScratch.subarray(0, needed);
+            A.fill(0);
             const kwCin = kW * Cin;
             let mIdx = 0;
             for (let oh = 0; oh < Hout; oh++) {
@@ -697,6 +746,9 @@
             }
           }
 
+          if (opts.fusedActivationFunction) {
+            this._applyActivation(out, opts.fusedActivationFunction);
+          }
           this.values[out0] = out;
           break;
         }
@@ -742,6 +794,9 @@
                 }
               }
             }
+          }
+          if (opts.fusedActivationFunction) {
+            this._applyActivation(out, opts.fusedActivationFunction);
           }
           this.values[out0] = out;
           break;

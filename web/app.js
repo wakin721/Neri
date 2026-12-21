@@ -1487,7 +1487,21 @@
           // Cache thumbnail in IndexedDB if within limit
           if (settings.keepResultsOnClose && settings.previewCacheLimitMb > 0 && !state.thumbnailsByPath.has(item.path)) {
             const thumbUrl = generateThumbnailDataUrl(imgEl, 360);
+            const limitBytes = settings.previewCacheLimitMb * 1024 * 1024;
+            if (!state._thumbnailBytes) {
+              state._thumbnailBytes = 0;
+              for (const existing of state.thumbnailsByPath.values()) {
+                state._thumbnailBytes += existing ? existing.length : 0;
+              }
+            }
             state.thumbnailsByPath.set(item.path, thumbUrl);
+            state._thumbnailBytes += thumbUrl.length;
+            while (state._thumbnailBytes > limitBytes && state.thumbnailsByPath.size > 1) {
+              const oldestKey = state.thumbnailsByPath.keys().next().value;
+              const oldestVal = state.thumbnailsByPath.get(oldestKey);
+              state.thumbnailsByPath.delete(oldestKey);
+              state._thumbnailBytes -= oldestVal ? oldestVal.length : 0;
+            }
             await idbPut('thumbnails', { path: item.path, dataUrl: thumbUrl });
           }
         }
@@ -2681,8 +2695,8 @@
     const ctx = canvas.getContext('2d');
     const w = (imgEl && (imgEl.naturalWidth || imgEl.width)) || item.width || 960;
     const h = (imgEl && (imgEl.naturalHeight || imgEl.height)) || item.height || 640;
-    canvas.width = w;
-    canvas.height = h;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
     canvas.style.transform = `scale(${state.zoom}) translate(${state.panX}px, ${state.panY}px)`;
 
     ctx.clearRect(0, 0, w, h);

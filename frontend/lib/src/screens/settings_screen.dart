@@ -760,9 +760,9 @@ class SettingsScreenState extends State<SettingsScreen> {
       if (plan.acceleration == modelAccelerationAuto ||
           plan.acceleration == modelAccelerationTensorrtFp16)
         '在支持的 NVIDIA 显卡上，将复用或在本机生成 Larch 和 DINOv3 引擎。'
-        '首次构建会从 NVIDIA、PyPI 和 MegaDetector 官方 GitHub 下载所需文件'
-        '（约 2 GB，含缺失的 Larch 权重），请预留至少 4 GiB 空间。'
-        '构建可能需要几分钟，失败时保留可用模型。',
+            '首次构建会从 NVIDIA、PyPI 和 MegaDetector 官方 GitHub 下载所需文件'
+            '（约 2 GB，含缺失的 Larch 权重），请预留至少 4 GiB 空间。'
+            '构建可能需要几分钟，失败时保留可用模型。',
     ].join('\n\n');
     final confirmed = await _confirmPythonInstallation(
       title: title,
@@ -1895,8 +1895,7 @@ class SettingsScreenState extends State<SettingsScreen> {
           ),
           _SettingsPanel(
             title: '模型加速选项',
-            subtitle:
-                '自动检测会分别为动物探测和 DINOv3 特征提取选择可用的加速引擎。',
+            subtitle: '自动检测会分别为动物探测和 DINOv3 特征提取选择可用的加速引擎。',
             icon: Icons.bolt_rounded,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.end,
@@ -4688,9 +4687,7 @@ class _SettingsMenuButton<T> extends StatelessWidget {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Flexible(
-                    child: OverflowMarquee(label),
-                  ),
+                  Flexible(child: OverflowMarquee(label)),
                   const SizedBox(width: 6),
                   Icon(
                     controller.isOpen
@@ -5729,13 +5726,13 @@ class _DebugFactRow extends StatelessWidget {
             const SizedBox(width: 5),
           ],
           Expanded(
-          child: SelectionArea(
-            child: OverflowMarquee(
-              value,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                fontWeight: FontWeight.w600,
+            child: SelectionArea(
+              child: OverflowMarquee(
+                value,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
               ),
-            ),
             ),
           ),
         ],
@@ -6498,6 +6495,7 @@ class _AboutLogo extends StatelessWidget {
   const _AboutLogo({required this.color});
 
   final Color color;
+  static File? _cachedLogoFile;
 
   @override
   Widget build(BuildContext context) {
@@ -6518,10 +6516,16 @@ class _AboutLogo extends StatelessWidget {
   }
 
   File _resolveLogoFile() {
+    final cached = _cachedLogoFile;
+    if (cached != null) return cached;
     final candidates = <File>[File('res/logo.png'), File('../res/logo.png')];
     for (final file in candidates) {
-      if (file.existsSync()) return file;
+      if (file.existsSync()) {
+        _cachedLogoFile = file;
+        return file;
+      }
     }
+    _cachedLogoFile = candidates.first;
     return candidates.first;
   }
 }
@@ -6555,14 +6559,18 @@ class _ColorSwatch extends StatelessWidget {
   final SeedColorOption option;
   final bool selected;
   final VoidCallback? onTap;
+  static final Map<(int, Brightness), ColorScheme> _previewSchemeCache = {};
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final preview = ColorScheme.fromSeed(
-      seedColor: option.color,
-      brightness: theme.brightness,
+    final preview = _previewSchemeCache.putIfAbsent(
+      (option.color.toARGB32(), theme.brightness),
+      () => ColorScheme.fromSeed(
+        seedColor: option.color,
+        brightness: theme.brightness,
+      ),
     );
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
 

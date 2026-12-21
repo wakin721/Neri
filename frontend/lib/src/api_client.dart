@@ -24,7 +24,11 @@ class NeriApiClient extends core.NeriApiClient {
     // Retire idle sockets before the local Uvicorn server's 5 s cutoff.
     final client =
         httpClient ??
-        IOClient(HttpClient()..idleTimeout = const Duration(seconds: 3));
+        IOClient(
+          HttpClient()
+            ..idleTimeout = const Duration(seconds: 3)
+            ..maxConnectionsPerHost = 12,
+        );
     return NeriApiClient._(client, baseUrl);
   }
 
