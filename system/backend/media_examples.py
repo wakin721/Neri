@@ -29,7 +29,8 @@ def _read_media_frame(event: dict[str, object]) -> np.ndarray:
         if not ok or frame is None:
             raise FileNotFoundError(f"无法读取例图视频帧: {source}")
         return frame
-    frame = cv2.imread(str(source))
+    raw = np.fromfile(str(source), dtype=np.uint8)
+    frame = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size else None
     if frame is None:
         raise FileNotFoundError(f"无法读取例图: {source}")
     return frame

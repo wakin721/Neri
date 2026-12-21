@@ -40,10 +40,11 @@ class DinoV3JobCache:
     def __init__(self, state_path: Path, job_id: str, signature: dict):
         self.path = self.path_for(state_path, job_id)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._wal_ready = False
         signature = json.dumps(
             {"version": self.VERSION, **signature}, sort_keys=True, ensure_ascii=False,
         )
-        with closing(sqlite3.connect(self.path)) as conn, conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute("CREATE TABLE IF NOT EXISTS metadata(signature TEXT NOT NULL)")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS photos("
@@ -58,6 +59,18 @@ class DinoV3JobCache:
                 conn.execute("DELETE FROM photos")
                 conn.execute("DELETE FROM metadata")
                 conn.execute("INSERT INTO metadata VALUES(?)", (signature,))
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path)
+        try:
+            if not self._wal_ready:
+                conn.execute("PRAGMA journal_mode=WAL")
+                self._wal_ready = True
+            conn.execute("PRAGMA synchronous=NORMAL")
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     @staticmethod
     def _validate(item, crops):
@@ -120,7 +133,7 @@ class DinoV3JobCache:
                              json.dumps(metadata), buffer.getvalue(), collector.image_digest(item.path, stamp)))
             except (OSError, ValueError, TypeError):
                 logger.warning("Cannot checkpoint DINOv3 photo %s", item.path, exc_info=True)
-        with closing(sqlite3.connect(self.path)) as conn, conn:
+        with closing(self._connect()) as conn, conn:
             conn.executemany(
                 "INSERT OR REPLACE INTO photos(path,stamp,result,crops,features,content_digest) VALUES(?,?,?,?,?,?)", rows,
             )
@@ -130,14 +143,21 @@ class DinoV3JobCache:
 
         restored = []
         invalid = []
-        with closing(sqlite3.connect(self.path)) as conn:
-            for index, path in enumerate(files):
+        keys = [_path_key(path) for path in files]
+        rows_by_key = {}
+        with closing(self._connect()) as conn:
+            for begin in range(0, len(keys), 500):
+                chunk = keys[begin:begin + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"SELECT path,stamp,result,crops,features,content_digest FROM photos WHERE path IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    rows_by_key[row[0]] = row[1:]
+            for index, (path, key) in enumerate(zip(files, keys)):
                 if progress_fn is not None:
                     progress_fn(index, len(files))
-                key = _path_key(path)
-                row = conn.execute(
-                    "SELECT stamp,result,crops,features,content_digest FROM photos WHERE path=?", (key,),
-                ).fetchone()
+                row = rows_by_key.get(key)
                 if row is None:
                     continue
                 try:

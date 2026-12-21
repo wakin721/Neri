@@ -247,11 +247,15 @@ def _connect():
     root.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(root / "dinov3_learning.sqlite3"), timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS samples(
           model TEXT NOT NULL, observation TEXT NOT NULL, data TEXT NOT NULL,
           operation TEXT NOT NULL, applied INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY(model, observation));
+        CREATE INDEX IF NOT EXISTS idx_samples_model_file_path
+          ON samples(model, json_extract(data, '$.file_path'));
         CREATE TABLE IF NOT EXISTS operations(
           model TEXT NOT NULL, observation TEXT NOT NULL, operation TEXT NOT NULL,
           previous TEXT, PRIMARY KEY(model, observation, operation));

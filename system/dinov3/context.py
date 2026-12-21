@@ -238,6 +238,7 @@ class FastCausalHistoryIndex:
 
         self._sequence_ranks: dict[tuple[str, str], bytes] = {}
         self._camera_sequences: dict[str, dict[str, _HistorySequence]] = {}
+        self._camera_seq_index: dict[str, tuple[list[str], list[float], list[float]]] = {}
         for camera, indices in self._by_camera.items():
             rows_by_sequence: dict[str, list[int]] = {}
             for index in indices:
@@ -245,10 +246,22 @@ class FastCausalHistoryIndex:
                 rows_by_sequence.setdefault(key[1], []).append(index)
                 if key not in self._sequence_ranks:
                     self._sequence_ranks[key] = self._rank(*key)
-            self._camera_sequences[camera] = {
+            seq_map = {
                 seq: _HistorySequence(rows, history_times, self._ranks, self.identities)
                 for seq, rows in rows_by_sequence.items()
             }
+            self._camera_sequences[camera] = seq_map
+            ordered_seqs = sorted(seq_map.items(), key=lambda pair: pair[1].times[0])
+            seq_names = [seq for seq, _ in ordered_seqs]
+            seq_starts = [sequence.times[0] for _, sequence in ordered_seqs]
+            prefix_max_ends: list[float] = []
+            running_max = -float("inf")
+            for _, sequence in ordered_seqs:
+                end = sequence.times[-1]
+                if end > running_max:
+                    running_max = end
+                prefix_max_ends.append(running_max)
+            self._camera_seq_index[camera] = (seq_names, seq_starts, prefix_max_ends)
 
     def _rank(self, *parts: Any) -> bytes:
         return hashlib.sha256(repr((self.config.seed, parts)).encode("utf-8")).digest()
@@ -282,23 +295,33 @@ class FastCausalHistoryIndex:
             return selected
 
         ordered = []
-        for seq, sequence in sequences.items():
-            if seq == query_sequence:
-                continue
-            start = bisect_left(sequence.times, earliest)
-            stop = bisect_left(sequence.times, query_time)
-            if start == stop:
-                continue
-            # Preserve chronological insertion order even in the unlikely case
-            # of equal sequence ranks. Only aliases of the query affect it.
-            first = start
-            while first < stop and not self.identities[query].isdisjoint(
-                self.identities[sequence.rows[first]]
-            ):
-                first += 1
-            if first < stop:
-                row = sequence.rows[first]
-                ordered.append((self._sequence_ranks[camera, seq], self.history_times[row], row, seq, start, stop))
+        seq_index = self._camera_seq_index.get(camera)
+        if seq_index is not None:
+            seq_names, seq_starts, prefix_max_ends = seq_index
+            hi = bisect_left(seq_starts, query_time)
+            for pos in range(hi - 1, -1, -1):
+                if prefix_max_ends[pos] < earliest:
+                    break
+                seq = seq_names[pos]
+                if seq == query_sequence:
+                    continue
+                sequence = sequences[seq]
+                if sequence.times[-1] < earliest:
+                    continue
+                start = bisect_left(sequence.times, earliest)
+                stop = bisect_left(sequence.times, query_time)
+                if start == stop:
+                    continue
+                # Preserve chronological insertion order even in the unlikely case
+                # of equal sequence ranks. Only aliases of the query affect it.
+                first = start
+                while first < stop and not self.identities[query].isdisjoint(
+                    self.identities[sequence.rows[first]]
+                ):
+                    first += 1
+                if first < stop:
+                    row = sequence.rows[first]
+                    ordered.append((self._sequence_ranks[camera, seq], self.history_times[row], row, seq, start, stop))
         heapify(ordered)
         while ordered and len(selected) < config.max_history:
             _, _, _, seq, start, stop = heappop(ordered)

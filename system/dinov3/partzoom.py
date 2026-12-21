@@ -59,6 +59,30 @@ def _preprocess_part_nhwc(images, gate_version):
     return np.ascontiguousarray((pixels - mean) / std, dtype=np.float32)
 
 
+_PATCH_EDGES_LO = np.arange(14) * 16
+_PATCH_EDGES_HI = np.arange(1, 15) * 16
+
+
+def _analytical_valid_mask(orig_w: int, orig_h: int) -> np.ndarray:
+    """Compute the exact 14x14 valid-patch mask matching PIL ImageOps.pad(..., NEAREST)."""
+    x0, y0, x1, y1 = 0, 0, SIDE, SIDE
+    im_ratio = orig_w / orig_h
+    if im_ratio != 1.0:
+        if im_ratio > 1.0:
+            new_h = max(1, round(orig_h / orig_w * SIDE))
+            if new_h != SIDE:
+                y0 = round((SIDE - new_h) * 0.5)
+                y1 = y0 + new_h
+        else:
+            new_w = max(1, round(orig_w / orig_h * SIDE))
+            if new_w != SIDE:
+                x0 = round((SIDE - new_w) * 0.5)
+                x1 = x0 + new_w
+    col_hits = np.maximum(0, np.minimum(_PATCH_EDGES_HI, x1) - np.maximum(_PATCH_EDGES_LO, x0))
+    row_hits = np.maximum(0, np.minimum(_PATCH_EDGES_HI, y1) - np.maximum(_PATCH_EDGES_LO, y0))
+    return (row_hits[:, None] * col_hits[None, :]) >= 128
+
+
 def _extract_part_crops(images, probs, gate_version):
     zooms, visibility, sharp = [], [], []
     for im, prob in zip(images, probs):
@@ -77,15 +101,7 @@ def _extract_part_crops(images, probs, gate_version):
                 -max(sharp_value, 1e-4) if is_dark else max(sharp_value, 1e-4)
             )
         sharp.append(sharp_value)
-        valid = np.asarray(
-            ImageOps.pad(
-                Image.new("L", im.size, 255),
-                (SIDE, SIDE),
-                method=Image.Resampling.NEAREST,
-                color=0,
-            )
-        )
-        valid = valid.reshape(14, 16, 14, 16).mean((1, 3)) >= 127.5
+        valid = _analytical_valid_mask(*im.size)
         p = np.asarray(prob, dtype=np.float32).reshape(14, 14, 6)
         row = [1.0]
         foreground = im

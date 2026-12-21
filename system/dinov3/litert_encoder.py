@@ -99,17 +99,6 @@ class LiteRtDinoV3Encoder:
         # Detector preferences do not override the calibrated float32 CPU encoder.
         pass
 
-    def _target_batch(self, actual: int) -> int:
-        if (
-            self._allocated_batch is not None
-            and actual <= self._allocated_batch <= actual * 2
-        ):
-            return self._allocated_batch
-        bucket = 1
-        while bucket < actual and bucket < self.batch_size:
-            bucket *= 2
-        return min(bucket, self.batch_size)
-
     def _ensure_batch(self, batch: int) -> None:
         if self._allocated_batch != batch:
             self.interpreter.resize_tensor_input(
@@ -174,26 +163,15 @@ class LiteRtDinoV3Encoder:
         with self._lock:
             for begin in range(0, len(batch), self.batch_size):
                 chunk = np.ascontiguousarray(batch[begin : begin + self.batch_size], dtype=np.float32)
-                actual = len(chunk)
-                target = self._target_batch(actual)
-                self._ensure_batch(target)
-                if actual < target:
-                    pad = np.repeat(chunk[-1:], target - actual, axis=0)
-                    input_chunk = np.ascontiguousarray(
-                        np.concatenate([chunk, pad], axis=0), dtype=np.float32
-                    )
-                else:
-                    input_chunk = chunk
-                self.interpreter.set_tensor(self._input_index, input_chunk)
+                self._ensure_batch(len(chunk))
+                self.interpreter.set_tensor(self._input_index, chunk)
                 self.interpreter.invoke()
-                raw_values = np.asarray(self.interpreter.get_tensor(self._output_index))
+                values = np.asarray(self.interpreter.get_tensor(self._output_index)).copy()
                 if (
-                    raw_values.dtype != np.float32
-                    or raw_values.shape != (target, FEATURE_DIM)
+                    values.dtype != np.float32
+                    or values.shape != (len(chunk), FEATURE_DIM)
+                    or not bool(np.isfinite(values).all())
                 ):
-                    raise ValueError("DINOv3 LiteRT returned invalid CLS features")
-                values = raw_values[:actual].copy()
-                if not bool(np.isfinite(values).all()):
                     raise ValueError("DINOv3 LiteRT returned invalid CLS features")
                 norms = np.linalg.norm(values, axis=1)
                 if not bool(np.isfinite(norms).all()):
@@ -205,14 +183,12 @@ class LiteRtDinoV3Encoder:
                 # TFLite graph already includes L2_NORMALIZATION; preserve exact FP32 outputs.
                 output.append(values)
                 if with_patches:
-                    raw_grid = self.interpreter.get_tensor(self._patch_index)
+                    grid = self.interpreter.get_tensor(self._patch_index)
                     if (
-                        raw_grid.dtype != np.float32
-                        or raw_grid.shape != (target, 196, FEATURE_DIM)
+                        grid.dtype != np.float32
+                        or grid.shape != (len(chunk), 196, FEATURE_DIM)
+                        or not bool(np.isfinite(grid).all())
                     ):
-                        raise ValueError("DINOv3 LiteRT returned invalid patch tokens")
-                    grid = raw_grid[:actual]
-                    if not bool(np.isfinite(grid).all()):
                         raise ValueError("DINOv3 LiteRT returned invalid patch tokens")
                     patches.append(grid.copy())
         cls = np.concatenate(output, axis=0)

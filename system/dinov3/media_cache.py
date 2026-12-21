@@ -333,6 +333,9 @@ class DinoV3VideoCache:
         )
         self._initialize_db()
 
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.path)
+
     @staticmethod
     def _create_schema(conn: sqlite3.Connection) -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS metadata(signature TEXT NOT NULL)")
@@ -378,13 +381,13 @@ class DinoV3VideoCache:
     def _rebuild_cache_file(self) -> None:
         self._remove_cache_files(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as conn, conn:
+        with closing(self._connect()) as conn, conn:
             self._create_schema(conn)
             conn.execute("INSERT INTO metadata VALUES(?)", (self._signature,))
 
     def _initialize_db(self) -> None:
         try:
-            with closing(sqlite3.connect(self.path)) as conn:
+            with closing(self._connect()) as conn:
                 master_rows = conn.execute(
                     "SELECT name, type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
                 ).fetchall()
@@ -458,7 +461,7 @@ class DinoV3VideoCache:
 
         for attempt in range(2):
             try:
-                with closing(sqlite3.connect(self.path)) as conn:
+                with closing(self._connect()) as conn:
                     if not self._has_valid_schema(conn):
                         raise sqlite3.DatabaseError("Invalid or corrupt video cache schema")
                     sig_rows = conn.execute("SELECT signature FROM metadata").fetchall()
@@ -497,7 +500,7 @@ class DinoV3VideoCache:
         total = len(paths)
 
         try:
-            with closing(sqlite3.connect(self.path)) as conn:
+            with closing(self._connect()) as conn:
                 if not self._has_valid_schema(conn) or not self._quick_check_ok(conn):
                     raise sqlite3.DatabaseError("Invalid or corrupt video cache schema")
                 sig_rows = conn.execute("SELECT signature FROM metadata").fetchall()
@@ -508,13 +511,33 @@ class DinoV3VideoCache:
                         progress_fn(total, total)
                     return {}
 
-                for idx, path in enumerate(paths):
+                keys = [_path_key(path) for path in paths]
+                video_rows_by_key: dict[str, tuple[Any, ...]] = {}
+                for begin in range(0, len(keys), 500):
+                    chunk = keys[begin:begin + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        f"SELECT path, stamp, item, info FROM videos WHERE path IN ({placeholders})",
+                        chunk,
+                    ).fetchall():
+                        video_rows_by_key[row[0]] = row[1:]
+
+                matched_keys = list(video_rows_by_key.keys())
+                frames_by_key: dict[str, list[tuple[Any, ...]]] = {}
+                for begin in range(0, len(matched_keys), 500):
+                    chunk = matched_keys[begin:begin + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        "SELECT path, frame_order, frame_index, data, crops, features "
+                        f"FROM video_frames WHERE path IN ({placeholders}) ORDER BY path, frame_order ASC",
+                        chunk,
+                    ).fetchall():
+                        frames_by_key.setdefault(row[0], []).append(row[1:])
+
+                for idx, (path, key) in enumerate(zip(paths, keys)):
                     if progress_fn is not None:
                         progress_fn(idx, total)
-                    key = _path_key(path)
-                    video_row = conn.execute(
-                        "SELECT stamp, item, info FROM videos WHERE path=?", (key,),
-                    ).fetchone()
+                    video_row = video_rows_by_key.get(key)
                     if video_row is None:
                         continue
                     try:
@@ -528,11 +551,7 @@ class DinoV3VideoCache:
                         if info is None:
                             raise ValueError("Invalid cached video info")
 
-                        frame_rows = conn.execute(
-                            "SELECT frame_order, frame_index, data, crops, features "
-                            "FROM video_frames WHERE path=? ORDER BY frame_order ASC",
-                            (key,),
-                        ).fetchall()
+                        frame_rows = frames_by_key.get(key, [])
                         decoded_frames = []
                         for frame_order, frame_index, data_json, crops_json, features_blob in frame_rows:
                             data = json.loads(data_json)

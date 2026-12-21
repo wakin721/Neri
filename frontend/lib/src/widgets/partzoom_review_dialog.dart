@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -38,7 +39,22 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
   final excluded = <String>{};
   final confirmed = <String, String>{};
   final excludedFrames = <String>{};
-  final images = <String, Future<Uint8List>>{};
+  static const int _maxCachedImages = 64;
+  final LinkedHashMap<String, Future<Uint8List>> images = LinkedHashMap();
+
+  Future<Uint8List> _loadCachedImage(String id) {
+    final existing = images.remove(id);
+    if (existing != null) {
+      images[id] = existing;
+      return existing;
+    }
+    final created = widget.loadImage(id);
+    images[id] = created;
+    while (images.length > _maxCachedImages) {
+      images.remove(images.keys.first);
+    }
+    return created;
+  }
   final frameIndex = <String, int>{};
   final groups = <String, List<ClusterReviewFrame>>{};
   final species = TextEditingController();
@@ -214,10 +230,7 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
                                   12,
                                 ),
                                 child: FutureBuilder<Uint8List>(
-                                  future: images.putIfAbsent(
-                                    frame.id,
-                                    () => widget.loadImage(frame.id),
-                                  ),
+                                  future: _loadCachedImage(frame.id),
                                   builder: (context, snapshot) => Column(
                                     crossAxisAlignment:
                                         CrossAxisAlignment.stretch,
@@ -231,6 +244,12 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
                                             child: Image.memory(
                                               snapshot.data!,
                                               height: 140,
+                                              cacheHeight: (140 *
+                                                      MediaQuery.devicePixelRatioOf(
+                                                        context,
+                                                      ))
+                                                  .round()
+                                                  .clamp(64, 1024),
                                               fit: BoxFit.contain,
                                             ),
                                           ),

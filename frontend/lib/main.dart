@@ -25,6 +25,9 @@ void main(List<String> args) {
   runZonedGuarded(
     () async {
       WidgetsFlutterBinding.ensureInitialized();
+      if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+        PaintingBinding.instance.imageCache.maximumSizeBytes = 256 * 1024 * 1024;
+      }
       CrashReporter.initialize();
       if (args.contains(CrashWatchdog.crashReportModeArg)) {
         await _runCrashReportMode(await _loadThemeSettings());

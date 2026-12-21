@@ -1665,6 +1665,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       (bucket) => bucket.key == _selectedBucketKey,
     );
     final selectedPhotoIndex = _selectedPhotoRowIndex(visibleRows);
+    final selectedGroupSignatures = _computeSelectedGroupSignatures();
     final speciesRatio = switch (_activeList) {
       _ValidationListFocus.species => 0.66,
       _ValidationListFocus.photos => 0.34,
@@ -1922,10 +1923,16 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                     key: ValueKey(_selectedBucketKey),
                     items: visibleRows,
                     selectedIndex: selectedPhotoIndex,
-                    isSelected: (_, row) => _isRowSelected(row),
+                    isSelected: (_, row) => _isRowSelected(
+                      row,
+                      selectedGroupSignatures: selectedGroupSignatures,
+                    ),
                     padding: const EdgeInsets.symmetric(vertical: 6),
                     leadingBuilder: (row) {
-                      final selected = _isRowSelected(row);
+                      final selected = _isRowSelected(
+                        row,
+                        selectedGroupSignatures: selectedGroupSignatures,
+                      );
                       return Icon(
                         row.isGroupHeader
                             ? Icons.folder_copy_rounded
@@ -1955,7 +1962,10 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                       );
                     },
                     trailingBuilder: (row) {
-                      final selected = _isRowSelected(row);
+                      final selected = _isRowSelected(
+                        row,
+                        selectedGroupSignatures: selectedGroupSignatures,
+                      );
                       final hasError = row.isGroupHeader
                           ? row.group.items.any(
                               (candidate) => candidate.error != null,
@@ -8619,11 +8629,23 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       );
       if (headerIndex >= 0) return headerIndex;
     }
-    return rows.indexWhere(_isRowSelected);
+    final selectedGroupSignatures = _computeSelectedGroupSignatures();
+    return rows.indexWhere(
+      (row) => _isRowSelected(
+        row,
+        selectedGroupSignatures: selectedGroupSignatures,
+      ),
+    );
   }
 
   bool _hasVisibleSelection(List<_ValidationFileRow> rows) {
-    return rows.any(_isRowSelected);
+    final selectedGroupSignatures = _computeSelectedGroupSignatures();
+    return rows.any(
+      (row) => _isRowSelected(
+        row,
+        selectedGroupSignatures: selectedGroupSignatures,
+      ),
+    );
   }
 
   void _applyRowSelection(_ValidationFileRow row) {
@@ -8646,11 +8668,23 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       final selectedItem = _itemByPath(_selectedPath!);
       if (selectedItem != null) return selectedItem;
     }
+    final selectedGroupSignatures = _computeSelectedGroupSignatures();
     for (final row in rows) {
-      if (!row.isGroupHeader && _isRowSelected(row)) return row.item;
+      if (!row.isGroupHeader &&
+          _isRowSelected(
+            row,
+            selectedGroupSignatures: selectedGroupSignatures,
+          )) {
+        return row.item;
+      }
     }
     for (final row in rows) {
-      if (_isRowSelected(row)) return row.item;
+      if (_isRowSelected(
+        row,
+        selectedGroupSignatures: selectedGroupSignatures,
+      )) {
+        return row.item;
+      }
     }
     return rows.first.item;
   }
@@ -8659,14 +8693,19 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     return _bucketCacheItemByPath[path];
   }
 
-  bool _isRowSelected(_ValidationFileRow row) {
+  bool _isRowSelected(
+    _ValidationFileRow row, {
+    Set<String>? selectedGroupSignatures,
+  }) {
     if (row.isGroupHeader) {
       final groupHasActivePath =
           _selectedPath != null &&
           _groupSignatureForPath(_selectedPath) == row.group.signature;
-      final groupHasSelectedPath = _selectedPaths.any(
-        (path) => _groupSignatureForPath(path) == row.group.signature,
-      );
+      final groupHasSelectedPath = selectedGroupSignatures != null
+          ? selectedGroupSignatures.contains(row.group.signature)
+          : _selectedPaths.any(
+              (path) => _groupSignatureForPath(path) == row.group.signature,
+            );
       if (!row.groupExpanded) {
         return groupHasActivePath || groupHasSelectedPath;
       }
@@ -8676,6 +8715,15 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     }
     return row.item.path == _selectedPath ||
         _selectedPaths.contains(row.item.path);
+  }
+
+  Set<String> _computeSelectedGroupSignatures() {
+    final signatures = <String>{};
+    for (final path in _selectedPaths) {
+      final signature = _groupSignatureForPath(path);
+      if (signature != null) signatures.add(signature);
+    }
+    return signatures;
   }
 }
 
@@ -8824,15 +8872,17 @@ class _SpeciesBucket {
     return 4;
   }
 
+  static final RegExp _clusterNumberPattern = RegExp(r'簇(?:\s*#)?(\d+)');
+  static final RegExp _clusterPrefixSplitter = RegExp('拒识簇 #|拒识（簇');
+
   static int compare(_SpeciesBucket a, _SpeciesBucket b) {
     final priority = a._sortPriority.compareTo(b._sortPriority);
     if (priority != 0) return priority;
-    final pattern = RegExp(r'簇(?:\s*#)?(\d+)');
-    final aNumbers = pattern
+    final aNumbers = _clusterNumberPattern
         .allMatches(a.species)
         .map((m) => int.parse(m[1]!))
         .toList();
-    final bNumbers = pattern
+    final bNumbers = _clusterNumberPattern
         .allMatches(b.species)
         .map((m) => int.parse(m[1]!))
         .toList();
@@ -8846,8 +8896,8 @@ class _SpeciesBucket {
     }
     if (a.clusterNumber != null &&
         b.clusterNumber != null &&
-        a.species.split(RegExp('拒识簇 #|拒识（簇')).first ==
-            b.species.split(RegExp('拒识簇 #|拒识（簇')).first) {
+        a.species.split(_clusterPrefixSplitter).first ==
+            b.species.split(_clusterPrefixSplitter).first) {
       final cluster = a.clusterNumber!.compareTo(b.clusterNumber!);
       if (cluster != 0) return cluster;
     }

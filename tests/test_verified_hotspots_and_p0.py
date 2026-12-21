@@ -376,7 +376,7 @@ def test_tracked_video_oversized_crop_does_not_zero_remaining(tmp_path, monkeypa
     assert seen_tracks[small_key] is True
 
 
-def test_litert_encoder_reuses_batch_bucket_and_slices_cls_and_patches(tmp_path):
+def test_litert_encoder_sizes_tail_batch_natively_without_padding(tmp_path):
     class FakePatchInterpreter(FakeEncoderInterpreter):
         def __init__(self):
             super().__init__()
@@ -413,14 +413,14 @@ def test_litert_encoder_reuses_batch_bucket_and_slices_cls_and_patches(tmp_path)
     cls, patches = enc.encode_with_patches(batch)
     assert cls.shape == (6, FEATURE_DIM)
     assert patches.shape == (6, 196, FEATURE_DIM)
-    assert fake.resized_batches == [1, 8]
-    # Tail batch of 3 reuses 8? No, 8 > 3 * 2, so it picks bucket 4.
+    assert fake.resized_batches == [1, 6]
+    # Tail batch of 3 resizes directly to 3 (avoiding wasted ViT FLOPs on dummy padded frames).
     cls3, patches3 = enc.encode_with_patches(batch[:3])
     assert cls3.shape == (3, FEATURE_DIM)
     assert patches3.shape == (3, 196, FEATURE_DIM)
     np.testing.assert_array_equal(cls3, cls[:3])
     np.testing.assert_array_equal(patches3, patches[:3])
-    assert fake.resized_batches == [1, 8, 4]
+    assert fake.resized_batches == [1, 6, 3]
 
 
 def test_duplicate_recommender_preserves_transaction_and_fits_once(tmp_path, monkeypatch):
@@ -696,6 +696,281 @@ def test_update_settings_reuses_gpu_probe_for_quick_mark_only(monkeypatch):
     # Non-preference update clears cache and re-probes.
     main_core_legacy.update_settings(SimpleNamespace(settings={"model_acceleration": "pytorch"}))
     assert probe_calls == 2
+
+
+def test_job_cache_wal_and_batched_restore(tmp_path):
+    from system.backend.models import DetectionItem
+    from system.dinov3.job_cache import DinoV3JobCache, file_stamp
+    from system.dinov3.processor import DinoV3CropCollector
+
+    state_path = tmp_path / "state.json"
+    cache = DinoV3JobCache(state_path, "job-wal-1", {"model": "test"})
+    with closing(cache._connect()) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert mode.lower() == "wal"
+
+    files = []
+    items = []
+    for i in range(5):
+        img = tmp_path / f"p{i}.jpg"
+        _write_image(img, 80 + i * 10)
+        files.append(img)
+        items.append(
+            DetectionItem(
+                path=str(img),
+                filename=img.name,
+                file_type="image",
+                species=[],
+                counts=[],
+                detection_data={
+                    "物种名称": "空",
+                    "物种数量": "空",
+                    "检测框": [],
+                    "detection_completed": True,
+                    "detection_box_count": 0,
+                    "detection_box_indices": [],
+                },
+            )
+        )
+    collector = DinoV3CropCollector()
+    stamps = {str(img): file_stamp(img) for img in files}
+    cache.save_batch(items, collector, stamps)
+    restored_collector = DinoV3CropCollector()
+    restored = cache.restore(files, restored_collector)
+    assert [Path(item.path) for item in restored] == files
+    assert file_stamp(files[0])
+
+
+def test_video_cache_batched_restore(tmp_path):
+    from system.backend.models import DetectionItem
+    from system.dinov3.media_cache import DinoV3VideoCache
+    from system.dinov3.job_cache import file_stamp
+
+    state_path = tmp_path / "state.json"
+    cache = DinoV3VideoCache(state_path, "vid-wal-1", {"model": "test"})
+
+    videos = []
+    for i in range(3):
+        vid = tmp_path / f"v{i}.mp4"
+        vid.write_bytes(f"video-{i}".encode())
+        videos.append(vid)
+        item = DetectionItem(
+            path=str(vid),
+            filename=vid.name,
+            file_type="video",
+            species=[],
+            counts=[],
+            detection_data={"物种名称": "空", "物种数量": "空", "检测框": []},
+        )
+        info = {"frame_points": [0], "total_frames": 10, "fps": 10.0}
+        frames = [(0, 0, {"检测框": [], "detection_completed": True, "detection_box_count": 0, "detection_box_indices": []}, [])]
+        assert cache.save(item, frames, info, file_stamp(vid)) is True
+    restored = cache.restore(videos)
+    assert set(restored.keys()) == {str(v) for v in videos}
+
+
+def test_learning_connect_wal_and_file_path_index(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "learning_state"))
+    with closing(learning._connect()) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode.lower() == "wal"
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT observation,data FROM samples "
+            "WHERE model=? AND json_extract(data,'$.file_path')=?",
+            ("m1", "a.jpg"),
+        ).fetchall()
+    plan_text = " ".join(str(row[-1]) for row in plan)
+    assert "idx_samples_model_file_path" in plan_text
+
+
+def test_cluster_images_cache_hit_and_invalidation(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from system.backend import cluster_images
+    from system.detection_db import init_db, upsert_detections_bulk
+    from system.dinov3.observation_support import make_dinov3_observation_id
+
+    cluster_images.clear_review_image_cache()
+    media = tmp_path / "frame.jpg"
+    media.write_bytes(b"img-v1")
+    oid = make_dinov3_observation_id(media, 0, [0.1, 0.1, 0.6, 0.6])
+    db = tmp_path / "detections.db"
+    init_db(str(db))
+    upsert_detections_bulk(
+        str(db),
+        [(media.stem, media.name, {"检测框": [{"物种": "赤狐", "边界框": [0.1, 0.1, 0.6, 0.6], "observation_id": oid}]})],
+    )
+    calls = 0
+
+    def fake_read(_event):
+        nonlocal calls
+        calls += 1
+        return np.full((120, 160, 3), 200, dtype=np.uint8)
+
+    monkeypatch.setattr("system.backend.media_examples._read_media_frame", fake_read)
+    app = FastAPI()
+    app.include_router(cluster_images.router)
+    with TestClient(app) as client:
+        r1 = client.get(f"/api/dino/feedback/observations/{oid}/review-image")
+        r2 = client.get(f"/api/dino/feedback/observations/{oid}/review-image")
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert r1.content == r2.content
+        assert calls == 1
+        # Updating media bytes invalidates cached preview.
+        media.write_bytes(b"img-v2-longer")
+        r3 = client.get(f"/api/dino/feedback/observations/{oid}/review-image")
+        assert r3.status_code == 200
+        assert calls == 2
+
+
+def test_media_examples_reads_chinese_path(tmp_path):
+    from system.backend.media_examples import _read_media_frame
+
+    folder = tmp_path / "测试中文路径"
+    folder.mkdir()
+    photo = folder / "赤狐样本.jpg"
+    _write_image(photo, 140)
+    frame = _read_media_frame({"source_path": str(photo)})
+    assert frame is not None and frame.shape[2] == 3
+
+
+def test_within_reference_updater_bank_cache_and_score_cpu_parity():
+    from system.dinov3.model import WithinReferenceUpdater, score_cpu, unit
+
+    rng = np.random.default_rng(123)
+    dim = 16
+    updater = WithinReferenceUpdater(np.zeros(dim), np.eye(dim))
+    feats = rng.normal(size=(12, dim)).astype(np.float32)
+    labels = ["A"] * 6 + ["B"] * 6
+    cams = [f"c{i % 5}" for i in range(12)]
+    seqs = [f"s{i}" for i in range(12)]
+    updater.append(feats[:6], labels[:6], cams[:6], seqs[:6])
+    b1 = updater.bank()
+    b2 = updater.bank()
+    assert b1[0] is b2[0]
+    updater.append(feats[6:], labels[6:], cams[6:], seqs[6:])
+    b3 = updater.bank()
+    assert b3[0] is not b1[0]
+    assert b3[0].shape[0] == 12
+
+    query = unit(rng.normal(size=(5, dim)).astype(np.float32))
+    actual = score_cpu(query, b3[0], b3[1], b3[2], ["A", "B"])
+    # Compare with explicit sort reference.
+    expected_cols = []
+    for label in ["A", "B"]:
+        mask = b3[1] == label
+        b = b3[0][mask]
+        cam = b3[2][mask]
+        sim = query @ b.T
+        pooled = np.column_stack([sim[:, cam == c].max(axis=1) for c in np.unique(cam)])
+        k = min(3, pooled.shape[1])
+        local = np.sort(pooled, axis=1)[:, -k:].mean(axis=1)
+        center = unit(b.mean(axis=0, keepdims=True))[0]
+        expected_cols.append(0.5 * local + 0.5 * (query @ center))
+    np.testing.assert_allclose(actual, np.column_stack(expected_cols), atol=1e-12)
+
+
+def test_fast_causal_history_index_matches_full_scan():
+    from bisect import bisect_left
+    from heapq import heapify, heappop
+    from system.dinov3.context import HistoryConfig, FastCausalHistoryIndex
+
+    rng = np.random.default_rng(77)
+    base = 1_700_000_000.0
+    records = []
+    for seq_idx in range(150):
+        t = base + seq_idx * 86400.0 + float(rng.integers(0, 3600))
+        for offset in (0.0, 5.0):
+            records.append({
+                "camera_id": "cam1",
+                "sequence": f"seq-{seq_idx}",
+                "captured_at": datetime.fromtimestamp(t + offset, tz=timezone.utc).isoformat(),
+                "content_id": f"cid-{seq_idx}-{int(offset)}",
+            })
+    cfg = HistoryConfig(days=7.0, max_history=16, short_term=4, seed=42)
+    index = FastCausalHistoryIndex(records, config=cfg)
+    actual = index.build().indices
+    assert int((actual >= 0).sum()) > 1000
+
+    # Brute-force reference matching original _select logic.
+    expected_rows = []
+    for q in range(len(records)):
+        if index.times[q] is None:
+            expected_rows.append([])
+            continue
+        cam, qseq, qtime = index.cameras[q], index.sequences[q], index.times[q]
+        earliest = qtime - cfg.days * 86400
+        seqs = index._camera_sequences[cam]
+        seen = set(index.identities[q])
+        selected = []
+        short_limit = min(cfg.short_term, cfg.max_history)
+        ss = seqs.get(qseq)
+        if short_limit and ss is not None:
+            s = bisect_left(ss.times, earliest)
+            e = bisect_left(ss.times, qtime)
+            for p in range(e - 1, s - 1, -1):
+                idx = ss.rows[p]
+                if seen.isdisjoint(index.identities[idx]):
+                    selected.append(idx)
+                    seen.update(index.identities[idx])
+                    if len(selected) == short_limit:
+                        break
+        if len(selected) < cfg.max_history:
+            ordered = []
+            for seq, sequence in seqs.items():
+                if seq == qseq:
+                    continue
+                s = bisect_left(sequence.times, earliest)
+                e = bisect_left(sequence.times, qtime)
+                if s == e:
+                    continue
+                first = s
+                while first < e and not index.identities[q].isdisjoint(index.identities[sequence.rows[first]]):
+                    first += 1
+                if first < e:
+                    row = sequence.rows[first]
+                    ordered.append((index._sequence_ranks[cam, seq], index.history_times[row], row, seq, s, e))
+            heapify(ordered)
+            while ordered and len(selected) < cfg.max_history:
+                _, _, _, seq, s, e = heappop(ordered)
+                idx = seqs[seq].best(s, e, seen)
+                if idx is not None:
+                    selected.append(idx)
+                    seen.update(index.identities[idx])
+        expected_rows.append(selected)
+    expected = np.full_like(actual, -1)
+    for r, vals in enumerate(expected_rows):
+        if vals:
+            expected[r, :len(vals)] = vals
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("w,h", [
+    (224, 224), (100, 100), (400, 400),
+    (640, 480), (480, 640), (1920, 1080), (1080, 1920),
+    (300, 50), (50, 300), (1000, 7), (7, 1000),
+    (123, 77), (77, 123), (333, 221), (221, 333),
+    (17, 19), (19, 17), (1, 1), (5, 224), (224, 5),
+])
+def test_partzoom_analytical_valid_mask_matches_pil_pad(w, h):
+    from PIL import ImageOps
+    from system.dinov3.partzoom import SIDE, _analytical_valid_mask
+
+    pil_mask = (
+        np.asarray(
+            ImageOps.pad(
+                Image.new("L", (w, h), 255),
+                (SIDE, SIDE),
+                method=Image.Resampling.NEAREST,
+                color=0,
+            )
+        )
+        .reshape(14, 16, 14, 16)
+        .mean((1, 3))
+        >= 127.5
+    )
+    fast_mask = _analytical_valid_mask(w, h)
+    np.testing.assert_array_equal(fast_mask, pil_mask)
 
 
 def test_photo_memory_guard_estimate_thread_safe(tmp_path):

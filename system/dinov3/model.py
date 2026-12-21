@@ -56,6 +56,7 @@ class WithinReferenceUpdater:
         if self.transform.ndim != 2 or self.transform.shape[0] != self.origin.shape[0]:
             raise ValueError("transform must be a 2D matrix matching origin dimension")
         self.groups: Dict[Tuple[str, str, str], Tuple[int, np.ndarray]] = {}
+        self._bank_cache: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
 
     def append(
         self,
@@ -80,22 +81,29 @@ class WithinReferenceUpdater:
                 self.groups[key] = (count + 1, total + x.astype(np.float64))
             else:
                 self.groups[key] = (1, x.astype(np.float64).copy())
+        self._bank_cache = None
 
     def bank(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Compute whitened event centroids, event labels, and event cameras."""
+        if self._bank_cache is not None:
+            return self._bank_cache
         keys = sorted(self.groups)
         if not keys:
             dim = self.origin.shape[0]
-            return (
+            result = (
                 np.empty((0, dim), dtype=np.float64),
                 np.empty(0, dtype=str),
                 np.empty(0, dtype=str),
             )
+            self._bank_cache = result
+            return result
         events = unit(np.stack([self.groups[k][1] / self.groups[k][0] for k in keys]))
         whitened = unit((events - self.origin) @ self.transform)
         event_labels = np.asarray([k[0] for k in keys], dtype=str)
         event_cameras = np.asarray([k[1] for k in keys], dtype=str)
-        return whitened, event_labels, event_cameras
+        result = (whitened, event_labels, event_cameras)
+        self._bank_cache = result
+        return result
 
 
 def score_cpu(
@@ -127,7 +135,10 @@ def score_cpu(
         unique_cams = np.unique(cam)
         pooled = np.column_stack([similarity[:, cam == c].max(axis=1) for c in unique_cams])
         k = min(3, pooled.shape[1])
-        local = np.sort(pooled, axis=1)[:, -k:].mean(axis=1)
+        if pooled.shape[1] > k:
+            local = np.partition(pooled, -k, axis=1)[:, -k:].mean(axis=1)
+        else:
+            local = pooled.mean(axis=1)
         center = unit(b.mean(axis=0, keepdims=True))[0]
         global_sim = query @ center
         columns.append(0.5 * local + 0.5 * global_sim)
