@@ -250,7 +250,7 @@ def test_litert_encoder_inputs_batching_normalization_and_preferences(tmp_path):
     np.testing.assert_array_equal(out_rgb[0], out_rgb[1])
     np.testing.assert_array_equal(out_rgb[0], out_rgb[2])
     np.testing.assert_array_equal(out_rgb[0], out_bgr[0])
-    assert fake.resized_batches == [1, 2, 1]
+    assert fake.resized_batches == [1, 2]
 
     pre_list = [preprocess_image_nhwc(rgb), preprocess_image_nhwc(bgr, array_color="bgr")]
     pre_batch = preprocess_batch_nhwc([rgb, pil])

@@ -485,65 +485,64 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
                                   photos_only=photos_only)
     check()
     candidates, entries = [], {}
-    recommendation_connection = learning._connect()
-    recommendation_booster = duplicate_recommender.load_model(
-        recommendation_connection
-    )
     frames = None
-    for position, match in enumerate(matches):
-        check()
-        report("准备复核预览", position, len(matches), .95 + .05 * position / len(matches))
-        path, index = Path(match["path"]), match["index"]
-        b = records[path]["检测框"][index]
-        is_seed = (path, index) == seed
-        if not is_seed and photos_only and photos_only() and _is_video(path, records[path]):
-            continue
-        if (not is_seed and (path in validated or b.get("false_positive_protected")
-                            or b.get("feedback_status") in {"confirmed", "image_label"})):
-            continue
-        coords = _box_bbox(b)
-        if len(coords) != 4 or b.get("物种") == "空":
-            continue
-        ids = _box_observation_ids(b)
-        if is_seed:
-            identifier = obs
-        elif ids:
-            identifier = ids[0]
-        elif is_dinov3_box_mapping(b, records[path]):
-            identifier = make_dinov3_observation_id(path, index, coords)
-        else:
-            identifier = make_local_box_id(path, index, coords)
-        if identifier in entries:
-            raise ValueError("存在重复检测框标识，请重新识别后再复核")
-        preview_path = None
-        if b.get("frame_index") is not None:
-            if frames is None:
-                frames = TemporaryDirectory(prefix="neri-review-", ignore_cleanup_errors=True)
-            preview_path = _video_preview(path, int(b["frame_index"]), frames, len(candidates))
-            if preview_path is None:
-                if is_seed:
-                    raise ValueError("无法读取待复核的视频帧")
-                continue
-        entries[identifier] = path, index, revisions[path]
-        others = _companion_boxes(records[path], index)
-        recommendation = duplicate_recommender.recommend_keep(
-            coords,
-            others,
-            dinov3_score=float(match["score"]),
-            connection=recommendation_connection,
-            booster=recommendation_booster,
+    with closing(learning._connect()) as recommendation_connection:
+        recommendation_booster = duplicate_recommender.load_model(
+            recommendation_connection
         )
-        candidates.append(dict(path=str(path), observation_id=identifier, bbox=coords,
-                               other_boxes=others, only_box=not any(not b["auto_excluded"] for b in others),
-                               preview_path=preview_path,
-                               frame_index=b.get("frame_index"), species=b.get("物种") or b.get("species") or "未知",
-                               score=float(match["score"]), reason=match["reason"], seed=is_seed,
-                               **({
-                                   "recommended_keep": recommendation["keep"],
-                                   "recommendation_model": recommendation["model"],
-                                   "recommendation_confidence": recommendation["confidence"],
-                               } if recommendation is not None else {})))
-    recommendation_connection.close()
+        for position, match in enumerate(matches):
+            check()
+            report("准备复核预览", position, len(matches), .95 + .05 * position / len(matches))
+            path, index = Path(match["path"]), match["index"]
+            b = records[path]["检测框"][index]
+            is_seed = (path, index) == seed
+            if not is_seed and photos_only and photos_only() and _is_video(path, records[path]):
+                continue
+            if (not is_seed and (path in validated or b.get("false_positive_protected")
+                                or b.get("feedback_status") in {"confirmed", "image_label"})):
+                continue
+            coords = _box_bbox(b)
+            if len(coords) != 4 or b.get("物种") == "空":
+                continue
+            ids = _box_observation_ids(b)
+            if is_seed:
+                identifier = obs
+            elif ids:
+                identifier = ids[0]
+            elif is_dinov3_box_mapping(b, records[path]):
+                identifier = make_dinov3_observation_id(path, index, coords)
+            else:
+                identifier = make_local_box_id(path, index, coords)
+            if identifier in entries:
+                raise ValueError("存在重复检测框标识，请重新识别后再复核")
+            preview_path = None
+            if b.get("frame_index") is not None:
+                if frames is None:
+                    frames = TemporaryDirectory(prefix="neri-review-", ignore_cleanup_errors=True)
+                preview_path = _video_preview(path, int(b["frame_index"]), frames, len(candidates))
+                if preview_path is None:
+                    if is_seed:
+                        raise ValueError("无法读取待复核的视频帧")
+                    continue
+            entries[identifier] = path, index, revisions[path]
+            others = _companion_boxes(records[path], index)
+            recommendation = duplicate_recommender.recommend_keep(
+                coords,
+                others,
+                dinov3_score=float(match["score"]),
+                connection=recommendation_connection,
+                booster=recommendation_booster,
+            )
+            candidates.append(dict(path=str(path), observation_id=identifier, bbox=coords,
+                                   other_boxes=others, only_box=not any(not b["auto_excluded"] for b in others),
+                                   preview_path=preview_path,
+                                   frame_index=b.get("frame_index"), species=b.get("物种") or b.get("species") or "未知",
+                                   score=float(match["score"]), reason=match["reason"], seed=is_seed,
+                                   **({
+                                       "recommended_keep": recommendation["keep"],
+                                       "recommendation_model": recommendation["model"],
+                                       "recommendation_confidence": recommendation["confidence"],
+                                   } if recommendation is not None else {})))
     check()
     if photos_only and photos_only():
         # A request can arrive while video thumbnails are being generated.
@@ -647,6 +646,7 @@ def apply_review(request):
                         other_boxes=_companion_boxes(data, index),
                         keep_size=keep_size,
                         dinov3_score=float(recommendation_scores.get(identifier, 0.0)),
+                        fit=False,
                     )
                 save_empty_original_snapshot(box, operation_id=op, observation_id=identifier)
                 box.update(物种="空", feedback_status="confirmed", label_source="box_annotation",
@@ -665,6 +665,13 @@ def apply_review(request):
             notifications.append((path, data, was_empty, flag))
         conn.execute("INSERT INTO false_positive_batches VALUES(?,?,?,?)",
                      (op, str(proposal.camera), proposal.model or "", json.dumps(changes, ensure_ascii=False)))
+    if learning_feedback_count > 0:
+        with closing(learning._connect()) as read_conn:
+            fitted = duplicate_recommender.fit_model_from_connection(read_conn)
+        if fitted is not None:
+            model_text, sample_count = fitted
+            with learning._write_lock() as conn:
+                duplicate_recommender.save_fitted_model(conn, model_text, sample_count)
     with _lock:
         _proposals.pop(request.review_id, None)
     for path, data, was_empty, _ in notifications:

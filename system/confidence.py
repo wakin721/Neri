@@ -32,18 +32,31 @@ def combined_confidence_weights(priority: str) -> tuple[float, float]:
     return 0.4, 0.6
 
 
+def normalize_selected_species(
+    selected_species_names: Iterable[str] | None,
+) -> frozenset[str]:
+    """Normalize selected species names once for repeated candidate matching."""
+    return frozenset(
+        str(name).strip().casefold()
+        for name in (selected_species_names or [])
+        if str(name).strip()
+    )
+
+
 def candidate_matches_selected_species(
     raw_name: str,
     translated_name: str,
     selected_species_names: Iterable[str] | None,
+    *,
+    normalized_selected: frozenset[str] | None = None,
 ) -> bool:
     """Match a classifier candidate against raw, translated, or display names."""
 
-    selected = {
-        str(name).strip().casefold()
-        for name in (selected_species_names or [])
-        if str(name).strip()
-    }
+    selected = (
+        normalized_selected
+        if normalized_selected is not None
+        else normalize_selected_species(selected_species_names)
+    )
     if not selected:
         return True
     aliases = {

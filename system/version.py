@@ -33,12 +33,19 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _has_git_dir(root: Path) -> bool:
+    return any((parent / ".git").exists() for parent in (root, *root.parents))
+
+
 def _git_build_code() -> str | None:
+    root = _repo_root()
+    if not _has_git_dir(root):
+        return None
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         result = subprocess.run(
             ["git", "rev-parse", "--short=6", "HEAD"],
-            cwd=_repo_root(),
+            cwd=root,
             check=False,
             capture_output=True,
             text=True,
@@ -53,11 +60,14 @@ def _git_build_code() -> str | None:
 
 
 def _git_build_number() -> int | None:
+    root = _repo_root()
+    if not _has_git_dir(root):
+        return None
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         result = subprocess.run(
             ["git", "rev-list", "--count", "HEAD"],
-            cwd=_repo_root(),
+            cwd=root,
             check=False,
             capture_output=True,
             text=True,

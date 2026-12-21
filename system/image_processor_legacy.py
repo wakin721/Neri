@@ -16,6 +16,7 @@ from system.config import XPU_ENABLED
 from system.confidence import (
     candidate_matches_selected_species,
     combined_confidence_weights,
+    normalize_selected_species,
 )
 from system.utils import resource_path
 from system.dinov3.tensorrt_video import EngineError, backend_metadata, disable_engine, predict_images
@@ -85,6 +86,11 @@ class ImageProcessor:
 
     @staticmethod
     def _sync_device(device_name: str) -> None:
+        if not (
+            logger.isEnabledFor(logging.DEBUG)
+            or os.environ.get("NERI_CUDA_TIMING_SYNC") == "1"
+        ):
+            return
         try:
             if device_name == 'cuda' and torch.cuda.is_available():
                 torch.cuda.synchronize()
@@ -660,31 +666,50 @@ class ImageProcessor:
                         )
 
                         # 5. 映射回原结果 (Map Back)
+                        normalized_selected = normalize_selected_species(selected_species_names)
+                        det_conf_cache: dict[int, list[float]] = {}
                         for i, cls_res in enumerate(cls_results_list):
                             r_idx, b_idx = crop_map_info[i]
 
-                            # 获取原始检测置信度
-                            det_conf = float(det_results[r_idx].boxes[b_idx].conf.item())
+                            # 获取原始检测置信度（每张检测结果只做一次 GPU->CPU 传输）
+                            confs = det_conf_cache.get(r_idx)
+                            if confs is None:
+                                raw_conf = getattr(det_results[r_idx].boxes, "conf", None)
+                                if raw_conf is not None and hasattr(raw_conf, "detach"):
+                                    confs = raw_conf.detach().float().cpu().tolist()
+                                    det_conf_cache[r_idx] = confs
+                                else:
+                                    confs = None
+                            if confs is not None and b_idx < len(confs):
+                                det_conf = float(confs[b_idx])
+                            else:
+                                det_conf = float(det_results[r_idx].boxes[b_idx].conf.item())
 
-                            # 温度缩放 & TopK
+                            # 温度缩放 & TopK（一次性拷贝到 CPU，避免循环内 .item() 同步）
                             original_probs = cls_res.probs.data
                             smoothed_probs = self._apply_temperature_scaling(original_probs, temperature=3.0)
-                            ranked_indices = torch.argsort(
-                                smoothed_probs,
-                                descending=True,
-                            ).tolist()
+                            if hasattr(smoothed_probs, "detach"):
+                                probs_cpu = smoothed_probs.detach().float().cpu().tolist()
+                            else:
+                                probs_cpu = [float(v) for v in smoothed_probs]
+                            ranked_indices = sorted(
+                                range(len(probs_cpu)),
+                                key=probs_cpu.__getitem__,
+                                reverse=True,
+                            )
 
                             candidates = []
                             for c_idx in ranked_indices:
-                                raw_name = cls_res.names[int(c_idx)]
+                                raw_name = cls_res.names[c_idx]
                                 trans_name = self.translation_dict.get(raw_name, raw_name)
                                 if not candidate_matches_selected_species(
                                     str(raw_name),
                                     str(trans_name),
                                     selected_species_names,
+                                    normalized_selected=normalized_selected,
                                 ):
                                     continue
-                                cls_conf_val = float(smoothed_probs[int(c_idx)].item())
+                                cls_conf_val = float(probs_cpu[c_idx])
 
                                 # 加权置信度
                                 weighted_conf = (det_conf * w_det) + (cls_conf_val * w_cls)

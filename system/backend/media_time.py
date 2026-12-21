@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
 from typing import Any
+
+_FFPROBE_CACHE: tuple[Any, str, str | None] | None = None
 
 
 CAMERA_LOCAL_UTC_OFFSET = timezone(timedelta(hours=8))
@@ -215,8 +218,20 @@ def _result_from_datetime(dt: datetime, source: str) -> dict[str, Any]:
     }
 
 
+def _which_ffprobe() -> str | None:
+    global _FFPROBE_CACHE
+    which_fn = shutil.which
+    path_env = os.environ.get("PATH", "")
+    cached = _FFPROBE_CACHE
+    if cached is not None and cached[0] is which_fn and cached[1] == path_env:
+        return cached[2]
+    resolved = which_fn("ffprobe")
+    _FFPROBE_CACHE = (which_fn, path_env, resolved)
+    return resolved
+
+
 def _probe_with_ffprobe(file_path: Path) -> tuple[str, datetime] | None:
-    ffprobe_bin = shutil.which("ffprobe")
+    ffprobe_bin = _which_ffprobe()
     if not ffprobe_bin:
         return None
     cmd = [
@@ -558,14 +573,14 @@ def video_capture_time(path: str | Path) -> dict[str, Any]:
     except OSError:
         return _unknown_result()
 
-    ffprobe_hit = _probe_with_ffprobe(file_path)
-    if ffprobe_hit is not None:
-        source, dt = ffprobe_hit
-        return _result_from_datetime(dt, source)
-
     builtin_hit = _probe_builtin_container(file_path)
     if builtin_hit is not None:
         source, dt = builtin_hit
+        return _result_from_datetime(dt, source)
+
+    ffprobe_hit = _probe_with_ffprobe(file_path)
+    if ffprobe_hit is not None:
+        source, dt = ffprobe_hit
         return _result_from_datetime(dt, source)
 
     return _unknown_result()

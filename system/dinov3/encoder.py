@@ -1,9 +1,11 @@
 """Offline DINOv3 ViT-B/16 extraction using the official local source."""
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import importlib
 from itertools import islice
+import os
 from pathlib import Path
 import sys
 import threading
@@ -15,9 +17,21 @@ PREPROCESSING = "letterbox224_imagenet"
 _INFERENCE_LOCK = threading.RLock()
 
 
-def sha256(path):
-    with Path(path).open("rb") as stream:
+@lru_cache(maxsize=64)
+def _sha256_cached(resolved_path: str, size: int, mtime_ns: int) -> str:
+    del size, mtime_ns
+    with open(resolved_path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def sha256(path):
+    resolved = Path(path).resolve()
+    stat = resolved.stat()
+    return _sha256_cached(os.path.normcase(str(resolved)), stat.st_size, stat.st_mtime_ns)
+
+
+sha256.cache_clear = _sha256_cached.cache_clear
+sha256.cache_info = _sha256_cached.cache_info
 
 
 def _official_model(source):
@@ -107,11 +121,15 @@ class DinoV3Encoder:
                                         dtype=torch.bfloat16 if self.cuda_bfloat16 else None,
                                         enabled=self.cuda_bfloat16):
                         values = self.model.forward_features(batch)["x_norm_clstoken"]
-                    if values.shape != (len(batch), FEATURE_DIM) or not bool(torch.isfinite(values).all()):
+                    if values.shape != (len(batch), FEATURE_DIM):
                         raise ValueError("DINOv3 returned invalid CLS features")
-                    if bool((torch.linalg.vector_norm(values, dim=1) <= 1e-12).any()):
+                    raw = values.float().cpu().numpy()
+                    if not bool(np.isfinite(raw).all()):
+                        raise ValueError("DINOv3 returned invalid CLS features")
+                    norms = np.linalg.norm(raw, axis=1)
+                    if bool((norms <= 1e-12).any()):
                         raise ValueError("DINOv3 returned zero CLS features")
-                    output.append(torch.nn.functional.normalize(values.float(), dim=1).cpu().numpy())
+                    output.append((raw / norms[:, None]).astype(np.float32, copy=False))
             finally:
                 torch.backends.cuda.matmul.allow_tf32 = old_matmul
                 torch.backends.cudnn.allow_tf32 = old_cudnn

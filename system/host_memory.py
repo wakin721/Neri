@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import ctypes
 import logging
 import os
+import threading
 
 logger = logging.getLogger(__name__)
 MIB = 1024**2
@@ -76,6 +77,7 @@ class PhotoMemoryGuard:
 
     def __init__(self, snapshot=None):
         self._snapshot = snapshot or host_memory
+        self._lock = threading.RLock()
         self._sizes = OrderedDict()
         self._uncertain = set()
         self._last_plan = None
@@ -83,10 +85,12 @@ class PhotoMemoryGuard:
 
     def estimate(self, path):
         key = str(path)
-        if key in self._sizes:
-            self._sizes.move_to_end(key)
-            return self._sizes[key]
+        with self._lock:
+            if key in self._sizes:
+                self._sizes.move_to_end(key)
+                return self._sizes[key]
         from PIL import Image
+        uncertain = False
         try:
             with Image.open(path) as image:
                 width, height = image.size
@@ -97,16 +101,23 @@ class PhotoMemoryGuard:
             # Unsupported/missing headers retain the decoder's per-file error
             # behavior, with a conservative estimate and no multi-file probe.
             size = 768 * MIB
-            self._uncertain.add(key)
-        self._sizes[key] = size
-        if len(self._sizes) > 512:
-            removed, _ = self._sizes.popitem(last=False)
-            self._uncertain.discard(removed)
+            uncertain = True
+        with self._lock:
+            if uncertain:
+                self._uncertain.add(key)
+            else:
+                self._uncertain.discard(key)
+            self._sizes[key] = size
+            self._sizes.move_to_end(key)
+            if len(self._sizes) > 512:
+                removed, _ = self._sizes.popitem(last=False)
+                self._uncertain.discard(removed)
         return size
 
     def budget(self, reserved=0):
         memory = self._snapshot()
-        self._last_memory = memory
+        with self._lock:
+            self._last_memory = memory
         if memory is None:
             return max(0, GIB - reserved)
         physical_reserve = max(512 * MIB, min(2 * GIB, int(memory.total * .08)))
@@ -123,7 +134,9 @@ class PhotoMemoryGuard:
         count, cost = 0, 0
         for path in paths[:max(1, maximum)]:
             estimate = self.estimate(path)
-            if str(path) in self._uncertain:
+            with self._lock:
+                is_uncertain = str(path) in self._uncertain
+            if is_uncertain:
                 if count == 0 and estimate <= budget:
                     count, cost = 1, estimate
                 break
@@ -141,13 +154,19 @@ class PhotoMemoryGuard:
                 f"当前安全预算 {budget/MIB:.0f} MiB。"
             )
         decision = (maximum, count, bool(reserved))
-        if count and decision != self._last_plan:
+        with self._lock:
+            if count and decision != self._last_plan:
+                last_memory = self._last_memory
+                self._last_plan = decision
+            else:
+                last_memory = None
+                decision = None
+        if decision is not None:
             logger.info("Photo host-memory plan: requested=%d selected=%d estimated=%.1f MiB "
                         "reserved=%.1f MiB available_budget=%.1f MiB physical_free=%s commit_free=%s",
                         maximum, count, cost/MIB, reserved/MIB, budget/MIB,
-                        self._last_memory.available if self._last_memory else None,
-                        self._last_memory.commit_available if self._last_memory else None)
-            self._last_plan = decision
+                        last_memory.available if last_memory else None,
+                        last_memory.commit_available if last_memory else None)
         return count, cost
 
     def ensure_decode(self, paths):

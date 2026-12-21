@@ -95,7 +95,7 @@ def pair_features(
 
 
 def _ensure_tables(connection) -> None:
-    connection.executescript(
+    connection.execute(
         """
         CREATE TABLE IF NOT EXISTS duplicate_i_feedback(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,14 +103,18 @@ def _ensure_tables(connection) -> None:
             label INTEGER NOT NULL,
             keep_size TEXT NOT NULL,
             created_at TEXT NOT NULL
-        );
+        )
+        """
+    )
+    connection.execute(
+        """
         CREATE TABLE IF NOT EXISTS duplicate_i_models(
             model_key TEXT PRIMARY KEY,
             version INTEGER NOT NULL,
             model_text TEXT NOT NULL,
             sample_count INTEGER NOT NULL,
             updated_at TEXT NOT NULL
-        );
+        )
         """
     )
 
@@ -136,15 +140,16 @@ def load_model(connection):
     return _load_booster(connection)
 
 
-def _fit_if_ready(connection) -> bool:
+def fit_model_from_connection(connection) -> tuple[str, int] | None:
+    """Read feedback rows and fit the LightGBM recommender without holding a write lock."""
     if lgb is None:
-        return False
+        return None
     _ensure_tables(connection)
     rows = connection.execute(
         "SELECT features, label FROM duplicate_i_feedback ORDER BY id"
     ).fetchall()
     if len(rows) < MIN_TRAINING_ROWS or len({int(row[1]) for row in rows}) < 2:
-        return False
+        return None
     try:
         import numpy as np
 
@@ -162,15 +167,28 @@ def _fit_if_ready(connection) -> bool:
             random_state=20261120,
         )
         model.fit(features, labels)
-        model_text = model.booster_.model_to_string()
-        connection.execute(
-            "INSERT OR REPLACE INTO duplicate_i_models "
-            "(model_key,version,model_text,sample_count,updated_at) VALUES(?,?,?,?,datetime('now'))",
-            (MODEL_KEY, MODEL_VERSION, model_text, len(rows)),
-        )
-        return True
+        return model.booster_.model_to_string(), len(rows)
     except Exception:
+        return None
+
+
+def save_fitted_model(connection, model_text: str, sample_count: int) -> None:
+    """Persist a fitted LightGBM booster string inside the caller's write transaction."""
+    _ensure_tables(connection)
+    connection.execute(
+        "INSERT OR REPLACE INTO duplicate_i_models "
+        "(model_key,version,model_text,sample_count,updated_at) VALUES(?,?,?,?,datetime('now'))",
+        (MODEL_KEY, MODEL_VERSION, model_text, int(sample_count)),
+    )
+
+
+def _fit_if_ready(connection) -> bool:
+    fitted = fit_model_from_connection(connection)
+    if fitted is None:
         return False
+    model_text, sample_count = fitted
+    save_fitted_model(connection, model_text, sample_count)
+    return True
 
 
 def record_feedback(
@@ -180,8 +198,9 @@ def record_feedback(
     other_boxes: Sequence[Mapping[str, Any]],
     keep_size: str,
     dinov3_score: float = 0.0,
+    fit: bool = True,
 ) -> int:
-    """Store pair labels and refit when enough labels are available."""
+    """Store pair labels and optionally refit when enough labels are available."""
     if keep_size not in {"larger", "smaller"}:
         return 0
     _ensure_tables(connection)
@@ -204,7 +223,8 @@ def record_feedback(
              int(not current_is_kept), keep_size),
         )
         inserted += 2
-    _fit_if_ready(connection)
+    if fit:
+        _fit_if_ready(connection)
     return inserted
 
 

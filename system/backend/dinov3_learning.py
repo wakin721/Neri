@@ -455,8 +455,6 @@ def _is_fixed_dual_evidence(model_path):
             and payload.get("inference_recipe") in FROZEN_RECIPES
             and not _candidate_mode(payload)
         )
-        return (isinstance(payload, dict) and payload.get("inference_recipe") in FROZEN_RECIPES
-                and not _candidate_mode(payload))
     except (OSError, ValueError, TypeError):
         return False
 
@@ -753,15 +751,12 @@ def _frozen_summary(manifest, serialized, mtime_ns, size):
 def learning_status(model_path, include_species=False):
     from . import tgef_adaptation
     from system.dinov3.dual_evidence import FROZEN_RECIPES, RECIPE
-    from system.dinov3.runtime import load_manifest_checkpoint, read_manifest, resolve_manifest_asset
+    from system.dinov3.runtime import read_manifest, resolve_manifest_asset
 
     manifest = Path(model_path).expanduser().resolve()
     payload = read_manifest(manifest)
     frozen = payload.get("inference_recipe") in FROZEN_RECIPES
     if frozen:
-        model = load_manifest_checkpoint(manifest, payload)
-        label = "C1" if model.inference_recipe == RECIPE else "TGEF"
-        classes = model.classes.tolist()
         stat = resolve_manifest_asset(manifest, payload["checkpoint"]).stat()
         names, threshold, recipe, screened = _frozen_summary(
             manifest, json.dumps(payload, sort_keys=True), stat.st_mtime_ns, stat.st_size)
@@ -910,34 +905,7 @@ def _load_crop(data, *, tight=False):
     stat = path.stat()
     if stat.st_size != data["size"] or stat.st_mtime_ns != data["mtime_ns"]:
         raise ValueError(f"补图源文件已改变，请重新人工确认：{path.name}")
-    frame_index = data.get("frame_index")
-    if frame_index is not None:
-        try:
-            frame_index = int(frame_index)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"补图视频帧号无效：{path.name}") from exc
-        if frame_index < 0:
-            raise ValueError(f"补图视频帧号无效：{path.name}")
-        capture = cv2.VideoCapture(str(path))
-        try:
-            if not capture.isOpened():
-                raise ValueError(f"无法读取补图视频：{path.name}")
-            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-            ok, frame = capture.read()
-        finally:
-            capture.release()
-        if not ok or frame is None:
-            raise ValueError(f"无法读取补图视频第 {frame_index} 帧：{path.name}")
-        source_digest = hashlib.sha256(
-            f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{frame_index}".encode()
-        ).hexdigest()
-    else:
-        image_bytes = path.read_bytes()
-        frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if frame is None:
-            raise ValueError(f"无法读取补图照片：{path.name}")
-        source_digest = hashlib.sha256(image_bytes).hexdigest()
-    if "frame_index" in data:
+    if data.get("frame_index") is not None:
         from .video_learning import read_frame
         try:
             frame = read_frame(path, data["frame_index"])
@@ -1027,49 +995,69 @@ def update_model(model_path):
                 raise ValueError('共享档案缺少已学样本记录，保留当前模型并停止更新，避免丢失学习成果。')
         unique = {}
         vectors = {}
+        cached_crops = {}
+        cached_crop_bytes = 0
+        crop_cache_limit = 64 * 1024**2
         calibration_contents = {str(c).split(":")[0] for key in ("contents", "source_contents") for c in cal.get(key, [])}
         prepared = {}
-        for row in rows:
-            data = json.loads(row["data"])
-            prepared[row["observation"]] = data
-            if not data["species"]:
-                continue
-            reused=row['feature'] is not None and encoder_compatible(data,payload)
-            if reused:
-                sample_id = data["sample_id"]
-                feature = np.frombuffer(row["feature"], dtype=np.float32).copy()
-                if feature.shape != (768,) or not np.isfinite(feature).all():
-                    raise ValueError("已保存的学习特征无效。")
-                vectors[sample_id] = feature
-            else:
-                crop, sample_id, file_digest = _load_crop(data)
-                del crop
-                data["sample_id"] = sample_id
-                if calibration_contents & {file_digest, sample_id}:
-                    raise ValueError("补图与校准集内容重叠，请使用独立的人工确认训练样本。")
-            if not reused:
-                data["encoder_sha256"] = payload["encoder_sha256"]
-                if "encoder_litert_sha256" in payload:
-                    data["encoder_litert_sha256"] = payload["encoder_litert_sha256"]
+        try:
+            for row in rows:
+                data = json.loads(row["data"])
+                prepared[row["observation"]] = data
+                if not data["species"]:
+                    continue
+                reused=row['feature'] is not None and encoder_compatible(data,payload)
+                loaded_crop = None
+                if reused:
+                    sample_id = data["sample_id"]
+                    feature = np.frombuffer(row["feature"], dtype=np.float32).copy()
+                    if feature.shape != (768,) or not np.isfinite(feature).all():
+                        raise ValueError("已保存的学习特征无效。")
+                    vectors[sample_id] = feature
                 else:
-                    data.pop("encoder_litert_sha256", None)
-            if sample_id in legacy_applied:
-                if legacy_applied[sample_id] != data["species"]:
-                    raise ValueError("旧版学习记录存在标签冲突，请重新导出模型。")
-                continue
-            if sample_id in unique and unique[sample_id]["species"] != data["species"]:
-                raise ValueError("待补图中存在相同内容、不同物种的冲突，请先修正标注。")
-            unique.setdefault(sample_id, data)
-        missing = [sid for sid in unique if sid not in vectors]
-        if missing:
-            encoder = load_manifest_encoder(manifest, payload)
-            try:
-                for begin in range(0, len(missing), 32):
-                    ids = missing[begin:begin+32]
-                    features = encoder.encode([_load_crop(unique[sid])[0] for sid in ids], array_color="rgb")
-                    vectors.update(zip(ids, features))
-            finally:
-                del encoder
+                    loaded_crop, sample_id, file_digest = _load_crop(data)
+                    data["sample_id"] = sample_id
+                    if calibration_contents & {file_digest, sample_id}:
+                        raise ValueError("补图与校准集内容重叠，请使用独立的人工确认训练样本。")
+                if not reused:
+                    data["encoder_sha256"] = payload["encoder_sha256"]
+                    if "encoder_litert_sha256" in payload:
+                        data["encoder_litert_sha256"] = payload["encoder_litert_sha256"]
+                    else:
+                        data.pop("encoder_litert_sha256", None)
+                if sample_id in legacy_applied:
+                    if legacy_applied[sample_id] != data["species"]:
+                        raise ValueError("旧版学习记录存在标签冲突，请重新导出模型。")
+                    continue
+                if sample_id in unique and unique[sample_id]["species"] != data["species"]:
+                    raise ValueError("待补图中存在相同内容、不同物种的冲突，请先修正标注。")
+                unique.setdefault(sample_id, data)
+                if (
+                    loaded_crop is not None
+                    and sample_id not in vectors
+                    and sample_id not in cached_crops
+                    and cached_crop_bytes + loaded_crop.nbytes <= crop_cache_limit
+                ):
+                    cached_crops[sample_id] = loaded_crop
+                    cached_crop_bytes += loaded_crop.nbytes
+            missing = [sid for sid in unique if sid not in vectors]
+            if missing:
+                encoder = load_manifest_encoder(manifest, payload)
+                try:
+                    for begin in range(0, len(missing), 32):
+                        ids = missing[begin:begin+32]
+                        crops = []
+                        for sid in ids:
+                            crop = cached_crops.pop(sid, None)
+                            if crop is None:
+                                crop = _load_crop(unique[sid])[0]
+                            crops.append(crop)
+                        features = encoder.encode(crops, array_color="rgb")
+                        vectors.update(zip(ids, features))
+                finally:
+                    del encoder
+        finally:
+            cached_crops.clear()
         if unique:
             values = list(unique.values())
             model.partial_fit(np.stack([vectors[sid] for sid in unique]), [d["species"] for d in values],

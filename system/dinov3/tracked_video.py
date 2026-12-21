@@ -287,8 +287,6 @@ def _track_clip(detector, path, options, check_cancelled, batch, engine):
                         # The crop is a view. Never pin an entire source frame in the cache.
                         cache[point] = crop.copy()
                         remaining -= crop.nbytes
-                    else:
-                        remaining = 0
     finally:
         close = getattr(results, "close", None)
         if close is not None:

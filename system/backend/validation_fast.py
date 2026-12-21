@@ -4,12 +4,14 @@ from __future__ import annotations
 import logging
 import json
 from pathlib import Path
+import threading
 import time
 from typing import Any, Sequence
 import uuid
 from contextlib import nullcontext
 
 logger = logging.getLogger(__name__)
+_LEGACY_FALLBACK_LOCK = threading.RLock()
 
 
 def _is_joint_model(classification_model_path) -> bool:
@@ -68,21 +70,22 @@ def make_mark_validation_items(services_module: Any):
     missing = object()
 
     def call_original(request):
-        target_globals = original.__globals__
-        previous: dict[str, object] = {}
-        for name in legacy_hook_names:
-            if not hasattr(services_module, name):
-                continue
-            previous[name] = target_globals.get(name, missing)
-            target_globals[name] = getattr(services_module, name)
-        try:
-            return original(request)
-        finally:
-            for name, value in previous.items():
-                if value is missing:
-                    target_globals.pop(name, None)
-                else:
-                    target_globals[name] = value
+        with _LEGACY_FALLBACK_LOCK:
+            target_globals = original.__globals__
+            previous: dict[str, object] = {}
+            for name in legacy_hook_names:
+                if not hasattr(services_module, name):
+                    continue
+                previous[name] = target_globals.get(name, missing)
+                target_globals[name] = getattr(services_module, name)
+            try:
+                return original(request)
+            finally:
+                for name, value in previous.items():
+                    if value is missing:
+                        target_globals.pop(name, None)
+                    else:
+                        target_globals[name] = value
 
     def mark_validation_items(request):
         model_path = str(getattr(request, "classification_model_path", None) or "").strip()

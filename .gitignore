@@ -58,6 +58,7 @@ ENV/
 !/tests/test_job_failed_retry_api.py
 !/tests/test_model_display_names.py
 !/tests/test_model_ssh.py
+!/tests/test_verified_hotspots_and_p0.py
 
 # Reproducible local DINOv3 deployment artifacts (export from the verified cache).
 /res/model/cls/user/dinov3-ridge-within.neri.json

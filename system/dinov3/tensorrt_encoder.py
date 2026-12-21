@@ -228,7 +228,10 @@ class TensorRTEncoder(DinoV3Encoder):
                     and self.context.set_tensor_address("cls", values.data_ptr())
                     and self.context.execute_async_v3(self.stream.cuda_stream)):
                 raise RuntimeError("TensorRT DINOv3 inference failed")
-            if (not bool(torch.isfinite(values).all()) or
-                    bool((torch.linalg.vector_norm(values, dim=1) <= 1e-12).any())):
+            raw = values.cpu().numpy()
+            if not bool(np.isfinite(raw).all()):
                 raise ValueError("TensorRT returned invalid CLS features")
-            return torch.nn.functional.normalize(values, dim=1).cpu().numpy()
+            norms = np.linalg.norm(raw, axis=1)
+            if bool((norms <= 1e-12).any()):
+                raise ValueError("TensorRT returned invalid CLS features")
+            return (raw / norms[:, None]).astype(np.float32, copy=False)
