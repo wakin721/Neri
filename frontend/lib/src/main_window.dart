@@ -164,8 +164,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Timer? _inputDirectoryChangeTimer;
   Timer? _startSettingsSaveTimer;
   Timer? _quickMarkSaveTimer;
-  Map<String, dynamic>? _pendingQuickMarkSettings;
+  Map<String, dynamic>? _pendingQuickMarkPatch;
   int _quickMarkSaveRevision = 0;
+  Future<void> _settingsSaveQueue = Future<void>.value();
   bool _windowHiddenToTray = false;
   StreamSubscription<FileSystemEvent>? _inputDirectoryWatcher;
   int _inputDirectoryWatcherGeneration = 0;
@@ -309,7 +310,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     _inputDirectoryChangeTimer?.cancel();
     _startSettingsSaveTimer?.cancel();
     _quickMarkSaveTimer?.cancel();
-    if (_pendingQuickMarkSettings != null) {
+    if (_pendingQuickMarkPatch != null) {
       unawaited(_flushQuickMarkSettingsSave());
     }
     _inputDirectoryWatcherGeneration++;
@@ -3178,13 +3179,27 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
   }
 
+  Future<T> _enqueueSettingsWrite<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _settingsSaveQueue = _settingsSaveQueue.catchError((_) {}).then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      }
+    });
+    return completer.future;
+  }
+
   Future<void> _writeAdvancedSettings(Map<String, dynamic> settings) async {
     try {
       if (_startSettingsSaveTimer?.isActive == true ||
           _startSettingsWrite != null) {
         await _persistStartSettings();
       }
-      final saved = await widget.apiClient.saveSettings(settings);
+      final saved = await _enqueueSettingsWrite(
+        () => widget.apiClient.saveSettings(settings),
+      );
       if (!mounted) return;
       await _applyPreviewCacheSettings(saved);
       if (!mounted) return;
@@ -3482,8 +3497,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         .toList();
   }
 
-  void _scheduleQuickMarkSettingsSave(Map<String, dynamic> nextSettings) {
-    _pendingQuickMarkSettings = Map<String, dynamic>.from(nextSettings);
+  void _scheduleQuickMarkSettingsSave(Map<String, dynamic> patch) {
+    _pendingQuickMarkPatch = Map<String, dynamic>.from(patch);
     _quickMarkSaveRevision++;
     _quickMarkSaveTimer?.cancel();
     _quickMarkSaveTimer = Timer(const Duration(milliseconds: 600), () {
@@ -3492,13 +3507,19 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   Future<void> _flushQuickMarkSettingsSave() async {
-    final pending = _pendingQuickMarkSettings;
-    if (pending == null) return;
+    final pending = _pendingQuickMarkPatch;
+    if (pending == null || pending.isEmpty) return;
     final revision = _quickMarkSaveRevision;
-    _pendingQuickMarkSettings = null;
+    _pendingQuickMarkPatch = null;
     try {
-      final saved = await widget.apiClient.saveSettings(pending);
-      if (mounted && revision == _quickMarkSaveRevision) {
+      final startRevision = _startSettingsRevision;
+      final saved = await _enqueueSettingsWrite(
+        () => widget.apiClient.saveSettings(pending),
+      );
+      if (mounted &&
+          revision == _quickMarkSaveRevision &&
+          startRevision == _startSettingsRevision &&
+          _startSettingsSaveTimer?.isActive != true) {
         setState(() => _settings = saved);
       }
     } catch (_) {
@@ -3537,7 +3558,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (mounted) {
         setState(() => _settings = current.copyWith(settings: nextSettings));
       }
-      _scheduleQuickMarkSettingsSave(nextSettings);
+      _scheduleQuickMarkSettingsSave({
+        'quick_mark_usage_counts': counts,
+        'quick_mark_recent_history': history,
+      });
     } catch (_) {
       // Quick-mark preferences should never make the mark action fail.
     }
@@ -3581,7 +3605,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (mounted) {
         setState(() => _settings = current.copyWith(settings: nextSettings));
       }
-      _scheduleQuickMarkSettingsSave(nextSettings);
+      _scheduleQuickMarkSettingsSave({
+        'quick_mark_usage_counts': counts,
+        'quick_mark_recent_history': history,
+      });
     } catch (_) {
       // Undoing mark history must not make the undo action fail.
     }
@@ -4177,11 +4204,18 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
     final nextSettings = Map<String, dynamic>.from(current.settings)
       ..addAll(patch);
+    final startRevision = _startSettingsRevision;
+    final quickRevision = _quickMarkSaveRevision;
     if (mounted) {
       setState(() => _settings = current.copyWith(settings: nextSettings));
     }
-    final saved = await widget.apiClient.saveSettings(nextSettings);
-    if (mounted) {
+    final saved = await _enqueueSettingsWrite(
+      () => widget.apiClient.saveSettings(patch),
+    );
+    if (mounted &&
+        startRevision == _startSettingsRevision &&
+        quickRevision == _quickMarkSaveRevision &&
+        _pendingQuickMarkPatch == null) {
       setState(() => _settings = saved);
     }
   }
@@ -4611,7 +4645,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   void _scheduleStartSettingsSave() {
     _startSettingsSaveTimer?.cancel();
     _quickMarkSaveTimer?.cancel();
-    if (_pendingQuickMarkSettings != null) {
+    if (_pendingQuickMarkPatch != null) {
       unawaited(_flushQuickMarkSettingsSave());
     }
     _startSettingsSaveTimer = Timer(
@@ -4673,7 +4707,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Future<void> _persistStartSettings() {
     _startSettingsSaveTimer?.cancel();
     _quickMarkSaveTimer?.cancel();
-    if (_pendingQuickMarkSettings != null) {
+    if (_pendingQuickMarkPatch != null) {
       unawaited(_flushQuickMarkSettingsSave());
     }
     _startSettingsSaveTimer = null;
@@ -4685,26 +4719,33 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Future<void> _writeStartSettings() async {
     int saveRevision;
     do {
-      final current = _settings;
-      if (current == null) return;
-
+      final quickRevision = _quickMarkSaveRevision;
+      final snapshot = _settings;
+      if (snapshot == null) return;
       saveRevision = _startSettingsRevision;
-      final detectionModel = _selectedModelPath ?? '';
-      final classificationModel = _selectedClassificationModelPath ?? '';
-      final nextSettings = Map<String, dynamic>.from(current.settings)
-        // Only Detection Settings owns the backend preference. A delayed
-        // start-page save must not send an older value back to the server.
-        ..remove(modelAccelerationSettingKey)
-        ..['selected_model'] = detectionModel
-        ..['selected_classification_model'] = classificationModel
-        ..['video_mode'] = _effectiveVideoMode()
-        ..['vid_stride'] = _videoStride()
-        ..['use_fp16'] = _useFp16;
       try {
-        final saved = await widget.apiClient.saveSettings(nextSettings);
+        final saved = await _enqueueSettingsWrite(() {
+          final current = _settings;
+          if (current == null) {
+            return Future<NeriSettings>.value(snapshot);
+          }
+          final detectionModel = _selectedModelPath ?? '';
+          final classificationModel = _selectedClassificationModelPath ?? '';
+          final nextSettings = Map<String, dynamic>.from(current.settings)
+            // Only Detection Settings owns the backend preference. A delayed
+            // start-page save must not send an older value back to the server.
+            ..remove(modelAccelerationSettingKey)
+            ..['selected_model'] = detectionModel
+            ..['selected_classification_model'] = classificationModel
+            ..['video_mode'] = _effectiveVideoMode()
+            ..['vid_stride'] = _videoStride()
+            ..['use_fp16'] = _useFp16;
+          return widget.apiClient.saveSettings(nextSettings);
+        });
         if (!mounted) return;
         setState(() {
-          if (saveRevision == _startSettingsRevision) {
+          if (saveRevision == _startSettingsRevision &&
+              quickRevision == _quickMarkSaveRevision) {
             final selectedModelPath = preferredDetectionModelPath(
               settings: saved,
               currentPath: _selectedModelPath,

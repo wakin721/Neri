@@ -1207,3 +1207,133 @@ def test_metadata_extractor_uses_public_getexif(tmp_path):
     finally:
         if loaded is not None:
             loaded.close()
+
+
+def test_cluster_images_invalidates_on_uncheckpointed_wal_update(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from system.backend import cluster_images
+    from system.detection_db import init_db, upsert_detections_bulk
+    from system.dinov3.observation_support import make_dinov3_observation_id
+
+    cluster_images.clear_review_image_cache()
+    media = tmp_path / "wal_frame.jpg"
+    media.write_bytes(b"img-v1")
+    oid = make_dinov3_observation_id(media, 0, [0.1, 0.1, 0.6, 0.6])
+    db = tmp_path / "detections.db"
+    init_db(str(db))
+    upsert_detections_bulk(
+        str(db),
+        [(media.stem, media.name, {"检测框": [{"物种": "赤狐", "边界框": [0.1, 0.1, 0.6, 0.6], "observation_id": oid}]})],
+    )
+    # Force a clean baseline checkpoint so subsequent WAL writes stay in -wal only.
+    with closing(sqlite3.connect(str(db))) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    stat_before = (db.stat().st_mtime_ns, db.stat().st_size)
+
+    calls = 0
+
+    def fake_read(_event):
+        nonlocal calls
+        calls += 1
+        return np.full((120, 160, 3), 200, dtype=np.uint8)
+
+    monkeypatch.setattr("system.backend.media_examples._read_media_frame", fake_read)
+    app = FastAPI()
+    app.include_router(cluster_images.router)
+    with TestClient(app) as client:
+        r1 = client.get(f"/api/dino/feedback/observations/{oid}/review-image")
+        r2 = client.get(f"/api/dino/feedback/observations/{oid}/review-image")
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert calls == 1
+
+        # Update detection_json in WAL without checkpointing the main DB file.
+        updated_payload = json.dumps(
+            {"检测框": [{"物种": "赤狐", "边界框": [0.2, 0.2, 0.9, 0.9], "observation_id": oid}]},
+            ensure_ascii=False,
+        )
+        wal_conn = sqlite3.connect(str(db))
+        try:
+            wal_conn.execute("PRAGMA wal_autocheckpoint=0")
+            wal_conn.execute(
+                "UPDATE detections SET detection_json=? WHERE base_name=? AND image_filename=?",
+                (updated_payload, media.stem, media.name),
+            )
+            wal_conn.commit()
+            assert (tmp_path / "detections.db-wal").is_file()
+            assert (db.stat().st_mtime_ns, db.stat().st_size) == stat_before
+
+            r3 = client.get(f"/api/dino/feedback/observations/{oid}/review-image")
+            assert r3.status_code == 200
+            assert calls == 2
+        finally:
+            wal_conn.close()
+
+
+def test_update_settings_full_dict_preference_diff_reuses_gpu_probe_and_serializes(monkeypatch):
+    import threading
+    import time
+    from system.backend import main_core_legacy
+
+    main_core_legacy.clear_gpu_probe_cache()
+    probe_calls = 0
+
+    def fake_detect_gpu():
+        nonlocal probe_calls
+        probe_calls += 1
+        return True
+
+    state_lock = threading.Lock()
+    stored = {
+        "model_acceleration": "auto",
+        "confidence": 0.25,
+        "quick_mark_usage_counts": {"赤狐": 1},
+        "favorite_photo_paths": [],
+    }
+
+    def slow_load():
+        with state_lock:
+            return dict(stored)
+
+    def slow_save(data):
+        time.sleep(0.02)
+        with state_lock:
+            stored.clear()
+            stored.update(data)
+        return True
+
+    monkeypatch.setattr(main_core_legacy, "detect_gpu_available", fake_detect_gpu)
+    monkeypatch.setattr(main_core_legacy.acceleration.trt, "nvidia_available", lambda: False)
+    monkeypatch.setattr(main_core_legacy.settings_manager, "load_settings", slow_load)
+    monkeypatch.setattr(main_core_legacy.settings_manager, "save_settings", slow_save)
+    monkeypatch.setattr(main_core_legacy.settings_manager, "load_quick_mark_species", lambda: {})
+    monkeypatch.setattr(main_core_legacy.settings_manager, "save_quick_mark_species", lambda _s: True)
+    monkeypatch.setattr(main_core_legacy, "list_available_models", lambda: [])
+    monkeypatch.setattr(main_core_legacy, "list_available_classification_models", lambda: [])
+    monkeypatch.setattr(main_core_legacy, "load_species_types", lambda: {})
+
+    main_core_legacy.settings(probe_gpu=True)
+    assert probe_calls == 1
+
+    # Sending a full settings dict where only preference keys changed still hits GPU probe cache.
+    full_dict = dict(stored)
+    full_dict["quick_mark_usage_counts"] = {"赤狐": 2}
+    main_core_legacy.update_settings(SimpleNamespace(settings=full_dict))
+    assert probe_calls == 1
+
+    # Concurrent partial updates modifying disjoint keys must both be preserved.
+    def write_a():
+        main_core_legacy.update_settings(SimpleNamespace(settings={"quick_mark_recent_history": ["赤狐"]}))
+
+    def write_b():
+        main_core_legacy.update_settings(SimpleNamespace(settings={"favorite_photo_paths": ["a.jpg"]}))
+
+    t1 = threading.Thread(target=write_a)
+    t2 = threading.Thread(target=write_b)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert stored["quick_mark_recent_history"] == ["赤狐"]
+    assert stored["favorite_photo_paths"] == ["a.jpg"]
+    assert probe_calls == 1

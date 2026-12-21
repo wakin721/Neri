@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from contextlib import closing
+import hashlib
 import json
 import math
 import sqlite3
@@ -100,22 +101,24 @@ def _render(observation_id: str, context: bool) -> bytes:
     db = Path(get_db_path(str(path.parent)))
     if not db.is_file() or db.resolve().parent != path.parent:
         raise FileNotFoundError("当前机位缺少标注库")
-    db_stat = db.stat()
     try:
         media_stat = path.stat()
         media_stamp: tuple[int, int] | None = (media_stat.st_mtime_ns, media_stat.st_size)
     except OSError:
         media_stamp = None
-    cache_key = (observation_id, bool(context), db_stat.st_mtime_ns, db_stat.st_size, media_stamp)
-    if media_stamp is not None:
-        cached = _cache_get(cache_key)
-        if cached is not None:
-            return cached
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
         row = conn.execute("SELECT detection_json FROM detections WHERE base_name=? AND image_filename=?",
                            (path.stem, path.name)).fetchone()
     if not row:
         raise FileNotFoundError("未找到该文件的检测记录")
+    # Hash the committed row payload read through SQLite (which sees WAL frames
+    # before checkpoint) instead of relying on the main DB file's mtime/size.
+    row_digest = hashlib.blake2b(row[0].encode("utf-8"), digest_size=16).hexdigest()
+    cache_key = (observation_id, bool(context), row_digest, media_stamp)
+    if media_stamp is not None:
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
     boxes = json.loads(row[0]).get("检测框") or []
     # An edited rectangle may no longer match the coordinates encoded in its
     # stable observation ID. Always render the saved box and its exact frame.

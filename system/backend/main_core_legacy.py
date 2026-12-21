@@ -229,6 +229,7 @@ def _exit_with_simulated_crash(delay: float) -> None:
     os._exit(86)
 
 
+_SETTINGS_WRITE_LOCK = threading.Lock()
 _GPU_PROBE_LOCK = threading.Lock()
 _GPU_PROBE_CACHE: dict[str, object] | None = None
 _PREFERENCE_ONLY_SETTINGS_KEYS = frozenset({
@@ -243,6 +244,11 @@ _PREFERENCE_ONLY_SETTINGS_KEYS = frozenset({
     "export_species_summary",
     "export_detection_json",
     "export_empty_photos",
+    "favorite_photo_paths",
+    "favorite_photo_export_mode",
+    "empty_photo_delete_mode",
+    "theme_mode",
+    "seed_color",
 })
 
 
@@ -457,29 +463,35 @@ def update_settings(request: SettingsUpdateRequest) -> SettingsResponse:
     if ("model_acceleration" in request.settings
             and acceleration.mode_of(request.settings) != request.settings["model_acceleration"]):
         raise HTTPException(status_code=400, detail="无法识别所选的模型加速方式。")
-    current_settings = settings_manager.load_settings() or {}
-    current_settings.update(request.settings)
-    if "selected_classification_model" in request.settings:
-        current_settings["classification_selection_version"] = 1
-    if not settings_manager.save_settings(current_settings):
-        raise HTTPException(status_code=500, detail="Failed to save settings")
-    quick_mark_settings = settings_manager.load_quick_mark_species() or {}
-    quick_mark_list = current_settings.get("quick_mark_list")
-    if isinstance(quick_mark_list, list):
-        quick_mark_settings["list"] = quick_mark_list
-    if isinstance(current_settings.get("auto_sort"), bool):
-        quick_mark_settings["auto"] = current_settings["auto_sort"]
-    recent_history = current_settings.get("quick_mark_recent_history")
-    if isinstance(recent_history, list):
-        quick_mark_settings["recent_history"] = recent_history
-    usage_counts = current_settings.get("quick_mark_usage_counts")
-    if isinstance(usage_counts, dict):
-        for key, value in usage_counts.items():
-            if isinstance(value, (int, float)):
-                quick_mark_settings[str(key)] = int(value)
-    settings_manager.save_quick_mark_species(quick_mark_settings)
-    changed_keys = set(request.settings.keys())
-    if changed_keys and changed_keys <= _PREFERENCE_ONLY_SETTINGS_KEYS:
+    with _SETTINGS_WRITE_LOCK:
+        before_settings = dict(settings_manager.load_settings() or {})
+        effective_changed_keys = {
+            key
+            for key, value in request.settings.items()
+            if key not in before_settings or before_settings.get(key) != value
+        }
+        current_settings = dict(before_settings)
+        current_settings.update(request.settings)
+        if "selected_classification_model" in request.settings:
+            current_settings["classification_selection_version"] = 1
+        if not settings_manager.save_settings(current_settings):
+            raise HTTPException(status_code=500, detail="Failed to save settings")
+        quick_mark_settings = settings_manager.load_quick_mark_species() or {}
+        quick_mark_list = current_settings.get("quick_mark_list")
+        if isinstance(quick_mark_list, list):
+            quick_mark_settings["list"] = quick_mark_list
+        if isinstance(current_settings.get("auto_sort"), bool):
+            quick_mark_settings["auto"] = current_settings["auto_sort"]
+        recent_history = current_settings.get("quick_mark_recent_history")
+        if isinstance(recent_history, list):
+            quick_mark_settings["recent_history"] = recent_history
+        usage_counts = current_settings.get("quick_mark_usage_counts")
+        if isinstance(usage_counts, dict):
+            for key, value in usage_counts.items():
+                if isinstance(value, (int, float)):
+                    quick_mark_settings[str(key)] = int(value)
+        settings_manager.save_quick_mark_species(quick_mark_settings)
+    if not effective_changed_keys or effective_changed_keys <= _PREFERENCE_ONLY_SETTINGS_KEYS:
         with _GPU_PROBE_LOCK:
             has_cached_probe = _GPU_PROBE_CACHE is not None
         if has_cached_probe:
