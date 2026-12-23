@@ -823,8 +823,18 @@ def test_cluster_images_cache_hit_and_invalidation(tmp_path, monkeypatch):
         assert calls == 2
 
 
-def test_media_examples_reads_chinese_path(tmp_path):
+def test_media_examples_reads_chinese_path(tmp_path, monkeypatch):
+    import cv2
     from system.backend.media_examples import _read_media_frame
+
+    real_imwrite = cv2.imwrite
+
+    def windows_imwrite(filename, *args, **kwargs):
+        if not str(filename).isascii():
+            return False
+        return real_imwrite(filename, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "imwrite", windows_imwrite)
 
     folder = tmp_path / "测试中文路径"
     folder.mkdir()

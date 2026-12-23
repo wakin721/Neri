@@ -81,7 +81,9 @@ def _write_image(path: Path, shade: int = 40) -> None:
 
     image = np.zeros((120, 160, 3), dtype=np.uint8)
     image[20:100, 20:140] = (shade, shade, shade)
-    assert cv2.imwrite(str(path), image)
+    ok, encoded = cv2.imencode(path.suffix or ".jpg", image)
+    assert ok
+    path.write_bytes(encoded.tobytes())
 
 
 def _write_detection_db(
