@@ -30,6 +30,6 @@ python -B -m pytest -q tests/test_p2_shared.py tests/test_p2_vision.py tests/tes
 
 ## 独立验收
 
-在 Windows x64 上运行 `python -I -B scripts/ci/verify_desktop_package.py --application-root "<解包目录>/Neri" --work runs/verify-local`。工作目录必须为尚未创建的新路径。脚本复制便携版后端和工具包，用独立状态目录、随机本机端口检查健康、版本、偏好、真实 LiteRT 作业、CSV、标注、历史恢复和重新处理。默认生成一张图片和一段视频，也可通过 `--samples` 指定带 JPEG 和 MOV 或 MP4 的本地目录，脚本仅在副本上测试。
+在 Windows x64 上运行 `python -I -B scripts/ci/verify_desktop_package.py --application-root "<解包目录>/Neri" --work runs/verify-local`。工作目录必须为尚未创建的新路径。脚本还会在独立机位中构造旧版记录，验证相似检索、跨重启重试、撤销以及手动恢复的有效框是否受保护。脚本复制便携版后端和工具包，用独立状态目录、随机本机端口检查健康、版本、偏好、真实 LiteRT 作业、CSV、标注、历史恢复和重新处理。默认生成一张图片和一段视频，也可通过 `--samples` 指定带 JPEG 和 MOV 或 MP4 的本地目录，脚本仅在副本上测试。
 
 `scripts/experiments/evaluate_burst_support_iwildcam.py` 可在干净检出中运行 `--help`。历史实验复放需要通过 `--snapshot` 指向包含原始 `TARGET_RECIPE` 的运行时快照，另用 `--source` 指向已有实验输入。未提供历史数据时不应用其他运行时替代。

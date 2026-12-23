@@ -11,6 +11,7 @@ python -B scripts/benchmarks/benchmark_asset_cache.py --workers 4 --repeats 5
 python -B scripts/benchmarks/benchmark_p1_storage.py --sizes 1000 10000 --repeats 3
 python -B scripts/benchmarks/benchmark_p1_inference.py --device cuda --repeat 9
 python -B scripts/benchmarks/benchmark_desktop_limits.py --boxes 100000 --repeats 3
+python -B scripts/benchmarks/benchmark_desktop_limits.py --review-only --repeats 3
 python -B scripts/benchmarks/benchmark_services.py --species 8 --repeats 15 --queries 100
 python -B scripts/benchmarks/benchmark_litert.py --threads 4 --batch-size 4 --tails 1 3 --repeats 5
 python -B scripts/benchmarks/benchmark_tracked_video.py --synthetic --classifier res/model/DINOv3/Neri-TGEF-48.neri.json --encoder-device cpu --threads 4 --repeats 3
@@ -22,9 +23,11 @@ Set-Location ..
 - 权重基准需要可选的本地分类组件。默认读取 `res/model/cls/bundled/Neri1.2preview-litert-assets/encoder.tflite`，可用 `--model` 指定其他本地权重。Lite 便携包只内置检测器。清空进程缓存后，系统文件缓存仍可能命中。
 - SQLite 撤回和反馈基准都使用 WAL、同步等级 NORMAL 和同一个 `BEGIN IMMEDIATE` 事务边界。逐条查询与生产预取查询交替执行，分别计时、计数并断言返回一致。撤回预取还检查文件路径索引。这里只统计样本查询，不计训练或磁盘同步总成本。写入基准另测每个文件检查父目录、每个目录分表落库与批写的差别。
 - 相似检索基准每个模拟文件含 16 个框，向量维度 768，固定随机种子和数值库线程数。首次建库在计时前完成。启用 `psutil` 可附带测量进程工作集。服务基准使用临时 SQLite 和模拟上游，不能推算实际云盘带宽。
+- `--review-only` 在临时机位库中使用合成视频记录。每种规模预热一次，计时包含选框验证、标注写入和持久化回执，随后逐项核对选中的框并撤销，要求原始 JSON 完全恢复。测试不包含视频解码与模型推理。复测旧版本时把同一份脚本放到独立导出的基线 `scripts/benchmarks/` 下运行。
 - 推理基准需 PyTorch。没有 CUDA 时改用 `--device cpu`。看 `torch_boxes` 的真实张量计时，模拟对象只用来计数。PartZoom 使用随机固定权重和特征，保留几何、置信度、阈值与融合，检查类别、分数和接受结果。跟踪部分的模拟编码器只用于核对调用次数和重试行为。
 - LiteRT 的尾批对照需要本地 Git 对象 `47377c91`，解码和 NMS 对照需要 `d79df7e0`。测试交替执行策略，计入下一次恢复满批的成本。可用 `--component tail` 仅测尾批。
 - 视频基准需要含对应资源的本地 TGEF 清单。默认命令使用 5 帧 MJPG 和两条给定轨迹，运行真实解码和分类，跳过检测。若有现场数据，可将 `--synthetic` 换成 `--video <视频路径> --detector <本地检测器.pt>`，选择匹配的设备和分类器。查看 `lazy_vs_dual`、接受状态、显示物种及嵌入差异。仅首视图是消融对照，不宜直接用于生产。
+- 单独复测读图与摘要时，运行 `python -B scripts/benchmarks/benchmark_sequence_speed.py --photos-only --baseline 0c1f0fe0 --repeats 12 --output runs/photos-nightly.json`。基线直接使用该提交的读图接口。16 张 JPEG 分别选取 0、4、16 张计算摘要，64 张 PNG 分别测零选和全选。两侧轮流先跑，计时后比对像素指纹并释放解码数组，再测另一侧。逐项核对像素和所需摘要，分别查看中位数和每轮波动。
 - 历史索引、序列聚合和任务持久化可另跑 `python -B scripts/benchmarks/benchmark_sequence_speed.py --baseline e6d59cea --repeats 3 --output runs/p1-history.json`。其中 CUDA 聚合的对照为 CPU 聚合。
 - Flutter 基准在测试运行器中测量。后台解码需同时看主事件循环的触发次数。组查找数据由 25,000 行、5,000 个选中组构成，测试不包含界面绘制。
 
@@ -46,7 +49,7 @@ Windows 11，Python 3.13.11，PyTorch 2.14.0+cu132，NVIDIA GeForce RTX 5070 Ti�
 
 LiteRT 计时包括从尾批切回满批。两组规模的优劣顺序不同，默认保留精确尾批，不能假定重新分配张量的成本可忽略。
 
-相似检索的 10 万框复测中，首次查询 3,695 毫秒，其中构建 3,539 毫秒。后续三次均命中，查询中位数 160 毫秒，分数和排序与首次一致。索引估算内存 119.4 MiB，映射文件 293.0 MiB。进程峰值工作集 455.0 MiB，包含映射页、解释器和数据准备。照片压力用例共输入 80 MiB，保留最多 64 MiB，摘要相等且整文件重读 0 次。缓存超限时可能提前计算最后没有进入分类的照片摘要。
+相似检索的 10 万框复测中，首次查询 3,695 毫秒，其中构建 3,539 毫秒。后续三次均命中，查询中位数 160 毫秒，分数和排序与首次一致。索引估算内存 119.4 MiB，映射文件 293.0 MiB。进程峰值工作集 455.0 MiB，包含映射页、解释器和数据准备。照片压力用例共输入 80 MiB，保留最多 64 MiB，摘要相等且整文件重读 0 次。64 MiB 预算包含在途散列任务持有的源数据。超出预算时直接对刚读取的字节计算摘要，避免重读网络原图，因此个别最终未分类的照片也可能提前计算摘要。独立读图基准在整批解码后才请求摘要，实际任务在有框图片裁剪前就开始调度，可以与推理重叠。
 
 服务模拟 8 个物种、24 个上传目标，创建请求的 SQLite 事务数为 4，目标列表整体写入 1 次，15 轮中位数为 32.15 毫秒。100 次清单请求只构建 1 次并读取 1 次模拟模型流。中断恢复、字节范围和连接关闭由服务测试另行验证。
 
@@ -59,12 +62,14 @@ Flutter 的一次测试记录中，16,000 项 JSON 同步解码 100.65 毫秒，
 需要可选的检测权重、TGEF、对应的 PyTorch 和 LiteRT 编码器，以及项目固定的 Ultralytics 8.4.244。模型路径可通过 `--help` 中的选项指定。脚本从 Git 导出基线，每个版本使用独立进程和状态目录，在共用的隔离媒体路径上依次运行。两轮间清除生成的检测库。保持绝对路径相同是必要条件，路径会参与事件排序。脚本不向原始媒体目录写入。
 
 ```powershell
-python -B scripts/benchmarks/benchmark_desktop_media.py --samples "<照片及视频目录>" --baseline-ref 0c1f0fe0 --work-root runs/media-check --threads 4 --imgsz 640 --vid-stride 3 --batch-size 2 --job-repeats 5 --replay-repeats 3 --include-job-optin --require-parity --current-first
+python -B scripts/benchmarks/benchmark_desktop_media.py --samples "<照片及视频目录>" --baseline-ref 0c1f0fe0 --work-root runs/media-check --threads 4 --imgsz 640 --vid-stride 3 --batch-size 1 --job-repeats 5 --replay-repeats 3 --include-job-optin --require-parity --current-first
 ```
 
-去掉 `--current-first` 可反转两版执行顺序。`--require-parity` 比较所有测量轮次的默认输出和作业失败数，并检查 CPU LiteRT 与 PyTorch 跟踪重放的默认决策。备用视图按轨迹延后属于可选对照，不计入默认结果相等断言。
+去掉 `--current-first` 可反转两版执行顺序。`--require-parity` 检查每轮输入文件、默认输出、作业失败数和实际跟踪批次，并检查 CPU LiteRT 与 PyTorch 跟踪重放的默认决策。备用视图按轨迹延后属于可选对照，不计入默认结果相等断言。
 
-下表为本机 6 张照片、2 段 MOV 的作业中位耗时，单位为秒，包含模型初始化，排除额外的单独预热任务。
+默认将请求批次固定为 1，以复现逐帧结果。测量其他批次时，显存变化或重试可能改变实际批次。查看 `actual_tracking_batches` 和 `tracking_batches_comparable`。两侧实际批次不同或缺失时不报告速度比，严格校验会失败。
+
+以下为早期测量，未记录每段视频的实际批次，仅作历史参考。下表为本机 6 张照片、2 段 MOV 的作业中位耗时，单位为秒，包含模型初始化，排除额外的单独预热任务。
 
 | 作业 | 先跑基线，3 轮，基线 / 当前 | 先跑当前，5 轮，基线 / 当前 |
 | --- | ---: | ---: |

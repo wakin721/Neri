@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import closing, contextmanager
 import gc
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import statistics
@@ -44,6 +46,8 @@ def photo_pressure(directory: Path, count: int) -> dict:
     start = time.perf_counter()
     for path, _ in files:
         collector.record_photo_source(path, path.read_bytes(), processor._photo_file_version(path.stat()))
+        retained.append(collector._photo_source_bytes)
+        collector.prepare_photo_digests([path])
         retained.append(collector._photo_source_bytes)
     with patch.object(processor, "_hash_image_file", wraps=processor._hash_image_file) as reread:
         for path, expected in files:
@@ -84,6 +88,87 @@ def seed(root: Path, count: int, dimension: int, per_file: int):
             data = json.dumps({"检测框": boxes, "fp_features": features}, ensure_ascii=False)
             db.execute("INSERT INTO detections VALUES (?,?,?)", (path.stem, path.name, data))
     db.close()
+
+
+@contextmanager
+def _review_state(folder: Path):
+    # Restoring the entire process environment can remove inherited empty
+    # variables on Windows. Limit the override to these two state roots.
+    roots = {"NERI_DINO_STATE_DIR": str(folder / "state"),
+             "NERI_TRAINING_STATE_DIR": str(folder / "training")}
+    previous = {key: os.environ.get(key) for key in roots}
+    try:
+        os.environ.update(roots)
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def review_case(folder: Path, boxes: int, selected: int, repeats: int) -> dict:
+    """Time the real review transaction, excluding fixture creation and verification."""
+    from system.backend import cluster_review
+    from system.detection_db import init_db, upsert_detections_bulk
+    from system.dinov3.observation_support import make_dinov3_observation_id
+
+    if not 0 < selected <= boxes or repeats <= 0:
+        raise ValueError("choose a positive number of boxes and repetitions")
+    root = folder / f"camera-{boxes}-{selected}"
+    root.mkdir()
+    media = root / "video.mp4"
+    media.write_bytes(b"synthetic metadata only")
+    rows = []
+    for index in range(boxes):
+        bounds = [10, 12, 46, 67]
+        rows.append({
+            "物种": "Unknown", "置信度": 0.3, "边界框": bounds, "frame_index": index,
+            "accepted": False, "model_fingerprint": "scale-test",
+            "observation_id": make_dinov3_observation_id(media, index, bounds),
+        })
+    db = root / "detections.db"
+    init_db(str(db))
+    upsert_detections_bulk(str(db), [(media.stem, media.name, {
+        "物种名称": "Unknown", "物种数量": str(boxes), "最低置信度": "0.300",
+        "检测框": rows, "sequence_completed": True,
+    })])
+
+    def read():
+        with closing(sqlite3.connect(db)) as conn:
+            return conn.execute("SELECT detection_json FROM detections").fetchone()[0]
+
+    original = read()
+    targets = [box["observation_id"] for box in rows[-selected:]]
+    times = []
+    with _review_state(folder):
+        for iteration in range(repeats + 1):
+            request = SimpleNamespace(
+                input_path=str(root), observation_ids=targets, species_name="岩羊",
+                feedback_operation_id=f"cr:scale-{boxes}-{selected}-{iteration}",
+            )
+            start = time.perf_counter()
+            result = cluster_review.apply_similar_review(request)
+            elapsed = (time.perf_counter() - start) * 1000
+            if iteration:
+                times.append(round(elapsed, 3))
+            saved = json.loads(read())["检测框"]
+            labelled = [box["observation_id"] for box in saved if box["物种"] == "岩羊"]
+            if labelled != targets or result["count"] != selected:
+                raise AssertionError("review changed the wrong boxes")
+            undo = cluster_review.revert_cluster_review(request)
+            if undo["restored_count"] != selected or read() != original:
+                raise AssertionError("review did not restore the original record")
+    return dict(boxes=boxes, selected=selected, apply_ms=times,
+                median_ms=statistics.median(times), exact_restore=True)
+
+
+def review_benchmark(repeats: int):
+    with tempfile.TemporaryDirectory(prefix="neri-review-") as tmp:
+        return [review_case(Path(tmp), count, selected, repeats)
+                for count, selected in ((250, 250), (500, 500), (1000, 1000),
+                                        (2000, 2000), (5000, 500))]
 
 
 def benchmark(boxes: int, dimension: int, per_file: int, repeats: int, photos: int):
@@ -138,7 +223,11 @@ if __name__ == "__main__":
     parser.add_argument("--per-file", type=int, default=16)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--photos", type=int, default=20)
+    parser.add_argument("--review-only", action="store_true",
+                        help="Review and undo synthetic video boxes, including the last 500 of 5000")
     args = parser.parse_args()
+    review_only = vars(args).pop("review_only")
     if min(vars(args).values()) <= 0:
         parser.error("All arguments must be positive")
-    print(json.dumps(benchmark(**vars(args)), indent=2))
+    report = review_benchmark(args.repeats) if review_only else benchmark(**vars(args))
+    print(json.dumps(report, indent=2))

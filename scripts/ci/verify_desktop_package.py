@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import contextlib
 import csv
 import json
@@ -119,6 +120,52 @@ Path('clip.mp4').replace(v)
     return photo, video
 
 
+def start_review(call, folder: Path, photo: Path):
+    """Exercise a historical camera without requiring a bundled DINO encoder."""
+    camera = folder / ".旧机位"
+    camera.mkdir(parents=True)
+    path = camera / "sample.jpg"
+    shutil.copyfile(photo, path)
+    bounds = [1.0, 2.0, 21.0, 22.0]
+    payload = json.dumps({"p": str(path), "i": 0, "b": bounds}, ensure_ascii=False, separators=(",", ":"))
+    identifier = "dinov3:" + base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+    data = {
+        "物种名称": "Unknown", "物种数量": "1", "最低置信度": "0.420", "sequence_completed": True,
+        "检测框": [{"物种": "Unknown", "置信度": 0.42, "边界框": bounds, "accepted": False,
+                    "observation_id": identifier, "model_fingerprint": "desktop-smoke"}],
+        "fp_features": {"0": {"bbox": bounds, "int8": base64.b64encode(bytes(range(32))).decode()}},
+    }
+    with contextlib.closing(sqlite3.connect(camera / "archive.db")) as db, db:
+        db.execute("CREATE TABLE detections(base_name TEXT PRIMARY KEY, image_filename TEXT, detection_json TEXT)")
+        db.execute("INSERT INTO detections VALUES(?,?,?)", (path.stem, path.name, json.dumps(data)))
+    search = call("dino/feedback/similar-search", {
+        "input_path": str(folder), "positive_observation_ids": [identifier], "min_similarity": -1,
+    })
+    require(search["indexed_count"] == 1 and search["items"][0]["observation_id"] == identifier,
+            "Historical camera not found")
+    request = {"input_path": str(folder), "observation_ids": [identifier], "species_name": "岩羊",
+               "feedback_operation_id": "cr:desktop-smoke"}
+    require(call("dino/feedback/similar-review", request)["count"] == 1, "Review failed")
+    return request
+
+
+def finish_review(call, request):
+    """Replay an acknowledged request after restart and protect the restored box."""
+    applied = call("dino/feedback/similar-review", request)
+    require(applied["count"] == 1 and len(applied["items"]) == 1, "Review retry failed")
+    for _ in range(2):
+        undo = call("dino/feedback/revert", {"feedback_operation_id": request["feedback_operation_id"]})
+        require(undo["restored_count"] == 1, "Review undo retry failed")
+    call("dino/feedback/box", {
+        "input_path": request["input_path"], "file_path": applied["paths"][0],
+        "observation_id": request["observation_ids"][0], "action": "keep",
+        "feedback_operation_id": "desktop:protect",
+    })
+    pre = call("jobs/preflight", {"input_dir": request["input_path"]})
+    require(pre["manual_annotated_count"] == 1 and pre["partial_box_manual_count"] == 1,
+            "Protected box missed by preflight")
+
+
 def verify(application_root: Path, work: Path, samples: Path | None = None):
     source = application_root.resolve(strict=True)
     work = work.resolve()
@@ -173,7 +220,10 @@ def verify(application_root: Path, work: Path, samples: Path | None = None):
             marked = call("validation/mark", {"input_path": str(media), "file_path": str(path), "action": "empty"})
             require(marked["validated"], "Manual mark was lost")
         require(call("jobs/preflight", source_request)["manual_annotated_count"] == 2, "Stale preflight")
+        review = start_review(call, work / "复核样本", photo)
     with backend(root, work / "restart.log") as call:
+        finish_review(call, review)
+        report["review_retry_undo_keep"] = True
         require(call("jobs/" + first["id"])["state"] == "completed", "History did not survive restart")
         restored = call("settings?probe_gpu=false")
         require(restored["settings"]["quick_mark_usage_counts"]["赤狐"] == 2, "Preference lost on restart")

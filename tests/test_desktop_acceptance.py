@@ -44,6 +44,108 @@ def test_media_benchmark_checks_all_repeats_and_failures():
     assert not compare_job_tasks(baseline, task(["first", "different"]))["result_signature_equal"]
     assert not compare_job_tasks(baseline, task(["first"]))["result_signature_equal"]
     assert not compare_job_tasks(baseline, task(["first", "second"], 1))["all_jobs_completed"]
+    missing_file = task(["first", "second"])
+    missing_file["measured"][1]["inputs_complete"] = False
+    assert not compare_job_tasks(baseline, missing_file)["all_jobs_completed"]
+
+
+def test_benchmark_separates_effective_batches_from_prediction_parity():
+    from scripts.benchmarks.benchmark_desktop_media import compare_job_tasks, job_results_summary
+
+    def task(batch, mode="all"):
+        clip = SimpleNamespace(path="clip.mov", error=None, detection_data={
+            "video_mode": mode, "tracking_batch_size": batch, "检测框": [],
+        })
+        result = job_results_summary(SimpleNamespace(
+            results=[clip], error=None, processed=1, failed_count=0, state="completed",
+        ), tracked_names={"clip.mov"})
+        return {"measured": [result], "total_ms_median": 100}
+
+    mismatched = compare_job_tasks(task(2), task(1))
+    assert mismatched["result_signature_equal"]
+    assert not mismatched["tracking_batches_comparable"]
+    assert mismatched["actual_tracking_batches"] == [{"baseline": {"clip.mov": 2}, "current": {"clip.mov": 1}}]
+    assert mismatched["timing"]["total_ratio_current_over_baseline"] is None
+    assert not compare_job_tasks(task(None), task(None))["tracking_batches_comparable"]
+    assert not compare_job_tasks(task(1), task(True))["tracking_batches_comparable"]
+    assert not compare_job_tasks(task(None, None), task(None, None))["tracking_batches_comparable"]
+    assert compare_job_tasks(task(1), task(1))["tracking_batches_comparable"]
+
+
+def test_photo_benchmark_exercises_the_selected_revision_reader(tmp_path):
+    from scripts.benchmarks.benchmark_sequence_speed import _decode_and_digest
+
+    seen = []
+
+    class Collector:
+        def image_digest(self, path):
+            return path.name
+
+    def decode(path, collector):
+        seen.append(path)
+        return path.name
+
+    revision = SimpleNamespace(read_image_with_digest=decode, DinoV3CropCollector=Collector)
+    paths = [tmp_path / "left.jpg", tmp_path / "right.jpg"]
+    images, digests = _decode_and_digest(revision, paths, paths[1:])
+    assert set(seen) == set(paths)
+    assert images == ["left.jpg", "right.jpg"] and digests == ["right.jpg"]
+
+
+def test_packaged_review_smoke_uses_the_desktop_routes(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from scripts.ci.verify_desktop_package import finish_review, start_review
+    from system.backend.main import app
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "dino"))
+    monkeypatch.setenv("NERI_TRAINING_STATE_DIR", str(tmp_path / "training"))
+    photo = tmp_path / "sample.jpg"
+    Image.new("RGB", (64, 64), "green").save(photo)
+    client = TestClient(app)
+
+    def call(path, payload):
+        response = client.post("/api/" + path, json=payload)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    try:
+        request = start_review(call, tmp_path / "复核样本", photo)
+        finish_review(call, request)
+    finally:
+        client.close()
+
+
+def test_review_benchmark_checks_last_boxes_and_undo_in_isolation(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from scripts.benchmarks.benchmark_desktop_limits import review_case
+
+    unrelated = tmp_path / "unrelated"
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(unrelated))
+    monkeypatch.setenv("NERI_REVIEW_BENCH_SENTINEL", "keep")
+    with patch.object(os, "unsetenv", wraps=os.unsetenv) as unset:
+        result = review_case(tmp_path, 12, 3, 2)
+    assert "NERI_REVIEW_BENCH_SENTINEL" not in {os.fsdecode(c.args[0]) for c in unset.call_args_list}
+    assert os.environ["NERI_DINO_STATE_DIR"] == str(unrelated)
+    assert result["selected"] == 3 and result["exact_restore"]
+    assert len(result["apply_ms"]) == 2
+    assert not unrelated.exists()
+
+
+def test_photo_benchmark_checks_pixels_without_retaining_decoded_arrays():
+    import weakref
+
+    from scripts.benchmarks.benchmark_sequence_speed import _photo_signature
+
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    ref = weakref.ref(image)
+    first = _photo_signature(([image], ["source"]))
+    image[0, 0, 0] = 1
+    assert _photo_signature(([image], ["source"])) != first
+    del image
+    assert ref() is None
 
 
 @pytest.mark.parametrize("opt_in", [None, False, True])
