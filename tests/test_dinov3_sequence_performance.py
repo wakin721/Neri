@@ -191,6 +191,245 @@ def test_decode_digest_survives_checkpoint_and_invalidates_on_change(monkeypatch
     assert not restored._image_digests
 
 
+def test_checkpoint_hashes_only_selected_sources_in_parallel_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock, get_ident
+
+    collector = DinoV3CropCollector()
+    cache = DinoV3JobCache(tmp_path / "state.json", "parallel", {})
+    paths = [tmp_path / f"frame-{i}.jpg" for i in range(5)]
+    items = []
+    for idx, path in enumerate(paths):
+        encoded = bytes([idx + 1]) * (256 * 1024)
+        path.write_bytes(encoded)
+        collector.record_photo_source(path, encoded, processor._photo_file_version(path.stat()))
+        if idx < 4:
+            collector.record_crop(DinoV3CropRecord(
+                str(path), 0, (0, 0, 9, 12), .9, np.ones(16, np.float32),
+            ))
+        items.append(DetectionItem(
+            path=str(path), filename=path.name, file_type="image",
+            detection_data={"detection_completed": True, "detection_box_indices": [0] if idx < 4 else []},
+        ))
+    calls = []
+    gate = Barrier(2, timeout=5)
+    lock = Lock()
+
+    def hash_once(raw):
+        with lock:
+            calls.append((raw[0], get_ident()))
+            wait = len(calls) <= 2
+        if wait:
+            gate.wait()
+        return hashlib.sha256(raw)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        monkeypatch.setattr(processor, "_PHOTO_HASH_POOL", pool)
+        monkeypatch.setattr(processor, "hashlib", SimpleNamespace(sha256=hash_once))
+        stamps = {str(p): file_stamp(p) for p in paths}
+        cache.save_batch(items, collector, stamps)
+        cache.save_batch(items, collector, stamps)
+        assert sorted(code for code, _ in calls) == [1, 2, 3, 4]
+        assert len({tid for _, tid in calls}) == 2
+        for p in paths[:4]:
+            assert collector.image_digest(p) == hashlib.sha256(p.read_bytes()).hexdigest()
+    assert len(calls) == 4
+
+
+def test_parallel_digest_does_not_certify_a_new_source(tmp_path, monkeypatch):
+    from threading import Event
+
+    collector = DinoV3CropCollector()
+    changed_source = Event()
+    paths = [tmp_path / f"{i}.jpg" for i in range(2)]
+    for i, path in enumerate(paths):
+        data = bytes([i + 1]) * (256 * 1024)
+        path.write_bytes(data)
+        collector.record_photo_source(path, data, processor._photo_file_version(path.stat()))
+
+    def replace_during_hash(raw):
+        if raw[0] == 1:
+            path = paths[0]
+            changed = b"new image"
+            path.write_bytes(changed)
+            collector.record_photo_source(path, changed, processor._photo_file_version(path.stat()))
+            changed_source.set()
+        return hashlib.sha256(raw)
+
+    monkeypatch.setattr(processor, "hashlib", SimpleNamespace(sha256=replace_during_hash))
+    collector.prepare_photo_digests(paths + paths)
+    assert changed_source.wait(5)
+    assert collector.image_digest(paths[0]) == hashlib.sha256(b"new image").hexdigest()
+    assert collector.image_digest(paths[1]) == hashlib.sha256(paths[1].read_bytes()).hexdigest()
+
+
+def test_selected_hashes_start_before_persistence_and_are_discarded_on_clear(tmp_path, monkeypatch):
+    from threading import Event
+
+    path = tmp_path / "large.jpg"
+    payload = b"z" * 128_000
+    path.write_bytes(payload)
+    collector = DinoV3CropCollector()
+    collector.record_photo_source(path, payload, processor._photo_file_version(path.stat()))
+    started, release, finished = Event(), Event(), Event()
+
+    def delayed_hash(raw):
+        started.set()
+        try:
+            assert release.wait(5)
+            return hashlib.sha256(raw)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(processor, "_compressed_digest", delayed_hash)
+    try:
+        collector.prepare_photo_digests([path])
+        assert started.wait(5) and not finished.is_set()
+        collector.clear()
+    finally:
+        release.set()
+    assert finished.wait(5)
+    assert not collector.has_photo_identity(path)
+    assert collector.image_digest(path) is None
+
+
+def test_prepare_photo_digests_submits_small_sources_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "small.jpg"
+    payload = b"s" * 20_000
+    path.write_bytes(payload)
+    collector = DinoV3CropCollector()
+    collector.record_photo_source(path, payload, processor._photo_file_version(path.stat()))
+    calls = []
+
+    def digest(source):
+        calls.append(source)
+        return hashlib.sha256(source).hexdigest()
+
+    monkeypatch.setattr(processor, "_compressed_digest", digest)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(processor, "_PHOTO_HASH_POOL", pool)
+        collector.prepare_photo_digests([path, str(path), path])
+        assert collector.image_digest(path) == hashlib.sha256(payload).hexdigest()
+    assert calls == [payload]
+    assert collector._photo_source_bytes == len(payload)
+
+
+def test_inflight_digest_bytes_stay_budgeted_until_tasks_release(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.setattr(processor, "_PHOTO_SOURCE_BYTES_LIMIT", 200_000)
+    collector = DinoV3CropCollector()
+    paths = [tmp_path / f"inflight-{index}.jpg" for index in range(3)]
+    payloads = [bytes([index + 1]) * 40_000 for index in range(3)]
+    for path, payload in zip(paths, payloads):
+        path.write_bytes(payload)
+        collector.record_photo_source(path, payload, processor._photo_file_version(path.stat()))
+
+    started, release = Event(), Event()
+
+    def delayed_hash(source):
+        if source == payloads[0]:
+            started.set()
+            assert release.wait(5)
+        return hashlib.sha256(source).hexdigest()
+
+    monkeypatch.setattr(processor, "_compressed_digest", delayed_hash)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(processor, "_PHOTO_HASH_POOL", pool)
+        collector.prepare_photo_digests(paths)
+        assert started.wait(5)
+        assert collector._photo_source_bytes == sum(map(len, payloads))
+        assert not collector._photo_sources
+
+        collector.release_photo_sources()
+        assert collector._photo_source_bytes == len(payloads[0])
+        assert not collector._photo_sources
+        release.set()
+    assert collector._photo_source_bytes == 0
+
+
+def test_clear_keeps_running_digest_bytes_in_the_budget(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.setattr(processor, "_PHOTO_SOURCE_BYTES_LIMIT", 200_000)
+    collector = DinoV3CropCollector()
+    paths = [tmp_path / f"clear-{index}.jpg" for index in range(3)]
+    payloads = [bytes([index + 11]) * 40_000 for index in range(3)]
+    for path, payload in zip(paths, payloads):
+        path.write_bytes(payload)
+        collector.record_photo_source(path, payload, processor._photo_file_version(path.stat()))
+
+    started, release = Event(), Event()
+
+    def delayed_hash(source):
+        if source == payloads[0]:
+            started.set()
+            assert release.wait(5)
+        return hashlib.sha256(source).hexdigest()
+
+    monkeypatch.setattr(processor, "_compressed_digest", delayed_hash)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(processor, "_PHOTO_HASH_POOL", pool)
+        collector.prepare_photo_digests(paths)
+        assert started.wait(5)
+        collector.clear()
+        assert collector._pending_digests == {}
+        assert not collector.has_photo_identity(paths[0])
+        assert collector._photo_source_bytes == len(payloads[0])
+
+        monkeypatch.setattr(processor, "_PHOTO_SOURCE_BYTES_LIMIT", 100_000)
+        overflow_path = tmp_path / "after-clear.jpg"
+        overflow = b"o" * 80_000
+        overflow_path.write_bytes(overflow)
+        collector.record_photo_source(
+            overflow_path, overflow, processor._photo_file_version(overflow_path.stat())
+        )
+        assert collector._photo_source_bytes == len(payloads[0])
+        assert collector.image_digest(overflow_path) == hashlib.sha256(overflow).hexdigest()
+        release.set()
+    assert collector._photo_source_bytes == 0
+
+
+def test_dino_crops_schedule_digests_before_encoding_only_for_boxed_images(monkeypatch):
+    from system.dino.image_processor import ImageProcessor
+
+    events = []
+    collector = DinoV3CropCollector()
+    monkeypatch.setattr(
+        collector,
+        "prepare_photo_digests",
+        lambda paths: events.append(("prepare", tuple(paths))),
+    )
+    box = SimpleNamespace(conf=np.asarray(.9), xyxy=np.asarray([[1., 2., 10., 20.]]))
+    encoder = SimpleNamespace(
+        encode=lambda crops, **kwargs: (
+            events.append(("encode",)),
+            np.zeros((len(crops), 4), dtype=np.float32),
+        )[1]
+    )
+    classifier = SimpleNamespace(
+        backend="dinov3",
+        uses_partzoom=False,
+        uses_dual_evidence=False,
+        encoder=encoder,
+    )
+    detector = ImageProcessor(None)
+    detector.load_dino_classifier(classifier)
+    detector._dinov3_collector = collector
+    detector._dinov3_current_paths = ("boxed.jpg", "empty.jpg")
+    detector._crop_single_box = lambda task: (task[0], task[1], task[3])
+    detector._classify_dino_crops(
+        [SimpleNamespace(boxes=[box]), SimpleNamespace(boxes=[])],
+        [np.zeros((25, 25, 3), np.uint8), np.zeros((25, 25, 3), np.uint8)],
+        defer_sequence=True,
+    )
+    assert events == [("prepare", ("boxed.jpg",)), ("encode",)]
+
+
 def test_prefetch_keeps_inflight_bytes_and_hashes_overflow_without_reopening(monkeypatch, tmp_path):
     cv2 = pytest.importorskip("cv2")
     encoded = cv2.imencode(".png", np.zeros((16, 16, 3), dtype=np.uint8))[1].tobytes()

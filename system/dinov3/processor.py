@@ -6,13 +6,14 @@ re-classification at job completion.
 """
 from __future__ import annotations
 
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import logging
 import os
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -40,6 +41,29 @@ SEQUENCE_STATUS_PENDING = "pending"
 SEQUENCE_STATUS_FAILED = "failed"
 _SEQUENCE_SAVE_CHUNK_SIZE = 512
 _PHOTO_SOURCE_BYTES_LIMIT = 64 * 1024 * 1024
+_PHOTO_HASH_POOL = ThreadPoolExecutor(
+    max_workers=min(8, os.cpu_count() or 1), thread_name_prefix="neri-photo-hash",
+)
+
+
+def _compressed_digest(encoded: bytes) -> str:
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass
+class _PhotoDigestTask:
+    key: str
+    source: bytes | None
+    version: _PhotoVersion
+    accept_result: bool = True
+    retain_source: bool = True
+
+
+def _run_photo_digest(task: _PhotoDigestTask) -> str | None:
+    source = task.source
+    if source is None or not task.accept_result:
+        return None
+    return _compressed_digest(source)
 
 
 class DinoV3SequenceFinalizationError(RuntimeError):
@@ -140,50 +164,156 @@ class DinoV3CropCollector:
         self._image_digests: dict[str, tuple[tuple[int, int], str]] = {}
         self._photo_versions: dict[str, _PhotoVersion] = {}
         self._photo_sources: dict[str, bytes] = {}
+        self._pending_digests: dict[str, Future[str | None]] = {}
+        self._digest_tasks: dict[Future[str | None], _PhotoDigestTask] = {}
         self._photo_source_bytes = 0
-        self._photo_lock = Lock()
+        self._photo_lock = RLock()
         self.review_prebuilder = None
 
+    @staticmethod
+    def _photo_key(path) -> str:
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    def _settle_photo_digest(
+        self,
+        future: Future[str | None],
+        task: _PhotoDigestTask,
+        digest: str | None,
+    ) -> None:
+        with self._photo_lock:
+            if self._digest_tasks.pop(future, None) is not task:
+                return
+            if self._pending_digests.get(task.key) is future:
+                del self._pending_digests[task.key]
+            source = task.source
+            task.source = None
+            if source is not None:
+                self._photo_source_bytes -= len(source)
+            version_matches = self._photo_versions.get(task.key) == task.version
+            if digest is not None and task.accept_result and version_matches:
+                self._image_digests[task.key] = (task.version[:2], digest)
+            if (source is not None and task.retain_source and version_matches
+                    and task.key not in self._photo_sources):
+                self._photo_sources[task.key] = source
+                self._photo_source_bytes += len(source)
+
+    def _on_photo_digest_done(
+        self,
+        task: _PhotoDigestTask,
+        future: Future[str | None],
+    ) -> None:
+        digest = None
+        if not future.cancelled():
+            try:
+                digest = future.result()
+            except Exception:
+                logger.warning("DINOv3 photo digest failed for %s", task.key, exc_info=True)
+        self._settle_photo_digest(future, task, digest)
+
     def record_photo_source(self, path, encoded: bytes, version: _PhotoVersion) -> None:
-        key = os.path.normcase(os.path.abspath(str(path)))
+        key = self._photo_key(path)
         with self._photo_lock:
             if self._photo_versions.get(key) != version:
                 self._image_digests.pop(key, None)
+                pending = self._pending_digests.pop(key, None)
+                if pending is not None:
+                    task = self._digest_tasks.get(pending)
+                    if task is not None:
+                        task.accept_result = False
+                        task.retain_source = False
+                    if not pending.done():
+                        pending.cancel()
+            elif key in self._pending_digests:
+                # The in-flight task already owns the verified bytes for this
+                # version. Keeping another copy would consume the same budget
+                # twice without making progress.
+                task = self._digest_tasks.get(self._pending_digests[key])
+                if task is not None and task.retain_source and task.source is not None:
+                    return
             self._photo_versions[key] = version
-            previous = self._photo_sources.pop(key, b"")
-            self._photo_source_bytes -= len(previous)
+            previous = self._photo_sources.pop(key, None)
+            if previous is not None:
+                self._photo_source_bytes -= len(previous)
             if self._photo_source_bytes + len(encoded) <= _PHOTO_SOURCE_BYTES_LIMIT:
                 self._photo_sources[key] = encoded
                 self._photo_source_bytes += len(encoded)
                 return
-            if key in self._image_digests:
+            if key in self._image_digests or key in self._pending_digests:
                 return
         # A prefetch must not evict compressed images still in inference. Under
         # pressure hash the incoming buffer before dropping it, outside the lock.
         # This can hash an empty photo, but never reopens it on a network share.
-        digest = hashlib.sha256(encoded).hexdigest()
+        digest = _compressed_digest(encoded)
         with self._photo_lock:
             if self._photo_versions.get(key) == version:
                 self._image_digests[key] = (version[:2], digest)
 
+    def prepare_photo_digests(self, paths: Iterable[str | Path]) -> None:
+        """Schedule selected originals so hashing can overlap inference and saving."""
+        with self._photo_lock:
+            if not self._photo_sources:
+                return
+        seen = set()
+        for path in paths:
+            key = self._photo_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            with self._photo_lock:
+                if key in self._image_digests or key in self._pending_digests:
+                    continue
+                source = self._photo_sources.pop(key, None)
+                if not source:
+                    if source is not None:
+                        self._photo_sources[key] = source
+                    continue
+                version = self._photo_versions.get(key)
+                if version is None:
+                    self._photo_sources[key] = source
+                    continue
+                task = _PhotoDigestTask(key=key, source=source, version=version)
+                try:
+                    future = _PHOTO_HASH_POOL.submit(_run_photo_digest, task)
+                except RuntimeError:
+                    self._photo_sources[key] = source
+                    continue
+                self._pending_digests[key] = future
+                self._digest_tasks[future] = task
+                future.add_done_callback(
+                    lambda done, task=task: self._on_photo_digest_done(task, done)
+                )
+
     def pop_photo_source(self, path) -> tuple[bytes, tuple[int, int]] | None:
         """Hand the original compressed bytes to review and release our reference."""
-        key = os.path.normcase(os.path.abspath(str(path)))
+        key = self._photo_key(path)
         with self._photo_lock:
             encoded = self._photo_sources.pop(key, None)
             if encoded is not None:
                 self._photo_source_bytes -= len(encoded)
                 return encoded, self._photo_versions[key][:2]
+            future = self._pending_digests.get(key)
+            task = self._digest_tasks.get(future) if future is not None else None
+            if task is not None and task.retain_source and task.source is not None:
+                task.retain_source = False
+                return task.source, task.version[:2]
         return None
 
     def release_photo_sources(self) -> None:
         with self._photo_lock:
+            for encoded in self._photo_sources.values():
+                self._photo_source_bytes -= len(encoded)
             self._photo_sources.clear()
-            self._photo_source_bytes = 0
+            futures = []
+            for future, task in list(self._digest_tasks.items()):
+                task.retain_source = False
+                futures.append(future)
+            for future in futures:
+                if not future.done():
+                    future.cancel()
 
     def photo_source_matches(self, path, stat: os.stat_result) -> bool:
         """Validate the decode version when a checkpoint is about to commit."""
-        key = os.path.normcase(os.path.abspath(str(path)))
+        key = self._photo_key(path)
         with self._photo_lock:
             version = self._photo_versions.get(key)
             cached = self._image_digests.get(key)
@@ -192,18 +322,46 @@ class DinoV3CropCollector:
         return cached is None or cached[0] == (stat.st_size, stat.st_mtime_ns)
 
     def record_image_digest(self, path, digest, stamp, *, source_stat: os.stat_result | None = None) -> None:
-        key = os.path.normcase(os.path.abspath(str(path)))
+        key = self._photo_key(path)
         with self._photo_lock:
+            new_version = _photo_file_version(source_stat) if source_stat is not None else None
+            pending = self._pending_digests.pop(key, None)
+            if pending is not None:
+                task = self._digest_tasks.get(pending)
+                if task is not None:
+                    task.accept_result = False
+                    if new_version is not None and new_version != task.version:
+                        task.retain_source = False
+                if not pending.done():
+                    pending.cancel()
             if source_stat is not None:
-                self._photo_versions[key] = _photo_file_version(source_stat)
+                self._photo_versions[key] = new_version
             self._image_digests[key] = (tuple(stamp), digest)
 
     def image_digest(self, path, stamp=None) -> str | None:
-        key = os.path.normcase(os.path.abspath(str(path)))
+        key = self._photo_key(path)
         with self._photo_lock:
             cached = self._image_digests.get(key)
             version = self._photo_versions.get(key)
             encoded = self._photo_sources.get(key)
+            future = self._pending_digests.get(key)
+            task = self._digest_tasks.get(future) if future is not None else None
+        if cached is None and version is None:
+            return None
+        if future is not None and task is not None:
+            pending_version = version
+            try:
+                digest = future.result()
+            except CancelledError:
+                self._settle_photo_digest(future, task, None)
+                return None
+            self._settle_photo_digest(future, task, digest)
+            with self._photo_lock:
+                if self._photo_versions.get(key) != pending_version:
+                    return None
+                cached = self._image_digests.get(key)
+                version = self._photo_versions.get(key)
+                encoded = self._photo_sources.get(key)
         if cached is None and version is None:
             return None
         if stamp is None or version is not None:
@@ -223,7 +381,7 @@ class DinoV3CropCollector:
 
         try:
             if encoded is not None:
-                digest = hashlib.sha256(encoded).hexdigest()
+                digest = _compressed_digest(encoded)
             else:
                 # A caller may have explicitly released the source before saving.
                 with open(path, "rb") as source:
@@ -243,7 +401,7 @@ class DinoV3CropCollector:
         return digest
 
     def has_photo_identity(self, path) -> bool:
-        key = os.path.normcase(os.path.abspath(str(path)))
+        key = self._photo_key(path)
         with self._photo_lock:
             return key in self._photo_versions or key in self._image_digests
 
@@ -275,10 +433,20 @@ class DinoV3CropCollector:
     def clear(self) -> None:
         self._records_by_path.clear()
         with self._photo_lock:
+            futures = []
+            for future, task in list(self._digest_tasks.items()):
+                task.accept_result = False
+                task.retain_source = False
+                futures.append(future)
+            self._pending_digests.clear()
             self._image_digests.clear()
             self._photo_versions.clear()
+            for encoded in self._photo_sources.values():
+                self._photo_source_bytes -= len(encoded)
             self._photo_sources.clear()
-            self._photo_source_bytes = 0
+            for future in futures:
+                if not future.done():
+                    future.cancel()
 
 
 def _annotate_sequence_state(
@@ -725,17 +893,19 @@ def finalize_photo_job(
 
         # Precompute file SHA-256 digests for unique images for true content deduplication
         image_digests: dict[str, str] = {}
-        digest_total = len({str(item.path) for item, _ in crop_items})
+        digest_paths = dict.fromkeys(str(item.path) for item, _ in crop_items)
+        digest_total = len(digest_paths)
         report("计算照片指纹", 0, digest_total)
-        for item, _ in crop_items:
-            p = str(item.path)
-            if p not in image_digests:
-                context = (media_metadata or {}).get(p, {})
-                digest = context.get("content_digest") or collector.image_digest(p)
-                if digest is None and collector.has_photo_identity(p):
-                    raise DinoV3SequenceFinalizationError(f"无法验证照片源内容，请重新处理：{p}")
-                image_digests[p] = digest or _image_file_digest(p)
-                report("计算照片指纹", len(image_digests), digest_total)
+        collector.prepare_photo_digests(
+            p for p in digest_paths if not (media_metadata or {}).get(p, {}).get("content_digest")
+        )
+        for p in digest_paths:
+            context = (media_metadata or {}).get(p, {})
+            digest = context.get("content_digest") or collector.image_digest(p)
+            if digest is None and collector.has_photo_identity(p):
+                raise DinoV3SequenceFinalizationError(f"无法验证照片源内容，请重新处理：{p}")
+            image_digests[p] = digest or _image_file_digest(p)
+            report("计算照片指纹", len(image_digests), digest_total)
 
         dual_evidence = getattr(classifier, "uses_dual_evidence", False) is True
         # Prepare metadata for event grouping

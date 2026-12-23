@@ -91,6 +91,37 @@ def run(clip, rows, fn=None):
     )
 
 
+def test_gpu_tracking_rows_and_ids_use_a_single_host_copy(clip, monkeypatch):
+    host_boxes = TrackBoxes
+    copies = []
+
+    class DeviceArray:
+        is_cuda = True
+
+        def __init__(self, values):
+            self.values = values
+
+        def cpu(self):
+            copies.append(len(self.values))
+            return np.asarray(self.values, dtype=np.float32)
+
+    class DeviceBoxes:
+        def __init__(self, values):
+            self.data = DeviceArray(values)
+            self.id = DeviceArray([row[4] for row in values])
+
+        def __len__(self):
+            return len(self.data.values)
+
+        def cpu(self):
+            return host_boxes(self.data.cpu().tolist())
+
+    monkeypatch.setitem(stream.__globals__, "TrackBoxes", DeviceBoxes)
+    result = run(clip, [[point(9, category=1), point(3, category=2)]])
+    assert len(result["检测框"]) == 2
+    assert copies == [2]
+
+
 def test_tracker_identity_controls_classification_and_export_even_if_box_order_changes(clip):
     calls = []
 

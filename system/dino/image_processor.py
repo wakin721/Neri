@@ -487,6 +487,18 @@ class ImageProcessor:
             raise ValueError("DINOv3 classifier cannot enable Part-Zoom and dual evidence together")
         if prepared_boxes is None:
             prepared_boxes = [_detached_boxes(result) for result in det_results]
+        paths = getattr(self, "_dinov3_current_paths", ())
+        collector = getattr(self, "_dinov3_collector", None)
+        if paths and collector is not None:
+            boxed_indices = dict.fromkeys(
+                source_indices[index] if source_indices is not None else index
+                for index, boxes in enumerate(prepared_boxes)
+                if boxes
+            )
+            if boxed_indices:
+                collector.prepare_photo_digests(
+                    paths[index] for index in boxed_indices if 0 <= index < len(paths)
+                )
         crop_tasks = []
         source_sizes = {}
         for result_index, boxes in enumerate(prepared_boxes):

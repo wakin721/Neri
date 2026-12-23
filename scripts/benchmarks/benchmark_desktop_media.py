@@ -322,15 +322,23 @@ def _job_file_summary(item):
     }
 
 
-def job_results_summary(job):
+def job_results_summary(job, *, tracked_names=()):
     rows = sorted((_job_file_summary(item) for item in job.results), key=lambda row: row["file"])
     state = getattr(job.state, "value", str(job.state))
+    # The job may cap the requested batch based on memory or retry after OOM.
+    # Keep execution metadata separate from the signature of actual predictions.
+    batches = dict.fromkeys(tracked_names)
+    batches.update({
+        Path(item.path).name: item.detection_data.get("tracking_batch_size")
+        for item in job.results if (item.detection_data or {}).get("video_mode") == "all"
+    })
     return {
         "state": state,
         "error": job.error,
         "processed": job.processed,
         "failed_count": job.failed_count,
         "files": rows,
+        "tracking_batches": batches,
         "result_signature": json_digest(rows),
     }
 
@@ -577,7 +585,12 @@ def worker_main(args):
             total_ms = (time.perf_counter() - started) * 1000.0
             job = manager.get_job(snapshot.id)
         init_ms = sum(load_times)
-        summary = job_results_summary(job)
+        tracked_names = {p.name for p in videos}.intersection(selected_names) if video_mode == "all" else ()
+        summary = job_results_summary(job, tracked_names=tracked_names)
+        summary["inputs_complete"] = (
+            summary["processed"] == len(selected_names)
+            and sorted(row["file"] for row in summary["files"]) == sorted(selected_names)
+        )
         result = {
             "label": label,
             "total_ms": total_ms,
@@ -975,12 +988,24 @@ def compare_job_tasks(baseline, current):
         bool(left.get("result_signature")) and left["result_signature"] == right.get("result_signature")
         for left, right in paired
     ]
+    batches = [
+        {"baseline": a.get("tracking_batches", {}), "current": b.get("tracking_batches", {})}
+        for a, b in paired
+    ]
+    comparable = same_count and all(
+        pair["baseline"] == pair["current"] and all(
+            type(value) is int and value > 0 for side in pair.values() for value in side.values()
+        )
+        for pair in batches
+    )
     return {
         "available": True,
+        "actual_tracking_batches": batches,
+        "tracking_batches_comparable": comparable,
         "result_signature_equal": same_count and all(equal),
         "matching_repeats": sum(equal),
         "all_jobs_completed": same_count and all(
-            row.get("state") == "completed" and row.get("failed_count") == 0
+            row.get("state") == "completed" and row.get("failed_count") == 0 and row.get("inputs_complete", True)
             for row in [*base_rows, *current_rows]
         ),
         "state_equal": same_count and all(a.get("state") == b.get("state") for a, b in paired),
@@ -1001,7 +1026,7 @@ def compare_job_tasks(baseline, current):
             "current_post_init_ms": current.get("post_init_ms_median"),
             "total_ratio_current_over_baseline": (
                 current.get("total_ms_median") / baseline.get("total_ms_median")
-                if baseline.get("total_ms_median") else None
+                if comparable and baseline.get("total_ms_median") else None
             ),
         },
         "files": {
@@ -1354,6 +1379,11 @@ def parent_main(args):
         comparisons = report["comparisons"]
         for task in ("photos_litert", "mixed_all", "mixed_fast"):
             item = comparisons[task]
+            if item.get("available") and not item.get("tracking_batches_comparable"):
+                raise RuntimeError(
+                    f"Different or missing effective tracking batches in {task}. "
+                    f"Compare actual_tracking_batches or retry with --batch-size 1. See {output}"
+                )
             if not item.get("all_jobs_completed") or not item.get("result_signature_equal"):
                 raise RuntimeError(f"Default job parity failed: {task}. See {output}")
         for task in ("tracked_cpu_litert", "tracked_pytorch"):
@@ -1386,7 +1416,8 @@ def build_parser():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--vid-stride", type=int, default=15)
-    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="Use 1 for fixed tracking precision. Larger requests may be reduced at runtime.")
     parser.add_argument("--job-repeats", type=int, default=1)
     parser.add_argument("--replay-repeats", type=int, default=2)
     parser.add_argument("--no-job-warmup", dest="job_warmup", action="store_false")

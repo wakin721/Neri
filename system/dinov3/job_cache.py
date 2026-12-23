@@ -108,7 +108,7 @@ class DinoV3JobCache:
         """Commit metadata, zero-box completion and full-precision features together."""
         if collector is None:
             return
-        rows = []
+        eligible = []
         for item in items:
             key = _path_key(item.path)
             stamp = source_stamps.get(str(item.path))
@@ -122,6 +122,15 @@ class DinoV3JobCache:
                 crops = collector.get_crops_for_path(item.path)
                 if not self._validate(item, crops):
                     continue
+                eligible.append((item, key, stamp, stat, crops))
+            except (OSError, ValueError, TypeError):
+                logger.warning("Cannot checkpoint DINOv3 photo %s", item.path, exc_info=True)
+        digest_paths = dict.fromkeys(item.path for item, _, _, _, crops in eligible if crops)
+        if digest_paths:
+            collector.prepare_photo_digests(digest_paths)
+        rows = []
+        for item, key, stamp, stat, crops in eligible:
+            try:
                 digest = collector.image_digest(item.path, stamp) if crops else None
                 if crops and digest is None and collector.has_photo_identity(item.path):
                     continue

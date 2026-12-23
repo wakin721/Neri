@@ -56,18 +56,87 @@ def time_call(function):
     return time.perf_counter() - start, value
 
 
+def _decode_and_digest(module, paths, selected):
+    """Use the actual reader and digest policy from the revision being timed."""
+    import cv2
+
+    read = getattr(module, "read_image_with_digest", None)
+    if read is None:
+        # Very early revisions predate the collector's decode API.
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            images = list(executor.map(lambda path: cv2.imread(str(path)), paths))
+        return images, [module._image_file_digest(path) for path in selected]
+    collector = module.DinoV3CropCollector()
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        images = list(executor.map(lambda path: read(path, collector), paths))
+    prepare = getattr(collector, "prepare_photo_digests", None)
+    if prepare is not None:
+        prepare(selected)
+    return images, [collector.image_digest(path) for path in selected]
+
+
+def _photo_signature(result):
+    """Check pixels outside the timer without pinning one side's arrays during the other."""
+    images, digests = result
+    pixels = []
+    for image in images:
+        if image is None:
+            raise AssertionError("photo benchmark failed to decode an input")
+        pixels.append((image.shape, image.dtype.str, hashlib.sha256(image).digest()))
+    return pixels, digests
+
+
+def _photo_cases(before, compare):
+    import cv2
+
+    rng = np.random.default_rng(20261223)
+    with tempfile.TemporaryDirectory(prefix="neri-decode-") as tmp:
+        for ext, count, shape, needs in (
+            ("jpg", 16, (1080, 1920, 3), (16, 0, 4)),
+            ("png", 64, (512, 512, 3), (64, 0)),
+        ):
+            photos = []
+            expected = []
+            for i in range(count):
+                image = rng.integers(0, 256, size=shape, dtype=np.uint8)
+                path = Path(tmp) / f"photo-{i}.{ext}"
+                ok, encoded = cv2.imencode("." + ext, image)
+                assert ok
+                path.write_bytes(encoded.tobytes())
+                photos.append(path)
+                expected.append(hashlib.sha256(encoded).hexdigest())
+
+            for n in needs:
+                selected = photos[:n]
+
+                def check(a, b):
+                    assert a[1] == b[1] == expected[:n]
+                    assert a[0] == b[0] and len(a[0]) == count
+
+                name = f"decode_16_jpeg_hash_{n}"
+                if ext == "png":
+                    name = "decode_and_hash_64_png" if n else "decode_64_png_hash_0"
+                compare(name, lambda: _decode_and_digest(before, photos, selected),
+                        lambda: _decode_and_digest(processor, photos, selected), check,
+                        summarize=_photo_signature, pixel_check="sha256_after_timer",
+                        photos=count, selected=n, bytes=sum(p.stat().st_size for p in photos),
+                        decode_workers=8, includes_initial_hash_cost=True, os_cache="warm",
+                        before_reader=("read_image_with_digest" if hasattr(before, "read_image_with_digest")
+                                       else "imread_then_digest"), warmups=2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", default="HEAD")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--photos-only", action="store_true",
+                        help="Only compare equivalent decoding and digest workloads")
     parser.add_argument("--output", type=Path,
                         default=ROOT / "docs/benchmarks/sequence-speed-20261115.json")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    before_context = baseline("system/dinov3/context.py", args.baseline)
-    before_db = baseline("system/detection_db.py", args.baseline)
-    before_store = baseline("system/backend/job_state_store.py", args.baseline)
+    before_processor = baseline("system/dinov3/processor.py", args.baseline)
     rng = np.random.default_rng(20261115)
     report = dict(baseline_commit=git("rev-parse", args.baseline).strip(),
                   repeats=args.repeats, seed=20261115,
@@ -75,8 +144,8 @@ def main():
                                    platform=platform.platform(), numpy=np.__version__,
                                    sqlite=sqlite3.sqlite_version, cpu_threads=4),
                   source_sha256={}, results=[], limitations=[
-                      "Synthetic workloads, not a complete inference job or real photo dataset.",
-                      "Local SQLite files and OS-cached generated PNG files; no cold-disk or SMB measurement.",
+                      "Synthetic workloads measure individual stages of inference.",
+                      "Local SQLite files and OS-cached synthetic images. No cold-disk or SMB measurement.",
                       "CUDA results measure the production history adapter, not complete model inference.",
                       "CUDA timings include feature/index uploads and result download; initialization is warmed up.",
                   ])
@@ -92,18 +161,37 @@ def main():
         report["results"].append(row)
         print(f"{name}: {old:.6f}s -> {new:.6f}s ({old/new:.2f}x)", flush=True)
 
-    def compare(name, old, new, check, **metadata):
+    def compare(name, old, new, check, *, summarize=None, **metadata):
+        for _ in range(metadata.get("warmups", 0)):
+            if summarize:
+                check(summarize(old()), summarize(new()))
+            else:
+                check(old(), new())
         times = [[], []]
         for trial in range(args.repeats):
             values = [None, None]
             for side in ((0, 1) if trial % 2 == 0 else (1, 0)):
                 elapsed, values[side] = time_call((old, new)[side])
                 times[side].append(elapsed)
+                if summarize:
+                    values[side] = summarize(values[side])
             check(*values)
         record(name, *times, output_parity=True, **metadata)
 
+    def publish():
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Report: {args.output.resolve()}", flush=True)
+
     with threadpool_limits(limits=4):
         report["environment"]["threadpools"] = threadpool_info()
+        _photo_cases(before_processor, compare)
+        if args.photos_only:
+            publish()
+            return
+        before_context = baseline("system/dinov3/context.py", args.baseline)
+        before_db = baseline("system/detection_db.py", args.baseline)
+        before_store = baseline("system/backend/job_state_store.py", args.baseline)
         for count in (1000, 4000):
             records = [dict(camera_id="camera", seq_id=f"event-{i//100}",
                             datetime=1700000000+(i//100)*3600+i%100, content_hash=str(i))
@@ -209,34 +297,6 @@ def main():
                    directories=16, chunk_size=512, before_connections=384, after_connections=128,
                    filesystem_checks_excluded=True, initial_detections_excluded=True)
 
-            import cv2
-            photos = []
-            for i in range(64):
-                image = rng.integers(0, 256, size=(512, 512, 3), dtype=np.uint8)
-                path = scratch / f"photo-{i}.png"
-                path.write_bytes(cv2.imencode(".png", image)[1].tobytes())
-                photos.append(path)
-
-            def decode_before():
-                with ThreadPoolExecutor(max_workers=8) as executor:
-                    images = list(executor.map(lambda p: cv2.imread(str(p)), photos))
-                return images, [processor._image_file_digest(p) for p in photos]
-
-            def decode_after():
-                collector = processor.DinoV3CropCollector()
-                with ThreadPoolExecutor(max_workers=8) as executor:
-                    images = list(executor.map(lambda p: processor.read_image_with_digest(p, collector), photos))
-                return images, [collector.image_digest(p) for p in photos]
-
-            def check_decode(a, b):
-                assert a[1] == b[1]
-                for old, new in zip(a[0], b[0]):
-                    np.testing.assert_array_equal(old, new)
-
-            compare("decode_and_hash_64_png", decode_before, decode_after, check_decode,
-                    photos=64, bytes=sum(p.stat().st_size for p in photos), decode_workers=8,
-                    includes_initial_hash_cost=True, os_cache="warm")
-
         # Measure the actual optional backend used by photo finalization.
         try:
             import torch
@@ -275,9 +335,7 @@ def main():
                             parity_tolerance=dict(rtol=2e-5, atol=3e-7))
                     report["results"][-1]["max_absolute_error"] = max(errors)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Report: {args.output.resolve()}", flush=True)
+    publish()
 
 
 if __name__ == "__main__":

@@ -465,10 +465,15 @@ def _track_clip(
             if review is not None:
                 # Share the already decoded image with the bounded review cache.
                 review.remember_frame(path, frame, result.orig_img)
+            # Ultralytics exposes track IDs as a view of the detection tensor.
+            # Move the wrapper once so validation reads both views on the CPU.
+            if getattr(boxes.data, "is_cuda", False) and callable(getattr(boxes, "cpu", None)):
+                boxes = boxes.cpu()
             rows = boxes.data.cpu().tolist()
             if not isinstance(rows, list) or not rows:
                 raise RuntimeError("追踪器返回了无效的检测框。")
-            if boxes.id is None:
+            track_ids = boxes.id
+            if track_ids is None:
                 for row in rows:
                     if not isinstance(row, (list, tuple)) or len(row) != 6:
                         raise RuntimeError("追踪器返回的未确认检测框格式无效。")
@@ -482,7 +487,7 @@ def _track_clip(
                         confidence=conf,
                     ))
                 continue
-            ids = _flatten_values(boxes.id)
+            ids = _flatten_values(track_ids)
             if len(ids) != len(rows):
                 raise RuntimeError("追踪器返回的目标编号数量与检测框不一致。")
             for row_index, row in enumerate(rows):
