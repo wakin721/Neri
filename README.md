@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="res/logo.png" alt="Neri Logo" width="110" height="110">
+<img src="frontend/assets/logo.png" alt="Neri Logo" width="110" height="110">
   <h1>Neri</h1>
   <p><strong>NERI Enables Rapid Identification</strong></p>
   <p>红外相机图像智能处理工具</p>
@@ -175,6 +175,8 @@
 <br>
 
 ## 🧪 Flutter Material 3 前端与 Python 后端（实验性）
+
+[桌面端模块与升级说明](docs/desktop-architecture.md) · [脚本入口](scripts/README.md) · [性能复测](docs/benchmarks/p1-desktop.md)
 
 本分支新增了面向跨平台客户端的前后端拆分实现：
 

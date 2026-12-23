@@ -16,11 +16,11 @@ TGEF 支持可选的[本地正负样本增量更新](tgef.md)。下述候选提�
 
 ```powershell
 $src = 'res/model/cls/user'
-python scripts/package_litert_classifiers.py --output runs/cpu-release `
+python scripts/distribution/package_litert_classifiers.py --output runs/cpu-release `
   "$src/Neri-TGEF-48.neri.json" `
   "$src/Neri-PartZoom-51.neri.json" `
   "$src/Neri-PartZoom-48.neri.json"
-python scripts/publish_dinov3_litert_cloud.py --check --root runs/cpu-release
+python scripts/distribution/publish_dinov3_litert_cloud.py --check --root runs/cpu-release
 ```
 
 可以只提供其中一个模型。清单顺序写入 `package_inventory.json` 的 `manifests` 字段，首个模型作为组件默认项。更新时如原选中的清单仍在，保留原选择。发布前先升级客户端，旧客户端只支持单清单组件。将校验通过的完整目录交给现有 CPU 发布流程，服务端对应 `NERI_DINOV3_CPU_ROOT`。GPU 发布目录独立。

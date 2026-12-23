@@ -1,7 +1,7 @@
 # 内置 Neri1.2preview LiteRT FP32 CPU
 
 > [!NOTE]
-> **2026-11-16 变更：** `Neri1.2preview·LiteRT` 权重与分片不再上传 GitHub，也不再内置于 Windows 轻量发行包，改为通过 NeriCloud（`runtime=cpu`）按需下载安装。发行包与 CI 仅内置并校验 MegaDetector V6 `MDV6-yolov10-c.tflite` 探测器。`scripts/prepare_bundled_classifier.py` 保留为显式本地开发工具，仅在本地保留分片时用于手动组装调试。以下为 2026-11-15 历史记录。
+> **2026-11-16 变更：** `Neri1.2preview·LiteRT` 权重与分片不再上传 GitHub，也不再内置于 Windows 轻量发行包，改为通过 NeriCloud（`runtime=cpu`）按需下载安装。发行包与 CI 仅内置并校验 MegaDetector V6 `MDV6-yolov10-c.tflite` 探测器。`scripts/distribution/prepare_bundled_classifier.py` 保留为显式本地开发工具，仅在本地保留分片时用于手动组装调试。以下为 2026-11-15 历史记录。
 
 2026-11-15。Windows 轻量包新增内置 45 类照片分类器，显示名为 `Neri1.2preview·LiteRT`，与内置 MegaDetector 配合运行，不需要 PyTorch。新安装默认选择这两个内置模型；用户明确选择“不使用”时保留该设置。
 
@@ -26,7 +26,7 @@
 `res/bundled-models/Neri1.2preview-litert-fp32` 保存 9 个不超过 80 MiB 的源分片及逐文件、逐分片 SHA-256 索引。执行：
 
 ```powershell
-python scripts/prepare_bundled_classifier.py
+python scripts/distribution/prepare_bundled_classifier.py
 ```
 
 即可离线还原资源。Windows 打包和 CI 自动执行这一步，源分片不会重复进入发行包。打包对白名单中的这一个内置清单、分类头和校准包开放例外；任意用户或同步目录中的 PyTorch 权重、分类清单、NumPy 资产仍被排除。发行校验要求探测器和分类器同时存在，并核对全部资产校验和。

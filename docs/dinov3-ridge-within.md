@@ -33,7 +33,7 @@ Neri1.1 是软件显示的模型名称。部署文件中的 `backend=dinov3`、�
 在项目根目录运行：
 
 ```powershell
-python scripts/export_dinov3_experiment.py --source F:/files/python/Neri_plus --manifest res/model/cls/user/dinov3-ridge-within.neri.json
+python scripts/training/export_dinov3_experiment.py --source F:/files/python/Neri_plus --manifest res/model/cls/user/dinov3-ridge-within.neri.json
 ```
 
 读取初始 Bank、原有冻结几何、已校验的编码特征，以及 C 的冻结历史。不会用 E 选择支持图、标准化参数或门限。导出的是初始支持库；实验中的补图预算和种子不依据 E 自动挑选。权重与官方模型源码、许可证复制到部署目录，部署后不依赖实验项目路径或联网下载。
@@ -43,8 +43,8 @@ python scripts/export_dinov3_experiment.py --source F:/files/python/Neri_plus --
 输入为不含 pickle 的 NPZ：`features[N,768]`、`labels[N]`、`cameras[N]`、`sequences[N]` 和标量 `encoder_sha256`。特征必须由相同冻结编码器提取，预处理为 224×224 bicubic contain、RGB(124,116,104) padding、ImageNet normalization，输出归一化 CLS，排除 register tokens。C 可另含 `contents`、`sites`、`adapted_features`；提供 `datetimes[N]` 时命令自动重建 C 内的因果历史，已有 `adapted_features` 时优先使用它。省略两者表示 C 没有可用历史，应确认这符合实际部署数据。Bank 可带 `origin` 和 `transform` 复用已冻结几何。`cameras` 用于门控/径向序列分组，`sites` 用于分类序列分组，在历史实验中分别对应 location 和 camera_component。
 
 ```powershell
-python scripts/train_dinov3_ridge_within.py fit --bank bank.npz --calibration calibration.npz --encoder-weights encoder.pth --encoder-code dinov3-code --manifest res/model/cls/user/my-dinov3.neri.json
-python scripts/train_dinov3_ridge_within.py update --supports trusted-supplements.npz --calibration calibration.npz --manifest res/model/cls/user/my-dinov3.neri.json
+python scripts/training/train_dinov3_ridge_within.py fit --bank bank.npz --calibration calibration.npz --encoder-weights encoder.pth --encoder-code dinov3-code --manifest res/model/cls/user/my-dinov3.neri.json
+python scripts/training/train_dinov3_ridge_within.py update --supports trusted-supplements.npz --calibration calibration.npz --manifest res/model/cls/user/my-dinov3.neri.json
 ```
 
 补图必须来自人工确认的训练支持，不应把评估集或自动预测写入训练库。`update` 同时更新 Ridge 缓存和 Within 事件统计，保持原编码器、中心与白化变换不变。每次更新清空旧校准，然后用完整 C 重新计算标准化及门限。新增物种后，C 中已成为已知类的样本不能继续作为辅助未知类。发布采用新 checkpoint 加原子 manifest 替换；旧资源代次保留，方便恢复。
@@ -100,9 +100,9 @@ restored = DinoV3RidgeWithinModel.load("joint.neri-model")
 `train_reviewed_dinov3.py` 读取当前 `data/by_species/00已校验`，用目录名作为人工确认的物种标签；旧目录清单里的自动标签不会覆盖当前标签。从原始连拍目录恢复相机、时间与事件身份，并冻结文件大小、修改时间。内容 SHA-256 与特征在一次读盘中同时生成。
 
 ```powershell
-python scripts/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/dinov3_reviewed_20261107 --stage prepare
-python scripts/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/dinov3_reviewed_20261107 --stage extract
-python scripts/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/dinov3_reviewed_20261107 --stage fit
+python scripts/training/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/dinov3_reviewed_20261107 --stage prepare
+python scripts/training/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/dinov3_reviewed_20261107 --stage extract
+python scripts/training/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/dinov3_reviewed_20261107 --stage fit
 ```
 
 当前用户选择的规则：原始已校验图片数不少于 10 的 45 类进入分类库；少于 10 的 42 类用于辅助未知类校准。完全相同的裁图去重，标签冲突的相同裁图隔离。相机优先划分 Bank/C/E，再保证各已知类的事件覆盖；所有相机共享例外列在 `partition.json`。连拍、原始图及相同内容不跨集合。模型在读取 E 预测结果前保存并冻结；E 只有已知类，未知拒识率属于 C 校准诊断。
@@ -117,9 +117,9 @@ python scripts/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out
 
 ```powershell
 # 新训练默认每类最多 50 个独立连拍；可以显式指定数量。
-python scripts/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/new_training --stage all --known-probes-per-species 50
+python scripts/training/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/new_training --stage all --known-probes-per-species 50
 # 已有训练可直接生成对照报告，使用已冻结的 C 集预测。
-python scripts/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/dinov3_reviewed_20261107 --stage check-rejection --validation-out runs/dinov3_reviewed_20261107/rejection_validation_50
+python scripts/training/train_reviewed_dinov3.py --source F:/files/python/Neri_plus --out runs/dinov3_reviewed_20261107 --stage check-rejection --validation-out runs/dinov3_reviewed_20261107/rejection_validation_50
 ```
 
 调整抽样数量或种子时，用 `--validation-out` 指定另一个输出目录，保留已有固定名单。这是校准集诊断，不代表独立测试结果。

@@ -50,7 +50,7 @@ sudo python3 /home/codex/uploads/neri-preview-cloud-20261114/publish_dinov3_clou
 外网整包验证命令如下；请用软件嵌入式 Python 执行。报告只在完整下载及全部检查通过后生成：
 
 ```powershell
-& 'D:/Application/Neri/toolkit/python.exe' scripts/verify_dinov3_cloud.py --root runs/cloud-preview-public-download --report runs/cloud-preview-public.json
+& 'D:/Application/Neri/toolkit/python.exe' scripts/verify/verify_dinov3_cloud.py --root runs/cloud-preview-public-download --report runs/cloud-preview-public.json
 ```
 
 ## 已完成验证

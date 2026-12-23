@@ -1,5 +1,7 @@
 # Neri Model Distribution
 
+Deploy from the repository root with the package layout intact. Include `server/model_distribution/`, `server/shared.py` and `system/transfer_policy.py`. The cloud-service archive includes both shared modules.
+
 This service publishes the fixed NeriCloud model tree at `/Neri_Data/Model` to Neri desktop clients without exposing OpenList credentials. It serves a content-addressed manifest, issues short-lived direct OneDrive capabilities when the upstream link is safe, and provides a bounded Neri proxy fallback when direct transfer is unavailable.
 
 ## Fixed model tree
@@ -30,12 +32,20 @@ NERI_OPENLIST_URL=http://127.0.0.1:5244
 NERI_OPENLIST_TOKEN=<set securely on server>
 NERI_MODEL_PUBLIC_URL=https://myneri.top/api/models
 NERI_MODEL_CAPABILITY_TTL=600
+NERI_MODEL_MANIFEST_TTL=60
 NERI_MODEL_REQUESTS_PER_MINUTE=120
 NERI_MODEL_PROXY_IP_BYTES=2147483648
 NERI_MODEL_PROXY_TOTAL_BYTES=21474836480
 ```
 
 `NERI_OPENLIST_TOKEN` is required. The remaining variables have defaults matching the values above.
+
+Ordinary manifest requests reuse a successful build for 60 seconds. Set
+`NERI_MODEL_MANIFEST_TTL=0` to disable reuse between requests. An explicit
+`?refresh=true` requests a rebuild. Concurrent requests share an in-progress
+build for the same catalog. The download capability lifetime is independent.
+Proxy reads use a dedicated thread pool and release the upstream response
+when a client disconnects.
 
 Like the training upload broker, the model service authenticates to OpenList on the
 server. Desktop users do not log in to OpenList. When both services use the same

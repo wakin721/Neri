@@ -69,7 +69,7 @@
 复现：
 
 ```powershell
-& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/simulate_dinov3_unknown.py --stage all
+& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/experiments/simulate_dinov3_unknown.py --stage all
 ```
 
 相机身份仍是目录代理，未按设备号/GPS确认。真实未知样本少，且历史E已在先前研究中曝光；本轮为探索性诊断，不是新采集盲测。影子模型和迁移候选均未安装为软件默认模型。

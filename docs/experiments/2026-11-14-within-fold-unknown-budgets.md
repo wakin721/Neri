@@ -29,5 +29,5 @@
 E在此前研究中已经曝光，本轮属于固定历史测试上的诊断。未修改当前软件模型。
 
 ```powershell
-& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/compare_dinov3_within_fold_budgets.py
+& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/experiments/compare_dinov3_within_fold_budgets.py
 ```

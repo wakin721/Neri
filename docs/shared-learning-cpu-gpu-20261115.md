@@ -31,4 +31,4 @@ CPU/GPU 选择或状态轮询不使有效的学习计算反复作废。发布时
 - 实际无 PyTorch 便携包继承真实 GPU 已学物种，删除 GPU 自测源照片后继续 CPU 学习，并验证清除待学习修正保留已发布物种。
 - Windows release 编译、包内模型推理和 Python 环境隔离通过。所有自测档案位于工作区 `runs/shared-learning-20261115`，未改动用户当前学习状态。
 
-验证工具：`scripts/verify_shared_learning.py`，必须传入一个新的独立 `--state-dir`。交付压缩包为 `dist/Neri_v3.1.1_alpha2_x64_lite_shared_learning_20261115.zip`。
+验证工具：`scripts/verify/verify_shared_learning.py`，必须传入一个新的独立 `--state-dir`。交付压缩包为 `dist/Neri_v3.1.1_alpha2_x64_lite_shared_learning_20261115.zip`。

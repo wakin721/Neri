@@ -59,7 +59,7 @@ C27 的 B/C 相机目录隔离；C47 与 B 共享 10 个相机目录，但原图
 10 项测试通过，覆盖独立暴力枚举最优性、已知样本参与决策、物种／总体平衡、并列分数边界、不可行约束、输入验证、相机分组隔离和验证折异常值不能影响本折训练标准化或门限。
 
 ```powershell
-& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/compare_dinov3_joint_calibration.py
+& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/experiments/compare_dinov3_joint_calibration.py
 ```
 
 当前软件仍保留原 Macro90 模型。若后续部署联合门限，需要同时接入并持久化联合补图重校准策略，避免自动学习后退回原目标；本轮没有将离线门限直接替换进软件。

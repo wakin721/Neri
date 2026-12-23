@@ -42,7 +42,7 @@ CPU 新旧结果均通过校验：历史索引、轨迹、解码像素、指纹�
 ## 复现
 
 ```powershell
-python scripts/benchmark_sequence_speed.py --repeats 3 --baseline ced18f357f7eaa384d54b9f2cfba427e739977fb
+python scripts/benchmarks/benchmark_sequence_speed.py --repeats 3 --baseline ced18f357f7eaa384d54b9f2cfba427e739977fb
 ```
 
 原始耗时、数据规模、环境及源码指纹见同目录 JSON。

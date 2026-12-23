@@ -30,6 +30,22 @@ def test_installed_version_ignores_parent_checkout(tmp_path, monkeypatch):
     assert version._has_git_dir(install)
 
 
+def test_media_benchmark_checks_all_repeats_and_failures():
+    from scripts.benchmarks.benchmark_desktop_media import compare_job_tasks
+
+    def task(signatures, failed=0):
+        return {"measured": [
+            {"result_signature": signature, "failed_count": failed, "state": "completed"}
+            for signature in signatures
+        ]}
+
+    baseline = task(["first", "second"])
+    assert compare_job_tasks(baseline, baseline)["all_jobs_completed"]
+    assert not compare_job_tasks(baseline, task(["first", "different"]))["result_signature_equal"]
+    assert not compare_job_tasks(baseline, task(["first"]))["result_signature_equal"]
+    assert not compare_job_tasks(baseline, task(["first", "second"], 1))["all_jobs_completed"]
+
+
 @pytest.mark.parametrize("opt_in", [None, False, True])
 def test_tracked_job_honors_optional_retry_policy(tmp_path, monkeypatch, opt_in):
     from system.backend import job_manager

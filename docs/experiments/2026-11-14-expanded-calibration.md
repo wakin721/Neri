@@ -45,7 +45,7 @@
 复现入口：
 
 ```powershell
-& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/expand_dinov3_calibration.py --stage all
+& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/experiments/expand_dinov3_calibration.py --stage all
 ```
 
 已有验证完成的冻结结果会复用；需要改变方案时使用新的 `--out`，不得依据本轮 E 结果修改样本后继续把同一 E 当作盲测。相机隔离仍依据目录身份，未按设备序号或 GPS 合并跨目录物理机位；本 E 此前已在研究中曝光，本轮为固定历史测试集诊断。

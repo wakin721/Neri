@@ -69,7 +69,7 @@
 在 `E:/Files/Neri` 运行：
 
 ```powershell
-& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/compare_local_dinov3_protocols.py --stage all
+& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/experiments/compare_local_dinov3_protocols.py --stage all
 ```
 
 可以单独运行 `prepare`、`old`、`evaluate-new`、`verify`、`report`、`publish-uses`。已有冻结划分会复用；输入或协议变更应指定新的 `--out`，不能根据测试结果覆盖旧划分。

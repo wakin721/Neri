@@ -13,7 +13,7 @@
 在 Neri 源码目录用已安装 PyTorch、NumPy、SciPy 和 scikit-learn 的 Python 运行。研究目录需含论文的划分清单和冻结特征缓存。默认运行重新编码裁图，可省略 `--paper-cache` 得到 FP32 版本。带 `--paper-cache` 时可复现当前发布模型。
 
 ```powershell
-python scripts/train_dual_evidence.py --research <Neri_plus目录> --encoder-manifest <现有DINOv3编码器清单> --output <输出目录> --paper-cache
+python scripts/training/train_dual_evidence.py --research <Neri_plus目录> --encoder-manifest <现有DINOv3编码器清单> --output <输出目录> --paper-cache
 ```
 
 两份 `*.training.json` 记录建库与评估规模、校准目标实测值、模型阈值、特征与划分校验值及独立评估指标。

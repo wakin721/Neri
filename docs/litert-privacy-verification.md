@@ -60,10 +60,10 @@ RGB normalization, duplicate suppression, per-class filtering, invalid tensors,
 queue failure handling, ID persistence and transport ownership. Both Flutter
 privacy files passed **20 tests**. The changed Dart files were also analyzed.
 
-The reproducible checker is `scripts/verify_litert_privacy.py`:
+The reproducible checker is `scripts/verify/verify_litert_privacy.py`:
 
 ```powershell
-python scripts/verify_litert_privacy.py --cache-dir temp/litert-validation --output-dir temp/litert-validation/offline-smoke
+python scripts/verify/verify_litert_privacy.py --cache-dir temp/litert-validation --output-dir temp/litert-validation/offline-smoke
 ```
 
 It requires a clean environment and defaults to memory-only transport. An

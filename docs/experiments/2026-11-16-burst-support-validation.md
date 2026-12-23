@@ -113,8 +113,8 @@ iWildCam验证从 `codex/target-rejection-trial` 导出了冻结运行时快照�
 - `iwildcam/N0000/paired_E.npz`、`iwildcam/N0400/paired_E.npz`及各状态proposals CSV
 - `bytetrack_actual_case.json`：三张实际照片的关联测试
 
-复现工具：`scripts/evaluate_burst_support_local.py` 和
-`scripts/evaluate_burst_support_iwildcam.py`。重跑时指定新的输出目录；在非目标拒识
+复现工具：`scripts/experiments/evaluate_burst_support_local.py` 和
+`scripts/experiments/evaluate_burst_support_iwildcam.py`。重跑时指定新的输出目录；在非目标拒识
 分支上运行iWildCam工具时，须保留本次target-runtime快照，避免混用其他分支实现。
 
 限制：历史留出数据而非全新盲测；本地未知E只有28个裁图。评估的是已提供目标框的

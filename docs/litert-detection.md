@@ -36,4 +36,4 @@
 
 Windows 打包与 CI（`scripts/package_windows.ps1`、`.github/workflows/build-windows-x64.yml`）仅打包并校验内置 `MDV6-yolov10-c.tflite` 探测器，不再依赖仓库模型分片。`scripts/package_litert_resources.py` 与 `scripts/verify_bundled_litert.py` 会强制校验：发行包包含 `MDV6-yolov10-c.tflite` 且通过 LiteRT CPU 推理，同时不包含 `model/cls/` 分类器资产、`bundled-models/` 分片或 PyTorch。
 
-`scripts/prepare_bundled_classifier.py` 保留为显式本地开发工具：当开发者本地工作区存在 `res/bundled-models/Neri1.2preview-litert-fp32` 分片时，可手动执行 `python scripts/prepare_bundled_classifier.py` 进行离线还原与本地调试；分片与还原产物均由 `.gitignore` 忽略，不进入版本库或发行包。
+`scripts/distribution/prepare_bundled_classifier.py` 保留为显式本地开发工具：当开发者本地工作区存在 `res/bundled-models/Neri1.2preview-litert-fp32` 分片时，可手动执行 `python scripts/distribution/prepare_bundled_classifier.py` 进行离线还原与本地调试；分片与还原产物均由 `.gitignore` 忽略，不进入版本库或发行包。

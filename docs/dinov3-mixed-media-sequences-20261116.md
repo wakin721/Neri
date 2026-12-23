@@ -38,8 +38,8 @@
 
 本更新保留原有编码器 FP32 协议、模型权重、训练支持与全部固定拒识阈值，**未对固定阈值重新训练或重新校准**，也不宣称推理速度提升或真实数据集准确率提升。
 
-安装后验证脚本 `scripts/verify_mixed_media_installation.py` 支持 `--scenario own|burst|none`（默认 `own`），分别构造含嵌入时间 AVI、连续计数器连拍照片加无时间 AVI、以及无时间孤立视频三类可丢弃本地相机样本，校验 `media_sequence_version == 2`、`classification_scope == "video_track"`、`video:` 轨迹隔离、无 `evidence_weights`、真实 `observation_id`/帧位置及回退场景下 `date_taken` 为 `None` 等约束。运行时关闭自动学习快照选择，模型与原始媒体只读。
+安装后验证脚本 `scripts/verify/verify_mixed_media_installation.py` 支持 `--scenario own|burst|none`（默认 `own`），分别构造含嵌入时间 AVI、连续计数器连拍照片加无时间 AVI、以及无时间孤立视频三类可丢弃本地相机样本，校验 `media_sequence_version == 2`、`classification_scope == "video_track"`、`video:` 轨迹隔离、无 `evidence_weights`、真实 `observation_id`/帧位置及回退场景下 `date_taken` 为 `None` 等约束。运行时关闭自动学习快照选择，模型与原始媒体只读。
 
 ## 本地更新
 
-`scripts/deploy_mixed_media.py` 仅使用标准库（可选 `psutil` 进程检测）显式同步包含 `system/dinov3/video.py` 与 `system/dinov3/video_reference.py` 在内的 16 个后端、脚本与文档文件，不覆盖模型权重、校准包、学习档案、界面程序或历史数据；默认不改动 `temp/settings.json`，仅在显式传入 `--enable-fast-video` 时修改 `video_mode` 为 `fast` 并保留原配置备份与失败／手动回滚能力。
+`scripts/deploy/deploy_mixed_media.py` 仅使用标准库（可选 `psutil` 进程检测）。部署入口在 `EXPLICIT_FILES` 中声明，计划或应用时从源码 AST 自动展开本地传递依赖闭包，覆盖相对导入、包内 `__init__.py`、可选导入以及延迟加载的相对模块表；新增运行模块（例如 `system/media_identity.py`）会随导入关系自动进入清单。当前验证快照包含 29 个声明入口和 112 个自动发现依赖，共 141 个文件，实际数量以计划或应用报告中的 `files_total` 为准。工具不覆盖模型权重、校准包、学习档案、界面程序、用户设置或历史数据，也不复制闭包外的未管理文件；默认不改动 `temp/settings.json`，仅在显式传入 `--enable-fast-video` 时修改 `video_mode` 为 `fast`。应用前校验路径边界、进程占用和保护文件，逐项生成 SHA-256 暂存与原件备份，失败自动回滚；手工回滚仅接受安装目录内 `repair-backups/mixed-media-*` 清单，并保留应用后被用户修改的新文件。

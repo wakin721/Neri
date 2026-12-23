@@ -21,4 +21,4 @@
 
 `D:\Application\Neri\repair-backups\dinov3-20261107-200016`
 
-可用该备份中的 `inventory.json` 与 `scripts/update_dinov3_installation.ps1 -InstallationRoot D:\Application\Neri -RollbackFrom <备份目录>` 回退软件文件和原设置。
+可用该备份中的 `inventory.json` 与 `scripts/deploy/update_dinov3_installation.ps1 -InstallationRoot D:\Application\Neri -RollbackFrom <备份目录>` 回退软件文件和原设置。

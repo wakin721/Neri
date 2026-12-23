@@ -148,6 +148,9 @@ logs/
 frontend/*
 !frontend/lib/
 !frontend/lib/**
+!frontend/benchmark/
+frontend/benchmark/*
+!frontend/benchmark/validation_pipeline_benchmark_test.dart
 !frontend/test/
 frontend/test/*
 !frontend/test/onboarding_cluster_test.dart
@@ -239,6 +242,7 @@ frontend/windows/runner/*
 !frontend/test/skip_manual_annotations_prompt_test.dart
 !frontend/test/p2_refactor_regression_test.dart
 !frontend/test/startup_io_test.dart
+!frontend/test/startup_io_benchmark_test.dart
 !frontend/test/species_search_inputs_test.dart
 !frontend/test/species_search_test.dart
 !/tests/test_cluster_images.py

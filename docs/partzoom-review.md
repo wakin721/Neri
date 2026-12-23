@@ -29,9 +29,9 @@ Part-Zoom 48 和 51 类版本均可通过 [LiteRT 模型包](litert-classifiers.
 在有本地 Neri_plus 研究数据、训练依赖和 CUDA 的环境中运行下列命令。输出目录应为新目录。
 
 ```powershell
-python scripts/train_partzoom.py <Neri_plus研究目录> <模型输出目录>
+python scripts/training/train_partzoom.py <Neri_plus研究目录> <模型输出目录>
 ```
 
 本次使用 4,376 个单物种训练事件，每个事件选一张裁图。按相机隔离后，868 个事件用于校准，1,632 个用于评估；校准与评估的未知物种分开。48 类候选在留出集正确放行 1,374 个已知事件，错分放行 101 个已知事件，误放 21/39 个未知事件。此评估使用已有动物裁图。冻结阈值和种子保存在模型旁的 `training-report.json`。
 
-打包可使用 `scripts/package_dinov3_preview.py --manifest <模型清单> --output <输出.zip>`，包内文件会逐项校验。
+打包可使用 `scripts/distribution/package_dinov3_preview.py --manifest <模型清单> --output <输出.zip>`，包内文件会逐项校验。

@@ -91,13 +91,13 @@ the PyTorch code and weights. Do not copy a desktop runtime state file, user
 data, or a learning database into a release.
 
 ```powershell
-python scripts/package_dinov3_classifiers.py --cpu <release>/cpu --source <original-model-dir> --preview <verified-gpu-preview> --output <release>/gpu
-python scripts/package_dinov3_cloud_service.py --output <release>/service-bundle.zip
-python scripts/publish_dinov3_classifiers.py --root <release> --check
-python scripts/verify_dinov3_classifiers.py --serve-local <release> --work <new-isolated-directory>
+python scripts/distribution/package_dinov3_classifiers.py --cpu <release>/cpu --source <original-model-dir> --preview <verified-gpu-preview> --output <release>/gpu
+python scripts/distribution/package_dinov3_cloud_service.py --output <release>/service-bundle.zip
+python scripts/distribution/publish_dinov3_classifiers.py --root <release> --check
+python scripts/verify/verify_dinov3_classifiers.py --serve-local <release> --work <new-isolated-directory>
 ```
 
-Upload both directories, the service bundle and `scripts/publish_dinov3_classifiers.py`
+Upload both directories, the service bundle and `scripts/distribution/publish_dinov3_classifiers.py`
 to a versioned staging directory. Compare the publisher script hash and the
 fingerprint printed by `--check` with the local values. On the server, from that
 directory, an administrator runs the following command.
@@ -112,6 +112,6 @@ snapshots and compares both preview IDs to their pre-activation values.
 It rolls back the drop-in on failure. To restore a previous deployment, use
 `sudo python3 -I publish_dinov3_classifiers.py --rollback <backup-directory>`
 with the backup path in the deployment receipt. To test production downloads,
-run `scripts/verify_dinov3_classifiers.py --work <new-isolated-directory>`
+run `scripts/verify/verify_dinov3_classifiers.py --work <new-isolated-directory>`
 with the desktop Python environment. The optional `--seed` argument accepts a
 previous component directory for an upgrade test.

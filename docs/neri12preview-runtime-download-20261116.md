@@ -28,5 +28,5 @@ sudo python3 /home/codex/uploads/neri-preview-litert-cloud-20261116/publish_dino
 完整 CPU 下载验证命令：
 
 ```powershell
-& ./toolkit/python.exe scripts/verify_dinov3_cloud.py --runtime cpu --root runs/cloud-cpu-download --report runs/cloud-cpu-download.json
+& ./toolkit/python.exe scripts/verify/verify_dinov3_cloud.py --runtime cpu --root runs/cloud-cpu-download --report runs/cloud-cpu-download.json
 ```

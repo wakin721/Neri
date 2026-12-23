@@ -27,7 +27,7 @@
 从已经冻结、核验的本地比较导出：
 
 ```powershell
-& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/export_local_dinov3_experiment.py
+& 'D:/Application/Neri/toolkit/python.exe' -X utf8 scripts/training/export_local_dinov3_experiment.py
 ```
 
 输出为 `res/model/cls/user/dinov3-experiment-local.neri.json` 和相邻资产目录，包含 checkpoint、离线编码器、官方源码及完整校准包。部署后推理和自动学习不依赖实验项目目录。
@@ -35,15 +35,15 @@
 通用 NPZ 训练入口也支持：
 
 ```powershell
-python scripts/train_dinov3_ridge_within.py fit --bank bank.npz --calibration calibration.npz --encoder-weights encoder.pth --encoder-code dinov3-code --manifest res/model/cls/user/my-experiment.neri.json --inference-recipe experiment_full --display-name "我的实验模型"
+python scripts/training/train_dinov3_ridge_within.py fit --bank bank.npz --calibration calibration.npz --encoder-weights encoder.pth --encoder-code dinov3-code --manifest res/model/cls/user/my-experiment.neri.json --inference-recipe experiment_full --display-name "我的实验模型"
 ```
 
 使用现有可回退安装脚本部署新增模型、后端和编译好的界面：
 
 ```powershell
-./scripts/update_dinov3_installation.ps1 -InstallationRoot D:/Application/Neri -ModelManifest res/model/cls/user/dinov3-experiment-local.neri.json
+./scripts/deploy/update_dinov3_installation.ps1 -InstallationRoot D:/Application/Neri -ModelManifest res/model/cls/user/dinov3-experiment-local.neri.json
 ```
 
 不传 `-SelectModel` 时保留原设置。脚本核验、备份并复制完整校准包，避免出现“可以推理但不能自动学习”的安装。
 
-安装后可用 `scripts/verify_dinov3_experiment_installation.py` 对安装目录的真实后端重放 C/E，检查模型列表和自动学习校准可用性，并用实际编码器重放 32 张照片。核验结果保存在本轮 `experiment_deployment` 目录。
+安装后可用 `scripts/verify/verify_dinov3_experiment_installation.py` 对安装目录的真实后端重放 C/E，检查模型列表和自动学习校准可用性，并用实际编码器重放 32 张照片。核验结果保存在本轮 `experiment_deployment` 目录。

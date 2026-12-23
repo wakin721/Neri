@@ -55,5 +55,5 @@
 在 Neri 源码目录执行以下命令。输出目录中需能按 C1 清单的相对路径读取共享的编码器权重与代码。校准、分类头和参考库写入独立模型文件，已有同名文件会阻止导出。
 
 ~~~powershell
-python scripts/export_tgef.py --research <Neri_plus目录> --encoder-manifest <分类模型目录>/Neri-C1-48.neri.json --output <分类模型目录>
+python scripts/training/export_tgef.py --research <Neri_plus目录> --encoder-manifest <分类模型目录>/Neri-C1-48.neri.json --output <分类模型目录>
 ~~~

@@ -6,7 +6,7 @@
 
 ## 模型包
 
-`scripts/package_dinov3_preview.py` 打包现有部署，并在写出之前校验每个资产文件。压缩包包含 `Neri1.2preview/Neri1.2preview.neri.json`、分类检查点、编码器权重、官方源码和许可证、校准集以及逐文件 SHA-256 清单。不得仅分发分类头而遗漏编码器及校准依赖。
+`scripts/distribution/package_dinov3_preview.py` 打包现有部署，并在写出之前校验每个资产文件。压缩包包含 `Neri1.2preview/Neri1.2preview.neri.json`、分类检查点、编码器权重、官方源码和许可证、校准集以及逐文件 SHA-256 清单。不得仅分发分类头而遗漏编码器及校准依赖。
 
 - 模型配方：`experiment_full`，45 个已知物种。
 - 模型检查点 SHA-256：`52f5b703b2b552fcdac6c8289bfac927ebdd548c95f8ca13bd777177665219ed`。
@@ -18,7 +18,7 @@
 复现打包：
 
 ```powershell
-python scripts/package_dinov3_preview.py --manifest res/model/cls/user/dinov3-experiment-local.neri.json --output runs/Neri1.2preview.zip
+python scripts/distribution/package_dinov3_preview.py --manifest res/model/cls/user/dinov3-experiment-local.neri.json --output runs/Neri1.2preview.zip
 ```
 
 现有模型和资产应先由本地导出脚本准备，权重不加入 Git。原始照片不在包内，校准特征和用于增量更新的参考特征随部署保存。
