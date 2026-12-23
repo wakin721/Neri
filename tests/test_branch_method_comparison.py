@@ -3,7 +3,11 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from scripts.compare_branch_methods import fit_plain_ridge, plain_predict, current_query
+from scripts.experiments.compare_branch_methods import (
+    current_query,
+    fit_plain_ridge,
+    plain_predict,
+)
 
 
 def test_plain_ridge_matches_augmented_least_squares_with_free_intercept():

@@ -18,6 +18,50 @@ REQUIRED_ACCELERATION_FILES = (
 FORBIDDEN_ACCELERATION_BUNDLES = ("toolkit/video_trt", "toolkit/dinov3_trt")
 
 
+def verify_lite_dependencies(application_root):
+    root = Path(application_root).resolve(strict=True)
+    toolkit = root / "toolkit"
+    library = toolkit / "Lib"
+    if (library / "ensurepip").exists():
+        raise RuntimeError("Unexpected pip bootstrap files in the Lite toolkit: Lib/ensurepip")
+    cache = next((path for path in library.rglob("__pycache__") if path.is_dir()), None)
+    if cache is not None:
+        raise RuntimeError(f"Unexpected bytecode cache in the Lite toolkit: {cache.relative_to(toolkit)}")
+
+    probe = '''import importlib.util
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+assert Path(sys.base_prefix).resolve() == (root / "toolkit").resolve()
+for name in ("torch", "torchvision", "torchaudio", "ultralytics", "tensorrt", "pytest", "httpx"):
+    if importlib.util.find_spec(name) is not None:
+        raise RuntimeError(f"Unexpected package in the Lite toolkit: {name}")
+
+sys.path.insert(0, str(root))
+from ai_edge_litert.interpreter import Interpreter
+import av, cv2, lap, lightgbm, openpyxl, pandas, PIL, pip, pypinyin
+from sklearn.cluster import HDBSCAN
+from fastapi import FastAPI
+from uvicorn.importer import import_from_string
+
+assert isinstance(import_from_string("system.backend.main:app"), FastAPI)
+'''
+    result = subprocess.run(
+        [str(toolkit / "python.exe"), "-I", "-B", "-c", probe, str(root)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"Lite runtime probe failed ({result.returncode}):\n{result.stdout}\n{result.stderr}"
+        )
+
+
 def _runtime_helpers(root):
     # Only the probe subprocess should inherit the packaged import root.
     # Leaving it on the host path shadows the real app in spawned workers.
@@ -105,8 +149,9 @@ raise SystemExit(0)
         report = json.loads(result.stdout.strip())
         assert report["passed"]
         for module in ("system.backend.maintenance", "system.backend.dinov3_maintenance"):
+            command = python_module_command(executable, root, module, "--help")
             worker = subprocess.run(
-                python_module_command(executable, root, module, "--help"),
+                [command[0], "-B", *command[1:]],
                 cwd=root, env=environment, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=60,
             )
@@ -217,6 +262,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--application-root", type=Path, required=True)
     application_root = parser.parse_args().application_root
+    verify_lite_dependencies(application_root)
     report = verify(application_root)
+    report["lite_dependencies"] = True
     report["acceleration_bootstrap"] = verify_acceleration_bootstrap(application_root)
     print(json.dumps(report, indent=2))

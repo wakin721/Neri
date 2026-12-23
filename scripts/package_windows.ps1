@@ -1,7 +1,14 @@
+param(
+  [string]$PythonExecutable = "python",
+  [string]$PackageDirectory = (Join-Path $PSScriptRoot "..\package")
+)
+
 $ErrorActionPreference = "Stop"
+$repositoryRoot = Split-Path -Parent $PSScriptRoot
+$PackageDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PackageDirectory)
 
 $versionMatch = Select-String `
-  -Path "frontend\pubspec.yaml" `
+  -Path (Join-Path $repositoryRoot "frontend\pubspec.yaml") `
   -Pattern '^version:\s*(\S+)' |
   Select-Object -First 1
 if ($null -eq $versionMatch) {
@@ -26,35 +33,33 @@ if ($releaseLabel -notmatch '^[A-Za-z0-9.-]+$') {
 }
 
 $artifactName = "Neri_v${versionNumber}_${releaseLabel}_x64_lite"
-"artifact_name=$artifactName" |
-  Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-"Artifact: $artifactName.zip" |
-  Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-
-$packageRoot = Join-Path $env:GITHUB_WORKSPACE "package\$artifactName"
+$packageRoot = Join-Path $PackageDirectory $artifactName
 $package = Join-Path $packageRoot "Neri"
-$release = Join-Path $env:GITHUB_WORKSPACE "frontend\build\windows\x64\runner\Release"
-$pythonRoot = Split-Path -Parent (Get-Command python).Source
+$release = Join-Path $repositoryRoot "frontend\build\windows\x64\runner\Release"
+if (Test-Path -LiteralPath $packageRoot) {
+  throw "The package output already exists: $packageRoot. Choose an empty output directory."
+}
 
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 Copy-Item "$release\*" $package -Recurse -Force
 # The pinned 3.44.6 release engine needs the version-locked accessibility guard.
 $engineDll = Join-Path $package "flutter_windows.dll"
-& python "scripts\flutter_accessibility_hotfix.py" $engineDll $engineDll
+& $PythonExecutable -I (Join-Path $PSScriptRoot "flutter_accessibility_hotfix.py") $engineDll $engineDll
 if ($LASTEXITCODE -ne 0) { throw "Flutter accessibility hotfix failed; review the engine version/hash." }
-Copy-Item "system" $package -Recurse -Force
+Copy-Item (Join-Path $repositoryRoot "system") $package -Recurse -Force
 # Clients build hardware-specific engines only after GPU setup is confirmed.
 $packagedScripts = Join-Path $package "scripts"
 New-Item -ItemType Directory -Path $packagedScripts -Force | Out-Null
 foreach ($scriptName in @("build_larch_tensorrt.py", "build_dinov3_tensorrt.py")) {
-  Copy-Item -LiteralPath (Join-Path "scripts" $scriptName) -Destination $packagedScripts -Force -ErrorAction Stop
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) -Destination $packagedScripts -Force
 }
 # Package MDV6 bundled LiteRT detector only; Neri1.2preview downloads on demand via NeriCloud.
-& python "scripts\package_litert_resources.py" --source "res" --destination (Join-Path $package "res") --require-bundled-detector
+$resourceScript = Join-Path $PSScriptRoot "package_litert_resources.py"
+& $PythonExecutable -I $resourceScript --source (Join-Path $repositoryRoot "res") --destination (Join-Path $package "res") --require-bundled-detector
 if ($LASTEXITCODE -ne 0) { throw "LiteRT-only resource packaging failed." }
-Copy-Item "requirements.txt" $package -Force
-Copy-Item "requirements-privacy.txt" $package -Force
-Copy-Item "res\demo\README_Update.md" (Join-Path $package "README_Update.md") -Force
+foreach ($file in @("requirements.txt", "requirements-privacy.txt", "requirements-lite-win-amd64-py313.lock", "res\demo\README_Update.md")) {
+  Copy-Item (Join-Path $repositoryRoot $file) $package -Force
+}
 
 $requiredModelPaths = @(
   "res\model\detect\bundled",
@@ -85,14 +90,7 @@ if ($resDirectories -ccontains "model_cls") {
 }
 
 $toolkit = Join-Path $package "toolkit"
-New-Item -ItemType Directory -Path $toolkit -Force | Out-Null
-Copy-Item "$pythonRoot\*" $toolkit -Recurse -Force
-
-$pruneScript = Join-Path $env:GITHUB_WORKSPACE "scripts\prune_lite_python.ps1"
-if (-not (Test-Path -LiteralPath $pruneScript -PathType Leaf)) {
-  throw "Missing lite Python pruning script: $pruneScript"
-}
-& $pruneScript -ToolkitPath $toolkit
+& (Join-Path $PSScriptRoot "build_lite_python.ps1") -ToolkitPath $toolkit -PythonExecutable $PythonExecutable
 
 $generatedExe = Join-Path $package "neri_flutter.exe"
 $productExe = Join-Path $package "Neri.exe"
@@ -106,12 +104,18 @@ if (Test-Path $generatedExe) {
   throw "The legacy neri_flutter.exe name is still present in the package."
 }
 
-& "$toolkit\python.exe" -I -c "import importlib.util, sys; sys.path.insert(0, r'$package'); assert importlib.util.find_spec('torch') is None; from ai_edge_litert.interpreter import Interpreter; import av, cv2, fastapi, lap, openpyxl, pandas, PIL, pydantic, pypinyin, uvicorn; import system.model_sync.manager, system.model_sync.catalog, system.backend.dinov3_environment"
-if ($LASTEXITCODE -ne 0) { throw "Packaged Python import check failed." }
-& "$toolkit\python.exe" -E -s "scripts\package_litert_resources.py" --verify (Join-Path $package "res") --require-bundled-detector
+& "$toolkit\python.exe" -I -B $resourceScript --verify (Join-Path $package "res") --require-bundled-detector
 if ($LASTEXITCODE -ne 0) { throw "Packaged model policy verification failed." }
-& "$toolkit\python.exe" -I "scripts\verify_bundled_litert.py" --application-root $package
+& "$toolkit\python.exe" -I -B (Join-Path $PSScriptRoot "verify_bundled_litert.py") --application-root $package
 if ($LASTEXITCODE -ne 0) { throw "Bundled LiteRT detector verification failed." }
 
-& "$toolkit\python.exe" -I "scripts\verify_python_isolation.py" --application-root $package
+& "$toolkit\python.exe" -I -B (Join-Path $PSScriptRoot "verify_python_isolation.py") --application-root $package
 if ($LASTEXITCODE -ne 0) { throw "Packaged Python isolation check failed." }
+
+if ($env:GITHUB_OUTPUT) {
+  "artifact_name=$artifactName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+}
+if ($env:GITHUB_STEP_SUMMARY) {
+  "Artifact: $artifactName.zip" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+}
+Write-Output "Packaged Neri Lite: $package"

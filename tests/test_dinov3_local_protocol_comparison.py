@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from scripts.compare_local_dinov3_protocols import (
+from scripts.experiments.compare_local_dinov3_protocols import (
     camera_components, make_camera_partition, metrics, reference_recipe,
     validate_partition,
     freeze,

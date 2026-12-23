@@ -1,7 +1,7 @@
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from scripts.simulate_dinov3_unknown import acquisition_units, proxy_order, species_folds, fit_shadow, aggregate_populations, evidence
+from scripts.experiments.simulate_dinov3_unknown import acquisition_units, proxy_order, species_folds, fit_shadow, aggregate_populations, evidence
 
 
 def row(i, species, camera="camera", sequence=None, source=None):

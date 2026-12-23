@@ -178,15 +178,13 @@ class _AboutLogo extends StatelessWidget {
   const _AboutLogo({required this.color});
 
   final Color color;
-  static File? _cachedLogoFile;
 
   @override
   Widget build(BuildContext context) {
-    final logoFile = _resolveLogoFile();
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
-      child: Image.file(
-        logoFile,
+      child: Image.asset(
+        'assets/logo.png',
         width: 56,
         height: 56,
         cacheWidth: (56 * MediaQuery.devicePixelRatioOf(context)).ceil(),
@@ -196,20 +194,6 @@ class _AboutLogo extends StatelessWidget {
         },
       ),
     );
-  }
-
-  File _resolveLogoFile() {
-    final cached = _cachedLogoFile;
-    if (cached != null) return cached;
-    final candidates = <File>[File('res/logo.png'), File('../res/logo.png')];
-    for (final file in candidates) {
-      if (file.existsSync()) {
-        _cachedLogoFile = file;
-        return file;
-      }
-    }
-    _cachedLogoFile = candidates.first;
-    return candidates.first;
   }
 }
 

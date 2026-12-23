@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.prepare_bundled_classifier import FILES, NAME, MANIFEST, SIDECARS, load_index, prepare
+from scripts.distribution.prepare_bundled_classifier import FILES, NAME, MANIFEST, SIDECARS, load_index, prepare
 from scripts.package_litert_resources import BUILTIN_DETECTOR, INVENTORY, copy_resources, verify_resources
 
 

@@ -24,7 +24,7 @@ from system.model_sync.layout import get_model_layout
 from tests.test_dinov3_experiment import experiment
 from tests.test_dinov3_deployment import deployed
 from tests.test_dinov3_preview_package import prepare
-from scripts.package_dinov3_preview import package
+from scripts.distribution.package_dinov3_preview import package
 from tests.test_model_distribution import FakeStore
 
 

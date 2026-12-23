@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from system.dinov3.mixed_media import MEDIA_SEQUENCE_VERSION
 
-import scripts.deploy_mixed_media as deploy_mod
+import scripts.deploy.deploy_mixed_media as deploy_mod
 
 
 EXPLICIT_FILES = (
@@ -40,7 +40,7 @@ EXPLICIT_FILES = (
     "system/dinov3/mixed_media.py",
     "system/dinov3/video.py",
     "system/dinov3/video_reference.py",
-    "scripts/verify_mixed_media_installation.py",
+    "scripts/verify/verify_mixed_media_installation.py",
     "docs/dinov3-mixed-media-sequences-20261116.md",
 )
 
@@ -502,7 +502,7 @@ def test_discovered_dependency_is_deployed_and_rolled_back(tmp_path):
 
 
 def test_verifier_cli_defaults_and_scenario_choices():
-    import scripts.verify_mixed_media_installation as verify_mod
+    import scripts.verify.verify_mixed_media_installation as verify_mod
 
     parser = verify_mod.build_parser()
     base_args = [
@@ -526,7 +526,7 @@ def test_verifier_cli_defaults_and_scenario_choices():
 
 def test_verifier_prepares_disposable_camera_files_for_all_scenarios(tmp_path):
     from PIL import Image
-    import scripts.verify_mixed_media_installation as verify_mod
+    import scripts.verify.verify_mixed_media_installation as verify_mod
     from system.backend.media_time import video_capture_time
     from system.metadata_extractor import ImageMetadataExtractor
 
@@ -709,14 +709,14 @@ def _make_fake_job_for_verifier(tmp_path: Path, scenario: str):
 
 @pytest.mark.parametrize("scenario", ["own", "burst", "none"])
 def test_verifier_validates_v2_policy_for_all_scenarios(tmp_path, scenario):
-    import scripts.verify_mixed_media_installation as verify_mod
+    import scripts.verify.verify_mixed_media_installation as verify_mod
 
     job, calls = _make_fake_job_for_verifier(tmp_path, scenario)
     verify_mod.validate_job_results(job, calls, scenario)
 
 
 def test_verifier_rejects_v2_policy_violations(tmp_path):
-    import scripts.verify_mixed_media_installation as verify_mod
+    import scripts.verify.verify_mixed_media_installation as verify_mod
 
     # 1. evidence_weights passed to classifier
     job, calls = _make_fake_job_for_verifier(tmp_path / "c1", "own")

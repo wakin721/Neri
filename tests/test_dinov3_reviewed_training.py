@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from scripts.train_reviewed_dinov3 import make_partition
+from scripts.training.train_reviewed_dinov3 import make_partition
 
 
 def row(identity, species, camera, sequence=None, digest=None, image=None):

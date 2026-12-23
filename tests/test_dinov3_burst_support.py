@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from scripts.diagnose_burst_support import propose_support
+from scripts.experiments.diagnose_burst_support import propose_support
 
 
 def case():

@@ -1,9 +1,13 @@
 """Regression coverage for the boundaries shared by desktop, tools and services."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 import struct
+import subprocess
+import sys
+import zipfile
 
 import numpy as np
 import pytest
@@ -51,6 +55,24 @@ def test_shared_budget_counter_serializes_concurrent_updates_and_rolls_back(tmp_
         assert db.execute("SELECT byte_count FROM proxy_total_budgets").fetchone()[0] == 7
 
 
+def test_distribution_archive_imports_without_checkout(tmp_path):
+    from scripts.distribution.package_dinov3_cloud_service import package
+
+    archive = tmp_path / "service.zip"
+    package(archive)
+    with zipfile.ZipFile(archive) as bundle:
+        inventory = json.loads(bundle.read("service_inventory.json"))["files"]
+        assert {"server/shared.py", "system/transfer_policy.py",
+                "scripts/verify/verify_dinov3_cloud.py"} <= set(inventory)
+    subprocess.run([
+        sys.executable, "-I", "-B", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import server.model_distribution.app, system.model_sync.protocol; "
+        "assert sys.argv[1] in server.model_distribution.app.__file__",
+        str(archive),
+    ], cwd=tmp_path, check=True, timeout=60)
+
+
 def test_shared_normalization_preserves_model_precision_and_epsilon():
     from system.dinov3 import context, model, dual_evidence, partzoom, partzoom_numpy
     from system.dinov3.rejection_clustering import _unit
@@ -95,3 +117,13 @@ def test_ridge_public_types_round_trip_and_keep_update_semantics(tmp_path, class
     else:
         restored.partial_fit(*extra)
         assert sum(restored.class_counts_) == 5
+
+
+def test_desktop_uses_one_small_packaged_logo():
+    logo = ROOT / "frontend/assets/logo.png"
+    data = logo.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert struct.unpack(">II", data[16:24]) == (256, 256)
+    assert len(data) < 100 * 1024
+    assert "assets/logo.png" in (ROOT / "frontend/pubspec.yaml").read_text("utf8")
+    assert not (ROOT / "res/logo.png").exists()

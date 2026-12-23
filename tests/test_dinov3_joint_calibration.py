@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from system.dinov3.joint_calibration import fit_joint_threshold, threshold_frontier
-from scripts.compare_dinov3_joint_calibration import cross_validate, make_group_folds
+from scripts.training.joint_calibration import fit_joint_threshold, threshold_frontier
+from scripts.experiments.compare_dinov3_joint_calibration import cross_validate, make_group_folds
 
 
 def test_joint_solution_matches_independent_brute_force_with_species_balance():

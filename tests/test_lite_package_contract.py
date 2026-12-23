@@ -265,20 +265,21 @@ class LitePackageContractTests(unittest.TestCase):
                 self.assertFalse((toolkit / rel).exists(), rel)
             self.assertTrue((preserved / "sentinel.txt").is_file())
 
-    def test_package_windows_runs_pruner_after_copying_python(self):
+    def test_package_windows_builds_an_independent_locked_python_toolkit(self):
         repository_root = Path(__file__).resolve().parents[1]
         package_script = (repository_root / "scripts" / "package_windows.ps1").read_text(
             encoding="utf-8"
         )
-        copy_marker = 'Copy-Item "$pythonRoot\\*" $toolkit -Recurse -Force'
-        prune_marker = 'prune_lite_python.ps1'
-        self.assertIn(copy_marker, package_script)
-        self.assertIn(prune_marker, package_script)
-        self.assertGreater(
-            package_script.index(prune_marker),
-            package_script.index(copy_marker),
-            "PyTorch pruning must happen after the build Python environment is copied",
+        toolkit_script = (repository_root / "scripts" / "build_lite_python.ps1").read_text(
+            encoding="utf-8"
         )
+        self.assertIn('build_lite_python.ps1', package_script)
+        self.assertNotIn('prune_lite_python.ps1', package_script)
+        self.assertIn('"site-packages"', toolkit_script)
+        self.assertIn('Where-Object { $_.Name -notin $excludedLibItems }', toolkit_script)
+        self.assertIn('requirements-lite-win-amd64-py313.lock', toolkit_script)
+        self.assertIn('--only-binary=:all: --require-hashes', toolkit_script)
+        self.assertIn('toolkit\\python.exe', package_script)
         self.assertIn('package_litert_resources.py', package_script)
         self.assertNotIn('Copy-Item "res" $package -Recurse -Force', package_script)
 

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from scripts.export_tgef import density_mask
+from scripts.training.export_tgef import density_mask
 from system.dinov3.classifier import DinoV3Classifier
 from system.dinov3.tgef import TGEFModel
 

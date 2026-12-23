@@ -5,7 +5,7 @@ import zipfile
 import pytest
 from threadpoolctl import threadpool_limits
 
-from scripts.package_dinov3_preview import package
+from scripts.distribution.package_dinov3_preview import package
 from system.dinov3.deployment import publish_model
 from system.dinov3.experiment import PREVIEW_DISPLAY_NAME
 from system.dinov3.runtime import read_manifest, resolve_manifest_asset

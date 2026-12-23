@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from system.dinov3.rejection_validation import select_rejection_controls, evaluate_rejection_controls
+from scripts.training.rejection_validation import select_rejection_controls, evaluate_rejection_controls
 
 
 def row(identity, label, camera, sequence):
@@ -71,7 +71,7 @@ def test_default_takes_up_to_fifty_independent_events_and_reports_sparse_species
 
 
 def test_training_freezes_rejection_controls_before_model_fit(monkeypatch, tmp_path):
-    from scripts.train_reviewed_dinov3 import fit
+    from scripts.training.train_reviewed_dinov3 import fit
     from system.dinov3.model import DinoV3RidgeWithinModel
     from system.dinov3.encoder import sha256
     rows = [row(f"{label}-{camera}-{event}", label, f"c{camera}", f"s{event}")

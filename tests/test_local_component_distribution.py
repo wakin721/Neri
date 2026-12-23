@@ -164,7 +164,7 @@ def test_cpu_and_gpu_releases_have_independent_manifests_and_capabilities(tmp_pa
 
 
 def test_cpu_cloud_staging_checks_all_assets_before_publishing(tmp_path):
-    from scripts.publish_dinov3_litert_cloud import prepare, verify_release
+    from scripts.distribution.publish_dinov3_litert_cloud import prepare, verify_release
 
     assets = tmp_path / 'assets'
     metadata = tmp_path / 'metadata'
@@ -242,7 +242,7 @@ def test_cpu_and_gpu_mirrors_offer_onedrive_but_proxy_keeps_local_release(tmp_pa
 
 
 def test_onedrive_publisher_reuses_identical_cpu_gpu_assets(tmp_path, monkeypatch):
-    from scripts import publish_dinov3_onedrive as publisher
+    from scripts.distribution import publish_dinov3_onedrive as publisher
 
     sources = {}
     for runtime in ('gpu', 'cpu'):
@@ -282,7 +282,7 @@ def test_onedrive_publisher_reuses_identical_cpu_gpu_assets(tmp_path, monkeypatc
 
 
 def test_onedrive_activation_tolerates_service_cold_start(monkeypatch):
-    from scripts import publish_dinov3_onedrive as publisher
+    from scripts.distribution import publish_dinov3_onedrive as publisher
     calls = []
     def request(path):
         calls.append(path)

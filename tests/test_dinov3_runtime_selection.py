@@ -28,7 +28,7 @@ from tests.test_dinov3_experiment import experiment
 from tests.test_dinov3_learning import stage
 from tests.test_dinov3_preview_package import prepare
 from tests.test_model_distribution import FakeStore
-from scripts.package_dinov3_preview import package
+from scripts.distribution.package_dinov3_preview import package
 
 
 class _LoopbackOpener:

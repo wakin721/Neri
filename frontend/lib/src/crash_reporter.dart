@@ -381,7 +381,7 @@ class CrashReporter {
           ]).existsSync() ||
           ProjectRootResolver.fileUnder(directory, [
             'res',
-            'logo.png',
+            'ico.ico',
           ]).existsSync(),
     );
   }
@@ -396,7 +396,7 @@ class CrashReporter {
           ]).exists() ||
           await ProjectRootResolver.fileUnder(directory, [
             'res',
-            'logo.png',
+            'ico.ico',
           ]).exists(),
     );
   }

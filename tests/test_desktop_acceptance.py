@@ -57,3 +57,84 @@ def test_tracked_job_honors_optional_retry_policy(tmp_path, monkeypatch, opt_in)
     assert output.error is None
     assert observed == [(True, path, "all", opt_in is True)]
     assert (tmp_path / "detections.db").is_file()
+
+
+def test_historical_experiment_can_load_without_untracked_modules(tmp_path):
+    from scripts.experiments import evaluate_burst_support_iwildcam as experiment
+
+    clean = tmp_path / "clean/scripts/experiments"
+    clean.mkdir(parents=True)
+    script = clean / Path(experiment.__file__).name
+    shutil.copyfile(experiment.__file__, script)
+    result = subprocess.run([sys.executable, "-I", "-B", str(script), "--help"],
+                            capture_output=True, timeout=30, check=True, cwd=tmp_path)
+    assert b"--snapshot" in result.stdout
+    with pytest.raises(FileNotFoundError, match="TARGET_RECIPE"):
+        experiment.run(tmp_path, tmp_path / "output", snapshot=tmp_path / "missing")
+    assert not (tmp_path / "output").exists()
+
+
+def test_historical_experiment_replays_attention_and_acceptance_statistics(tmp_path):
+    from scripts.experiments import evaluate_burst_support_iwildcam as experiment
+
+    raw = np.array([[1., 0.], [0., 1.], [-1., 0.]], dtype=np.float32)
+    np.savez(tmp_path / "data.npz", raw=raw)
+    source = experiment.load(tmp_path / "data.npz")["raw"]
+    output = experiment.adapt(source, np.array([0, 1]), np.array([[1, -1], [-1, -1]]))
+    expected = np.array([0.9, 0.1], dtype=np.float32)
+    np.testing.assert_allclose(output[0], expected / np.linalg.norm(expected), atol=1e-6)
+    np.testing.assert_array_equal(output[1], raw[1])
+    np.testing.assert_array_equal(source, raw)
+    metrics = experiment.extended_metrics(
+        np.array(["a", "b", "unknown"]),
+        dict(predictions=np.array(["a", "a", "a"]), accepted=np.array([True, True, False])),
+        np.array(["a", "b"]),
+    )
+    assert metrics["accepted_images"] == 2
+    assert metrics["correct_accepted_images"] == 1
+    assert metrics["known_wrong_acceptance_macro"] == 0.5
+    assert metrics["accepted_label_accuracy_micro"] == 0.5
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows packaging")
+@pytest.mark.parametrize("fail,existing_test", [(False, True), (True, False)])
+def test_prepare_windows_restores_lock_runner_and_tests_even_on_failure(tmp_path, fail, existing_test):
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    assert shell
+    frontend = tmp_path / "frontend"
+    runner = frontend / "windows/runner"
+    (runner / "resources").mkdir(parents=True)
+    (frontend / "test").mkdir()
+    (tmp_path / "res").mkdir()
+    (tmp_path / "res/ico.ico").write_bytes(b"icon")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/configure_windows_product.ps1").write_text("# local fixture\n")
+    (tmp_path / "runner-temp").mkdir()
+    originals = [frontend / "pubspec.lock", *(runner / name for name in
+                 ("flutter_window.cpp", "flutter_window.h", "main.cpp", "win32_window.cpp", "win32_window.h"))]
+    widget = frontend / "test/widget_test.dart"
+    if existing_test:
+        originals.append(widget)
+    for path in originals:
+        path.write_bytes(b"\xef\xbb\xbf" + path.name.encode() + b"\r\n")
+    previous = {p: p.read_bytes() for p in originals}
+    command = """
+    function flutter {
+        if ($args[0] -ne 'create') { throw 'local builds must not change Flutter config' }
+        Set-Content -LiteralPath pubspec.lock -Value 'template'
+        Set-Content -LiteralPath test/widget_test.dart -Value 'generated'
+        Set-Content -LiteralPath windows/runner/main.cpp -Value 'generated'
+        Set-Content -LiteralPath template-created -Value 'yes'
+        $global:LASTEXITCODE = [int]$env:FIXTURE_EXIT
+    }
+    & $env:PREPARE_SCRIPT
+    """
+    environment = dict(os.environ, GITHUB_WORKSPACE=str(tmp_path), RUNNER_TEMP=str(tmp_path / "runner-temp"),
+                       GITHUB_ACTIONS="false", PREPARE_SCRIPT=str(ROOT / "scripts/prepare_windows.ps1"),
+                       FIXTURE_EXIT="1" if fail else "0")
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                            cwd=frontend, env=environment, capture_output=True, timeout=45)
+    assert (frontend / "template-created").is_file(), result.stderr
+    assert (result.returncode != 0) == fail, result.stderr
+    assert {p: p.read_bytes() for p in originals} == previous
+    assert widget.exists() == existing_test

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from scripts.compare_dinov3_within_fold_budgets import fit_selected_negatives
+from scripts.experiments.compare_dinov3_within_fold_budgets import fit_selected_negatives
 
 
 def data():

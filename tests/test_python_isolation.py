@@ -7,6 +7,7 @@ from scripts.verify_python_isolation import (
     REQUIRED_ACCELERATION_FILES,
     verify,
     verify_acceleration_bootstrap,
+    verify_lite_dependencies,
 )
 from system.python_runtime import python_environment
 
@@ -47,6 +48,14 @@ def test_python_environment_preserves_application_and_os_settings():
         if not key.upper().startswith("PYTHON")
     } | {"PYTHONNOUSERSITE": "1"}
     assert parent["PythonPath"] == "foreign-packages"
+
+
+@pytest.mark.parametrize("relative", ["ensurepip", "encodings/__pycache__"])
+def test_lite_dependency_probe_rejects_build_artifacts(tmp_path, relative):
+    artifact = tmp_path / "toolkit" / "Lib" / relative
+    artifact.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match=artifact.name):
+        verify_lite_dependencies(tmp_path)
 
 
 def test_uvicorn_imports_bundled_dependencies_despite_host_pollution():

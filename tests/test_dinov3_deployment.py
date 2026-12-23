@@ -98,7 +98,7 @@ def test_legacy_component_status_explains_migration_without_marking_it_healthy(t
 
 
 def test_update_command_publishes_new_joint_generation_with_frozen_geometry(deployed, tmp_path):
-    from scripts.train_dinov3_ridge_within import train
+    from scripts.training.train_dinov3_ridge_within import train
     from system.dinov3.model import DinoV3RidgeWithinModel
     manifest, before, raw = deployed
     payload = read_manifest(manifest)

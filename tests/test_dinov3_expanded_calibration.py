@@ -1,7 +1,7 @@
 """Expansion preserves held-out cameras/species and truthful sample roles."""
 import pytest
 
-from scripts.expand_dinov3_calibration import audit_split, expansion_plan
+from scripts.experiments.expand_dinov3_calibration import audit_split, expansion_plan
 
 
 def row(i, species, camera, image=None, source=""):

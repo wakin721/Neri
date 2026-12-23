@@ -68,6 +68,7 @@ ENV/
 !/tests/test_training_event_times.py
 !/tests/test_duplicate_recommender.py
 !/tests/test_service_performance.py
+!/tests/test_upgrade_integration.py
 !/tests/test_desktop_acceptance.py
 !/tests/test_frozen_component_summary.py
 !/tests/test_rejection_search.py
@@ -79,11 +80,22 @@ ENV/
 /res/model/cls/user/dinov3-ridge-within-assets-*/
 /res/model/cls/user/dinov3-experiment-local.neri.json
 /res/model/cls/user/dinov3-experiment-local-assets-*/
+/res/model/cls/user/dinov3-target-trial.neri.json
+/res/model/cls/user/dinov3-target-trial-assets-*/
 /res/model/.dinov3-download-cache/
 /res/model/.dinov3-stage-*/
 /res/model/DINOv3/
 /res/model/DINOv3.old/
 /res/model/DINOv3.old-*/
+
+# Runtime model downloads and synchronization state.
+/res/model/.sync-state.json
+/res/model/cls/sync/*
+!/res/model/cls/sync/.gitkeep
+/res/model/detect/sync/*
+!/res/model/detect/sync/.gitkeep
+/res/model/detect/user/MDV6-*.pt
+/res/model/detect/user/MDV6-downloads.json
 
 # Build outputs
 build/
@@ -124,9 +136,13 @@ logs/
 # Local experiments, downloaded dependencies, test scratch data and rollback copies.
 # Reusable tools live in scripts/; curated experiment records live in docs/experiments/.
 /runs/
+/.pytest-verify-*.log
+/.flutter-test-verify-*.log
 /backup-*.bundle
 /detections.db
 /detections.db-*
+# Local review screenshot (not an application resource).
+/cluster1_analysis_screenshot.png
 
 # 忽略 frontend 文件夹下的所有内容，但保留 lib 文件夹
 frontend/*
@@ -169,6 +185,7 @@ frontend/test/*
 !frontend/test/rejection_clustering_test.dart
 !frontend/test/sequence_pending_notice_test.dart
 !frontend/pubspec.yaml
+!frontend/pubspec.lock
 !frontend/README.md
 !frontend/assets/
 !frontend/assets/**

@@ -23,31 +23,30 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: requirements.txt
+          fetch-depth: 0
 
-      - name: Install Python dependencies
-        run: python -m pip install -r requirements.txt
+      - name: Set up Python backend tests
+        uses: ./.github/actions/setup-windows-python
 
       - name: Run Python tests
-        run: python -m unittest discover -s tests
+        run: python -m pytest -q
 
       - name: Set up Flutter
         uses: ./.github/actions/setup-flutter
 
       - name: Get Flutter dependencies
         working-directory: frontend
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Run Flutter tests
         working-directory: frontend
-        run: flutter test
+        run: |
+          flutter test --no-pub --exclude-tags windows-integration
+          if ($LASTEXITCODE -ne 0) { throw "Flutter unit/widget tests failed." }
+          flutter test --no-pub --tags windows-integration --concurrency=1
+          if ($LASTEXITCODE -ne 0) { throw "Windows updater integration test failed." }
 
       - name: Analyze Flutter frontend
         working-directory: frontend
-        run: flutter analyze --no-fatal-warnings
+        run: flutter analyze --no-pub --no-fatal-warnings

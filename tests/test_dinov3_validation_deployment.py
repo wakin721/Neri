@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import scripts.deploy_mixed_media as base_deploy_mod
-import scripts.deploy_validation_fixes as deploy_mod
+import scripts.deploy.deploy_mixed_media as base_deploy_mod
+import scripts.deploy.deploy_validation_fixes as deploy_mod
 import scripts.flutter_accessibility_hotfix as hotfix_mod
 
 RELEASE_UI_REL = "frontend/build/windows/x64/runner/Release"
