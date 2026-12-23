@@ -14,6 +14,8 @@ import json
 import os
 from pathlib import Path
 
+from system.litert_runtime import create_interpreter
+
 INPUT_EDGE = 640
 DEFAULT_CONFIDENCE = 0.25
 DEFAULT_IOU = 0.5
@@ -243,16 +245,12 @@ class LiteRtDetector:
         path = Path(path)
         if not path.is_file():
             raise FileNotFoundError(path)
-        factory = interpreter_factory
-        if factory is None:
-            from ai_edge_litert.interpreter import Interpreter
-
-            factory = Interpreter
         self.confidence = float(confidence)
         self.iou = float(iou)
         self.max_detections = int(max_detections)
-        self.interpreter = factory(
-            model_path=str(path),
+        self.interpreter = create_interpreter(
+            path,
+            interpreter_factory=interpreter_factory,
             num_threads=min(4, os.cpu_count() or 1),
         )
         self.interpreter.allocate_tensors()

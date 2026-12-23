@@ -6,6 +6,33 @@ import numpy as np
 from system.training.litert_detector import ANCHOR_COUNT, CLASS_COUNT, decode_detections, letterbox
 
 
+def test_training_detector_loads_unicode_weights_after_native_open_error(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from system.training import litert_detector
+
+    weights = tmp_path / "训练模型.tflite"
+    weights.write_bytes(b"training weights")
+    monkeypatch.setattr(litert_detector, "_metadata", lambda _path: {"names": {"0": "animal"}})
+    interpreter = SimpleNamespace(
+        allocate_tensors=lambda: None,
+        get_input_details=lambda: [{"index": 0, "shape": (1, 640, 640, 3), "dtype": np.float32}],
+        get_output_details=lambda: [{"index": 1, "shape": (1, CLASS_COUNT + 4, ANCHOR_COUNT), "dtype": np.float32}],
+    )
+    calls = []
+
+    def factory(**kwargs):
+        calls.append(kwargs)
+        if "model_path" in kwargs:
+            raise ValueError("Could not open model")
+        return interpreter
+
+    detector = litert_detector.LiteRtDetector(
+        weights, classes=[0], max_detections=6, interpreter_factory=factory
+    )
+    assert detector.interpreter is interpreter
+    assert calls[1] == {"model_content": b"training weights", "num_threads": calls[0]["num_threads"]}
+
+
 def head(rows):
     result = np.zeros((1, CLASS_COUNT + 4, ANCHOR_COUNT), dtype=np.float32)
     for index, (box, class_id, confidence) in enumerate(rows):

@@ -3,6 +3,7 @@ from __future__ import annotations
 from system.backend import job_manager
 
 import importlib.util
+import os
 from pathlib import Path
 import threading
 
@@ -70,6 +71,78 @@ def test_sidecar_labels_are_read_without_loading_litert(tmp_path):
         1: "person",
         2: "vehicle",
     }
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native model path")
+def test_unicode_install_prefix_keeps_file_mapping(tmp_path, monkeypatch):
+    directory = tmp_path / "Neri 离线验收"
+    directory.mkdir()
+    model = _model_file(directory)
+    monkeypatch.chdir(directory)
+    calls = []
+
+    def factory(*, model_path, num_threads):
+        assert model_path.isascii() and Path(model_path).samefile(model)
+        calls.append(model_path)
+        return FakeInterpreter(np.zeros((1, 1, 6), dtype=np.float32))
+
+    LiteRtDetector(model, interpreter_factory=factory)
+    assert calls == [model.name]
+    assert Path.cwd() == directory
+
+
+def test_unicode_detector_uses_model_bytes_when_native_path_open_fails(tmp_path):
+    directory = tmp_path / "Neri 离线验收"
+    directory.mkdir()
+    model = _model_file(directory)
+    calls = []
+
+    def factory(**kwargs):
+        calls.append(kwargs)
+        if "model_path" in kwargs:
+            raise ValueError(f"Could not open '{kwargs['model_path']}'.The model allocation is null/empty")
+        return FakeInterpreter(np.zeros((1, 1, 6), dtype=np.float32))
+
+    detector = LiteRtDetector(model, interpreter_factory=factory)
+    assert detector.names[0] == "animal"
+    assert len(calls) == 2
+    assert calls[1] == {"model_content": b"fake-tflite", "num_threads": calls[0]["num_threads"]}
+
+
+def test_unicode_fallback_reports_the_actual_model_error(tmp_path):
+    from system.litert_runtime import create_interpreter
+
+    model = tmp_path / "损坏.tflite"
+    model.write_bytes(b"bad model")
+
+    def factory(**kwargs):
+        if "model_path" in kwargs:
+            raise ValueError("Could not open model")
+        assert kwargs == {"model_content": b"bad model", "num_threads": 1}
+        raise ValueError("Invalid FlatBuffer")
+
+    with pytest.raises(ValueError, match="Invalid FlatBuffer"):
+        create_interpreter(model, num_threads=1, interpreter_factory=factory)
+
+
+@pytest.mark.parametrize("filename,error", [
+    ("ascii.tflite", "Could not open 'ascii.tflite'."),
+    ("损坏.tflite", "Model provided has model identifier 'bad'"),
+])
+def test_litert_does_not_retry_unrelated_failures(tmp_path, monkeypatch, filename, error):
+    monkeypatch.chdir(tmp_path)
+    model = Path(filename)
+    model.write_bytes(b"invalid")
+    calls = []
+
+    def factory(**kwargs):
+        calls.append(kwargs)
+        raise ValueError(error)
+
+    with pytest.raises(ValueError) as exc:
+        LiteRtDetector(model, interpreter_factory=factory)
+    assert str(exc.value) == error
+    assert len(calls) == 1 and "model_path" in calls[0]
 
 
 def test_end2end_detector_decodes_normalized_boxes(tmp_path):

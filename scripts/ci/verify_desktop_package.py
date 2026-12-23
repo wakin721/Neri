@@ -240,4 +240,6 @@ if __name__ == "__main__":
     parser.add_argument("--work", type=Path, required=True, help="New private work directory")
     parser.add_argument("--samples", type=Path, help="Read-only local JPEG and MOV/MP4 folder")
     options = parser.parse_args()
-    print(json.dumps(verify(options.application_root, options.work, options.samples), ensure_ascii=False, indent=2))
+    # Windows CI may redirect stdout through a code page that cannot encode
+    # the fixture names. JSON escapes preserve the original filenames.
+    print(json.dumps(verify(options.application_root, options.work, options.samples), indent=2))

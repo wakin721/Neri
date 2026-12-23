@@ -220,6 +220,42 @@ def test_numpy_preprocessing_is_bitwise_equal_to_pytorch(tmp_path):
     np.testing.assert_array_equal(nhwc_rgb, pt)
 
 
+def test_litert_encoder_unicode_open_failure_preserves_threads_and_weight_check(tmp_path):
+    weights = tmp_path / "分类编码器.tflite"
+    weights.write_bytes(b"encoder-weights")
+    calls = []
+    fake = FakeEncoderInterpreter()
+
+    def factory(**kwargs):
+        calls.append(kwargs)
+        if "model_path" in kwargs:
+            raise ValueError(f"Failed to open {weights}")
+        return fake
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        LiteRtDinoV3Encoder(weights, "0" * 64, num_threads=3, interpreter_factory=factory)
+    assert not calls
+    encoder = LiteRtDinoV3Encoder(weights, sha256(weights), num_threads=3, interpreter_factory=factory)
+    assert encoder.interpreter is fake
+    assert calls == [
+        {"model_path": str(weights), "num_threads": 3},
+        {"model_content": b"encoder-weights", "num_threads": 3},
+    ]
+
+
+def test_litert_encoder_rechecks_fallback_bytes_if_file_changed(tmp_path):
+    weights = tmp_path / "编码器.tflite"
+    weights.write_bytes(b"original")
+
+    def replace(**kwargs):
+        assert "model_content" not in kwargs
+        weights.write_bytes(b"replaced")
+        raise ValueError("Could not open model")
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        LiteRtDinoV3Encoder(weights, sha256(weights), interpreter_factory=replace)
+
+
 def test_litert_encoder_inputs_batching_normalization_and_preferences(tmp_path):
     tflite = tmp_path / "encoder.tflite"
     tflite.write_bytes(b"litert-weights")

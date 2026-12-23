@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import zipfile
 
+from system.litert_runtime import create_interpreter
+
 INPUT_EDGE = 640
 CLASS_COUNT = 80
 ANCHOR_COUNT = 8400
@@ -109,15 +111,16 @@ def decode_detections(output, geometry, classes, max_detections):
 
 
 class LiteRtDetector:
-    def __init__(self, path: Path, *, classes, max_detections):
+    def __init__(self, path: Path, *, classes, max_detections, interpreter_factory=None):
         import numpy as np
-        from ai_edge_litert.interpreter import Interpreter
 
         metadata = _metadata(Path(path))
         self.names = {int(key): name for key, name in metadata["names"].items()}
         self.classes = tuple(classes)
         self.max_detections = max_detections
-        self.interpreter = Interpreter(model_path=str(path), num_threads=min(4, os.cpu_count() or 1))
+        self.interpreter = create_interpreter(
+            path, num_threads=min(4, os.cpu_count() or 1), interpreter_factory=interpreter_factory
+        )
         self.interpreter.allocate_tensors()
         inputs = self.interpreter.get_input_details()
         outputs = self.interpreter.get_output_details()

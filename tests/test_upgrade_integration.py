@@ -377,6 +377,7 @@ def test_old_install_overlay_runtime_roundtrip_and_rollback(
         "system/backend/rejection_search.py",
         "system/dinov3/runtime.py",
         "system/media_identity.py",
+        "system/litert_runtime.py",
         "system/backend/main.py",
         "system/backend/main_core.py",
     ):

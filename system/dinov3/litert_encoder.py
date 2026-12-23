@@ -11,6 +11,7 @@ import numpy as np
 from .vectors import cls_norms
 
 from system.dino.preprocess import IMAGE_SIZE, ImageInput, preprocess_batch_nhwc
+from system.litert_runtime import create_interpreter
 
 from .encoder import FEATURE_DIM, sha256
 
@@ -51,15 +52,11 @@ class LiteRtDinoV3Encoder:
         self.device = "cpu"
         self._lock = threading.RLock()
 
-        factory = interpreter_factory
-        if factory is None:
-            from ai_edge_litert.interpreter import Interpreter
-
-            factory = Interpreter
-
         with self._lock:
-            self.interpreter = factory(
-                model_path=str(self.weights),
+            self.interpreter = create_interpreter(
+                self.weights,
+                interpreter_factory=interpreter_factory,
+                expected_sha256=encoder_litert_sha256,
                 num_threads=threads,
             )
             inputs = self.interpreter.get_input_details()

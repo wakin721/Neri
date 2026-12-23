@@ -30,7 +30,7 @@ def verify(application_root):
     if not Path(system.__file__).resolve().is_relative_to(root):
         raise ValueError('Verification imported a different application')
     import numpy as np
-    from ai_edge_litert.interpreter import Interpreter
+    from system.litert_runtime import create_interpreter
     from system.model_sync.layout import get_model_layout
     from system.model_sync.catalog import discover_models
     from system.backend.model_services import _to_model_info
@@ -41,7 +41,7 @@ def verify(application_root):
     if model is None or model.source != 'bundled' or model.backend != 'litert':
         raise ValueError('Bundled detector is absent from the application catalog')
     _to_model_info(model)
-    interpreter = Interpreter(model_path=str(expected), num_threads=2)
+    interpreter = create_interpreter(expected, num_threads=2)
     interpreter.allocate_tensors()
     input_details = interpreter.get_input_details()[0]
     interpreter.set_tensor(input_details['index'],
