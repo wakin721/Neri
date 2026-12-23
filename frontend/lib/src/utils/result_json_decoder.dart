@@ -40,6 +40,10 @@ Future<dynamic> decodeJsonValue(Uint8List body) => _decode(body, _readJson);
 Future<Map<String, RejectionCluster>> decodeRejectionClusters(Uint8List body) =>
     _decode(body, _parseRejectionClusters);
 
+Future<SimilarRejectionSearchResult> decodeSimilarRejectionSearch(
+  Uint8List body,
+) => _decode(body, _parseSimilarRejectionSearch);
+
 Future<DinoClusterReviewResult> decodeDinoClusterReview(Uint8List body) =>
     _decode(body, _parseDinoClusterReview);
 
@@ -79,6 +83,9 @@ Map<String, RejectionCluster> _parseRejectionClusters(Uint8List body) =>
         RejectionCluster.fromJson(value as Map<String, dynamic>),
       ),
     );
+
+SimilarRejectionSearchResult _parseSimilarRejectionSearch(Uint8List body) =>
+    SimilarRejectionSearchResult.fromJson(_parseObject(body));
 
 DinoClusterReviewResult _parseDinoClusterReview(Uint8List body) =>
     DinoClusterReviewResult.fromJson(_parseObject(body));

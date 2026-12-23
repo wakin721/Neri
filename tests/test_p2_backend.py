@@ -52,6 +52,38 @@ def test_unreadable_job_history_is_preserved_and_new_jobs_survive_restart(
         restarted._executor.shutdown(wait=True)
 
 
+def test_skip_confirmed_label_preserves_species_in_job_and_csv(tmp_path, monkeypatch):
+    from system.detection_db import get_db_path, init_db, upsert_media_batch
+    from tests.test_dinov3_detector_category_guards import legacy_data
+
+    camera = tmp_path / "camera"
+    camera.mkdir()
+    (camera / "only.jpg").write_bytes(b"already validated")
+    db = get_db_path(str(camera))
+    init_db(db)
+    upsert_media_batch(db, [("only", "only.jpg", legacy_data(two_boxes=False))],
+                       [("only.jpg", True)])
+    model = tmp_path / "detector.tflite"
+    model.write_bytes(b"unused")
+    monkeypatch.setattr(job_manager, "job_state_path", lambda: tmp_path / "jobs.json")
+    manager = job_manager.ProcessingJobManager()
+    try:
+        job = manager.create_job(models.CreateJobRequest(
+            input_dir=str(camera), output_dir=str(tmp_path / "out"),
+            options=models.ProcessingOptions(enable_detection=True, video_mode="skip",
+                                             skip_manual_annotations=True, model_path=str(model)),
+        ))
+    finally:
+        manager._executor.shutdown(wait=True)
+    finished = manager.get_job(job.id)
+    assert finished.state == models.JobState.COMPLETED
+    assert finished.results[0].validated is True
+    assert finished.results[0].species == ["家羊"]
+    assert finished.results[0].detection_boxes[0]["species"] == "家羊"
+    with (tmp_path / "out/neri_results.csv").open(encoding="utf-8-sig", newline="") as fh:
+        assert [row["species"] for row in csv.DictReader(fh)] == ["家羊"]
+
+
 def test_legacy_backend_modules_are_removed():
     for name in ("main_core_legacy.py", "models_legacy.py", "services_legacy.py"):
         assert not (BACKEND / name).exists()

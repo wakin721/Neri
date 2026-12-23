@@ -25,6 +25,8 @@ from .models import (
     CreateJobRequest,
     DetectionItem,
     HealthResponse,
+    JobPreflightRequest,
+    JobPreflightResponse,
     ModelClassInfo,
     ModelInfo,
     JobSummary,
@@ -35,6 +37,7 @@ from .models import (
     ValidationExportResponse,
     ValidationMarkRequest,
 )
+from .manual_annotations import inspect_manual_annotations
 from .maintenance import schedule_backend_shutdown
 from .model_services import (
     classification_model_directory,
@@ -553,6 +556,17 @@ def _missing_job_pytorch_dependencies(request: CreateJobRequest) -> list[str]:
     return []
 
 
+@app.post("/api/jobs/preflight", response_model=JobPreflightResponse)
+def preflight_job(request: JobPreflightRequest) -> JobPreflightResponse:
+    """Check whether selected inputs already contain manual annotations."""
+
+    try:
+        summary = inspect_manual_annotations(request.input_dir, request.input_paths)
+    except (MediaStorageError, OSError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JobPreflightResponse(**summary)
 
 
 @app.post("/api/jobs", response_model=JobSummary, status_code=202)

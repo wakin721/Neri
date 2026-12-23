@@ -40,6 +40,19 @@ _MODEL_CACHE: dict[tuple[str, tuple[int, ...]], tuple[Any, dict[str, np.ndarray]
 _MODEL_CACHE_LOCK = threading.Lock()
 
 
+def encode_review_feature(embedding: np.ndarray, bbox: Sequence[float] | None = None) -> dict[str, Any] | None:
+    """Keep the crop direction in the local DB without retaining float embeddings."""
+    vector = np.asarray(embedding, dtype=np.float32)
+    scale = float(np.max(np.abs(vector))) if vector.size else 0.0
+    if not np.isfinite(scale) or scale <= 0:
+        return None
+    codes = np.rint(vector / scale * 127).astype(np.int8)
+    descriptor = {"int8": base64.b64encode(codes.tobytes()).decode("ascii")}
+    if bbox is not None:
+        return {"bbox": list(bbox), **descriptor}
+    return descriptor
+
+
 def make_dinov3_observation_id(
     file_path: str | Path,
     box_index: int,

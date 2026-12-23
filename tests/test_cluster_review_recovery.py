@@ -15,6 +15,7 @@ import pytest
 
 from system.backend import cluster_review as review
 from system.backend import dinov3_learning as learning
+from system.backend import rejection_search
 from system.backend.cluster_recovery import ClusterRecoveryJournal
 from system.detection_db import init_db, upsert_detections_bulk
 from system.dinov3.observation_support import make_dinov3_observation_id
@@ -56,12 +57,8 @@ def _make_dataset(root: Path, box_counts: list[int]):
                     "置信度": 0.22,
                     "边界框": bbox,
                     "observation_id": observation_id,
-                    "rejection_cluster": {
-                        "cluster_id": "recovery:1", "run_id": "recovery",
-                        "candidate_number": 1, "density_verified": True,
-                        "is_noise": False, "status": "clustered",
-                        "model_fingerprint": "a" * 64 + ":" + "b" * 64,
-                    },
+                    # Cross-camera review requires a shared, identifiable encoder.
+                    "model_fingerprint": "a" * 64 + ":" + "b" * 64,
                     "accepted": False,
                     "sequence_pending": False,
                 }
@@ -87,7 +84,6 @@ def _make_dataset(root: Path, box_counts: list[int]):
 def _request(root: Path, observation_ids: list[str], operation_id: str):
     return SimpleNamespace(
         input_path=str(root),
-        cluster_id="recovery:1",
         classification_model_path=None,
         observation_ids=observation_ids,
         previous_boxes=None,
@@ -278,7 +274,7 @@ def test_64_boxes_across_11_cameras_commit_and_revert(tmp_path):
     assert len(observation_ids) == 64
     baseline = _snapshot(cameras)
 
-    applied = review.apply_cluster_review(
+    applied = review.apply_similar_review(
         _request(root, observation_ids, "cr:recovery-64")
     )
 
@@ -299,6 +295,42 @@ def test_64_boxes_across_11_cameras_commit_and_revert(tmp_path):
     assert _pending() == []
 
 
+def test_similar_selection_validation_receives_request_order_before_mutation(
+    tmp_path,
+    monkeypatch,
+):
+    root = tmp_path / "gallery"
+    _cameras, observation_ids = _make_dataset(root, [2, 2])
+    requested = [
+        observation_ids[3],
+        observation_ids[0],
+        observation_ids[2],
+        observation_ids[1],
+    ]
+    captured = []
+
+    def capture(_request, boxes):
+        captured.append(
+            (
+                [box["observation_id"] for box in boxes],
+                [box["物种"] for box in boxes],
+            )
+        )
+
+    monkeypatch.setattr(
+        rejection_search,
+        "validate_similar_selection",
+        capture,
+        raising=False,
+    )
+
+    review.apply_similar_review(
+        _request(root, requested, "cr:validation-order")
+    )
+
+    assert captured == [(requested, ["Unknown"] * len(requested))]
+
+
 def test_main_database_pre_commit_failure_recovers_after_restart(tmp_path):
     root = tmp_path / "gallery"
     cameras, observation_ids = _make_dataset(root, [1] * 10)
@@ -309,7 +341,7 @@ def test_main_database_pre_commit_failure_recovers_after_restart(tmp_path):
         side_effect=RuntimeError("injected before main commit"),
     ):
         with pytest.raises(RuntimeError, match="injected before main commit"):
-            review.apply_cluster_review(
+            review.apply_similar_review(
                 _request(root, observation_ids, "cr:pre-main-failure")
             )
 
@@ -354,14 +386,13 @@ def crash_after_first_commit(handles, compensations, message):
 review._commit_standalone = crash_after_first_commit
 request = SimpleNamespace(
     input_path=os.environ["NERI_TEST_ROOT"],
-    cluster_id="recovery:1",
     classification_model_path=None,
     observation_ids=json.loads(os.environ["NERI_TEST_IDS"]),
     previous_boxes=None,
     species_name="岩羊",
     feedback_operation_id="cr:process-exit",
 )
-review.apply_cluster_review(request)
+review.apply_similar_review(request)
 os._exit(0)
 """
     completed = subprocess.run(
@@ -450,7 +481,7 @@ def test_attached_apply_recovery_reconciles_all_camera_states(
     cameras, observation_ids = _make_dataset(root, [1, 1])
     originals = _snapshot(cameras)
     stamps = _file_stamps(cameras)
-    review.apply_cluster_review(
+    review.apply_similar_review(
         _request(root, observation_ids, "cr:attached-apply")
     )
     applied = _snapshot(cameras)
@@ -496,7 +527,7 @@ def test_attached_revert_recovery_reconciles_all_camera_states(
     cameras, observation_ids = _make_dataset(root, [1, 1])
     originals = _snapshot(cameras)
     stamps = _file_stamps(cameras)
-    review.apply_cluster_review(
+    review.apply_similar_review(
         _request(root, observation_ids, "cr:attached-revert")
     )
     applied = _snapshot(cameras)
@@ -554,7 +585,7 @@ def test_review_writes_request_durable_lock_and_full_standalone_cameras(
 
     monkeypatch.setattr(learning, "_write_lock", recording_lock)
     monkeypatch.setattr(review, "_replace_detection", recording_replace)
-    review.apply_cluster_review(
+    review.apply_similar_review(
         _request(root, observation_ids, "cr:durable")
     )
     review.revert_cluster_review("cr:durable")
@@ -610,7 +641,7 @@ def test_apply_recovery_preserves_third_party_edit(tmp_path):
     cameras, observation_ids = _make_dataset(root, [1] * 10)
     with patch.object(review, "_saved_items", side_effect=RuntimeError("stop")):
         with pytest.raises(RuntimeError, match="stop"):
-            review.apply_cluster_review(
+            review.apply_similar_review(
                 _request(root, observation_ids, "cr:apply-conflict")
             )
     _rewrite_first_box(cameras[4][0], "赤狐")
@@ -632,7 +663,7 @@ def test_apply_recovery_with_main_marker_aborts_and_clears_batch_on_conflict(
     cameras, observation_ids = _make_dataset(root, [1, 1])
     originals = _snapshot(cameras)
     stamps = _file_stamps(cameras)
-    review.apply_cluster_review(
+    review.apply_similar_review(
         _request(root, observation_ids, "cr:apply-main-conflict")
     )
     applied = _snapshot(cameras)
@@ -658,7 +689,7 @@ def test_apply_recovery_with_main_marker_aborts_and_clears_batch_on_conflict(
 def test_partial_revert_failure_preserves_third_party_edit(tmp_path):
     root = tmp_path / "gallery"
     cameras, observation_ids = _make_dataset(root, [1] * 10)
-    review.apply_cluster_review(_request(root, observation_ids, "cr:revert-conflict"))
+    review.apply_similar_review(_request(root, observation_ids, "cr:revert-conflict"))
     applied = _snapshot(cameras)
 
     def commit_first_then_fail(handles, compensations, message):
@@ -709,7 +740,7 @@ def test_revert_recovery_recreates_conflict_batch_without_main_marker(tmp_path):
     cameras, observation_ids = _make_dataset(root, [1, 1])
     originals = _snapshot(cameras)
     stamps = _file_stamps(cameras)
-    review.apply_cluster_review(
+    review.apply_similar_review(
         _request(root, observation_ids, "cr:revert-no-marker-conflict")
     )
     applied = _snapshot(cameras)
@@ -748,7 +779,7 @@ def test_revert_recovery_retains_changed_file_with_usable_revision(tmp_path):
     cameras, observation_ids = _make_dataset(root, [1, 1])
     originals = _snapshot(cameras)
     stamps = _file_stamps(cameras)
-    review.apply_cluster_review(
+    review.apply_similar_review(
         _request(root, observation_ids, "cr:stamp-conflict")
     )
     applied = _snapshot(cameras)

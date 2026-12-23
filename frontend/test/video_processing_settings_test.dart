@@ -92,9 +92,16 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       expect(saved?['batch_size'], 0);
       // The backend selector also displays 自动. Check the batch slider itself.
-      expect(tester.widget<Slider>(find.byWidgetPredicate(
-        (widget) => widget is Slider && widget.max == 32,
-      )).label, '自动');
+      expect(
+        tester
+            .widget<Slider>(
+              find.byWidgetPredicate(
+                (widget) => widget is Slider && widget.max == 32,
+              ),
+            )
+            .label,
+        '自动',
+      );
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -204,6 +211,15 @@ void main() {
                 return response(
                   settingsData(gpu, batchSize: scenario.batchSize),
                 );
+              case '/api/jobs/preflight':
+                return response({
+                  'has_manual_annotations': false,
+                  'manual_annotated_count': 0,
+                  'validated_count': 0,
+                  'partial_box_manual_count': 0,
+                  'total_media_files': 0,
+                  'camera_count': 0,
+                });
               case '/api/jobs':
                 if (request.method == 'POST') {
                   submitted = jsonDecode(request.body) as Map<String, dynamic>;

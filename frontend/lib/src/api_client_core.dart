@@ -117,7 +117,63 @@ mixin _CoreApiRequests {
     return decodeDinoClusterReview(response.bodyBytes);
   }
 
+  Future<SimilarRejectionSearchResult> searchSimilarRejections({
+    required String inputPath,
+    String? classificationModelPath,
+    required List<String> positiveObservationIds,
+    List<String> negativeObservationIds = const <String>[],
+    int limit = 200,
+    double minSimilarity = 0.0,
+    bool includeNoise = true,
+  }) async {
+    final response = await _httpClient
+        .post(
+          _uri('/api/dino/feedback/similar-search'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({
+            'input_path': inputPath,
+            if (classificationModelPath != null &&
+                classificationModelPath.trim().isNotEmpty)
+              'classification_model_path': classificationModelPath.trim(),
+            'positive_observation_ids': positiveObservationIds,
+            'negative_observation_ids': negativeObservationIds,
+            'limit': limit,
+            'min_similarity': minSimilarity,
+            'include_noise': includeNoise,
+          }),
+        )
+        .timeout(const Duration(minutes: 2));
+    _ensureSuccess(response);
+    return decodeSimilarRejectionSearch(response.bodyBytes);
+  }
 
+  Future<DinoClusterReviewResult> reviewSimilarRejections({
+    required String inputPath,
+    String? classificationModelPath,
+    required List<String> observationIds,
+    required Map<String, List<double>> previousBoxes,
+    required String speciesName,
+    required String feedbackOperationId,
+  }) async {
+    final response = await _httpClient
+        .post(
+          _uri('/api/dino/feedback/similar-review'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({
+            'input_path': inputPath,
+            if (classificationModelPath != null &&
+                classificationModelPath.trim().isNotEmpty)
+              'classification_model_path': classificationModelPath.trim(),
+            'observation_ids': observationIds,
+            'previous_boxes': previousBoxes,
+            'species_name': speciesName,
+            'feedback_operation_id': feedbackOperationId,
+          }),
+        )
+        .timeout(const Duration(minutes: 2));
+    _ensureSuccess(response);
+    return decodeDinoClusterReview(response.bodyBytes);
+  }
 
   Future<Map<String, RejectionCluster>> fetchDinoRejectionClusters(
     String classificationModelPath,
@@ -378,6 +434,37 @@ mixin _CoreApiRequests {
     );
   }
 
+  Future<JobPreflightResult> preflightJob({
+    String? inputDir,
+    List<String> inputPaths = const <String>[],
+  }) async {
+    final cleanInputDir = inputDir?.trim();
+    final cleanInputPaths = inputPaths
+        .map((path) => path.trim())
+        .where((path) => path.isNotEmpty)
+        .toList();
+    if ((cleanInputDir == null || cleanInputDir.isEmpty) &&
+        cleanInputPaths.isEmpty) {
+      throw ArgumentError('inputDir 或 inputPaths 至少需要提供一个。');
+    }
+    final response = await _httpClient
+        .post(
+          _uri('/api/jobs/preflight'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({
+            if (cleanInputDir != null && cleanInputDir.isNotEmpty)
+              'input_dir': cleanInputDir,
+            if (cleanInputPaths.isNotEmpty) 'input_paths': cleanInputPaths,
+          }),
+        )
+        .timeout(const Duration(seconds: 30));
+    _ensureSuccess(response);
+    final payload = await decodeJsonValue(response.bodyBytes);
+    if (payload is Map<String, dynamic>) {
+      return JobPreflightResult.fromJson(payload);
+    }
+    throw const FormatException('人工标注预检响应不是有效的 JSON 对象');
+  }
 
   Future<ProcessingJob> createJob({
     String? inputDir,
@@ -398,6 +485,7 @@ mixin _CoreApiRequests {
     String videoMode = defaultVideoProcessingMode,
     required bool enableDetection,
     List<String> selectedSpeciesNames = const <String>[],
+    bool skipManualAnnotations = false,
   }) async {
     final cleanInputDir = inputDir?.trim();
     final cleanInputPaths = inputPaths
@@ -437,6 +525,7 @@ mixin _CoreApiRequests {
           'enable_detection': enableDetection,
           if (selectedSpeciesNames.isNotEmpty)
             'selected_species_names': selectedSpeciesNames,
+          if (skipManualAnnotations) 'skip_manual_annotations': true,
         },
       }),
     );

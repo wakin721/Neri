@@ -26,6 +26,7 @@ EXPLICIT_FILES = (
     "system/backend/preview_fast.py",
     "system/backend/validation_fast.py",
     "system/backend/dinov3_learning.py",
+    "system/backend/manual_annotations.py",
     "system/dinov3/encoder.py",
     "system/dinov3/vectors.py",
     "system/backend/video_frames.py",

@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import AfterValidator, BaseModel, Field
 
+from .models import SimilarRejectionSearchResponse
+
 
 # Stored annotations need only the file and the identity of the saved box.
 # An empty dropdown must never turn into a filesystem path for learning.
@@ -120,6 +122,25 @@ class PartZoomClusterReviewRequest(DinoClusterReviewRequest):
     confirmed_observation_ids: list[str] = Field(..., min_length=1, max_length=3)
 
 
+class SimilarRejectionSearchRequest(BaseModel):
+    input_path: str = Field(..., min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
+    positive_observation_ids: list[str] = Field(..., min_length=1, max_length=64)
+    negative_observation_ids: list[str] = Field(default_factory=list, max_length=64)
+    limit: int = Field(default=200, ge=1, le=1000)
+    min_similarity: float = Field(default=0.0, ge=-1.0, le=1.0)
+    include_noise: bool = True
+
+
+class SimilarRejectionReviewRequest(BaseModel):
+    input_path: str = Field(..., min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
+    observation_ids: list[str] = Field(..., min_length=1, max_length=10000)
+    species_name: str = Field(..., min_length=1)
+    feedback_operation_id: str = Field(..., min_length=1)
+    previous_boxes: dict[str, list[float]] | None = None
+
+
 def dino_feedback_router() -> APIRouter:
     router = APIRouter(prefix="/api/dino", tags=["dino", "feedback"])
 
@@ -198,6 +219,19 @@ def dino_feedback_router() -> APIRouter:
     def cluster_review(request: DinoClusterReviewRequest):
         from .cluster_review import apply_cluster_review
         return learning_call(apply_cluster_review, request)
+
+    @router.post(
+        "/feedback/similar-search",
+        response_model=SimilarRejectionSearchResponse,
+    )
+    def similar_search(request: SimilarRejectionSearchRequest):
+        from .rejection_search import search_similar_rejections
+        return learning_call(search_similar_rejections, request)
+
+    @router.post("/feedback/similar-review")
+    def similar_review(request: SimilarRejectionReviewRequest):
+        from .cluster_review import apply_similar_review
+        return learning_call(apply_similar_review, request)
 
     @router.post("/feedback/cluster")
     def cluster(_request: DinoClusterFeedbackRequest):

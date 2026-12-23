@@ -270,6 +270,10 @@ class ProcessingOptions(BaseModel):
         default_factory=list,
         description="Optional translated or raw class names to limit YOLO inference.",
     )
+    skip_manual_annotations: bool = Field(
+        default=False,
+        description="When true, skip files with existing manual validation or box-level human annotations and preserve their database records.",
+    )
 
     @model_validator(mode="after")
     def validate_detection_models(self) -> "ProcessingOptions":
@@ -316,8 +320,62 @@ class CreateJobRequest(BaseModel):
             raise ValueError("input_dir 或 input_paths 至少需要提供一个。")
         return self
 
+class JobPreflightRequest(BaseModel):
+    """Request body for inspecting existing manual annotations before starting a job."""
 
+    input_dir: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Folder path or a single supported media file path.",
+    )
+    input_paths: list[str] = Field(
+        default_factory=list,
+        description="Optional explicit list of supported media files or folders to inspect.",
+    )
 
+    @model_validator(mode="after")
+    def validate_inputs(self) -> "JobPreflightRequest":
+        self.input_dir = self.input_dir.strip() if self.input_dir else None
+        self.input_paths = [
+            path.strip()
+            for path in self.input_paths
+            if path and path.strip()
+        ]
+        if not self.input_dir and not self.input_paths:
+            raise ValueError("input_dir 或 input_paths 至少需要提供一个。")
+        return self
+
+class JobPreflightResponse(BaseModel):
+    """Summary of existing manual annotations found under a job input."""
+
+    has_manual_annotations: bool = False
+    manual_annotated_count: int = 0
+    validated_count: int = 0
+    partial_box_manual_count: int = 0
+    total_media_files: int = 0
+    camera_count: int = 0
+
+class SimilarRejectionSearchResponse(BaseModel):
+    """Response metadata for one feature-space-scoped similar rejection search."""
+
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    indexed_count: int = 0
+    missing_feature_count: int = 0
+    incompatible_feature_count: int = 0
+    feature_space: str | None = None
+    feature_space_version: int = 0
+    positive_count: int = 0
+    negative_count: int = 0
+    query_ms: float = 0.0
+    build_ms: float = 0.0
+    index_ms: float = 0.0
+    score_ms: float = 0.0
+    rank_ms: float = 0.0
+    cache_bytes: int = 0
+    mapped_bytes: int = 0
+    cache_hit: bool = False
+    shared_build: bool = False
+    scan_ms: float = 0.0
 
 class DetectionItem(BaseModel):
     """A single indexed file and optional detection summary."""

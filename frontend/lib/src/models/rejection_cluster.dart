@@ -15,6 +15,9 @@ class RejectionCluster {
     this.representativeRank = 0,
     this.centerSimilarity,
     this.membershipStrength,
+    this.internalCompactness,
+    this.dominantPrediction = '',
+    this.predictionAgreement,
   });
 
   factory RejectionCluster.fromJson(Map<String, dynamic> json) {
@@ -37,6 +40,9 @@ class RejectionCluster {
         json['center_similarity'] ?? json['centroid_similarity'],
       ),
       membershipStrength: _finiteDouble(json['membership_strength']),
+      internalCompactness: _finiteDouble(json['internal_compactness']),
+      dominantPrediction: json['dominant_prediction']?.toString().trim() ?? '',
+      predictionAgreement: _finiteDouble(json['prediction_agreement']),
     );
   }
 
@@ -53,6 +59,9 @@ class RejectionCluster {
   final int representativeRank;
   final double? centerSimilarity;
   final double? membershipStrength;
+  final double? internalCompactness;
+  final String dominantPrediction;
+  final double? predictionAgreement;
 
   bool get isFailed => status == 'failed';
   bool get isClustered => !isFailed && !isNoise && number > 0 && id.isNotEmpty;
@@ -86,4 +95,130 @@ class ClusterLearningResult {
   final int featureEvents;
   final Map<String, dynamic> learning;
   final List<DetectionItem> items;
+}
+
+class SimilarRejectionHit {
+  const SimilarRejectionHit({
+    required this.observationId,
+    required this.filePath,
+    required this.filename,
+    required this.camera,
+    required this.bbox,
+    this.frameIndex,
+    this.timestamp,
+    this.clusterId = '',
+    this.clusterNumber = 0,
+    this.isNoise = false,
+    this.trackId = '',
+    this.bestKnownSpecies = '',
+    this.confidence,
+    required this.similarity,
+    required this.rawSimilarity,
+    required this.role,
+  });
+
+  factory SimilarRejectionHit.fromJson(Map<String, dynamic> json) {
+    final bboxRaw = json['bbox'];
+    final bbox = bboxRaw is List
+        ? bboxRaw
+              .whereType<num>()
+              .map((value) => value.toDouble())
+              .toList(growable: false)
+        : const <double>[];
+    return SimilarRejectionHit(
+      observationId: json['observation_id']?.toString() ?? '',
+      filePath: json['file_path']?.toString() ?? '',
+      filename: json['filename']?.toString() ?? '',
+      camera: json['camera']?.toString() ?? '',
+      bbox: bbox,
+      frameIndex: (json['frame_index'] as num?)?.toInt(),
+      timestamp: _finiteDouble(json['timestamp']),
+      clusterId: json['cluster_id']?.toString() ?? '',
+      clusterNumber: (json['cluster_number'] as num?)?.toInt() ?? 0,
+      isNoise: json['is_noise'] == true,
+      trackId: json['track_id']?.toString() ?? '',
+      bestKnownSpecies: json['best_known_species']?.toString() ?? '',
+      confidence: _finiteDouble(json['confidence']),
+      similarity: _finiteDouble(json['similarity']) ?? 0.0,
+      rawSimilarity: _finiteDouble(json['raw_similarity']) ?? 0.0,
+      role: json['role']?.toString() ?? 'candidate',
+    );
+  }
+
+  final String observationId;
+  final String filePath;
+  final String filename;
+  final String camera;
+  final List<double> bbox;
+  final int? frameIndex;
+  final double? timestamp;
+  final String clusterId;
+  final int clusterNumber;
+  final bool isNoise;
+  final String trackId;
+  final String bestKnownSpecies;
+  final double? confidence;
+  final double similarity;
+  final double rawSimilarity;
+  final String role;
+
+  bool get isPositive => role == 'positive';
+  bool get isFailedCluster =>
+      !isNoise && clusterNumber <= 0 && clusterId.endsWith(':failed');
+  String get badgeLabel {
+    if (isNoise) return '噪声';
+    if (clusterNumber > 0) return '簇$clusterNumber';
+    return isFailedCluster ? '聚类失败' : '未聚类';
+  }
+}
+
+class SimilarRejectionSearchResult {
+  const SimilarRejectionSearchResult({
+    required this.items,
+    required this.indexedCount,
+    required this.missingFeatureCount,
+    required this.positiveCount,
+    required this.negativeCount,
+    required this.queryMs,
+    this.buildMs = 0.0,
+    this.featureSpace,
+    this.featureSpaceVersion = 0,
+    this.incompatibleFeatureCount = 0,
+  });
+
+  factory SimilarRejectionSearchResult.fromJson(Map<String, dynamic> json) {
+    final rawItems = json['items'] as List<dynamic>? ?? const <dynamic>[];
+    return SimilarRejectionSearchResult(
+      items: rawItems
+          .whereType<Map>()
+          .map(
+            (item) =>
+                SimilarRejectionHit.fromJson(Map<String, dynamic>.from(item)),
+          )
+          .toList(growable: false),
+      indexedCount: (json['indexed_count'] as num?)?.toInt() ?? 0,
+      missingFeatureCount:
+          (json['missing_feature_count'] as num?)?.toInt() ?? 0,
+      positiveCount: (json['positive_count'] as num?)?.toInt() ?? 0,
+      negativeCount: (json['negative_count'] as num?)?.toInt() ?? 0,
+      queryMs: _finiteDouble(json['query_ms']) ?? 0.0,
+      buildMs: _finiteDouble(json['build_ms']) ?? 0.0,
+      featureSpace: json['feature_space']?.toString(),
+      featureSpaceVersion:
+          (json['feature_space_version'] as num?)?.toInt() ?? 0,
+      incompatibleFeatureCount:
+          (json['incompatible_feature_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final List<SimilarRejectionHit> items;
+  final int indexedCount;
+  final int missingFeatureCount;
+  final int positiveCount;
+  final int negativeCount;
+  final double queryMs;
+  final double buildMs;
+  final String? featureSpace;
+  final int featureSpaceVersion;
+  final int incompatibleFeatureCount;
 }

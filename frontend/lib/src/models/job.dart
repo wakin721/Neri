@@ -429,3 +429,54 @@ double? _doubleFromJobJson(Object? value) {
   if (value is num) return value.toDouble();
   return double.tryParse(value?.toString() ?? '');
 }
+
+class JobPreflightResult {
+  const JobPreflightResult({
+    this.hasManualAnnotations = false,
+    this.manualAnnotatedCount = 0,
+    this.validatedCount = 0,
+    this.partialBoxManualCount = 0,
+    this.totalMediaFiles = 0,
+    this.cameraCount = 0,
+  });
+
+  static const empty = JobPreflightResult();
+
+  factory JobPreflightResult.fromJson(Map<String, dynamic> json) {
+    final hasManualRaw = json['has_manual_annotations'];
+    if (hasManualRaw is! bool) {
+      throw const FormatException('人工标注预检响应缺少有效的 has_manual_annotations');
+    }
+    final manualCount = _requiredPreflightCount(json, 'manual_annotated_count');
+    return JobPreflightResult(
+      hasManualAnnotations: hasManualRaw || manualCount > 0,
+      manualAnnotatedCount: manualCount,
+      validatedCount: _requiredPreflightCount(json, 'validated_count'),
+      partialBoxManualCount: _requiredPreflightCount(
+        json,
+        'partial_box_manual_count',
+      ),
+      totalMediaFiles: _requiredPreflightCount(json, 'total_media_files'),
+      cameraCount: _requiredPreflightCount(json, 'camera_count'),
+    );
+  }
+
+  final bool hasManualAnnotations;
+  final int manualAnnotatedCount;
+  final int validatedCount;
+  final int partialBoxManualCount;
+  final int totalMediaFiles;
+  final int cameraCount;
+}
+
+int _requiredPreflightCount(Map<String, dynamic> json, String key) {
+  final value = json[key];
+  if (value is int && value >= 0) return value;
+  if (value is num &&
+      value.isFinite &&
+      value >= 0 &&
+      value == value.roundToDouble()) {
+    return value.toInt();
+  }
+  throw FormatException('人工标注预检响应字段 $key 无效');
+}

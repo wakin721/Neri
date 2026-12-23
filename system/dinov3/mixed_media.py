@@ -144,7 +144,10 @@ def finalize_mixed_media_job(
         for order, index, data, crops in ordered:
             key = video_frame_key(source_path, index)
             frame_keys[source_path].append((order, index, key))
-            indices = {crop.box_index: offset + rank for rank, crop in enumerate(crops)}
+            # finalize_photo_job emits boxes in box_index order, including
+            # detector-only categories. Match that order for persisted frame IDs.
+            box_indices = sorted(crop.box_index for crop in crops)
+            indices = {box_index: offset + rank for rank, box_index in enumerate(box_indices)}
             metadata[key] = dict(source_path=source_path, frame_index=index,
                 timestamp=index / fps, observation_indices=indices,
                 reference_source=reference["source"],
@@ -166,15 +169,29 @@ def finalize_mixed_media_job(
         finalized = processor.finalize_photo_job(
             adapter, proxies, input_path, media_metadata=metadata,
             is_cancelled=is_cancelled, progress_fn=progress_fn, save_batch_fn=None,
-            apply_data_fn=apply_data_fn, complete_sequence=complete_sequence,
+            # Project to UI items only after video frames have been assembled.
+            # The UI projection deliberately strips local crop descriptors.
+            apply_data_fn=None, complete_sequence=complete_sequence,
             incomplete_reason=incomplete_reason, total_photos=len(proxies), job_id=job_id,
         )
         if is_cancelled and is_cancelled():
             return results
         by_key = {item.path: item for item in finalized}
         by_source = {}
+        to_save = []
+
+        def finalize_source(item, data):
+            result = apply_data_fn(item, data)
+            result.detection_data.update(media_sequence_version=MEDIA_SEQUENCE_VERSION,
+                                         camera_clock_policy="recorded_wall_time", evidence_balance="within_sequence")
+            by_source[item.path] = result
+            persisted = result.detection_data
+            if complete_sequence and data.get("fp_features"):
+                persisted = {**persisted, "fp_features": data["fp_features"]}
+            to_save.append((Path(item.path), persisted))
+
         for item in photos:
-            by_source[item.path] = apply_data_fn(item, by_key[item.path].detection_data)
+            finalize_source(item, by_key[item.path].detection_data)
         for source_path, (item, _, info) in entries.items():
             frames = [(order, index, by_key[key].detection_data)
                       for order, index, key in frame_keys[source_path]]
@@ -187,10 +204,7 @@ def finalize_mixed_media_job(
                 data["burst_group_id"] = item.detection_data["burst_group_id"]
             if not complete_sequence:
                 data["sequence_reason"] = incomplete_reason
-            by_source[source_path] = apply_data_fn(item, data)
-        for item in by_source.values():
-            item.detection_data.update(media_sequence_version=MEDIA_SEQUENCE_VERSION,
-                                       camera_clock_policy="recorded_wall_time", evidence_balance="within_sequence")
+            finalize_source(item, data)
         updated = [by_source.get(item.path, item) for item in results]
         if complete_sequence:
             processor.ensure_dinov3_sequences_completed(list(by_source.values()))
@@ -198,8 +212,7 @@ def finalize_mixed_media_job(
             return results
         validate_sources()
         if save_batch_fn:
-            processor._save_in_chunks([(Path(item.path), item.detection_data) for item in by_source.values()],
-                                     input_path, save_batch_fn)
+            processor._save_in_chunks(to_save, input_path, save_batch_fn)
         return updated
     finally:
         combined.clear()

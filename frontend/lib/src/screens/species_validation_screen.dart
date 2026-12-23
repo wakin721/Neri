@@ -28,6 +28,7 @@ import '../utils/validation_selection_path_set.dart';
 import '../utils/validation_selection_modifiers.dart';
 import '../widgets/cluster_batch_review_dialog.dart';
 import '../widgets/partzoom_review_dialog.dart';
+import '../widgets/similar_rejection_search_dialog.dart';
 import '../widgets/annotation_review.dart';
 import '../widgets/detection_box_menu.dart';
 import '../widgets/detection_media_viewer.dart';
@@ -97,6 +98,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
 
   // 临时状态（标记中、导出中不需要跨界面保存）
   bool _marking = false;
+  bool _openingSimilarSearch = false;
   bool _pauseVideoForDialog = false;
   bool _boxRefreshRunning = false;
   bool _boxRefreshPending = false;

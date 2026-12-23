@@ -7,7 +7,6 @@ re-classification at job completion.
 from __future__ import annotations
 
 from contextlib import nullcontext
-import base64
 from dataclasses import dataclass, field
 import hashlib
 import logging
@@ -28,7 +27,7 @@ from .context import (
     group_job_events,
     parse_capture_time,
 )
-from .observation_support import make_dinov3_observation_id
+from .observation_support import encode_review_feature, make_dinov3_observation_id
 from .history_acceleration import adapt_history_for_job
 from .display import model_display_name
 from .video import normalized_box
@@ -1195,17 +1194,12 @@ def finalize_photo_job(
                     box_dict["event_id"] = event_id
                 if not accepted and obs_id in rejection_clusters:
                     box_dict["rejection_cluster"] = rejection_clusters[obs_id]
-                # The resumable job cache is removed on success. Keep a compact
-                # crop descriptor locally for later camera-level review.
-                if complete_sequence and ".neri-frame-" not in str(item.path):
-                    vector = np.asarray(crop.raw_embedding, dtype=np.float32)
-                    scale = float(np.max(np.abs(vector))) if vector.size else 0
-                    if scale > 0 and np.isfinite(scale):
-                        codes = np.rint(vector / scale * 127).astype(np.int8)
-                        review_features[str(len(new_boxes))] = {
-                            "bbox": list(crop.bbox),
-                            "int8": base64.b64encode(codes.tobytes()).decode("ascii"),
-                        }
+                # Photos also need accepted crops for camera-level review.
+                # For video, retain only rejected crops after the job cache expires.
+                if complete_sequence and (not accepted or str(item.path) not in (media_metadata or {})):
+                    feature = encode_review_feature(crop.raw_embedding, crop.bbox)
+                    if feature is not None:
+                        review_features[str(len(new_boxes))] = feature
                 new_boxes.append(box_dict)
                 species_counts[box_name] = species_counts.get(box_name, 0) + 1
                 confidences.append(box_conf)

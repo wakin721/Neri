@@ -38,6 +38,7 @@ from system.dinov3.display import model_display_name
 from system.metadata_extractor import ImageMetadataExtractor
 from system.media_identity import file_identity
 from system.utils import resource_path
+from .manual_annotations import ManualAnnotationConflict, guard_detection_writes
 from .preview_fast import load_media_indexes, load_source_media_state
 from .inference_batching import InferenceBatcher, prefetched_path_batches
 from .acceleration import backend_summary, resolve_request
@@ -877,6 +878,7 @@ def _candidate_detection_dbs_for_roots(
     roots: list[Path],
     *,
     recursive: bool = True,
+    strict: bool = False,
 ) -> list[Path]:
     candidates: list[Path] = []
     seen: set[Path] = set()
@@ -884,23 +886,29 @@ def _candidate_detection_dbs_for_roots(
         try:
             resolved_root = root.resolve()
         except OSError:
+            if strict:
+                raise
             resolved_root = root
-        if not resolved_root.exists() or not resolved_root.is_dir():
+        if not strict and not resolved_root.is_dir():
             continue
 
         try:
             from system.detection_db import get_db_path
 
             preferred = Path(get_db_path(str(resolved_root)))
-            db_paths = [
-                preferred,
-                *sorted(resolved_root.glob("*.db"), key=lambda item: item.name.lower()),
-            ]
+            # glob suppresses directory errors. Preflight and protection must
+            # distinguish an unreadable directory from one without a database.
+            with os.scandir(resolved_root) as entries:
+                local = [Path(entry.path) for entry in entries if entry.name.lower().endswith(".db")
+                         and entry.is_file()]
+            db_paths = sorted(local, key=lambda item: (item != preferred, item.name.casefold()))
             if recursive:
                 db_paths.extend(
                     sorted(resolved_root.rglob("*.db"), key=lambda item: str(item).lower())
                 )
         except Exception:
+            if strict:
+                raise
             db_paths = (
                 sorted(resolved_root.rglob("*.db"), key=lambda item: str(item).lower())
                 if recursive
@@ -908,11 +916,15 @@ def _candidate_detection_dbs_for_roots(
             )
 
         for db_path in db_paths:
+            if strict and db_path.is_symlink():
+                raise OSError(f"无法安全检查链接的标注数据库：{db_path}")
             try:
-                resolved_db = db_path.resolve()
+                resolved_db = db_path.resolve(strict=strict)
             except OSError:
+                if strict:
+                    raise
                 resolved_db = db_path
-            if resolved_db in seen or not resolved_db.exists() or not resolved_db.is_file():
+            if resolved_db in seen or (not strict and not resolved_db.is_file()):
                 continue
             seen.add(resolved_db)
             candidates.append(resolved_db)
@@ -1270,13 +1282,22 @@ def _serialize_detector_output(detector, detection: dict[str, Any]) -> dict[str,
         )
     return detection_data
 
-def _save_detection_data_for_path(path: Path, detection_data: dict[str, Any], input_path: Path) -> None:
-    _save_detection_data_batch([(path, detection_data)], input_path)
+def _save_detection_data_for_path(
+    path: Path, detection_data: dict[str, Any], input_path: Path, request: CreateJobRequest | None = None,
+) -> None:
+    _save_job_batch([(path, detection_data)], input_path, request)
 
 
+def _save_job_batch(detections, input_path: Path, request: CreateJobRequest | None) -> None:
+    if request is not None and getattr(request.options, "skip_manual_annotations", False):
+        _save_detection_data_batch(detections, input_path, protect_manual=True)
+    else:
+        _save_detection_data_batch(detections, input_path)
 
 
-def _save_detection_data_batch(detections: Iterable[tuple[Path, dict[str, Any]]], input_path: Path) -> None:
+def _save_detection_data_batch(
+    detections: Iterable[tuple[Path, dict[str, Any]]], input_path: Path, *, protect_manual: bool = False,
+) -> None:
     """Keep old-format DBs beside media, without mirroring filename keys upward."""
     payloads_by_root: dict[Path, list[tuple[str, str, dict[str, Any]]]] = {}
     validations_by_root: dict[Path, list[tuple[str, bool]]] = {}
@@ -1312,7 +1333,11 @@ def _save_detection_data_batch(detections: Iterable[tuple[Path, dict[str, Any]]]
     for root, payloads in payloads_by_root.items():
         try:
             db_path = get_db_path(str(root))
-            upsert_media_batch(db_path, payloads, validations_by_root.get(root, []))
+            validations = validations_by_root.get(root, [])
+            if protect_manual:
+                upsert_media_batch(db_path, payloads, validations, before_write=guard_detection_writes)
+            else:
+                upsert_media_batch(db_path, payloads, validations)
         except (OSError, sqlite3.Error) as exc:
             raise MediaStorageError(root, "保存检测结果", exc) from exc
 
@@ -1384,7 +1409,7 @@ def _detect_image_batch(
             serialize_elapsed += time.perf_counter() - serialize_started
             detect_started = time.perf_counter()
         save_started = time.perf_counter()
-        _save_detection_data_batch(detection_payloads, input_path)
+        _save_job_batch(detection_payloads, input_path, request)
         save_elapsed = time.perf_counter() - save_started
         logger.info(
             (
@@ -1398,7 +1423,7 @@ def _detect_image_batch(
             save_elapsed,
         )
         return detected_items
-    except MediaStorageError:
+    except (MediaStorageError, ManualAnnotationConflict):
         raise
     except Exception as exc:  # noqa: BLE001 - preserve per-file metadata on batch failure
         if is_host_memory_error(exc):
@@ -1428,9 +1453,9 @@ def _detect_image(detector, path: Path, item: DetectionItem, request: CreateJobR
         capture_time = _trusted_image_capture_time(path, item)
         if capture_time is not None:
             detection_data["capture_time"] = capture_time
-        _save_detection_data_for_path(path, detection_data, input_path)
+        _save_detection_data_for_path(path, detection_data, input_path, request)
         return _apply_detection_data(item, detection_data)
-    except MediaStorageError:
+    except (MediaStorageError, ManualAnnotationConflict):
         raise
     except Exception as exc:  # noqa: BLE001 - preserve metadata and report detection failure per file
         return item.model_copy(update={"error": f"检测失败: {exc}"})
@@ -1469,7 +1494,7 @@ def _detect_video_track(
                 lazy_retry_views=getattr(request.options, "lazy_retry_views", False),
             )
             _raise_if_cancelled(cancelled)
-            _save_detection_data_for_path(path, data, input_path)
+            _save_detection_data_for_path(path, data, input_path, request)
             return _apply_detection_data(item, data)
 
         selected_class_ids = _selected_species_class_ids(
@@ -1520,10 +1545,10 @@ def _detect_video_track(
                 {path.name}, key_by_filename=True,
             ).get(path.name, {})
         if detection_data:
-            _save_detection_data_for_path(path, detection_data, input_path)
+            _save_detection_data_for_path(path, detection_data, input_path, request)
             return _apply_detection_data(item, detection_data)
         return item
-    except MediaStorageError:
+    except (MediaStorageError, ManualAnnotationConflict):
         raise
     except Exception as exc:  # noqa: BLE001 - preserve metadata and report detection failure per file
         return item.model_copy(update={"error": f"视频检测失败: {exc}"})
@@ -1625,7 +1650,7 @@ def _detect_video_fast_batch(
             ready.append((index, result))
         if payloads:
             started = time.perf_counter()
-            _save_detection_data_batch(payloads, input_path)
+            _save_job_batch(payloads, input_path, request)
             save_elapsed += time.perf_counter() - started
         for index, result in ready:
             result_items[index] = result
@@ -1777,7 +1802,7 @@ def _detect_video_fast_batch(
             serialize_elapsed, save_elapsed, time.perf_counter() - batch_started,
         )
         return [result if result is not None else item for item, result in zip(items, result_items)]
-    except MediaStorageError:
+    except (MediaStorageError, ManualAnnotationConflict):
         raise
     except Exception as exc:
         _raise_if_cancelled(cancelled)
@@ -1808,6 +1833,7 @@ def _build_fast_video_detection_data(
     species_votes: Counter[str] = Counter()
     max_counts: dict[str, int] = {}
     boxes: list[dict[str, Any]] = []
+    review_features: dict[str, dict[str, Any]] = {}
     min_confidence: float | None = None
     names_map: dict[Any, str] = {}
     all_confidences: list[float] = []
@@ -1838,9 +1864,14 @@ def _build_fast_video_detection_data(
         all_confidences.extend(detection_data.get("all_confidences") or [])
         all_classes.extend(detection_data.get("all_classes") or [])
         timestamp = frame_index / fps if fps else None
-        for box in detection_data.get("检测框") or []:
+        frame_features = detection_data.get("fp_features")
+        for local_index, box in enumerate(detection_data.get("检测框") or []):
             if not isinstance(box, dict):
                 continue
+            if isinstance(frame_features, dict):
+                feature = frame_features.get(str(local_index))
+                if isinstance(feature, dict):
+                    review_features[str(len(boxes))] = feature
             box_data = dict(box)
             box_data["frame_index"] = frame_index
             box_data["timestamp"] = timestamp
@@ -1851,6 +1882,7 @@ def _build_fast_video_detection_data(
     return {
         **backend_metadata(detector),
         "video_source": str(path),
+        **({"fp_features": review_features} if review_features else {}),
         "error": None,
         "video_mode": video_mode,
         "sampled_frames": video_info.get("frame_points") or [],
@@ -2421,33 +2453,111 @@ class ProcessingJobManager:
                 message="正在读取任务文件清单",
             )
             input_path, files = self._resolve_inputs(job_id, request)
+            preserved_manual_items: list[DetectionItem] = []
+            preserved_manual_keys: set[str] = set()
+            if request.options.enable_detection and request.options.skip_manual_annotations and files:
+                from .manual_annotations import manual_records
+
+                # A resumed input snapshot can outlive individual media files.
+                files = [path for path in files if _checked_media_file(path)]
+                manual = manual_records(files, cancelled=lambda: self._is_cancelled(job_id))
+                for path in files:
+                    if path in manual:
+                        det_data, is_val = manual[path]
+                        preserved_manual_keys.add(_path_key(path))
+                        preserved_item = _build_fast_metadata_item(path)
+                        if is_val is not None:
+                            preserved_item = preserved_item.model_copy(
+                                update={"validated": bool(is_val)}
+                            )
+                        if det_data:
+                            preserved_item = _apply_detection_data(preserved_item, det_data)
+                        preserved_manual_items.append(preserved_item)
+
+            active_files = [
+                path for path in files if _path_key(path) not in preserved_manual_keys
+            ]
+
+            def safe_save_batch(
+                detections: Iterable[tuple[Path, dict[str, Any]]],
+                root_path: Path,
+            ) -> None:
+                filtered = [
+                    (path, data)
+                    for path, data in detections
+                    if _path_key(path) not in preserved_manual_keys
+                ]
+                if filtered:
+                    _save_job_batch(filtered, root_path, request)
+
+            if (
+                request.options.enable_detection
+                and request.options.skip_manual_annotations
+                and not active_files
+            ):
+                preserved_manual_items = [
+                    item for item in preserved_manual_items if _checked_media_file(Path(item.path))
+                ]
+                if self._is_cancelled(job_id):
+                    self._mark_cancelled(job_id, preserved_manual_items)
+                    return
+                exported_path = _export_job_results(
+                    request.output_dir, preserved_manual_items,
+                )
+                message = (f"已跳过全部 {len(preserved_manual_items)} 个已有人工标注文件"
+                           if preserved_manual_items else "没有仍然存在的可处理文件")
+                if exported_path is not None:
+                    message += f"，结果已导出到 {exported_path}"
+                now_total = len(preserved_manual_items)
+                self._mutate_job(
+                    job_id,
+                    state=JobState.COMPLETED,
+                    total=now_total,
+                    processed=now_total,
+                    results=preserved_manual_items,
+                    elapsed_seconds=0.0,
+                    speed=0.0,
+                    remaining_seconds=0.0,
+                    message=message,
+                    failed_count=0,
+                    error=None,
+                )
+                logger.info(
+                    "Batch job skipped all manually annotated files: job_id=%s skipped=%d",
+                    job_id,
+                    now_total,
+                )
+                return
+
             image_count = sum(
                 path.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
-                for path in files
+                for path in active_files
             )
             video_count = sum(
                 path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
-                for path in files
+                for path in active_files
             )
             logger.info(
                 (
                     "Batch inputs resolved: job_id=%s root=%s total=%d "
-                    "images=%d videos=%d"
+                    "active=%d skipped_manual=%d images=%d videos=%d"
                 ),
                 job_id,
                 input_path,
                 len(files),
+                len(active_files),
+                len(preserved_manual_items),
                 image_count,
                 video_count,
             )
             file_keys = {_path_key(path) for path in files}
             photo_files = [
-                path for path in files if path.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+                path for path in active_files if path.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
             ]
             photo_file_keys = {_path_key(path) for path in photo_files}
             video_file_keys = {
                 _path_key(path)
-                for path in files
+                for path in active_files
                 if path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
             }
             result_order = {_path_key(path): index for index, path in enumerate(files)}
@@ -2477,7 +2587,7 @@ class ProcessingJobManager:
                     "detector_stamp": list(file_identity(model_path.stat())) if model_path.exists() else None,
                 }
                 # The default is numerically identical to the previous batching
-                # policy. Do not invalidate existing photo or video caches.
+                # policy. Do not invalidate existing photo or fast-video caches.
                 if request.options.video_mode != "all" or not request.options.lazy_retry_views:
                     signature["options"].pop("lazy_retry_views", None)
                 if "partzoom" in joint_payload:
@@ -2501,7 +2611,7 @@ class ProcessingJobManager:
                     preserved_video_results = []
                     video_feature_cache = DinoV3VideoCache(job_state_path(), job_id, signature)
                     video_sequences = video_feature_cache.restore([
-                        path for path in files if path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+                        path for path in active_files if path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
                     ], progress_fn=lambda done, total: _raise_if_cancelled(lambda: self._is_cancelled(job_id)))
                 dinov3_cache = DinoV3JobCache(job_state_path(), job_id, signature)
                 restored_collector = DinoV3CropCollector()
@@ -2539,11 +2649,20 @@ class ProcessingJobManager:
                                    *[entry[0] for entry in video_sequences.values()]]
             results = [
                 item.model_copy(deep=True)
-                for item in _unique_detection_items(initial_results or [])
+                for item in _unique_detection_items(
+                    [
+                        *preserved_manual_items,
+                        *(
+                            item
+                            for item in (initial_results or [])
+                            if _path_key(item.path) not in preserved_manual_keys
+                        ),
+                    ]
+                )
                 if _path_key(item.path) in file_keys
             ]
             skipped_paths = {_path_key(item.path) for item in results}
-            remaining_files = [path for path in files if _path_key(path) not in skipped_paths]
+            remaining_files = [path for path in active_files if _path_key(path) not in skipped_paths]
             processed = len(results)
             job_started_at = time.monotonic()
             start_processed = processed
@@ -2576,13 +2695,16 @@ class ProcessingJobManager:
                 if joint_media:
                     from system.dinov3.processor import mark_dinov3_sequence_incomplete
 
-                    pending = [item for item in current_results if _path_key(item.path) in photo_file_keys
-                               or str(item.path) in video_sequences]
+                    pending = [
+                        item for item in current_results
+                        if _path_key(item.path) not in preserved_manual_keys
+                        and (_path_key(item.path) in photo_file_keys or str(item.path) in video_sequences)
+                    ]
                     kwargs = dict(reason=reason, status="partial", processed_count=len(pending),
                                   total_count=total_files, input_path=input_path, apply_data_fn=_apply_detection_data)
                     try:
                         checkpointed = mark_dinov3_sequence_incomplete(
-                            pending, save_batch_fn=_save_detection_data_batch, **kwargs)
+                            pending, save_batch_fn=safe_save_batch, **kwargs)
                     except Exception:
                         logger.warning("Cannot persist partial mixed-media results; retaining them in task state", exc_info=True)
                         checkpointed = mark_dinov3_sequence_incomplete(pending, **kwargs)
@@ -2592,6 +2714,7 @@ class ProcessingJobManager:
                     item
                     for item in current_results
                     if _path_key(item.path) in photo_file_keys
+                    and _path_key(item.path) not in preserved_manual_keys
                 ]
                 if (
                     not is_dinov3_job
@@ -2616,7 +2739,7 @@ class ProcessingJobManager:
                         photo_items,
                         input_path,
                         is_cancelled=None,
-                        save_batch_fn=_save_detection_data_batch,
+                        save_batch_fn=safe_save_batch,
                         apply_data_fn=_apply_detection_data,
                         complete_sequence=False,
                         incomplete_reason=reason,
@@ -2643,7 +2766,7 @@ class ProcessingJobManager:
                             processed_count=len(photo_items),
                             total_count=photo_total,
                             input_path=input_path,
-                            save_batch_fn=_save_detection_data_batch,
+                            save_batch_fn=safe_save_batch,
                             apply_data_fn=_apply_detection_data,
                         )
                     except Exception as mark_exc:  # noqa: BLE001 - state checkpoint still must be safe
@@ -2728,15 +2851,13 @@ class ProcessingJobManager:
                 processed=processed,
                 **progress_metrics(processed),
                 message=(
-                    f"继续任务：已完成 {processed}/{total_files}，剩余 {len(remaining_files)} 个文件"
+                    f"已跳过 {len(preserved_manual_items)} 个已有人工标注文件，待处理 {len(remaining_files)} 个文件"
+                    if preserved_manual_items
+                    else f"继续任务：已完成 {processed}/{total_files}，剩余 {len(remaining_files)} 个文件"
                     if processed > 0
                     else f"预扫描发现 {total_files} 个支持的媒体文件"
                     if not request.options.enable_detection
-                    else (
-                        f"继续任务：已完成 {processed}/{total_files}，剩余 {len(remaining_files)} 个文件"
-                        if processed > 0
-                        else f"发现 {total_files} 个支持的媒体文件"
-                    )
+                    else f"发现 {total_files} 个支持的媒体文件"
                 ),
             )
 
@@ -2954,7 +3075,7 @@ class ProcessingJobManager:
                         photo_results = finalize_photo_job(
                             detector, photo_results, input_path,
                             is_cancelled=lambda: self._is_cancelled(job_id),
-                            save_batch_fn=_save_detection_data_batch,
+                            save_batch_fn=safe_save_batch,
                             apply_data_fn=_apply_detection_data,
                             complete_sequence=True,
                             total_photos=active_photo_count(),
@@ -2962,20 +3083,26 @@ class ProcessingJobManager:
                             progress_fn=sequence_progress,
                         )
                         results = sorted(
-                            [*photo_results, *video_results],
+                            [*preserved_manual_items, *photo_results, *video_results],
                             key=lambda item: result_order.get(_path_key(item.path), len(files)),
                         )
                         if self._is_cancelled(job_id):
                             results = checkpoint_dinov3_cancellation(results)
                             mark_cancelled_results(results)
                             return
-                        ensure_dinov3_sequences_completed(results)
+                        ensure_dinov3_sequences_completed([
+                            item for item in results
+                            if _path_key(item.path) not in preserved_manual_keys
+                        ])
                         publish_results(
                             replace=True, persist=False, sequence_stage=None,
                             sequence_processed=0, sequence_total=0, message=f"{joint_model_name}完整序列判定完成",
                         )
                     elif video_results:
-                        ensure_dinov3_sequences_completed(results)
+                        ensure_dinov3_sequences_completed([
+                            item for item in results
+                            if _path_key(item.path) not in preserved_manual_keys
+                        ])
                 video_files = existing_paths(video_files)
                 if video_files:
                     reset_speed_metrics(processed)
@@ -3075,7 +3202,8 @@ class ProcessingJobManager:
                         ensure_dinov3_sequences_completed([
                             item
                             for item in results
-                            if not (item.error and _path_key(item.path) in video_file_keys)
+                            if _path_key(item.path) not in preserved_manual_keys
+                            and not (item.error and _path_key(item.path) in video_file_keys)
                         ])
                 elif video_files:
                     video_items: list[DetectionItem] = []
@@ -3176,7 +3304,7 @@ class ProcessingJobManager:
                                 video_index = future_to_index[future]
                                 try:
                                     completed_index, item = future.result()
-                                except MediaStorageError:
+                                except (MediaStorageError, ManualAnnotationConflict):
                                     raise
                                 except Exception as exc:
                                     if self._is_cancelled(job_id):
@@ -3224,16 +3352,23 @@ class ProcessingJobManager:
                                      sequence_processed=done, sequence_total=total,
                                      message=f"{joint_model_name}轨迹与时间上下文汇总：{stage} {done}/{total}")
 
-                results = finalize_mixed_media_job(
-                    detector, results, input_path, video_sequences=video_sequences,
+                active_results = [
+                    item for item in results if _path_key(item.path) not in preserved_manual_keys
+                ]
+                finalized_active = finalize_mixed_media_job(
+                    detector, active_results, input_path, video_sequences=video_sequences,
                     is_cancelled=lambda: self._is_cancelled(job_id),
-                    save_batch_fn=_save_detection_data_batch, apply_data_fn=_apply_detection_data,
+                    save_batch_fn=safe_save_batch, apply_data_fn=_apply_detection_data,
                     build_video_data_fn=lambda path, info, frames: _build_fast_video_detection_data(
                         detector, path, info, frames), progress_fn=media_progress, job_id=job_id,
                     burst_settings=burst_settings,
                 )
+                results = sorted(
+                    [*preserved_manual_items, *finalized_active],
+                    key=lambda item: result_order.get(_path_key(item.path), len(files)),
+                )
                 if not self._is_cancelled(job_id):
-                    ensure_dinov3_sequences_completed([item for item in results if not item.error])
+                    ensure_dinov3_sequences_completed([item for item in finalized_active if not item.error])
                     publish_results(replace=True, persist=False, sequence_stage=None,
                                     sequence_processed=0, sequence_total=0)
             if self._is_cancelled(job_id):
@@ -3262,7 +3397,14 @@ class ProcessingJobManager:
                         self._mutate_job(job_id, persist=False, message=f"{phase} {done}/{total}")
                         last_review_update = now
 
-                review_prebuilder.finish((Path(item.path) for item in successful_results), review_progress)
+                review_prebuilder.finish(
+                    (
+                        Path(item.path)
+                        for item in successful_results
+                        if _path_key(item.path) not in preserved_manual_keys
+                    ),
+                    review_progress,
+                )
                 if self._is_cancelled(job_id):
                     self._mark_cancelled(job_id, results)
                     return
@@ -3271,6 +3413,10 @@ class ProcessingJobManager:
                 request.output_dir, successful_results,
             )
             message = "预扫描完成" if not request.options.enable_detection else "处理完成"
+            if preserved_manual_items:
+                skipped = sum(_path_key(item.path) in preserved_manual_keys for item in results)
+                if skipped:
+                    message += f"，已跳过 {skipped} 个已有人工标注文件"
             if request.options.enable_detection and (used := backend_summary(successful_results)):
                 message += f"，探测后端 {used}"
             if failed_count:
@@ -3316,6 +3462,8 @@ class ProcessingJobManager:
                     "存储访问失败，恢复访问后可继续任务"
                     if isinstance(exc, MediaStorageError) else "处理失败"
                 )
+                if isinstance(exc, ManualAnnotationConflict):
+                    message = "人工标注已更新，本批未保存"
                 if isinstance(exc, HostMemoryPressure):
                     message = "内存不足，释放内存后可继续任务"
                 # UI updates are throttled; completed local results may be newer

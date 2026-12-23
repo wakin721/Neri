@@ -50,6 +50,13 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         !currentItem.isSequencePending &&
         persistedCluster != null &&
         persistedCluster.isClustered;
+    final canSearchSimilar =
+        editable &&
+        !currentItem.isSequencePending &&
+        isDinoDecision(currentBox) &&
+        _isRejectedSpeciesName(currentBox.species) &&
+        !currentBox.hasHumanLabel &&
+        (currentBox.observationId?.trim().isNotEmpty ?? false);
     final burst =
         _groupContextForItem(item)?.group.items ?? const <DetectionItem>[];
     final canLink =
@@ -74,6 +81,11 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
             : null,
         onCluster: canClusterReview
             ? () => unawaited(_reviewClusterBatch(persistedCluster.id))
+            : null,
+        onSearchSimilar: canSearchSimilar
+            ? () => unawaited(
+                _openSimilarRejectionSearch(currentItem, currentBox),
+              )
             : null,
         onBurst: canLink && burst.length >= 2
             ? () => _reviewEmptyBoxes(item, box, burst)
@@ -1221,6 +1233,146 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     }
   }
 
+  Future<void> _openSimilarRejectionSearch(
+    DetectionItem seedItem,
+    DetectionBox seedBox,
+  ) async {
+    final seedObsId = seedBox.observationId?.trim() ?? '';
+    if (seedObsId.isEmpty ||
+        _marking ||
+        _interactionBlocked ||
+        _openingSimilarSearch) {
+      return;
+    }
+    final initialDirectory = widget.inputPath;
+    final initialRoot = widget.rootInputPath;
+    final initialInput = initialRoot.trim().isNotEmpty
+        ? initialRoot.trim()
+        : initialDirectory;
+    final model = widget.classificationModelPath?.trim();
+    bool contextMatches() =>
+        widget.inputPath == initialDirectory &&
+        widget.rootInputPath == initialRoot &&
+        widget.classificationModelPath?.trim() == model;
+    bool canContinue() => !_marking && !_interactionBlocked && contextMatches();
+    SimilarRejectionSearchResult initialResult;
+    _openingSimilarSearch = true;
+    try {
+      initialResult = await widget.apiClient.searchSimilarRejections(
+        inputPath: initialInput,
+        classificationModelPath: model,
+        positiveObservationIds: <String>[seedObsId],
+        limit: 200,
+        minSimilarity: 0.0,
+        includeNoise: true,
+      );
+    } catch (error) {
+      if (mounted && canContinue()) {
+        _showSnackBar('搜相似拒识框失败：$error');
+      }
+      return;
+    } finally {
+      _openingSimilarSearch = false;
+    }
+    if (!mounted || !canContinue()) return;
+    final selection = await showDialog<SimilarRejectionReviewSelection>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => SimilarRejectionSearchDialog(
+        initialResult: initialResult,
+        initialPositiveId: seedObsId,
+        existingSpecies: _speciesOptionsForEdit(includeCatalogCandidates: true),
+        rootInputPath: initialInput,
+        currentInputPath: initialDirectory,
+        onSearch: (positiveIds, negativeIds, includeNoise) {
+          if (!contextMatches()) {
+            return Future<SimilarRejectionSearchResult>.error(
+              StateError('目录上下文已变更，请关闭后重新检索'),
+            );
+          }
+          return widget.apiClient.searchSimilarRejections(
+            inputPath: initialInput,
+            classificationModelPath: model,
+            positiveObservationIds: positiveIds,
+            negativeObservationIds: negativeIds,
+            limit: 200,
+            minSimilarity: 0.0,
+            includeNoise: includeNoise,
+          );
+        },
+        loadThumbnail: (observationId) => widget.apiClient
+            .fetchDinoObservationReviewImage(observationId, context: false),
+        loadContext: (observationId) => widget.apiClient
+            .fetchDinoObservationReviewImage(observationId, context: true),
+      ),
+    );
+    if (!mounted ||
+        !canContinue() ||
+        selection == null ||
+        selection.hits.isEmpty) {
+      return;
+    }
+    final observationIds = <String>[];
+    final previousBoxes = <String, List<double>>{};
+    final seen = <String>{};
+    for (final hit in selection.hits) {
+      final id = hit.observationId.trim();
+      if (id.isEmpty || !seen.add(id)) continue;
+      if (hit.bbox.length < 4) {
+        _showSnackBar('所选检测框坐标无效，无法提交');
+        return;
+      }
+      observationIds.add(id);
+      previousBoxes[id] = hit.bbox.take(4).toList(growable: false);
+    }
+    if (observationIds.isEmpty) return;
+    final operationId = _newClusterReviewOperationId();
+    _setMarking(true);
+    try {
+      final result = await widget.apiClient.reviewSimilarRejections(
+        inputPath: initialInput,
+        classificationModelPath: model,
+        observationIds: observationIds,
+        previousBoxes: previousBoxes,
+        speciesName: selection.speciesName,
+        feedbackOperationId: operationId,
+      );
+      if (!mounted || !contextMatches()) return;
+      final paths = result.paths;
+      final saved = result.items;
+      final changed = saved.isNotEmpty
+          ? saved
+          : <DetectionItem>[
+              for (final path in paths)
+                if (_bucketCacheItemByPath[path] != null)
+                  _bucketCacheItemByPath[path]!,
+            ];
+      final recordedOperationId = result.operationId.trim().isEmpty
+          ? operationId
+          : result.operationId.trim();
+      _setState(() {
+        _recordMarkHistory(
+          changed,
+          feedbackOperationId: recordedOperationId,
+          feedbackModel: model,
+          boxFeedback: true,
+        );
+      });
+      final count = result.count;
+      _showSnackBar(
+        selection.markEmpty
+            ? '已将 $count 个相似框标为空（${paths.length} 个文件），可整批撤销'
+            : '已为 $count 个相似框赋标为“${selection.speciesName}”（${paths.length} 个文件），可整批撤销',
+      );
+      _publishBatchFeedback(saved, paths);
+    } catch (error) {
+      if (!mounted || !contextMatches()) return;
+      _showSnackBar('批量标注相似拒识框失败：$error');
+      _refreshAfterBoxEdit(selection.hits.map((h) => h.filePath));
+    } finally {
+      if (mounted) _setMarking(false);
+    }
+  }
 
   Future<void> _reviewPartZoom(
     String cluster,

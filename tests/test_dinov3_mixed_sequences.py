@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -5,13 +6,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from system.backend import job_manager, services
+from system.backend import cluster_review, dinov3_learning, job_manager, rejection_search, services
+from system.detection_db import get_db_path, get_detection
 from system.backend.models import DetectionItem
 from system.dinov3.classifier import DinoV3Prediction
 from system.dinov3.observation_support import parse_dinov3_observation_id
 from system.dinov3.processor import DinoV3CropCollector, DinoV3CropRecord
 from system.dinov3 import mixed_media
-from system.dinov3.video import video_frame_key
+from system.dinov3.video import finalize_video_frames, video_frame_key
 
 
 class Classifier:
@@ -98,6 +100,75 @@ def test_utc_video_and_local_photo_keep_independent_classification_sequences(tmp
         assert source == Path(items[1].path) and box_index == index
     assert items[0].date_taken == output[0].date_taken
     assert detector._dinov3_collector.get_all_crops() == []
+
+
+class RejectSecondCrop(Classifier):
+    def classify_features(self, raw, **kwargs):
+        predictions = super().classify_features(raw, **kwargs)
+        return [
+            replace(prediction, species="Unknown", accepted=False) if row[0] == 0 else prediction
+            for row, prediction in zip(raw, predictions)
+        ]
+
+
+@pytest.mark.parametrize("mixed", [True, False], ids=["mixed-job", "standalone-video"])
+def test_video_rejections_survive_save_search_review_and_undo(tmp_path, monkeypatch, mixed):
+    monkeypatch.setattr(dinov3_learning, "_state_root", lambda: tmp_path / "state")
+    detector, items, videos = fixture(tmp_path, count=2, frames=2)
+    classifier = detector.dinov3_classifier = RejectSecondCrop()
+    video, frames, info = videos[items[1].path]
+    # Same bbox at a different timestamp, with a distinct embedding.
+    frames[1][3][1] = record(video_frame_key(video.path, 25), 1, 2)
+    if mixed:
+        frames[1][3].reverse()
+        output, saved = finalize(detector, items, videos, tmp_path)
+        assert all("fp_features" not in item.detection_data for item in output)
+        assert set(dict(saved)[Path(items[0].path)]["fp_features"]) == {"0", "1"}
+    else:
+        finalized = finalize_video_frames(
+            classifier, Path(video.path), frames[::-1], fps=info["fps"],
+            input_path=tmp_path, check_cancelled=lambda: None,
+        )
+        data = job_manager._build_fast_video_detection_data(detector, Path(video.path), info, finalized)
+        saved = [(Path(video.path), data)]
+        assert "fp_features" not in job_manager._apply_detection_data(video, data).detection_data
+
+    job_manager._save_detection_data_batch(saved, tmp_path)
+    db = get_db_path(str(tmp_path))
+    stored = get_detection(db, Path(video.path).stem)
+    assert set(stored["fp_features"]) == {"1", "3"}
+    boxes = stored["检测框"]
+    for index, axis in [(1, 1), (3, 2)]:
+        assert parse_dinov3_observation_id(boxes[index]["observation_id"])[1] == index
+        vec = rejection_search._decode_box_vector(index, boxes[index], stored)
+        np.testing.assert_array_equal(vec, np.eye(1, 768, k=axis)[0])
+    seed = boxes[3]["observation_id"]
+    query = SimpleNamespace(input_path=str(tmp_path), positive_observation_ids=[seed], min_similarity=-1)
+    result = rejection_search.search_similar_rejections(query)
+    assert result["missing_feature_count"] == 0
+    assert result["indexed_count"] == (3 if mixed else 2)
+    assert result["items"][0]["observation_id"] == seed
+    assert result["items"][0]["frame_index"] == 25
+    assert result["items"][0]["timestamp"] == 1
+    assert boxes[1]["observation_id"] in {hit["observation_id"] for hit in result["items"]}
+
+    request = SimpleNamespace(
+        input_path=str(tmp_path), observation_ids=[seed], species_name="fox",
+        previous_boxes={seed: boxes[3]["边界框"]}, feedback_operation_id="cr:video-search",
+    )
+    assert cluster_review.apply_similar_review(request)["count"] == 1
+    edited = get_detection(db, Path(video.path).stem)["检测框"]
+    assert [box["物种"] for box in edited] == ["fox", "Unknown", "fox", "fox"]
+    assert cluster_review.revert_cluster_review("cr:video-search")["restored_count"] == 1
+    assert get_detection(db, Path(video.path).stem) == stored
+
+
+def test_incomplete_mixed_job_does_not_publish_search_features(tmp_path):
+    detector, items, videos = fixture(tmp_path, count=2, frames=2)
+    detector.dinov3_classifier = RejectSecondCrop()
+    _, saved = finalize(detector, items, videos, tmp_path, complete_sequence=False)
+    assert len(saved) == 2
+    assert all("fp_features" not in data for _, data in saved)
 
 
 def test_same_frame_targets_keep_independent_video_and_photo_tracks(tmp_path):

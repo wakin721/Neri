@@ -96,6 +96,7 @@ def run_video(detector, paths, monkeypatch, *, batch_size=2, cancelled=None):
 @pytest.mark.parametrize("accepted", [True, False])
 def test_sampled_video_encodes_once_and_finalizes_all_frames_without_jpegs(video, monkeypatch, accepted):
     classifier = Classifier(accepted)
+    classifier.model_fingerprint = "litert:" + ":".join(token * 64 for token in "abc")
     detector = make_detector(classifier)
     monkeypatch.setattr(cv2, "imread", lambda *a: pytest.fail("intermediate JPEG read"))
     monkeypatch.setattr(cv2, "imwrite", lambda *a: pytest.fail("intermediate JPEG write"))
@@ -114,6 +115,8 @@ def test_sampled_video_encodes_once_and_finalizes_all_frames_without_jpegs(video
     assert results[0].species == (["fox"] if accepted else [])
     assert data["物种名称"] == ("fox" if accepted else "Unknown")
     assert [box["物种"] for box in data["检测框"]] == ["fox" if accepted else "Unknown"] * 3
+    if not accepted:
+        assert all(box["model_fingerprint"] == classifier.model_fingerprint for box in data["检测框"])
     assert data["sequence_completed"] is True and data["sequence_pending"] is False
     assert all(box["sequence_status"] == "complete" for box in data["检测框"])
     assert len(saved) == len(published) == 1

@@ -975,9 +975,12 @@ def apply_cluster_review(request: Any) -> dict[str, Any]:
     return _apply_review_batch(request, cluster_id=cluster_id)
 
 
+def apply_similar_review(request: Any) -> dict[str, Any]:
+    """Atomically label rejected boxes selected from similar-rejection search (multi-cluster + noise)."""
+    return _apply_review_batch(request, cluster_id=None)
 
 
-def _apply_review_batch(request: Any, *, cluster_id: str) -> dict[str, Any]:
+def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, Any]:
     from . import job_manager
 
     operation_id = _operation_id(getattr(request, "feedback_operation_id", None))
@@ -1012,6 +1015,7 @@ def _apply_review_batch(request: Any, *, cluster_id: str) -> dict[str, Any]:
     seen_ids: set[str] = set()
     seen_locations: set[tuple[str, int, tuple[float, ...] | None]] = set()
     targets_by_file: dict[Path, list[tuple[str, tuple[Path, int, list[float]]]]] = {}
+    ordered_ids: list[str] = []
     for raw_id in raw_ids:
         identifier = str(raw_id or "").strip()
         if not identifier:
@@ -1019,6 +1023,7 @@ def _apply_review_batch(request: Any, *, cluster_id: str) -> dict[str, Any]:
         if identifier in seen_ids:
             raise ValueError("检测框列表包含重复项，请刷新后重试")
         seen_ids.add(identifier)
+        ordered_ids.append(identifier)
         try:
             decoded = parse_dinov3_observation_id(identifier)
         except KeyError as exc:
@@ -1073,6 +1078,7 @@ def _apply_review_batch(request: Any, *, cluster_id: str) -> dict[str, Any]:
                     tuple[int, int],
                 ]
             ] = []
+            selected_boxes: dict[str, dict[str, Any]] = {}
 
             for path, targets in sorted(targets_by_file.items(), key=lambda item: str(item[0])):
                 handle = handles[path.parent]
@@ -1136,18 +1142,36 @@ def _apply_review_batch(request: Any, *, cluster_id: str) -> dict[str, Any]:
                             raise ValueError("检测框位置已改变，请刷新")
                     elif not current_bbox:
                         raise ValueError("检测框位置无效，请刷新")
-                    fingerprint, run_id = _validate_cluster_box(box, cluster_id, model)
-                    seen_model_fingerprints.add(fingerprint)
-                    if run_id:
-                        seen_run_ids.add(run_id)
+                    if cluster_id is not None:
+                        fingerprint, run_id = _validate_cluster_box(box, cluster_id, model)
+                        seen_model_fingerprints.add(fingerprint)
+                        if run_id:
+                            seen_run_ids.add(run_id)
+                    else:
+                        _validate_rejected_box(box)
+                        cluster_meta = box.get("rejection_cluster")
+                        cluster_fp = cluster_meta.get("model_fingerprint") if isinstance(cluster_meta, Mapping) else None
+                        fp = str(cluster_fp or box.get("model_fingerprint") or "").strip()
+                        if fp:
+                            seen_model_fingerprints.add(fp)
+                    selected_boxes[identifier] = box
                     selected_for_file.append((identifier, box))
 
                 prepared_files.append(
                     (path, raw, data, validated, selected_for_file, _file_stamp(path))
                 )
 
-            if len(seen_model_fingerprints) > 1 or len(seen_run_ids) > 1:
+            if cluster_id is not None and (
+                len(seen_model_fingerprints) > 1 or len(seen_run_ids) > 1
+            ):
                 raise ValueError("所选检测框不属于同一聚类运行，请刷新")
+            if cluster_id is None:
+                from . import rejection_search
+
+                rejection_search.validate_similar_selection(
+                    request,
+                    [selected_boxes[identifier] for identifier in ordered_ids],
+                )
 
             for path, raw, data, validated, selected_for_file, stamp in prepared_files:
                 for identifier, box in selected_for_file:
@@ -1166,7 +1190,9 @@ def _apply_review_batch(request: Any, *, cluster_id: str) -> dict[str, Any]:
                         box[EMPTY_REVIEW_VERSION_KEY] = EMPTY_REVIEW_VERSION
                     box["物种"] = label
                     box["feedback_status"] = "confirmed"
-                    box["label_source"] = "cluster_review"
+                    box["label_source"] = (
+                        "cluster_review" if cluster_id is not None else "similar_review"
+                    )
                     box["cluster_review_operation"] = operation_id
                     box["learning_eligible"] = False
                 _recompute_detection_summary(data)

@@ -214,6 +214,20 @@ class StartupBackend {
           headers: {'content-type': 'application/json; charset=utf-8'},
         );
       }
+      if (path == '/api/jobs/preflight' && request.method == 'POST') {
+        return http.Response(
+          jsonEncode({
+            'has_manual_annotations': false,
+            'manual_annotated_count': 0,
+            'validated_count': 0,
+            'partial_box_manual_count': 0,
+            'total_media_files': 0,
+            'camera_count': 0,
+          }),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
       if (path == '/api/jobs') {
         if (offline) throw http.ClientException('Backend offline');
         if (request.method == 'POST') {

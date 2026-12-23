@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 List<Widget> detectionBoxBatchActions({
   required int? clusterNumber,
   required VoidCallback? onCluster,
+  VoidCallback? onSearchSimilar,
   required VoidCallback? onBurst,
   required VoidCallback? onCamera,
   ColorScheme? guideColors,
@@ -26,6 +27,13 @@ List<Widget> detectionBoxBatchActions({
         leadingIcon: const Icon(Icons.fact_check_rounded),
         onPressed: onCluster,
         child: Text('按簇批量标注（簇$clusterNumber）'),
+      ),
+    if (onSearchSimilar != null)
+      MenuItemButton(
+        key: const ValueKey('similar-rejection-search-box-menu'),
+        leadingIcon: const Icon(Icons.image_search_rounded),
+        onPressed: onSearchSimilar,
+        child: const Text('搜相似拒识框（全库）'),
       ),
     if (onCamera != null)
       SubmenuButton(

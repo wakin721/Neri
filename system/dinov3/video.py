@@ -10,7 +10,7 @@ import os
 import numpy as np
 
 from .context import camera_id_for_path, group_job_events
-from .observation_support import make_dinov3_observation_id
+from .observation_support import encode_review_feature, make_dinov3_observation_id
 
 
 def video_frame_key(path, frame_index):
@@ -147,6 +147,7 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
     for order, frame_index, data, frame_crops in ordered:
         check_cancelled()
         boxes = []
+        review_features = {}
         counts = Counter()
         confidences = []
         for crop in frame_crops:
@@ -164,7 +165,13 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
                 confidences.append(crop.detection_confidence)
                 continue
             name = prediction.best_known_species if prediction.accepted else "Unknown"
+            if not prediction.accepted:
+                feature = encode_review_feature(crop.raw_embedding, crop.bbox)
+                if feature is not None:
+                    review_features[str(len(boxes))] = feature
             candidate = prediction.as_candidate(detection_confidence=crop.detection_confidence)
+            if not prediction.accepted and getattr(classifier, "model_fingerprint", None):
+                candidate["model_fingerprint"] = classifier.model_fingerprint
             candidate.update(name=name, observation_id=observation_id,
                              sequence_pending=False, sequence_status="complete",
                              track_id=group["track_id"], event_id=group["event_id"])
@@ -174,11 +181,15 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
             })
             counts[name] += 1
             confidences.append(prediction.confidence)
-        output.append((order, frame_index, {
+        frame_data = {
             **data, "检测框": boxes,
             "物种名称": ",".join(counts) if counts else "空",
             "物种数量": ",".join(map(str, counts.values())) if counts else "空",
             "最低置信度": min(confidences) if confidences else None,
             "sequence_completed": True, "sequence_pending": False, "sequence_status": "complete",
-        }))
+        }
+        frame_data.pop("fp_features", None)
+        if review_features:
+            frame_data["fp_features"] = review_features
+        output.append((order, frame_index, frame_data))
     return output

@@ -930,6 +930,26 @@ void main() {
             if (request.url.path.endsWith('/review-image')) {
               return http.Response.bytes(base64Decode(_pngBase64), 200);
             }
+            if (request.url.path.endsWith('/similar-search')) {
+              return http.Response(
+                jsonEncode({
+                  'indexed_count': 1,
+                  'positive_count': 1,
+                  'items': [
+                    {
+                      'observation_id': 'dinov3:a',
+                      'file_path': fileA.path,
+                      'filename': a.filename,
+                      'bbox': aBox.bbox,
+                      'role': 'positive',
+                      'similarity': 1.0,
+                    },
+                  ],
+                }),
+                200,
+                headers: {'content-type': 'application/json'},
+              );
+            }
             if (request.url.path.endsWith('/cluster-review')) {
               return http.Response(
                 jsonEncode({
@@ -1111,6 +1131,30 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('按簇批量标注（簇1）'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('similar-rejection-search-box-menu')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('similar-mark-empty-button')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('similar-cancel-submit')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('关闭相似拒识框检索'));
+        await tester.pumpAndSettle();
+        expect(
+          requests.where(
+            (request) => request.url.path.endsWith('/similar-review'),
+          ),
+          isEmpty,
+        );
+        await tester.tapAt(
+          tester.getCenter(find.byType(DetectionMediaViewer)),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
         await tester.tap(find.text('按簇批量标注（簇1）'));
         await tester.pumpAndSettle();
         expect(find.text('已选 2 框'), findsOneWidget);
@@ -1186,4 +1230,307 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'full-library similar search uses rootInputPath without crossing directories',
+    (tester) async {
+      _setScreen(tester, const Size(1500, 1050));
+      final root = Directory('${_tempDirectory.path}/library')
+        ..createSync(recursive: true);
+      final currentDirectory = Directory('${root.path}/camA')
+        ..createSync(recursive: true);
+      final siblingDirectory = Directory('${root.path}/camB')
+        ..createSync(recursive: true);
+      final fileA = File('${currentDirectory.path}/shared.png')
+        ..writeAsBytesSync(base64Decode(_pngBase64));
+      final fileB = File('${siblingDirectory.path}/shared.png')
+        ..writeAsBytesSync(base64Decode(_pngBase64));
+
+      final current = DetectionItem(
+        filename: 'shared.png',
+        path: fileA.path,
+        fileType: 'png',
+        width: 10,
+        height: 10,
+        dateTaken: '2026-11-14T12:00:00Z',
+        species: const ['Unknown'],
+        validated: false,
+        detectionBoxes: [_box('dinov3:seed', cluster: 1)],
+        detectionData: const {'物种名称': 'Unknown', 'sequence_completed': true},
+      );
+      final sibling = DetectionItem(
+        filename: 'shared.png',
+        path: fileB.path,
+        fileType: 'png',
+        width: 10,
+        height: 10,
+        dateTaken: '2026-11-14T12:01:00Z',
+        species: const ['Unknown'],
+        validated: false,
+        detectionBoxes: [_box('dinov3:sibling', cluster: 1)],
+        detectionData: const {'物种名称': 'Unknown', 'sequence_completed': true},
+      );
+      final updatedSibling = DetectionItem(
+        filename: 'shared.png',
+        path: fileB.path,
+        fileType: 'png',
+        width: 10,
+        height: 10,
+        dateTaken: '2026-11-14T12:01:00Z',
+        species: const ['空'],
+        validated: false,
+        detectionBoxes: [
+          _box(
+            'dinov3:sibling',
+            cluster: 1,
+            species: '空',
+            feedbackStatus: 'confirmed',
+          ),
+        ],
+        detectionData: const {'物种名称': '空', 'sequence_completed': true},
+      );
+
+      final requests = <http.Request>[];
+      final updatedBatches = <List<DetectionItem>>[];
+      final refreshedPaths = <String>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          requests.add(request);
+          if (request.url.path.endsWith('/review-image')) {
+            return http.Response.bytes(base64Decode(_pngBase64), 200);
+          }
+          if (request.url.path.endsWith('/similar-search')) {
+            return http.Response(
+              jsonEncode({
+                'indexed_count': 2,
+                'positive_count': 1,
+                'negative_count': 0,
+                'missing_feature_count': 0,
+                'query_ms': 1.2,
+                'items': [
+                  {
+                    'observation_id': 'dinov3:seed',
+                    'file_path': fileA.path,
+                    'filename': 'shared.png',
+                    'camera': 'camA',
+                    'bbox': const [0.2, 0.2, 0.8, 0.8],
+                    'role': 'positive',
+                    'similarity': 1.0,
+                    'raw_similarity': 1.0,
+                    'cluster_number': 1,
+                    'is_noise': false,
+                  },
+                  {
+                    'observation_id': 'dinov3:sibling',
+                    'file_path': fileB.path,
+                    'filename': 'shared.png',
+                    'camera': 'camB',
+                    'bbox': const [0.2, 0.2, 0.8, 0.8],
+                    'role': 'candidate',
+                    'similarity': 0.95,
+                    'raw_similarity': 0.95,
+                    'cluster_number': 1,
+                    'is_noise': false,
+                  },
+                ],
+              }),
+              200,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path.endsWith('/similar-review')) {
+            return http.Response(
+              jsonEncode({
+                'operation_id': 'cr:similar-root-op',
+                'paths': [fileB.path],
+                'count': 1,
+                'items': [_itemJson(updatedSibling)],
+                'affected_species': const <String>[],
+              }),
+              200,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path.endsWith('/revert')) {
+            return http.Response(
+              jsonEncode({
+                'operation_id': 'cr:similar-root-op',
+                'paths': [fileB.path],
+                'count': 1,
+                'restored_count': 1,
+                'items': [_itemJson(sibling)],
+                'affected_species': const <String>[],
+              }),
+              200,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(api.close);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SpeciesValidationScreen(
+              groupView: (
+                status: GroupValidationStatus.all,
+                order: SpeciesGroupOrder.standard,
+                targets: const ValidationTargets(),
+              ),
+              apiClient: api,
+              classificationModelPath: 'model.neri.json',
+              videoMode: 'fast',
+              inputPath: currentDirectory.path,
+              rootInputPath: root.path,
+              rootItems: [current, sibling],
+              exportFormatMode: 'ask',
+              items: [current],
+              loading: false,
+              refreshVersion: 0,
+              speciesTypes: const {},
+              useCombinedConfidence: false,
+              minFrameRatio: 0,
+              autoGroup: true,
+              collapseGroups: false,
+              autoGroupDetectBurst: false,
+              autoGroupBurstSize: 4,
+              autoGroupGapSeconds: 30,
+              autoSortQuickMarks: false,
+              undoSteps: 20,
+              quickMarkSpecies: const [],
+              quickMarkRecentHistory: const [],
+              quickMarkUsageCounts: const {},
+              quantityButtons: const ['1'],
+              exportColumns: const [],
+              favoritePhotoPaths: const [],
+              favoritePhotoExportMode: favoritePhotoExportAsk,
+              emptyPhotoDeleteMode: emptyPhotoDeleteAsk,
+              onRefresh: () async {},
+              onLoadMetadata: (_) async {},
+              onOpenExternal: (_) {},
+              onMarkItem:
+                  (
+                    item,
+                    action, {
+                    speciesName,
+                    speciesCount,
+                    speciesType,
+                    remark,
+                  }) async => item,
+              onMarkItems:
+                  (
+                    items,
+                    action, {
+                    speciesName,
+                    speciesCount,
+                    speciesType,
+                    remark,
+                  }) async => items,
+              onItemsUpdated: updatedBatches.add,
+              onRefreshChangedPaths: (paths) async {
+                refreshedPaths.addAll(paths);
+              },
+              onQuickMarkUsed: (_) async {},
+              onQuickMarkReverted: (_) async {},
+              onRedetectItems: (_, {required confidence}) async {},
+              onFavoritePhotoPathsChanged: (_) async {},
+              onFavoritePhotoExportModeChanged: (_) async {},
+              onExportFormatModeChanged: (_) async {},
+              onEmptyPhotoDeleteModeChanged: (_) async {},
+              onAutoGroupInferredBurstSizeChanged: (_) {},
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+
+      final clusterTile = find.text('拒识（簇1）').first;
+      await tester.tap(clusterTile);
+      await tester.pump();
+      for (var i = 0; i < 8; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.tapAt(
+        tester.getCenter(find.byType(DetectionMediaViewer)),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('similar-rejection-search-box-menu')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('similar-rejection-search-box-menu')),
+      );
+      await tester.pumpAndSettle();
+
+      final searchRequest = requests.singleWhere(
+        (request) => request.url.path.endsWith('/similar-search'),
+      );
+      expect(
+        (jsonDecode(searchRequest.body) as Map<String, dynamic>)['input_path'],
+        root.path,
+      );
+      expect(
+        (jsonDecode(searchRequest.body)
+            as Map<String, dynamic>)['classification_model_path'],
+        'model.neri.json',
+      );
+      expect(find.textContaining('当前浏览子目录 camA'), findsOneWidget);
+
+      final seedCard = find.byKey(const ValueKey('similar-hit-dinov3:seed'));
+      await tester.tap(
+        find
+            .descendant(of: seedCard, matching: find.byType(CircleAvatar))
+            .first,
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('similar-mark-empty-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('similar-confirm-submit')));
+      await tester.pumpAndSettle();
+
+      final reviewRequest = requests.singleWhere(
+        (request) => request.url.path.endsWith('/similar-review'),
+      );
+      final reviewBody = jsonDecode(reviewRequest.body) as Map<String, dynamic>;
+      expect(reviewBody['input_path'], root.path);
+      expect(reviewBody['observation_ids'], ['dinov3:sibling']);
+      expect(
+        updatedBatches.singleWhere((batch) => batch.isNotEmpty).single.path,
+        fileB.path,
+      );
+      expect(refreshedPaths, contains(fileB.path));
+      expect(refreshedPaths, isNot(contains(fileA.path)));
+
+      await tester.tap(find.byTooltip('撤回上一步校验'));
+      await tester.pumpAndSettle();
+
+      final revertRequest = requests.singleWhere(
+        (request) => request.url.path.endsWith('/revert'),
+      );
+      expect(
+        (jsonDecode(revertRequest.body)
+            as Map<String, dynamic>)['feedback_operation_id'],
+        'cr:similar-root-op',
+      );
+      expect(updatedBatches.last.single.path, fileB.path);
+      expect(
+        updatedBatches.expand((batch) => batch).map((item) => item.path),
+        everyElement(fileB.path),
+      );
+      expect(find.text('shared.png'), findsOneWidget);
+    },
+  );
 }

@@ -1,5 +1,7 @@
 part of 'main_window.dart';
 
+enum _PreflightRecoveryAction { cancel, retry, continueLegacy }
+
 extension _MainWindowActions on _MainWindowState {
   bool _boolSetting(NeriSettings settings, String key, bool fallback) {
     return SettingsValueReader.asBool(settings.settings, key, fallback);
@@ -414,13 +416,260 @@ extension _MainWindowActions on _MainWindowState {
     return false;
   }
 
+  Future<bool?> _confirmSkipManualAnnotations(JobPreflightResult preflight) {
+    final override = widget.preflightDecisionDialog;
+    if (override != null) return override(context, preflight);
+    final details = <String>[
+      if (preflight.validatedCount > 0) '整图已校验 ${preflight.validatedCount} 个',
+      if (preflight.partialBoxManualCount > 0)
+        '部分框人工标注 ${preflight.partialBoxManualCount} 个',
+    ];
+    final totalSuffix = preflight.totalMediaFiles > 0
+        ? '（共 ${preflight.totalMediaFiles} 个媒体文件）'
+        : '';
+    return showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const ValueKey('skip-manual-annotations-dialog'),
+        title: const NeriDialogTitle(
+          icon: Icons.fact_check_rounded,
+          title: '检测到已有人工标注',
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '当前目录中检测到 ${preflight.manualAnnotatedCount} 个已有人工标注的文件$totalSuffix。',
+            ),
+            if (details.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                details.join('，'),
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Text(
+              '是否跳过这些文件并保留现有人工标注结果？选择“覆盖重新识别”将对全部文件重新识别。',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('preflight-cancel'),
+            onPressed: () => Navigator.of(context).pop(null),
+            child: const Text('取消'),
+          ),
+          OutlinedButton(
+            key: const ValueKey('preflight-overwrite'),
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('覆盖重新识别'),
+          ),
+          FilledButton(
+            key: const ValueKey('preflight-skip'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('跳过人工标注'),
+          ),
+        ],
+      ),
+    );
+  }
 
+  void _setPreflightSubmitting(bool value) {
+    if (!mounted) return;
+    _setState(() => _submitting = value);
+    unawaited(_updateWindowsShellStatus());
+  }
 
+  String _describePreflightError(Object error) {
+    if (error is TimeoutException) {
+      return '预检请求超时（30 秒内未返回）。';
+    }
+    if (error is FormatException) {
+      return '预检响应格式无效：${error.message}';
+    }
+    if (error is ApiException) {
+      if (error.statusCode == 404) {
+        return '服务器没有提供人工标注预检接口（HTTP 404）。';
+      }
+      final status = error.statusCode == null
+          ? ''
+          : '（HTTP ${error.statusCode}）';
+      return '服务器预检失败$status：${error.message}';
+    }
+    return '预检请求失败：$error';
+  }
 
+  Future<_PreflightRecoveryAction> _showPreflightFailureDialog(
+    Object error, {
+    required String title,
+    required bool allowLegacyContinue,
+  }) async {
+    if (!mounted) return _PreflightRecoveryAction.cancel;
+    _setPreflightSubmitting(false);
+    final detail = _describePreflightError(error);
+    final canContinueLegacy =
+        allowLegacyContinue && error is ApiException && error.statusCode == 404;
+    try {
+      final action = await showDialog<_PreflightRecoveryAction>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          key: const ValueKey('preflight-failure-dialog'),
+          title: NeriDialogTitle(
+            icon: Icons.warning_amber_rounded,
+            title: title,
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('任务尚未提交。'),
+              const SizedBox(height: 8),
+              Text(detail),
+              const SizedBox(height: 8),
+              Text(
+                canContinueLegacy
+                    ? '当前后端可能是旧版本。继续操作可能覆盖已有人工标注，请仅在确认数据安全后选择“确认兼容旧版并继续”。'
+                    : '请重试预检；如仍失败，请取消并检查后端服务。',
+                style: Theme.of(dialogContext).textTheme.bodySmall?.copyWith(
+                  color: canContinueLegacy
+                      ? Theme.of(dialogContext).colorScheme.error
+                      : Theme.of(dialogContext).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              key: const ValueKey('preflight-failure-cancel'),
+              onPressed: () => Navigator.of(
+                dialogContext,
+              ).pop(_PreflightRecoveryAction.cancel),
+              child: const Text('取消'),
+            ),
+            OutlinedButton(
+              key: const ValueKey('preflight-failure-retry'),
+              onPressed: () => Navigator.of(
+                dialogContext,
+              ).pop(_PreflightRecoveryAction.retry),
+              child: const Text('重试预检'),
+            ),
+            if (canContinueLegacy)
+              FilledButton.tonal(
+                key: const ValueKey('preflight-legacy-continue'),
+                onPressed: () => Navigator.of(
+                  dialogContext,
+                ).pop(_PreflightRecoveryAction.continueLegacy),
+                child: const Text('确认兼容旧版并继续'),
+              ),
+          ],
+        ),
+      );
+      return action ?? _PreflightRecoveryAction.cancel;
+    } catch (dialogError) {
+      _showPreflightRetrySnackBar(
+        '$title：$detail。确认对话框也无法显示（$dialogError），任务未提交；可重试或取消。',
+      );
+      return _PreflightRecoveryAction.cancel;
+    }
+  }
 
+  void _showPreflightRetrySnackBar(String message) {
+    if (!mounted || message.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (messenger == null) return;
+      _snackBarCloseTimer?.cancel();
+      messenger.clearSnackBars();
+      final controller = messenger.showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: const Duration(seconds: 8),
+          action: SnackBarAction(
+            label: '重试预检',
+            onPressed: () {
+              if (mounted && !_submitting) {
+                unawaited(_createJob());
+              }
+            },
+          ),
+        ),
+      );
+      final closeTimer = Timer(const Duration(seconds: 8), controller.close);
+      _snackBarCloseTimer = closeTimer;
+      unawaited(
+        controller.closed.then((_) {
+          closeTimer.cancel();
+          if (identical(_snackBarCloseTimer, closeTimer)) {
+            _snackBarCloseTimer = null;
+          }
+        }),
+      );
+    });
+  }
 
+  Future<({bool skipManualAnnotations, int skippedCount})?>
+  _runPreflightBeforeCreateJob(String inputPath) async {
+    while (true) {
+      if (!mounted) return null;
+      _setPreflightSubmitting(true);
+      final JobPreflightResult preflight;
+      try {
+        preflight = await widget.apiClient.preflightJob(inputDir: inputPath);
+      } catch (error) {
+        if (!mounted) return null;
+        final action = await _showPreflightFailureDialog(
+          error,
+          title: '人工标注预检失败',
+          allowLegacyContinue: error is ApiException && error.statusCode == 404,
+        );
+        if (!mounted) return null;
+        if (action == _PreflightRecoveryAction.retry) continue;
+        if (action == _PreflightRecoveryAction.continueLegacy) {
+          _setPreflightSubmitting(true);
+          return (skipManualAnnotations: false, skippedCount: 0);
+        }
+        return null;
+      }
+      if (!mounted) return null;
+      if (!preflight.hasManualAnnotations) {
+        // A queued job may start after someone has added a manual label.
+        // Only an explicit overwrite decision should disable the second check.
+        return (skipManualAnnotations: true, skippedCount: 0);
+      }
+
+      _setPreflightSubmitting(false);
+      bool? decision;
+      try {
+        decision = await _confirmSkipManualAnnotations(preflight);
+      } catch (error) {
+        if (!mounted) return null;
+        final action = await _showPreflightFailureDialog(
+          error,
+          title: '人工标注确认失败',
+          allowLegacyContinue: false,
+        );
+        if (!mounted) return null;
+        if (action == _PreflightRecoveryAction.retry) continue;
+        return null;
+      }
+      if (!mounted || decision == null) return null;
+      _setPreflightSubmitting(true);
+      return (
+        skipManualAnnotations: decision,
+        skippedCount: preflight.manualAnnotatedCount,
+      );
+    }
+  }
 
   Future<void> _createJob() async {
+    if (_submitting) return;
     final inputPath = _inputController.text.trim();
     if (inputPath.isEmpty) {
       _showSnackBar('请输入红外相机媒体文件夹路径');
@@ -431,6 +680,11 @@ extension _MainWindowActions on _MainWindowState {
     _setState(() => _submitting = true);
     unawaited(_updateWindowsShellStatus());
     try {
+      final preflightOutcome = await _runPreflightBeforeCreateJob(inputPath);
+      if (!mounted || preflightOutcome == null) return;
+      final skipManualAnnotations = preflightOutcome.skipManualAnnotations;
+      final skippedCount = preflightOutcome.skippedCount;
+
       await _saveLastInputPath(inputPath);
       final createdJob = await widget.apiClient.createJob(
         inputDir: inputPath,
@@ -449,6 +703,7 @@ extension _MainWindowActions on _MainWindowState {
         videoMode: _effectiveVideoMode(),
         enableDetection: true,
         selectedSpeciesNames: _selectedSpeciesNames(),
+        skipManualAnnotations: skipManualAnnotations,
       );
       if (mounted && createdJob.id.isNotEmpty) {
         _setState(() {
@@ -457,7 +712,11 @@ extension _MainWindowActions on _MainWindowState {
       }
       await _refresh(silent: true);
       await _refreshPreviewItems(force: true);
-      _showSnackBar('任务已提交');
+      _showSnackBar(
+        skipManualAnnotations && skippedCount > 0
+            ? '任务已提交（将跳过 $skippedCount 个已有人工标注文件）'
+            : '任务已提交',
+      );
     } catch (error) {
       if (!mounted) return;
       if (await _handleYoloDependencyError(error)) return;

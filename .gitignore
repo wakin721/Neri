@@ -70,6 +70,8 @@ ENV/
 !/tests/test_service_performance.py
 !/tests/test_desktop_acceptance.py
 !/tests/test_frozen_component_summary.py
+!/tests/test_rejection_search.py
+!/tests/test_skip_manual_annotations.py
 
 # Reproducible local DINOv3 deployment artifacts (export from the verified cache).
 /res/model/cls/user/dinov3-ridge-within.neri.json
@@ -216,6 +218,8 @@ frontend/windows/runner/*
 # Batch review, species search and validation status
 !frontend/test/cluster_batch_review_test.dart
 !frontend/test/review_api_decoding_test.dart
+!frontend/test/similar_rejection_search_test.dart
+!frontend/test/skip_manual_annotations_prompt_test.dart
 !frontend/test/p2_refactor_regression_test.dart
 !frontend/test/startup_io_test.dart
 !frontend/test/species_search_inputs_test.dart

@@ -1,10 +1,11 @@
+import json
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
 
-from system.backend import job_manager, services
+from system.backend import job_manager, rejection_search, services
 from system.backend.models import CreateJobRequest, ProcessingOptions
 from system.data_processor import select_track_detections
 from system.dino.image_processor import ImageProcessor
@@ -60,6 +61,7 @@ def detector_for(rows, *, classify=None, closed=None):
     return SimpleNamespace(
         video_track_stream=open_stream, model=object(), _crop_single_box=ImageProcessor._crop_single_box,
         dinov3_classifier=SimpleNamespace(
+            model_fingerprint="a" * 64 + ":" + "b" * 64,
             model=SimpleNamespace(inference_recipe="tgef"), encoder=SimpleNamespace(encode=encode),
             classify_features=classify or (lambda *_a, **_kw: pytest.fail("Unexpected animal classification")),
         ),
@@ -141,6 +143,70 @@ def test_second_view_cannot_switch_species_or_bypass_rejection(clip, alternative
     assert calls == [[0, 4, 8], [2, 4, 6]]
     assert {box["物种"] for box in data["检测框"]} == {expected}
     assert select_track_detections(data, {})[0] == {expected: 1}
+    assert bool(data.get("fp_features")) == (expected == "Unknown")
+
+
+def test_unencoded_frame_uses_only_its_own_tracks_review_feature(clip):
+    calls = []
+
+    def classify(features, **kwargs):
+        calls.extend(kwargs["frame_order"])
+        return [prediction("鹿", False) for _ in features]
+
+    rows = [[point(1, conf=c)] for c in [.95, .3, .9, .2, .85]]
+    data = run(clip, rows, classify)
+    assert calls == [0, 4, 8]
+    assert len(data["fp_features"]) == 1
+    seed = data["检测框"][1]
+    assert all(box["model_fingerprint"] == "a" * 64 + ":" + "b" * 64 for box in data["检测框"])
+    assert seed["frame_index"] == 2
+    assert rejection_search._decode_box_vector(1, dict(seed, track_id="different"), data) is None
+    job_manager._save_detection_data_batch([(clip, data)], clip.parent)
+    result = rejection_search.search_similar_rejections(SimpleNamespace(
+        input_path=str(clip), positive_observation_ids=[seed["observation_id"]], min_similarity=-1,
+    ))
+    assert result["indexed_count"] == 5
+    assert result["feature_space_version"] == 1
+    assert result["missing_feature_count"] == 0
+    assert result["items"][0]["frame_index"] == 2
+    assert calls == [0, 4, 8]
+
+
+def test_tracked_and_photo_rejections_share_only_the_same_encoder(clip):
+    from system.dinov3.observation_support import encode_review_feature, make_dinov3_observation_id
+
+    detector = detector_for(
+        [[point(1)] for _ in range(4)],
+        classify=lambda features, **kw: [prediction("鹿", False) for _ in features],
+    )
+    detector.dinov3_classifier.encoder.encode = (
+        lambda crops, **kw: np.tile(np.arange(768, dtype=np.float32), (len(crops), 1))
+    )
+    video = classify_tracked_video(detector, clip, ProcessingOptions(video_mode="all", vid_stride=2),
+                                   check_cancelled=lambda: None)
+    photo = clip.parent / "photo.jpg"
+    photo.write_bytes(b"placeholder")
+    bbox = [0, 0, 24, 32]
+    oid = make_dinov3_observation_id(photo, 0, bbox)
+    photo_data = {
+        "检测框": [{
+            "物种": "Unknown", "边界框": bbox, "observation_id": oid, "accepted": False,
+            "rejection_cluster": {"model_fingerprint": "a" * 64 + ":" + "c" * 64,
+                                  "status": "clustered", "candidate_number": 1},
+        }],
+        "fp_features": {"0": encode_review_feature(np.ones(768, dtype=np.float32), bbox)},
+    }
+    job_manager._save_detection_data_batch([(clip, video), (photo, photo_data)], clip.parent)
+    manifest = clip.parent / "encoder.neri.json"
+    manifest.write_text(json.dumps({"backend": "dinov3", "encoder_sha256": "a" * 64}))
+    request = SimpleNamespace(input_path=str(clip.parent), classification_model_path=str(manifest),
+                              positive_observation_ids=[oid], min_similarity=-1, include_noise=False)
+    result = rejection_search.search_similar_rejections(request)
+    assert result["indexed_count"] == 5 and result["incompatible_feature_count"] == 0
+    assert {v["observation_id"] for v in result["items"]} == {oid, *(b["observation_id"] for b in video["检测框"])}
+    manifest.write_text(json.dumps({"backend": "dinov3", "encoder_sha256": "d" * 64}))
+    with pytest.raises(ValueError, match="编码器"):
+        rejection_search.search_similar_rejections(request)
 
 
 def test_empty_frames_and_generic_categories_never_use_tgef(clip):

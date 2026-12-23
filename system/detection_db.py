@@ -97,7 +97,7 @@ def init_db(db_path: str):
         _init_schema(conn, db_path)
 
 
-def upsert_media_batch(db_path: str, payloads, validations, *, validation_deletes=()):
+def upsert_media_batch(db_path: str, payloads, validations, *, validation_deletes=(), before_write=None):
     """Commit detection data and validation together using one connection."""
     rows = [(str(base), str(name), json.dumps(data or {}, ensure_ascii=False))
             for base, name, data in payloads if base and name]
@@ -107,6 +107,10 @@ def upsert_media_batch(db_path: str, payloads, validations, *, validation_delete
         return
     with _get_conn(db_path) as conn:
         _init_schema(conn, db_path)
+        if before_write is not None:
+            # Hold the same write reservation for the check and both upserts.
+            conn.execute("BEGIN IMMEDIATE")
+            before_write(conn, rows)
         conn.executemany("""
             INSERT INTO detections (base_name, image_filename, detection_json, updated_at)
             VALUES (?, ?, ?, strftime('%s','now'))

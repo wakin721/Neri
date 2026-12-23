@@ -19,7 +19,7 @@ from system.host_memory import host_memory
 from .detection_categories import category_from_label, detector_category_box
 from .dual_evidence import TGEF_RECIPE, crop_sharpness
 from system.media_identity import file_identity
-from .observation_support import make_dinov3_observation_id
+from .observation_support import encode_review_feature, make_dinov3_observation_id
 from .tensorrt_video import EngineError, disable_engine, encoder_metadata, video_engine
 
 logger = logging.getLogger(__name__)
@@ -171,6 +171,14 @@ def _encode_selected(detector, path, selected, check_cancelled, cache):
     return encoded
 
 
+class _TrackDecisions(dict):
+    """Keep per-track predictions and their local search descriptors together."""
+
+    def __init__(self, predictions):
+        super().__init__(predictions)
+        self.review_features = {}
+
+
 def _classify_tracks(
     detector,
     path,
@@ -233,16 +241,27 @@ def _classify_tracks(
         # The TGEF head pools all observations of one sequence into one decision.
         return {point.track: pred for point, pred in zip(choices, predictions, strict=True)}
 
-    decisions = predict(views, 0)
+    decisions = _TrackDecisions(predict(views, 0))
     uncertain = [key for key, pred in decisions.items()
                  if not pred.accepted and views[key][0] != views[key][1]]
     for key, other in predict(uncertain, 1).items():
         if other.accepted and other.best_known_species == decisions[key].best_known_species:
             decisions[key] = other
+    # Only representative frames are encoded. Store one direction per rejected
+    # track, so an unencoded frame can serve as a query without another pass.
+    for key, decision in decisions.items():
+        if decision.accepted:
+            continue
+        rows = np.stack([encoded[p][0] for p in views[key][0]]).astype(np.float32, copy=False)
+        norms = np.linalg.norm(rows, axis=1, keepdims=True)
+        pooled = (rows / np.maximum(norms, 1e-12)).mean(axis=0)
+        feature = encode_review_feature(pooled)
+        if feature is not None:
+            decisions.review_features[f"track:{key}"] = feature
     return decisions
 
 
-def _finalize(path, points, decisions, event, fps, *, unconfirmed=()):
+def _finalize(path, points, decisions, event, fps, *, unconfirmed=(), model_fingerprint=None):
     boxes = []
     tracks = defaultdict(list)
     counts, per_frame = Counter(), Counter()
@@ -262,6 +281,10 @@ def _finalize(path, points, decisions, event, fps, *, unconfirmed=()):
             candidate.update(**identity, name=name, sequence_pending=False, sequence_status="complete")
             box = {**candidate, "物种": name, "置信度": pred.confidence,
                    "边界框": list(point.bbox), "候选项": [candidate, *pred.candidates]}
+            if not pred.accepted and model_fingerprint:
+                # A track has one representative feature shared by its boxes.
+                # Standalone video never passes through photo clustering.
+                box["model_fingerprint"] = model_fingerprint
         box.update(frame_index=point.frame, timestamp=point.frame / fps)
         boxes.append(box)
         name = box["物种"]
@@ -518,7 +541,10 @@ def _track_clip(
     cache.clear()
     check_cancelled()
     data = {
-        **_finalize(path, points, decisions, event, fps, unconfirmed=unconfirmed),
+        **_finalize(
+            path, points, decisions, event, fps, unconfirmed=unconfirmed,
+            model_fingerprint=getattr(detector.dinov3_classifier, "model_fingerprint", None),
+        ),
         "video_source": str(path), "video_mode": "all", "classification_scope": "video_track",
         "inference_recipe": TGEF_RECIPE, "tracker_config": config, "ultralytics_version": version,
         "detector_backend": "tensorrt" if engine is not None else "pytorch",
@@ -530,6 +556,8 @@ def _track_clip(
         "tracking_unconfirmed_box_count": len(unconfirmed),
         "sequence_completed": True, "sequence_pending": False, "sequence_status": "complete",
     }
+    if getattr(decisions, "review_features", None):
+        data["fp_features"] = decisions.review_features
     if file_identity(os.stat(path)) != identity:
         raise RuntimeError("视频在追踪或分类期间发生变化，请重新识别。")
     if review is not None:

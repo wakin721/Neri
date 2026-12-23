@@ -75,6 +75,7 @@ class MainWindow extends StatefulWidget {
     this.previewCache,
     this.preferences,
     this.maintenanceStatusStore,
+    @visibleForTesting this.preflightDecisionDialog,
     super.key,
   });
 
@@ -84,6 +85,12 @@ class MainWindow extends StatefulWidget {
   final PreviewSnapshotCache? previewCache;
   final StartupPreferences? preferences;
   final LocalMaintenanceStatusStore? maintenanceStatusStore;
+  @visibleForTesting
+  final Future<bool?> Function(
+    BuildContext context,
+    JobPreflightResult preflight,
+  )?
+  preflightDecisionDialog;
 
   @override
   State<MainWindow> createState() => _MainWindowState();
