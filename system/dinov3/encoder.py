@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import zipfile
 
 import numpy as np
 
@@ -26,7 +27,27 @@ _DIGEST_LOCKS = tuple(threading.Lock() for _ in range(16))
 
 def _handle_version(stream):
     stat = os.fstat(stream.fileno())
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    stamp = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    if not str(stream.name).lower().endswith(".npz"):
+        return stamp
+
+    # Two in-place saves can share the same handle timestamps and size.
+    # NumPy rewrites the ZIP directory with the members' checksums. Use it
+    # only to invalidate caches. A miss still verifies the full SHA-256.
+    position = stream.tell()
+    try:
+        with zipfile.ZipFile(stream) as archive:
+            members = tuple(
+                (item.filename, item.file_size, item.compress_size, item.CRC)
+                for item in archive.infolist()
+            )
+        return (*stamp, members)
+    except zipfile.BadZipFile:
+        # The digest API also accepts arbitrary files. An unreadable
+        # directory must never share a cache key with a verified archive.
+        return stamp
+    finally:
+        stream.seek(position)
 
 
 def asset_version(path):
@@ -37,7 +58,7 @@ def asset_version(path):
 
 
 @lru_cache(maxsize=64)
-def _sha256_cached(resolved_path: str, version: tuple[int, ...]) -> str:
+def _sha256_cached(resolved_path: str, version: tuple) -> str:
     with open(resolved_path, "rb") as stream:
         if _handle_version(stream) != version:
             raise OSError(f"Model asset changed before verification: {resolved_path}")

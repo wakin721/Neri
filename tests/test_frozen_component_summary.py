@@ -1,5 +1,6 @@
 """Status checks must not construct inference models or unpack reference matrices."""
 from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -164,6 +165,60 @@ def test_changed_numeric_content_cannot_be_advertised_as_healthy(tmp_path, bad_f
     _bundle(root, screened=True, **{bad_field: bad})
     assert not component.dinov3_component_status(root=root)["healthy"]
     assert discover_models(layout, "cls") == []
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_checkpoint_rewrite_with_an_unchanged_stat_invalidates_all_caches(
+    tmp_path, monkeypatch, compressed
+):
+    from system.dinov3 import encoder
+    from system.model_sync.catalog import discover_models
+    from system.model_sync.layout import get_model_layout
+
+    layout = get_model_layout(tmp_path / "res")
+    root = layout.dinov3_root
+    checkpoint, manifest = _bundle(root, screened=True, compressed=compressed)
+    before = checkpoint.read_bytes()
+    original_manifest = manifest.read_bytes()
+    before_digest = hashlib.sha256(before).hexdigest()
+    assert len(discover_models(layout, "cls")) == 1
+
+    # Some Windows volumes report identical handle timestamps for consecutive
+    # writes. Make that condition deterministic, without sleeping or clearing caches.
+    original_fstat = os.fstat
+    with checkpoint.open("rb") as stream:
+        stamp = original_fstat(stream.fileno())
+
+    def same_tick(fd):
+        current = original_fstat(fd)
+        if (current.st_dev, current.st_ino) == (stamp.st_dev, stamp.st_ino):
+            return stamp
+        return current
+
+    monkeypatch.setattr(os, "fstat", same_tick)
+    invalid = screened_arrays()["bank_x"].copy()
+    invalid[0, 0] = np.inf
+    _bundle(root, screened=True, compressed=compressed, bank_x=invalid)
+    changed = checkpoint.read_bytes()
+    if not compressed:
+        assert len(changed) == len(before)
+    actual = hashlib.sha256(changed).hexdigest()
+    assert actual != before_digest
+    assert not component.dinov3_component_status(root=root)["healthy"]
+    assert discover_models(layout, "cls") == []
+    assert encoder.sha256(checkpoint) == actual
+    assert json.loads(manifest.read_text(encoding="utf8"))["checkpoint_sha256"] == actual
+
+    # The metadata key must not substitute for the manifest's full digest.
+    manifest.write_bytes(original_manifest)
+    stale = component.dinov3_component_status(root=root)
+    assert not stale["healthy"] and "SHA-256" in stale["message"]
+    checkpoint.write_bytes(before)
+    with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+        assert encoder.sha256(checkpoint) == before_digest
+        assert encoder.sha256(checkpoint) == before_digest
+        assert digest.call_count <= 1
+    assert component.dinov3_component_status(root=root)["healthy"]
 
 
 def test_discovery_learning_and_class_list_share_one_verified_snapshot(tmp_path, monkeypatch):
