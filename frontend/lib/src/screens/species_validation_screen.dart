@@ -24,6 +24,7 @@ import '../utils/media_display_order.dart';
 import '../utils/preview_change_refresh.dart';
 import '../utils/validation_cache_delta.dart';
 import '../utils/startup_timing.dart';
+import '../utils/validation_selection_path_set.dart';
 import '../utils/validation_selection_modifiers.dart';
 import '../widgets/cluster_batch_review_dialog.dart';
 import '../widgets/partzoom_review_dialog.dart';
@@ -125,7 +126,8 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   final List<String> _pendingQuantities = <String>[];
   String? _pendingItemPath;
   final List<String> _sessionQuickMarkHistory = <String>[];
-  final Set<String> _selectedPaths = <String>{};
+  late final ValidationSelectionPathSet _selectedPaths =
+      ValidationSelectionPathSet(_trackedSelectionGroupSignature);
   final ValidationSelectionModifiers _selectionModifiers =
       ValidationSelectionModifiers();
   String? _selectionAnchorPath;
@@ -169,9 +171,17 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   Map<String, int> _bucketCacheGroupIndexBySignature = const <String, int>{};
   int _bucketCacheGroupCount = 0;
   List<_ValidationMediaGroup> _bucketCacheOrderedGroups = const [];
+  List<_ValidationFileRow> _visibleRowsCache = const <_ValidationFileRow>[];
   DetectionItem? _visibleBoxesItem;
   Object? _visibleBoxesSettings;
   List<DetectionBox> _visibleBoxes = const [];
+  List<DetectionItem> _visibleItemsCache = const <DetectionItem>[];
+  Object? _visibleRowsBucketIdentity;
+  int _visibleRowsRevision = -1;
+  bool? _visibleRowsCollapsedGroups;
+  Map<String, int> _visibleRowIndexByPath = const <String, int>{};
+  Map<String, int> _visibleGroupHeaderIndexBySignature = const <String, int>{};
+  int _validationRowsRevision = 0;
   final Map<String, _MediaTimestampCacheEntry> _mediaTimestampCache =
       <String, _MediaTimestampCacheEntry>{};
   final Map<String, String> _groupSpeciesLabelCache = <String, String>{};
@@ -369,6 +379,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
         _expandedGroupSignatures.clear();
         _preservedExpandedGroupPaths = const <Set<String>>[];
       }
+      _selectedPaths.refreshGroupSignatures();
       _selectedGroupSignature = null;
       _pendingValidationEchoPaths.clear();
     }
@@ -417,6 +428,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       _mediaTimestampCache.clear();
       _groupSpeciesLabelCache.clear();
       _deferredGroupSpecies.clear();
+      _invalidateValidationRows(refreshGroupSignatures: true);
       return;
     }
     if (_preparing) return;

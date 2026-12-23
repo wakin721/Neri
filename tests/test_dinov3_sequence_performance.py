@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
+import os
 import sqlite3
 from types import SimpleNamespace
 
@@ -146,28 +147,39 @@ def test_decode_digest_survives_checkpoint_and_invalidates_on_change(monkeypatch
     path.write_bytes(cv2.imencode(".png", pixels)[1].tobytes())
     collector = DinoV3CropCollector()
     np.testing.assert_array_equal(read_image_with_digest(path, collector), cv2.imread(str(path)))
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert collector.image_digest(path) == digest
+    encoded = path.read_bytes()
+    digest = hashlib.sha256(encoded).hexdigest()
     collector.record_crop(DinoV3CropRecord(str(path), 0, (1, 2, 10, 12), .9, np.ones(16, np.float32)))
     item = DetectionItem(filename=path.name, path=str(path), file_type="image",
                          detection_data={"detection_completed": True, "detection_box_indices": [0]})
     cache = DinoV3JobCache(tmp_path / "state.json", "job", {})
-    cache.save_batch([item], collector, {str(path): file_stamp(path)})
-    restored = DinoV3CropCollector()
-    assert len(cache.restore([path], restored)) == 1
-    assert restored.image_digest(path) == digest
+    hashed = []
+
+    def record_hash(source):
+        hashed.append(source)
+        return hashlib.sha256(source)
 
     def no_reread(*args):
         raise AssertionError("cached source bytes must not be read again")
 
     with monkeypatch.context() as patch:
+        patch.setattr(processor, "hashlib", SimpleNamespace(sha256=record_hash))
+        patch.setattr(processor, "_hash_image_file", no_reread)
         patch.setattr(processor, "_image_file_digest", no_reread)
+        cache.save_batch([item], collector, {str(path): file_stamp(path)})
+        assert collector.image_digest(path) == digest
+        assert hashed == [encoded]
+        assert collector.pop_photo_source(path)[0] is hashed[0]
+        restored = DinoV3CropCollector()
+        assert len(cache.restore([path], restored)) == 1
+        assert restored.image_digest(path) == digest
         predictions = [DinoV3Prediction("deer", True, "deer", 1.0, .1, np.ones(16), (), .8, .7)]
         classifier = SimpleNamespace(backend="dinov3", display_name="Neri1.2preview",
                                      classify_features=lambda *a, **kw: predictions)
         detector = SimpleNamespace(dinov3_classifier=classifier, _dinov3_collector=restored)
         finished = processor.finalize_photo_job(detector, [item], tmp_path)
         assert finished[0].detection_data["sequence_completed"] is True
+        assert hashed == [encoded]
 
     cache.restore([path], restored)
     # Crop retries must not discard fingerprints obtained by preloading.
@@ -177,6 +189,82 @@ def test_decode_digest_survives_checkpoint_and_invalidates_on_change(monkeypatch
     assert restored.image_digest(path) is None
     restored.clear()
     assert not restored._image_digests
+
+
+def test_prefetch_keeps_inflight_bytes_and_hashes_overflow_without_reopening(monkeypatch, tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    encoded = cv2.imencode(".png", np.zeros((16, 16, 3), dtype=np.uint8))[1].tobytes()
+    first, second = (tmp_path / name for name in ("first.png", "second.png"))
+    first.write_bytes(encoded)
+    second.write_bytes(encoded)
+    monkeypatch.setattr(processor, "_PHOTO_SOURCE_BYTES_LIMIT", len(encoded))
+    streamed = []
+    hash_file = processor._hash_image_file
+
+    def trace_read(source):
+        streamed.append(source.name)
+        return hash_file(source)
+
+    monkeypatch.setattr(processor, "_hash_image_file", trace_read)
+    collector = DinoV3CropCollector()
+    assert read_image_with_digest(first, collector) is not None
+    assert read_image_with_digest(second, collector) is not None
+    assert collector.pop_photo_source(second) is None
+    assert collector._photo_source_bytes == len(encoded)
+    assert streamed == []
+
+    digest = hashlib.sha256(encoded).hexdigest()
+    assert collector.image_digest(second) == digest
+    assert collector.image_digest(first) == digest
+    assert collector.image_digest(first) == digest
+    assert streamed == []
+    assert collector.pop_photo_source(first)[0] == encoded
+    assert collector._photo_source_bytes == 0
+
+
+def test_oversize_photo_digest_uses_original_buffer_and_checks_replacement(monkeypatch, tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    photo = tmp_path / "oversize.png"
+    encoded = cv2.imencode(".png", np.zeros((16, 16, 3), dtype=np.uint8))[1].tobytes()
+    photo.write_bytes(encoded)
+    monkeypatch.setattr(processor, "_PHOTO_SOURCE_BYTES_LIMIT", len(encoded) - 1)
+    collector = DinoV3CropCollector()
+    assert read_image_with_digest(photo, collector) is not None
+    assert collector._photo_source_bytes == 0
+    monkeypatch.setattr(processor, "_hash_image_file", lambda *_: pytest.fail("unexpected source reread"))
+    assert collector.image_digest(photo) == hashlib.sha256(encoded).hexdigest()
+    photo.write_bytes(b"changed")
+    assert collector.image_digest(photo) is None
+
+
+def test_replaced_photo_cannot_checkpoint_or_use_new_content_for_old_crops(monkeypatch, tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    path = tmp_path / "photo.png"
+    encoded = cv2.imencode(".png", np.zeros((16, 16, 3), dtype=np.uint8))[1].tobytes()
+    path.write_bytes(encoded)
+    collector = DinoV3CropCollector()
+    # Exercise the reread path by making the original source too big to retain.
+    monkeypatch.setattr(processor, "_PHOTO_SOURCE_BYTES_LIMIT", 1)
+    assert read_image_with_digest(path, collector) is not None
+    collector.record_crop(DinoV3CropRecord(str(path), 0, (1, 2, 10, 12), .9, np.ones(16, np.float32)))
+    item = DetectionItem(filename=path.name, path=str(path), file_type="image",
+                         detection_data={"detection_completed": True, "detection_box_indices": [0]})
+
+    stamp = file_stamp(path)
+    replacement = tmp_path / "replacement.png"
+    replacement.write_bytes(b"x" + encoded[1:])
+    os.utime(replacement, ns=(path.stat().st_atime_ns, stamp[1]))
+    replacement.replace(path)
+    assert file_stamp(path) == stamp
+    assert collector.image_digest(path) is None
+
+    cache = DinoV3JobCache(tmp_path / "state.json", "job", {})
+    cache.save_batch([item], collector, {str(path): stamp})
+    assert cache.restore([path], DinoV3CropCollector()) == []
+    classifier = SimpleNamespace(backend="dinov3")
+    detector = SimpleNamespace(dinov3_classifier=classifier, _dinov3_collector=collector)
+    with pytest.raises(processor.DinoV3SequenceFinalizationError, match="无法验证照片源内容"):
+        processor.finalize_photo_job(detector, [item], tmp_path)
 
 
 def test_old_feature_cache_migrates_without_discarding_features(tmp_path):

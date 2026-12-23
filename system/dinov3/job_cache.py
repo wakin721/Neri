@@ -14,7 +14,7 @@ import numpy as np
 
 from .processor import (
     DinoV3CropCollector, DinoV3CropRecord, _expected_detection_box_indices,
-    _has_completed_empty_detection,
+    _has_completed_empty_detection, _photo_file_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,11 +49,14 @@ class DinoV3JobCache:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS photos("
                 "path TEXT PRIMARY KEY, stamp TEXT NOT NULL, result TEXT NOT NULL, "
-                "crops TEXT NOT NULL, features BLOB NOT NULL)"
+                "crops TEXT NOT NULL, features BLOB NOT NULL, "
+                "content_digest TEXT, source_identity TEXT)"
             )
             columns = {row[1] for row in conn.execute("PRAGMA table_info(photos)")}
             if "content_digest" not in columns:
                 conn.execute("ALTER TABLE photos ADD COLUMN content_digest TEXT")
+            if "source_identity" not in columns:
+                conn.execute("ALTER TABLE photos ADD COLUMN source_identity TEXT")
             previous = conn.execute("SELECT signature FROM metadata").fetchone()
             if previous is None or previous[0] != signature:
                 conn.execute("DELETE FROM photos")
@@ -110,10 +113,17 @@ class DinoV3JobCache:
             key = _path_key(item.path)
             stamp = source_stamps.get(str(item.path))
             try:
-                if stamp is None or file_stamp(item.path) != stamp:
+                if stamp is None:
+                    continue
+                stat = Path(item.path).stat()
+                if ([stat.st_size, stat.st_mtime_ns] != stamp
+                        or not collector.photo_source_matches(item.path, stat)):
                     continue
                 crops = collector.get_crops_for_path(item.path)
                 if not self._validate(item, crops):
+                    continue
+                digest = collector.image_digest(item.path, stamp) if crops else None
+                if crops and digest is None and collector.has_photo_identity(item.path):
                     continue
                 features = (np.stack([c.raw_embedding for c in crops]) if crops
                             else np.empty((0, 0), dtype=np.float32))
@@ -130,12 +140,16 @@ class DinoV3JobCache:
                                      else None
                                  )) for c in crops]
                 rows.append((key, json.dumps(stamp), item.model_dump_json(),
-                             json.dumps(metadata), buffer.getvalue(), collector.image_digest(item.path, stamp)))
+                             json.dumps(metadata), buffer.getvalue(), digest,
+                             json.dumps(_photo_file_version(stat))))
             except (OSError, ValueError, TypeError):
                 logger.warning("Cannot checkpoint DINOv3 photo %s", item.path, exc_info=True)
         with closing(self._connect()) as conn, conn:
             conn.executemany(
-                "INSERT OR REPLACE INTO photos(path,stamp,result,crops,features,content_digest) VALUES(?,?,?,?,?,?)", rows,
+                "INSERT OR REPLACE INTO photos("
+                "path,stamp,result,crops,features,content_digest,source_identity"
+                ") VALUES(?,?,?,?,?,?,?)",
+                rows,
             )
 
     def restore(self, files, collector: DinoV3CropCollector, *, progress_fn=None):
@@ -150,7 +164,8 @@ class DinoV3JobCache:
                 chunk = keys[begin:begin + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 for row in conn.execute(
-                    f"SELECT path,stamp,result,crops,features,content_digest FROM photos WHERE path IN ({placeholders})",
+                    "SELECT path,stamp,result,crops,features,content_digest,source_identity "
+                    f"FROM photos WHERE path IN ({placeholders})",
                     chunk,
                 ).fetchall():
                     rows_by_key[row[0]] = row[1:]
@@ -161,7 +176,17 @@ class DinoV3JobCache:
                 if row is None:
                     continue
                 try:
-                    if json.loads(row[0]) != file_stamp(path):
+                    stamp = json.loads(row[0])
+                    # Legacy rows cannot distinguish a same-size replacement
+                    # with a preserved mtime. Rebuild them on first use.
+                    stored_identity = json.loads(row[5]) if row[5] else None
+                    stat = Path(path).stat()
+                    current_identity = list(_photo_file_version(stat))
+                    if (stamp != [stat.st_size, stat.st_mtime_ns]
+                            or not isinstance(stored_identity, list)
+                            or len(stored_identity) != len(current_identity)
+                            or any(type(value) is not int for value in stored_identity)
+                            or stored_identity != current_identity):
                         raise ValueError("Source photo changed")
                     item = DetectionItem.model_validate_json(row[1])
                     metadata = json.loads(row[2])
@@ -183,7 +208,7 @@ class DinoV3JobCache:
                     continue
                 collector.record_crops(crops)
                 if row[4]:
-                    collector.record_image_digest(path, row[4], json.loads(row[0]))
+                    collector.record_image_digest(path, row[4], stamp, source_stat=stat)
                 restored.append(item)
             with conn:
                 conn.executemany("DELETE FROM photos WHERE path=?", invalid)

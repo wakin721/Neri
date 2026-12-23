@@ -1,6 +1,7 @@
 """Issue short-lived, fixed-file upload capabilities; keep drive credentials server-side."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -100,8 +101,18 @@ class OpenListDrive:
             raise BrokerError(502, reason) from None
 
     def mkdir(self, path):
-        if self.stat(path) is None:
+        existing = self.stat(path)
+        if existing is not None:
+            if not existing['is_dir']:
+                raise BrokerError(502, 'drive_operation_failed')
+            return
+        try:
             self._call('mkdir', {'path': path})
+        except BrokerError:
+            # Other samples can create the same device or species folder.
+            existing = self.stat(path)
+            if existing is None or not existing['is_dir']:
+                raise
 
     def stat(self, path):
         self._call('list', {'path': posixpath.dirname(path), 'password': '', 'page': 1,
@@ -140,12 +151,14 @@ _BUDGETS = BudgetCounter('budgets', ('key',), 'amount')
 class Broker:
     def __init__(self, config, drive, clock=time.time):
         self.config, self.drive, self.clock = config, drive, clock
-        self.lock = threading.RLock()
         self._last_budget_prune_minute: int = -1
         config.state_dir.mkdir(parents=True, exist_ok=True)
+        self.sample_lock_dir = config.state_dir / 'sample-locks'
+        self.sample_lock_dir.mkdir(mode=0o700, exist_ok=True)
         self.db_path = config.state_dir / 'broker.sqlite3'
         with self.db() as db:
             db.executescript('''
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS samples(id TEXT PRIMARY KEY,owner TEXT NOT NULL,
                     latest INTEGER NOT NULL,completed INTEGER NOT NULL DEFAULT 0,
@@ -169,15 +182,27 @@ class Broker:
         return write_transaction(self.db_path, timeout=60)
 
     @contextmanager
-    def operation_lock(self):
-        with self.lock, open(self.config.state_dir / 'operation.lock', 'a+b') as handle:
+    def _sample_lock(self, sample_id, *, blocking=True):
+        # Keep the lock file stable so separate processes always lock the same inode.
+        filename = hashlib.sha256(sample_id.encode()).hexdigest() + '.lock'
+        with (self.sample_lock_dir / filename).open('a+b') as handle:
             handle.seek(0)
             if os.name == 'nt':
                 import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                while True:
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as error:
+                        if error.errno != errno.EACCES:
+                            raise
+                        if not blocking:
+                            raise BlockingIOError(error.errno, error.strerror) from error
+                        time.sleep(0.05)
             else:
                 import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(handle.fileno(), mode)
             try:
                 yield
             finally:
@@ -186,11 +211,6 @@ class Broker:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-    @contextmanager
-    def operation(self):
-        with self.operation_lock(), self.db() as db:
-            yield db
 
     @staticmethod
     def owner(secret):
@@ -231,6 +251,13 @@ class Broker:
                  'upload_url': t['remote_url'],
                  'cancel_url': self.config.public_url.rstrip('/') + '/v1/uploads/' + t['token']} for t in targets]
 
+    def _persist_targets(self, sample_id, revision, targets):
+        with self.db() as db:
+            db.execute(
+                'UPDATE revisions SET targets=? WHERE id=? AND rev=?',
+                (json.dumps(targets), sample_id, revision),
+            )
+
     @staticmethod
     def _validated_sizes(data):
         species = set(data.species)
@@ -261,7 +288,7 @@ class Broker:
             sorted(data.species), data.image_bytes,
             sorted(annotation_sizes.items()), sorted(classes_sizes.items()),
         ])
-        with self.operation_lock():
+        with self._sample_lock(data.sample_id):
             old_targets_to_remove = []
             with self.db() as db:
                 sample = db.execute('SELECT * FROM samples WHERE id=?', (data.sample_id,)).fetchone()
@@ -278,48 +305,64 @@ class Broker:
                 # secret was verified. Existing target paths remain usable.
                 db.execute('UPDATE samples SET device_id=? WHERE id=?', (data.device_id, data.sample_id))
                 old = db.execute('SELECT * FROM revisions WHERE id=? AND rev=?', (data.sample_id, data.revision)).fetchone()
-                response = {'sample_id': data.sample_id, 'revision': data.revision,
-                            'device_id': data.device_id, 'targets': []}
                 if old and old['signature'] != signature:
                     raise BrokerError(409, 'revision_payload_changed')
-                if old and old['complete']:
-                    return {**response, 'already_complete': True}
+
+            response = {'sample_id': data.sample_id, 'revision': data.revision,
+                        'device_id': data.device_id, 'targets': []}
+            if old and old['complete']:
+                return {**response, 'already_complete': True}
+
+            targets = []
+            attempt = secrets.token_hex(8)
+            device_folder = self.config.root_path.rstrip('/') + '/' + data.device_id
+            for species in data.species:
+                folder = device_folder + '/' + species
+                files = [
+                    ('image', '.jpg', data.image_bytes),
+                    ('annotation', '.txt', annotation_sizes[species]),
+                    ('classes', '.classes.txt', classes_sizes[species]),
+                ]
+                for kind, suffix, size in files:
+                    path = f'{folder}/{data.sample_id}-r{data.revision}-{attempt}{suffix}'
+                    targets.append({'kind': kind, 'species': species, 'path': path, 'size': size,
+                                    'token': secrets.token_urlsafe(32)})
+            with self.db() as db:
                 for row in db.execute('SELECT targets FROM revisions WHERE id=? AND complete=0', (data.sample_id,)):
                     old_targets_to_remove.extend(json.loads(row['targets']))
                 db.execute('DELETE FROM revisions WHERE id=? AND complete=0', (data.sample_id,))
-                targets = []
-                attempt = secrets.token_hex(8)
-                device_folder = self.config.root_path.rstrip('/') + '/' + data.device_id
-                for species in data.species:
-                    folder = device_folder + '/' + species
-                    files = [
-                        ('image', '.jpg', data.image_bytes),
-                        ('annotation', '.txt', annotation_sizes[species]),
-                        ('classes', '.classes.txt', classes_sizes[species]),
-                    ]
-                    for kind, suffix, size in files:
-                        path = f'{folder}/{data.sample_id}-r{data.revision}-{attempt}{suffix}'
-                        targets.append({'kind': kind, 'species': species, 'path': path, 'size': size,
-                                        'token': secrets.token_urlsafe(32)})
                 db.execute('INSERT OR REPLACE INTO revisions VALUES (?,?,?,?,0,?)',
                            (data.sample_id, data.revision, signature, json.dumps(targets), self.clock()))
                 db.execute('UPDATE samples SET latest=?,updated=?,deleted=0 WHERE id=?', (data.revision, self.clock(), data.sample_id))
             if old_targets_to_remove:
                 self._remove(old_targets_to_remove)
             ensured_dirs = {device_folder}
-            self.drive.mkdir(device_folder)
-            for target in targets:
-                parent_dir = posixpath.dirname(target['path'])
-                if parent_dir not in ensured_dirs:
-                    self.drive.mkdir(parent_dir)
-                    ensured_dirs.add(parent_dir)
-                capability = self.drive.create_session(target['path'], target['size'])
-                if not valid_upload_url(capability.get('upload_url')):
-                    raise BrokerError(502, 'invalid_drive_capability')
-                target['remote_url'] = capability['upload_url']
-                with self.db() as db:
-                    db.execute('UPDATE revisions SET targets=? WHERE id=? AND rev=?',
-                               (json.dumps(targets), data.sample_id, data.revision))
+            try:
+                self.drive.mkdir(device_folder)
+                for target in targets:
+                    parent_dir = posixpath.dirname(target['path'])
+                    if parent_dir not in ensured_dirs:
+                        self.drive.mkdir(parent_dir)
+                        ensured_dirs.add(parent_dir)
+                    capability = self.drive.create_session(target['path'], target['size'])
+                    if not valid_upload_url(capability.get('upload_url')):
+                        raise BrokerError(502, 'invalid_drive_capability')
+                    target['remote_url'] = capability['upload_url']
+            except BaseException:
+                if any('remote_url' in target for target in targets):
+                    try:
+                        self._persist_targets(data.sample_id, data.revision, targets)
+                    except Exception:
+                        pass
+                raise
+            try:
+                self._persist_targets(data.sample_id, data.revision, targets)
+            except BaseException:
+                try:
+                    self._cancel(targets)
+                except Exception:
+                    pass
+                raise
             response['targets'] = self._public_targets(targets)
             return response
 
@@ -327,13 +370,21 @@ class Broker:
         self.budget(ip)
         if not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
             raise BrokerError(403, 'upload_access_denied')
-        with self.operation_lock():
+        with self.db() as db:
+            row = db.execute('SELECT id,rev FROM revisions WHERE complete=0 AND instr(targets,?)>0',
+                             (token,)).fetchone()
+        if row is None:
+            raise BrokerError(403, 'upload_access_denied')
+        row_id, row_rev = row['id'], row['rev']
+        with self._sample_lock(row_id):
             with self.db() as db:
-                row = db.execute('SELECT * FROM revisions WHERE complete=0 AND targets LIKE ?', ('%' + token + '%',)).fetchone()
-                if row is None or not any(hmac.compare_digest(t['token'], token) for t in json.loads(row['targets'])):
+                row = db.execute('SELECT targets FROM revisions WHERE id=? AND rev=? AND complete=0',
+                                 (row_id, row_rev)).fetchone()
+                if row is None:
                     raise BrokerError(403, 'upload_access_denied')
-                row_id, row_rev = row['id'], row['rev']
                 targets = json.loads(row['targets'])
+                if not any(hmac.compare_digest(t['token'], token) for t in targets):
+                    raise BrokerError(403, 'upload_access_denied')
             self._remove(targets)
             with self.db() as db:
                 db.execute('DELETE FROM revisions WHERE id=? AND rev=?', (row_id, row_rev))
@@ -341,7 +392,10 @@ class Broker:
 
     def complete(self, sample_id, revision, secret, ip):
         self.budget(ip)
-        with self.operation_lock():
+        # Authenticate before creating a lock file for a caller-supplied ID.
+        with self.db() as db:
+            self.authorize(db, sample_id, secret)
+        with self._sample_lock(sample_id):
             with self.db() as db:
                 sample = self.authorize(db, sample_id, secret)
                 row = db.execute('SELECT * FROM revisions WHERE id=? AND rev=?', (sample_id, revision)).fetchone()
@@ -370,7 +424,9 @@ class Broker:
 
     def delete(self, sample_id, secret, ip):
         self.budget(ip)
-        with self.operation_lock():
+        with self.db() as db:
+            self.authorize(db, sample_id, secret)
+        with self._sample_lock(sample_id):
             with self.db() as db:
                 self.authorize(db, sample_id, secret)
                 targets = self._delete(db, sample_id)
@@ -387,20 +443,33 @@ class Broker:
         return targets
 
     def cleanup(self):
-        with self.operation_lock():
-            with self.db() as db:
-                expired = [
-                    (row['id'], row['rev'], json.loads(row['targets']))
-                    for row in db.execute(
-                        'SELECT id,rev,targets FROM revisions WHERE (complete=0 AND created<?) OR created<?',
-                        (self.clock() - 1200, self.clock() - 365 * 86400),
-                    ).fetchall()
-                ]
-            for row_id, row_rev, targets in expired:
-                self._remove(targets)
-                with self.db() as db:
-                    db.execute('DELETE FROM revisions WHERE id=? AND rev=?', (row_id, row_rev))
-                    db.execute('UPDATE samples SET completed=0 WHERE id=? AND completed=?', (row_id, row_rev))
+        now = self.clock()
+        cutoff = (now - 1200, now - 365 * 86400)
+        expired_condition = '(complete=0 AND created<?) OR created<?'
+        with self.db() as db:
+            candidates = db.execute(
+                f'SELECT id FROM revisions WHERE {expired_condition} ORDER BY id',
+                cutoff,
+            ).fetchall()
+        for candidate in candidates:
+            sample_id = candidate['id']
+            try:
+                with self._sample_lock(sample_id, blocking=False):
+                    with self.db() as db:
+                        expired = [
+                            (row['id'], row['rev'], json.loads(row['targets']))
+                            for row in db.execute(
+                                f'SELECT id,rev,targets FROM revisions WHERE id=? AND ({expired_condition})',
+                                (sample_id, *cutoff),
+                            ).fetchall()
+                        ]
+                    for row_id, row_rev, targets in expired:
+                        self._remove(targets)
+                        with self.db() as db:
+                            db.execute('DELETE FROM revisions WHERE id=? AND rev=?', (row_id, row_rev))
+                            db.execute('UPDATE samples SET completed=0 WHERE id=? AND completed=?', (row_id, row_rev))
+            except BlockingIOError:
+                continue
 
 
 def create_app(config=None, drive=None):

@@ -1,11 +1,13 @@
 """Versioned deployment manifests for the Ridge + Within DINOv3 model."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
+from threading import Lock
 
-from .encoder import FEATURE_DIM, PREPROCESSING, sha256
+from .encoder import FEATURE_DIM, PREPROCESSING, asset_version, sha256
 from .experiment import PRODUCTION_RECIPE, head_type
 from .display import model_display_name
 from .dual_evidence import FROZEN_RECIPES, TGEF_RECIPE
@@ -222,6 +224,55 @@ def load_manifest_checkpoint(manifest_path, payload):
     from .model import DinoV3RidgeWithinModel
 
     return DinoV3RidgeWithinModel.load(checkpoint)
+
+
+@dataclass(frozen=True)
+class FrozenSummary:
+    classes: tuple[str, ...]
+    threshold: float
+    recipe: str
+    screened: bool
+
+
+_summaries: OrderedDict[tuple, FrozenSummary] = OrderedDict()
+_summary_lock = Lock()
+_load_locks = tuple(Lock() for _ in range(16))
+
+
+def clear_frozen_summaries():
+    with _summary_lock:
+        _summaries.clear()
+
+
+def verified_frozen_summary(manifest_path, payload, *, deep=False):
+    """Validate a new checkpoint once. Cache no matrices or model instances.
+
+    The full loader is the only authority for numeric and screening policy
+    validity. Status, learning and class discovery can reuse its small result.
+    Explicit maintenance always requests a fresh verification.
+    """
+    recipe = payload.get("inference_recipe")
+    if recipe not in FROZEN_RECIPES:
+        raise ValueError("Expected a frozen DINOv3 recipe")
+    path = resolve_manifest_asset(manifest_path, payload["checkpoint"])
+    with _load_locks[hash(path) % len(_load_locks)]:
+        version = asset_version(path)
+        key = (path, version, payload["checkpoint_sha256"], payload["encoder_sha256"], recipe)
+        with _summary_lock:
+            if not deep and key in _summaries:
+                _summaries.move_to_end(key)
+                return _summaries[key]
+            _summaries.pop(key, None)
+        model = load_manifest_checkpoint(manifest_path, payload)
+        if asset_version(path) != version:
+            raise OSError("Checkpoint changed during verification")
+        summary = FrozenSummary(tuple(model.classes.tolist()), float(model.threshold),
+                                model.inference_recipe, getattr(model, "screened", None) is not None)
+        with _summary_lock:
+            _summaries[key] = summary
+            while len(_summaries) > 16:
+                _summaries.popitem(last=False)
+        return summary
 
 
 def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shared_learning=True, **_kwargs):

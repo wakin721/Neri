@@ -1,58 +1,139 @@
 from __future__ import annotations
 
+from concurrent.futures import Future
 from pathlib import Path
+from threading import Lock
+import time
 
 from .capabilities import CapabilityStore, safe_direct_headers, valid_direct_download_url
-from .manifest import CurrentClassifierManifestBuilder
-from .manifest import DinoV2ManifestBuilder, DinoV3ManifestBuilder, DinoV3CpuManifestBuilder, ManifestBuilder, ManifestEntry, ManifestSnapshot
+from .manifest import (
+    CurrentClassifierManifestBuilder,
+    DinoV2ManifestBuilder,
+    DinoV3CpuManifestBuilder,
+    DinoV3ManifestBuilder,
+    ManifestBuilder,
+    ManifestEntry,
+    ManifestSnapshot,
+)
 
 
 class DistributionError(RuntimeError):
     pass
 
 
+class _ManifestSource:
+    """Share overlapping builds and retain the latest published snapshot."""
+
+    def __init__(self, builder: ManifestBuilder, *, ttl_seconds: float = 60, clock=None):
+        self._builder = builder
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._clock = clock or time.monotonic
+        self._lock = Lock()
+        self._snapshot: ManifestSnapshot | None = None
+        self._expires_at = 0.0
+        self._refresh: Future[ManifestSnapshot] | None = None
+
+    def get(self, *, refresh: bool = False) -> ManifestSnapshot:
+        with self._lock:
+            if (
+                not refresh
+                and self._snapshot is not None
+                and self._clock() < self._expires_at
+            ):
+                return self._snapshot
+            start_refresh = self._refresh is None
+            pending = self._refresh
+            if pending is None:
+                pending = self._refresh = Future()
+
+        if not start_refresh:
+            return pending.result()
+
+        try:
+            snapshot = self._builder.build()
+        except BaseException as exc:
+            with self._lock:
+                self._refresh = None
+                pending.set_exception(exc)
+            raise
+
+        with self._lock:
+            self._snapshot = snapshot
+            self._expires_at = self._clock() + self._ttl_seconds
+            self._refresh = None
+            pending.set_result(snapshot)
+        return snapshot
+
+
 class DistributionService:
-    def __init__(self, state_dir: Path, store, *, ttl_seconds: int = 600, current_classifiers=False):
+    def __init__(
+        self,
+        state_dir: Path,
+        store,
+        *,
+        ttl_seconds: int = 600,
+        manifest_ttl_seconds: int = 60,
+        current_classifiers=False,
+        clock=None,
+    ):
         self.store = store
         state_dir = Path(state_dir)
-        self.builder = ManifestBuilder(state_dir, store)
-        self.dinov3_builder = DinoV3ManifestBuilder(state_dir, store)
-        self.dinov3_cpu_builder = DinoV3CpuManifestBuilder(state_dir, store)
-        self.classifier_builders = {
-            runtime: CurrentClassifierManifestBuilder(state_dir, store, runtime)
+        manifest_clock = clock or time.monotonic
+        capability_clock = clock or time.time
+        self._models = _ManifestSource(
+            ManifestBuilder(state_dir, store),
+            ttl_seconds=manifest_ttl_seconds,
+            clock=manifest_clock,
+        )
+        self._dinov3 = {
+            "gpu": _ManifestSource(
+                DinoV3ManifestBuilder(state_dir, store),
+                ttl_seconds=manifest_ttl_seconds,
+                clock=manifest_clock,
+            ),
+            "cpu": _ManifestSource(
+                DinoV3CpuManifestBuilder(state_dir, store),
+                ttl_seconds=manifest_ttl_seconds,
+                clock=manifest_clock,
+            ),
+        }
+        self._classifiers = {
+            runtime: _ManifestSource(
+                CurrentClassifierManifestBuilder(state_dir, store, runtime),
+                ttl_seconds=manifest_ttl_seconds,
+                clock=manifest_clock,
+            )
             for runtime in ("cpu", "gpu")
         } if current_classifiers else {}
-        self._classifier_snapshots: dict[str, ManifestSnapshot] = {}
-        self.dinov2_builder = DinoV2ManifestBuilder(state_dir, store)
-        self.capabilities = CapabilityStore(state_dir, ttl_seconds=ttl_seconds)
-        self._snapshot: ManifestSnapshot | None = None
-        self._dinov3_snapshot: ManifestSnapshot | None = None
-        self._dinov3_cpu_snapshot: ManifestSnapshot | None = None
-        self._dinov2_snapshot: ManifestSnapshot | None = None
+        self._dinov2 = _ManifestSource(
+            DinoV2ManifestBuilder(state_dir, store),
+            ttl_seconds=manifest_ttl_seconds,
+            clock=manifest_clock,
+        )
+        self.capabilities = CapabilityStore(
+            state_dir,
+            ttl_seconds=ttl_seconds,
+            clock=capability_clock,
+        )
 
-    def manifest(self) -> ManifestSnapshot:
-        self._snapshot = self.builder.build()
-        return self._snapshot
+    def manifest(self, *, refresh: bool = False) -> ManifestSnapshot:
+        return self._models.get(refresh=refresh)
 
-    def dinov3_manifest(self, runtime: str = 'gpu') -> ManifestSnapshot:
-        if runtime == 'cpu':
-            self._dinov3_cpu_snapshot = self.dinov3_cpu_builder.build()
-            return self._dinov3_cpu_snapshot
-        if runtime != 'gpu':
-            raise DistributionError('invalid_runtime')
-        self._dinov3_snapshot = self.dinov3_builder.build()
-        return self._dinov3_snapshot
+    def dinov3_manifest(self, runtime: str = "gpu", *, refresh: bool = False) -> ManifestSnapshot:
+        if runtime not in self._dinov3:
+            raise DistributionError("invalid_runtime")
+        return self._dinov3[runtime].get(refresh=refresh)
 
-    def dinov2_manifest(self) -> ManifestSnapshot:
-        self._dinov2_snapshot = self.dinov2_builder.build()
-        return self._dinov2_snapshot
+    def dinov2_manifest(self, *, refresh: bool = False) -> ManifestSnapshot:
+        return self._dinov2.get(refresh=refresh)
 
-    def classifier_manifest(self, runtime: str) -> ManifestSnapshot:
-        if runtime not in self.classifier_builders:
+    def _classifier_source(self, runtime: str) -> _ManifestSource:
+        if runtime not in self._classifiers:
             raise DistributionError("classifier_release_unavailable")
-        snapshot = self.classifier_builders[runtime].build()
-        self._classifier_snapshots[runtime] = snapshot
-        return snapshot
+        return self._classifiers[runtime]
+
+    def classifier_manifest(self, runtime: str, *, refresh: bool = False) -> ManifestSnapshot:
+        return self._classifier_source(runtime).get(refresh=refresh)
 
     @staticmethod
     def _entry_from_snapshot(
@@ -72,7 +153,7 @@ class DistributionService:
 
     def _current_entry(self, manifest_id: str, path: str, sha256: str) -> ManifestEntry:
         return self._entry_from_snapshot(
-            self._snapshot or self.manifest(), manifest_id, path, sha256
+            self._models.get(), manifest_id, path, sha256
         )
 
     def _current_dinov3_entry(
@@ -81,21 +162,13 @@ class DistributionService:
         path: str,
         sha256: str,
     ) -> ManifestEntry:
-        if path.startswith('DINOv3/current/'):
-            runtime = path.split('/', 3)[2]
-            snapshot = self._classifier_snapshots.get(runtime) or self.classifier_manifest(runtime)
-            return self._entry_from_snapshot(snapshot, manifest_id, path, sha256)
-        if path.startswith('DINOv3/cpu/'):
-            return self._entry_from_snapshot(
-                self._dinov3_cpu_snapshot or self.dinov3_manifest('cpu'),
-                manifest_id, path, sha256,
-            )
-        return self._entry_from_snapshot(
-            self._dinov3_snapshot or self.dinov3_manifest(),
-            manifest_id,
-            path,
-            sha256,
-        )
+        if path.startswith("DINOv3/current/"):
+            runtime = path.split("/", 3)[2]
+            source = self._classifier_source(runtime)
+        else:
+            runtime = "cpu" if path.startswith("DINOv3/cpu/") else "gpu"
+            source = self._dinov3[runtime]
+        return self._entry_from_snapshot(source.get(), manifest_id, path, sha256)
 
     @staticmethod
     def _remote_path(logical: str) -> str:
@@ -139,5 +212,5 @@ class DistributionService:
 
     def dinov2_direct(self, manifest_id: str, path: str, sha256: str) -> dict:
         return self._direct_for_entry(self._entry_from_snapshot(
-            self._dinov2_snapshot or self.dinov2_manifest(), manifest_id, path, sha256,
+            self._dinov2.get(), manifest_id, path, sha256,
         ))

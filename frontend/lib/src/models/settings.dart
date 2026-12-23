@@ -14,6 +14,7 @@ class NeriSettings {
     required this.settings,
     required this.gpuAvailable,
     required this.missingYoloDependencies,
+    this.gpuProbeFresh = true,
     this.pytorchAvailable = true,
     this.litertAvailable = false,
     this.detectionReady = true,
@@ -61,6 +62,7 @@ class NeriSettings {
       settings: Map<String, dynamic>.from(
         json['settings'] as Map<String, dynamic>? ?? const {},
       ),
+      gpuProbeFresh: json['gpu_probe_fresh'] as bool? ?? true,
       gpuAvailable: json['gpu_available'] as bool? ?? false,
       missingYoloDependencies:
           (json['missing_yolo_dependencies'] as List<dynamic>? ??
@@ -73,9 +75,7 @@ class NeriSettings {
       tensorrtAvailable: json['tensorrt_available'] as bool? ?? false,
       tensorrtEncoderAvailable:
           json['tensorrt_encoder_available'] as bool? ?? false,
-      tensorrtModelPath: _normalizedOptionalString(
-        json['tensorrt_model_path'],
-      ),
+      tensorrtModelPath: _normalizedOptionalString(json['tensorrt_model_path']),
       detectionReady:
           json['detection_ready'] as bool? ??
           ((json['missing_yolo_dependencies'] as List<dynamic>? ??
@@ -96,6 +96,7 @@ class NeriSettings {
   final String? selectedClassificationModel;
   final Map<String, String> speciesTypes;
   final Map<String, dynamic> settings;
+  final bool gpuProbeFresh;
   final bool gpuAvailable;
   final List<String> missingYoloDependencies;
   final bool pytorchAvailable;
@@ -119,6 +120,7 @@ class NeriSettings {
     String? selectedClassificationModel,
     Map<String, String>? speciesTypes,
     Map<String, dynamic>? settings,
+    bool? gpuProbeFresh,
     bool? gpuAvailable,
     List<String>? missingYoloDependencies,
     bool? pytorchAvailable,
@@ -147,6 +149,7 @@ class NeriSettings {
           selectedClassificationModel ?? this.selectedClassificationModel,
       speciesTypes: speciesTypes ?? this.speciesTypes,
       settings: settings ?? this.settings,
+      gpuProbeFresh: gpuProbeFresh ?? this.gpuProbeFresh,
       gpuAvailable: gpuAvailable ?? this.gpuAvailable,
       missingYoloDependencies:
           missingYoloDependencies ?? this.missingYoloDependencies,

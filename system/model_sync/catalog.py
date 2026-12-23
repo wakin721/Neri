@@ -9,7 +9,7 @@ from typing import Any, Literal, Sequence
 
 from .layout import ModelLayout
 
-from system.dinov3.component import dinov3_component_status, installed_dinov3_manifests
+from system.dinov3.component import verified_component_manifests
 
 
 ModelKind = Literal["detect", "cls"]
@@ -88,56 +88,58 @@ def _read_manifest(path: Path) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _manifest_reference(path: Path) -> tuple[dict | None, Path | None]:
-    payload = _read_manifest(path)
+def _manifest_checkpoint(path: Path, payload: dict | None) -> Path | None:
     if not payload or payload.get("backend") != "dinov3":
-        return payload, None
+        return None
     name = payload.get("checkpoint")
     if not isinstance(name, str) or not name.strip():
-        return payload, None
-    checkpoint = (path.parent / name).resolve()
-    return payload, checkpoint if checkpoint.is_file() else None
-
-
-def _manifest_model(path: Path, source: ModelSource):
-    payload, checkpoint = _manifest_reference(path)
-    if not payload or checkpoint is None:
         return None
-    backend = payload.get("backend")
-    if backend == "dinov3":
-        try:
-            from system.dinov3.runtime import read_manifest, supports_tracked_video
-            valid_payload = read_manifest(path)
-        except Exception:
-            return None
-        dim = valid_payload.get("feature_dim")
-        dim = dim if isinstance(dim, int) else 768
-        name = str(valid_payload.get("display_name") or path.name)
-        from system.dinov3.shared_learning import family_id
-        try:
-            identifier=family_id(path,valid_payload)
-        except (OSError,ValueError):
-            return None
-        model = DiscoveredModel(
-            name,
-            str(path.resolve()),
-            _size(checkpoint),
-            source,
-            "cls",
-            "dinov3",
-            str(valid_payload.get("architecture") or "") or None,
-            dim,
-            bool(valid_payload.get("requires_detector", True)),
-            True,
-            supports_tracked_video(valid_payload),
-            str(checkpoint),
-            str(valid_payload.get("encoder_backend", "pytorch")),
-            identifier,
-            valid_payload.get("inference_recipe"),
-            valid_payload.get("local_learning_mode"),
-        )
-        return model, checkpoint
-    return None
+    checkpoint = (path.parent / name).resolve()
+    return checkpoint if checkpoint.is_file() else None
+
+
+def _validated_manifest(path: Path) -> dict | None:
+    try:
+        from system.dinov3.runtime import read_manifest
+
+        return read_manifest(path)
+    except Exception:
+        return None
+
+
+def _manifest_model(
+    path: Path, source: ModelSource, payload: dict | None, checkpoint: Path | None,
+) -> DiscoveredModel | None:
+    if payload is None or checkpoint is None:
+        return None
+    from system.dinov3.runtime import supports_tracked_video
+    from system.dinov3.shared_learning import family_id
+
+    dim = payload.get("feature_dim")
+    dim = dim if isinstance(dim, int) else 768
+    name = str(payload.get("display_name") or path.name)
+    try:
+        identifier = family_id(path, payload)
+    except (OSError, ValueError):
+        return None
+    return DiscoveredModel(
+        name,
+        str(path.resolve()),
+        _size(checkpoint),
+        source,
+        "cls",
+        "dinov3",
+        str(payload.get("architecture") or "") or None,
+        dim,
+        bool(payload.get("requires_detector", True)),
+        True,
+        supports_tracked_video(payload),
+        str(checkpoint),
+        str(payload.get("encoder_backend", "pytorch")),
+        identifier,
+        payload.get("inference_recipe"),
+        payload.get("local_learning_mode"),
+    )
 
 
 def _scan(
@@ -155,20 +157,23 @@ def _scan(
             directory.glob(f"*{_MANIFEST_SUFFIX}"),
             key=lambda path: path.name.casefold(),
         ):
-            _payload, checkpoint = _manifest_reference(manifest)
+            valid_payload = _validated_manifest(manifest)
+            # Invalid manifests can still refer to assets that must be hidden.
+            payload = valid_payload if valid_payload is not None else _read_manifest(manifest)
+            checkpoint = _manifest_checkpoint(manifest, payload)
             if checkpoint is not None:
                 # DINOv3 model checkpoints must remain hidden so they cannot
                 # fall through as YOLO models.
                 referenced.add(checkpoint)
-            if _payload and _payload.get("backend") == "dinov3":
-                weights_name = _payload.get("encoder_weights")
+            if payload and payload.get("backend") == "dinov3":
+                weights_name = payload.get("encoder_weights")
                 if isinstance(weights_name, str) and weights_name.strip():
                     weights_path = (manifest.parent / weights_name).resolve()
                     if weights_path.is_file():
                         referenced.add(weights_path)
-            resolved = _manifest_model(manifest, source)
-            if resolved:
-                items.append(resolved[0])
+            model = _manifest_model(manifest, source, valid_payload, checkpoint)
+            if model is not None:
+                items.append(model)
     for path in sorted(directory.iterdir(), key=lambda item: item.name.casefold()):
         if (
             path.is_file()
@@ -220,18 +225,18 @@ def discover_models(layout: ModelLayout, kind: ModelKind) -> list[DiscoveredMode
         models.extend(_scan(directory, source, kind))
 
     if kind == "cls":
-        status = dinov3_component_status(root=layout.dinov3_root)
-        if status.get("healthy") is True:
+        manifests = verified_component_manifests(root=layout.dinov3_root)
+        if manifests:
             known_paths = {model.path for model in models}
             known_models = {
                 (model.name.casefold(), (model.encoder_backend or "").casefold())
                 for model in models
             }
-            for manifest in installed_dinov3_manifests(root=layout.dinov3_root):
-                resolved = _manifest_model(manifest, "sync")
-                if resolved is None:
+            for manifest, payload in manifests:
+                checkpoint = _manifest_checkpoint(manifest, payload)
+                model = _manifest_model(manifest, "sync", payload, checkpoint)
+                if model is None:
                     continue
-                model = resolved[0]
                 identity = (
                     model.name.casefold(),
                     (model.encoder_backend or "").casefold(),

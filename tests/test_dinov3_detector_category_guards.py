@@ -156,6 +156,60 @@ def test_source_local_loader_repairs_only_automatic_records(tmp_path, monkeypatc
         assert connection.execute("SELECT detection_json FROM detections").fetchone()[0] == original
 
 
+@pytest.mark.parametrize("mark", [validation_service.mark_validation_items, services.mark_validation_items])
+def test_validation_reads_legacy_flags_once_per_camera(tmp_path, monkeypatch, mark):
+    import sqlite3
+    import system.training
+    from system import detection_db
+    from system.backend.models import ValidationBatchMarkRequest
+
+    photos = []
+    databases = []
+    for name in ("camera-a", "camera-b"):
+        directory = tmp_path / name
+        directory.mkdir()
+        database = detection_db.get_db_path(str(directory))
+        databases.append(database)
+        detection_db.init_db(database)
+        for filename, human_validated in (("human.jpg", True), ("automatic.jpg", False)):
+            photo = directory / filename
+            photo.write_bytes(b"photo")
+            photos.append(str(photo))
+            detection_db.upsert_detection(database, photo.stem, photo.name, legacy_data(False))
+            detection_db.upsert_validation_bulk(database, [(photo.name, human_validated)])
+
+    queries = []
+    metadata_paths = []
+    build_metadata = validation_service._build_fast_metadata_item
+    connect = sqlite3.connect
+
+    def track_metadata(path):
+        metadata_paths.append(str(path))
+        return build_metadata(path)
+
+    def traced_connect(database, *args, **kwargs):
+        conn = connect(database, *args, **kwargs)
+
+        def trace(sql):
+            if sql.startswith("SELECT image_filename, is_validated FROM validation"):
+                queries.append((str(database), sql))
+
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(system.training, "get_queue", lambda: SimpleNamespace(enqueue_many_async=lambda _: None))
+    monkeypatch.setattr(validation_service, "_build_fast_metadata_item", track_metadata)
+    mark(ValidationBatchMarkRequest(input_path=str(tmp_path), file_paths=photos, action="unverified"))
+
+    assert [database for database, _ in queries] == databases
+    assert all("human.jpg" in sql and "automatic.jpg" in sql for _, sql in queries)
+    assert metadata_paths == photos
+    for database in databases:
+        assert detection_db.get_detection(database, "human")["检测框"][0]["物种"] == "家羊"
+        assert detection_db.get_detection(database, "automatic")["检测框"][0]["物种"] == "人员"
+
+
 def test_job_history_snapshot_normalizes_legacy_people_without_rewriting_saved_job():
     from system.backend.models import JobSummary, JobState
     item = DetectionItem(filename="photo.jpg", path="photo.jpg", file_type="jpg", detection_data=legacy_data(False))

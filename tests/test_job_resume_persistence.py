@@ -47,6 +47,38 @@ def _patch_state_path(monkeypatch, state_path: Path) -> None:
     monkeypatch.setattr(job_manager, "job_state_path", resolver)
 
 
+def test_jobs_api_lists_summaries_by_default_and_loads_requested_results(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from system.backend import main_core as backend
+    from system.backend.job_state_store import JobStateStore
+
+    state_path = tmp_path / "job_state.json"
+    _patch_state_path(monkeypatch, state_path)
+    history = _job("history", tmp_path)
+    history.state = JobState.COMPLETED
+    history.results = [DetectionItem(filename="old.jpg", path="old.jpg", file_type="image")]
+    JobStateStore(state_path).save({history.id: history}, {})
+    manager = services.ProcessingJobManager()
+    monkeypatch.setattr(backend, "job_manager", manager)
+    try:
+        client = TestClient(backend.app)
+        summary = client.get("/api/jobs")
+        assert summary.status_code == 200
+        assert summary.json()[0]["results"] == []
+        assert manager._unloaded_job_ids == {history.id}
+
+        detailed_list = client.get("/api/jobs", params={"include_results": "true"})
+        assert detailed_list.status_code == 200
+        assert detailed_list.json()[0]["results"][0]["filename"] == "old.jpg"
+        assert client.get("/api/jobs", params={"include_results": "false"}).json()[0]["results"] == []
+
+        detail = client.get(f"/api/jobs/{history.id}")
+        assert detail.status_code == 200
+        assert detail.json() == detailed_list.json()[0]
+    finally:
+        manager._executor.shutdown()
+
+
 def test_restart_and_summary_poll_never_read_historical_results(monkeypatch, tmp_path):
     import sqlite3
     from system.backend.job_state_store import JobStateStore
@@ -117,6 +149,45 @@ def test_unloaded_results_survive_startup_cancellation_and_other_checkpoints(mon
             assert store.load() == {"jobs": {}, "requests": {}}
         finally:
             restarted._executor.shutdown()
+    finally:
+        manager._executor.shutdown()
+
+
+def test_loading_historical_results_does_not_block_summary_or_resurrect_deleted_job(monkeypatch, tmp_path):
+    from system.backend.job_state_store import JobStateStore
+
+    state_path = tmp_path / "job_state.json"
+    _patch_state_path(monkeypatch, state_path)
+    job = _job("history", tmp_path)
+    job.state = JobState.COMPLETED
+    job.results = [DetectionItem(filename="old.jpg", path="old.jpg", file_type="image")]
+    JobStateStore(state_path).save({job.id: job}, {})
+    manager = services.ProcessingJobManager()
+    started = Event()
+    release = Event()
+    original_load = manager._state_store.load_results
+
+    def load(job_id):
+        results = original_load(job_id)
+        started.set()
+        assert release.wait(10)
+        return results
+
+    monkeypatch.setattr(manager._state_store, "load_results", load)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            details = clients.submit(manager.get_job, job.id)
+            try:
+                assert started.wait(5)
+                summary = clients.submit(manager.list_jobs, include_results=False)
+                assert summary.result(timeout=5)[0].id == job.id
+                clients.submit(manager.delete_job, job.id).result(timeout=5)
+            finally:
+                release.set()
+            with pytest.raises(services.JobNotFoundError):
+                details.result(timeout=5)
+        assert manager._state_store.load()["jobs"] == {}
+        assert manager.list_jobs() == []
     finally:
         manager._executor.shutdown()
 
@@ -368,6 +439,90 @@ def test_failed_state_checkpoint_does_not_corrupt_previous_resume_state(
     saved = manager._state_store.load()["jobs"][job_id]
     assert saved["processed"] == 0
     assert saved["results"] == []
+
+
+def test_slow_checkpoints_leave_job_lock_free_and_commit_captured_prefixes(monkeypatch, tmp_path):
+    _patch_state_path(monkeypatch, tmp_path / "job_state.json")
+    manager = services.ProcessingJobManager()
+    job_id = "active"
+    manager._jobs[job_id] = _job(job_id, tmp_path)
+    manager._save_state_unlocked()
+
+    started = Event()
+    release = Event()
+    second_captured = Event()
+    committed = []
+    original_save = manager._state_store.save_snapshot
+    original_capture = manager._state_store.capture
+
+    def capture(*args, **kwargs):
+        snapshot = original_capture(*args, **kwargs)
+        if snapshot[job_id].job.processed == 2:
+            second_captured.set()
+        return snapshot
+
+    def save(snapshot):
+        if snapshot[job_id].job.processed == 1:
+            started.set()
+            assert release.wait(10)
+        original_save(snapshot)
+        job = manager._state_store.load()["jobs"][job_id]
+        committed.append((job["processed"], [item["filename"] for item in job["results"]]))
+
+    monkeypatch.setattr(manager._state_store, "save_snapshot", save)
+    monkeypatch.setattr(manager._state_store, "capture", capture)
+    first = DetectionItem(filename="first.jpg", path="first.jpg", file_type="image")
+    second = DetectionItem(filename="second.jpg", path="second.jpg", file_type="image")
+    try:
+        with ThreadPoolExecutor(max_workers=3) as clients:
+            first_write = clients.submit(manager._mutate_job, job_id, processed=1, appended_results=[first])
+            try:
+                assert started.wait(5)
+                second_write = clients.submit(manager._mutate_job, job_id, processed=2, appended_results=[second])
+                assert second_captured.wait(5)
+                summaries = clients.submit(manager.list_jobs, include_results=False)
+                assert summaries.result(timeout=5)[0].processed == 2
+                assert not first_write.done() and not second_write.done()
+            finally:
+                release.set()
+            first_write.result(timeout=5)
+            second_write.result(timeout=5)
+        assert committed == [(1, ["first.jpg"]), (2, ["first.jpg", "second.jpg"])]
+    finally:
+        manager._executor.shutdown()
+
+
+def test_job_state_schema_upgrades_once_and_preserves_legacy_checkpoints(monkeypatch, tmp_path):
+    from contextlib import closing
+    import sqlite3
+
+    from system.backend.job_state_store import JobStateStore
+
+    store = JobStateStore(tmp_path / "job_state.json")
+    job = _job("history", tmp_path)
+    store.save({job.id: job}, {})
+    connect = sqlite3.connect
+    with closing(connect(store.path)) as conn, conn:
+        conn.execute("DROP TABLE job_inputs")
+        conn.execute("PRAGMA user_version=0")
+
+    statements = []
+
+    def trace_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", trace_connect)
+    upgraded = JobStateStore(tmp_path / "job_state.json")
+    saved = upgraded.load()["jobs"][job.id]
+    assert saved["id"] == job.id
+    upgraded.save({job.id: job}, {})
+    assert any(sql.startswith("CREATE TABLE IF NOT EXISTS job_inputs") for sql in statements)
+    statements.clear()
+    JobStateStore(tmp_path / "job_state.json").save({job.id: job}, {})
+    assert not any(sql.startswith("CREATE TABLE") for sql in statements)
+    assert upgraded.load()["jobs"][job.id] == saved
 
 
 def test_legacy_history_migrates_once_and_incremental_progress_survives_restart(monkeypatch, tmp_path):

@@ -19,6 +19,7 @@ class DistributionConfig:
     dinov3_gpu_drive_root: str | None = None
     dinov3_cpu_drive_root: str | None = None
     dinov3_current_root: Path | None = None
+    manifest_ttl_seconds: int = 60
 
     @classmethod
     def from_env(cls):
@@ -37,4 +38,5 @@ class DistributionConfig:
             dinov3_cpu_drive_root=os.environ.get('NERI_DINOV3_CPU_DRIVE_ROOT') or None,
             dinov3_current_root=(Path(os.environ["NERI_DINOV3_CURRENT_ROOT"])
                                   if os.environ.get("NERI_DINOV3_CURRENT_ROOT") else None),
+            manifest_ttl_seconds=int(os.environ.get("NERI_MODEL_MANIFEST_TTL", "60")),
         )

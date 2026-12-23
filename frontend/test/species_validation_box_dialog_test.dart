@@ -58,9 +58,7 @@ void main() {
                   as Map<String, dynamic>;
           if (body['action'] == 'update') {
             return http.Response.bytes(
-              utf8.encode(
-                jsonEncode({'detail': '该视频检测框暂不支持增量学习'}),
-              ),
+              utf8.encode(jsonEncode({'detail': '该视频检测框暂不支持增量学习'})),
               400,
               headers: const {'content-type': 'application/json'},
             );
@@ -2555,6 +2553,148 @@ void main() {
         findsOneWidget,
         reason:
             'An unrelated metadata echo must not overwrite newer cache-only feedback',
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('box feedback refreshes cached row subtitles', (tester) async {
+    _setSize(tester, 1280);
+    final original = item();
+    final api = NeriApiClient(
+      httpClient: MockClient((request) async {
+        if (request.method == 'POST') {
+          final body = jsonDecode(request.body) as Map;
+          return _jsonResponse({
+            'operation_id': body['feedback_operation_id'],
+            'item': {
+              'filename': original.filename,
+              'path': original.path,
+              'file_type': original.fileType,
+              'width': original.width,
+              'height': original.height,
+              'species': ['已确认物种'],
+              'detection_boxes': [
+                {
+                  'species': '已确认物种',
+                  'bbox': [0.2, 0.2, 0.8, 0.8],
+                  'confidence': 0.752,
+                  'observation_id': 'bird-1',
+                },
+              ],
+            },
+          });
+        }
+        return _jsonResponse({'species': '中亚兔', 'nearest_species': []});
+      }),
+    );
+    addTearDown(api.close);
+    await tester.pumpWidget(_screen(api, directory.path, original));
+    await _waitForImage(tester);
+    Finder rowTile() => find
+        .ancestor(
+          of: find.text('bird.png').first,
+          matching: find.byType(ListTile),
+        )
+        .first;
+    expect(
+      find.descendant(of: rowTile(), matching: find.text('中亚兔')),
+      findsOneWidget,
+    );
+
+    await _openBoxDetails(tester);
+    await tester.pumpAndSettle();
+    final dialog = find.byKey(const ValueKey('dino-detection-box-dialog'));
+    await tester.tap(
+      find.descendant(
+        of: dialog,
+        matching: find.widgetWithText(OutlinedButton, '正确'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: dialog,
+        matching: find.widgetWithText(TextButton, '关闭'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.descendant(of: rowTile(), matching: find.text('已确认物种')),
+      findsOneWidget,
+      reason: 'The visible row must use the merged feedback item',
+    );
+    expect(
+      find.descendant(of: rowTile(), matching: find.text('中亚兔')),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'preview detail refresh updates visible rows used by batch menu',
+    (tester) async {
+      _setSize(tester, 1280);
+      final original = item();
+      final refreshed = DetectionItem(
+        filename: original.filename,
+        path: original.path,
+        fileType: original.fileType,
+        dateTaken: original.dateTaken,
+        modifiedAt: original.modifiedAt,
+        width: 20,
+        height: original.height,
+        sizeBytes: original.sizeBytes,
+        species: original.species,
+        confidence: original.confidence,
+        detectionBoxes: original.detectionBoxes,
+        detectionData: original.detectionData,
+        error: original.error,
+        validated: original.validated,
+        reviewStatus: original.reviewStatus,
+        previewGroupingTime: original.groupingTime,
+      );
+      expect(refreshed.isPreviewDetailUpdateOf(original), isTrue);
+      final marked = <DetectionItem>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((_) async => _jsonResponse({})),
+      );
+      addTearDown(api.close);
+      Future<List<DetectionItem>> onMarkItems(
+        List<DetectionItem> candidates,
+        String action, {
+        String? speciesName,
+        String? speciesCount,
+        String? speciesType,
+        String? remark,
+      }) async {
+        marked.addAll(candidates);
+        return candidates;
+      }
+
+      await tester.pumpWidget(
+        _screen(api, directory.path, original, onMarkItems: onMarkItems),
+      );
+      await _waitForImage(tester);
+      await tester.pumpWidget(
+        _screen(api, directory.path, refreshed, onMarkItems: onMarkItems),
+      );
+      await tester.pumpAndSettle();
+
+      await _openBoxMenu(tester, tester.getCenter(find.text('bird.png').first));
+      final action = find.widgetWithText(MenuItemButton, '批量标记为正确');
+      expect(action, findsOneWidget);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+
+      expect(marked, hasLength(1));
+      expect(
+        marked.single.width,
+        20,
+        reason: 'Batch actions must read the refreshed visible row instance',
       );
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());

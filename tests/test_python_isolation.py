@@ -63,6 +63,7 @@ def test_pollution_probe_detects_missing_isolation(incomplete_flags):
 
 def test_acceleration_bootstrap_imports_without_gpu_packages(tmp_path):
     root = _acceleration_package(tmp_path)
+    original_search_path = sys.path.copy()
     report = verify_acceleration_bootstrap(
         root,
         python_executable=sys.executable,
@@ -71,6 +72,7 @@ def test_acceleration_bootstrap_imports_without_gpu_packages(tmp_path):
     assert report["passed"]
     assert report["gpu_modules_loaded"] == []
     assert report["required_files"] == list(REQUIRED_ACCELERATION_FILES)
+    assert sys.path == original_search_path
 
 
 @pytest.mark.parametrize("relative", REQUIRED_ACCELERATION_FILES)
@@ -190,6 +192,41 @@ def test_backend_restart_detects_child_exit(monkeypatch, tmp_path):
                         SimpleNamespace(poll=lambda: 61))
     with pytest.raises(RuntimeError, match='61'):
         maintenance._start_backend()
+
+
+def test_package_region_shares_probe_without_holding_cache_lock(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from system.backend import maintenance
+
+    started = Event()
+    complete = Event()
+    calls = []
+
+    def public_ip_country():
+        assert maintenance._package_source_cache_lock.acquire(blocking=False)
+        maintenance._package_source_cache_lock.release()
+        calls.append(True)
+        started.set()
+        assert complete.wait(timeout=5)
+        return 'CN'
+
+    monkeypatch.setattr(maintenance, '_package_source_cache', None)
+    monkeypatch.setattr(maintenance, '_package_source_probe', None)
+    monkeypatch.setattr(maintenance, '_local_timezone_indicates_mainland_china', lambda: False)
+    monkeypatch.setattr(maintenance, '_public_ip_country_code', public_ip_country)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(maintenance.is_mainland_china)
+        try:
+            assert started.wait(timeout=5)
+            second = executor.submit(maintenance.is_mainland_china)
+        finally:
+            complete.set()
+        assert first.result(timeout=5) is True
+        assert second.result(timeout=5) is True
+    assert maintenance.resolve_package_source()[0] == 'aliyun'
+    assert calls == [True]
 
 
 def test_backend_restart_terminates_unready_child(monkeypatch, tmp_path):

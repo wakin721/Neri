@@ -465,7 +465,7 @@ def test_validation_backend_closure_inherits_runtime_dependencies():
         validation_files = base_deploy_mod.collect_deployment_files(repo_root)
 
     assert set(base_files) <= set(validation_files)
-    assert "system/dinov3/vectors.py" in validation_files
+    assert "system/media_identity.py" in validation_files
     assert "system/detection_db.py" in validation_files
     assert "system/backend/job_state_store.py" in validation_files
     assert "system/dinov3/runtime.py" in validation_files

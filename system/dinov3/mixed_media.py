@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from system.config import SUPPORTED_IMAGE_EXTENSIONS
+from system.media_identity import file_identity
 from .processor import DinoV3CropCollector, DinoV3SequenceFinalizationError
 from .video import video_frame_key
 
@@ -28,7 +29,9 @@ def completed_video_is_current(item, signature):
         return False
     try:
         stamp = Path(item.path).stat()
-        return data.get("video_source_stamp") == [stamp.st_size, stamp.st_mtime_ns]
+        return (bool(stamp.st_ino)
+                and data.get("video_source_stamp") == [stamp.st_size, stamp.st_mtime_ns]
+                and data.get("video_source_identity") == list(file_identity(stamp)))
     except OSError:
         return False
 
@@ -90,6 +93,8 @@ def finalize_mixed_media_job(
                 try:
                     current = Path(source_path).stat()
                     unchanged = stamp == [current.st_size, current.st_mtime_ns]
+                    if info.get("source_identity") is not None:
+                        unchanged = unchanged and info["source_identity"] == list(file_identity(current))
                 except OSError:
                     unchanged = False
                 if not unchanged:
@@ -104,17 +109,21 @@ def finalize_mixed_media_job(
     original_collector = detector._dinov3_collector
     active_photos = []
     for item in photos:
-        digest = original_collector.image_digest(item.path)
+        crops = original_collector.get_crops_for_path(item.path)
+        digest = original_collector.image_digest(item.path) if crops else None
         try:
             stat = Path(item.path).stat()
         except (FileNotFoundError, NotADirectoryError):
             continue
+        if crops and (not original_collector.photo_source_matches(item.path, stat)
+                      or (digest is None and original_collector.has_photo_identity(item.path))):
+            raise DinoV3SequenceFinalizationError(f"无法验证照片源内容，请重新处理：{item.path}")
         active_photos.append(item)
         captured = capture_time_camera_clock(item.date_taken)
         proxies.append(item.model_copy(update={"date_taken": captured.isoformat() if captured else None}))
-        combined.record_crops(original_collector.get_crops_for_path(item.path))
-        if digest:
-            combined.record_image_digest(item.path, digest, (stat.st_size, stat.st_mtime_ns))
+        combined.record_crops(crops)
+        if digest is not None:
+            combined.record_image_digest(item.path, digest, (stat.st_size, stat.st_mtime_ns), source_stat=stat)
     removed_photos = {item.path for item in photos} - {item.path for item in active_photos}
     photos = active_photos
     results = [item for item in results if item.path not in removed_photos]

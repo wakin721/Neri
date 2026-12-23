@@ -370,10 +370,24 @@ def test_environment_api_runtime_choice_contract(monkeypatch):
     ]
 
 
-def test_maintenance_cpu_skips_torch_and_passes_cli_runtime_choice(tmp_path, monkeypatch):
+@pytest.fixture
+def stub_gpu_dependencies(monkeypatch):
+    from system.backend import dinov3_maintenance as worker, tensorrt_setup
+
+    monkeypatch.setattr(tensorrt_setup, "prepare", lambda *_args: ([], []))
+    # A dummy find_spec result has no origin and would fall back to host metadata.
+    monkeypatch.setattr(
+        worker, "_installed_ultralytics_version", lambda: worker._tensorrt_video._ULTRALYTICS,
+    )
+
+
+def test_maintenance_cpu_skips_torch_and_passes_cli_runtime_choice(
+    tmp_path, monkeypatch, stub_gpu_dependencies,
+):
     from system.backend import dinov3_maintenance as worker
     from system.backend import maintenance
 
+    monkeypatch.setattr(maintenance, "project_root", lambda: tmp_path)
     monkeypatch.setattr(maintenance, "maintenance_status_path", lambda: tmp_path / "status.json")
     monkeypatch.setattr(maintenance, "maintenance_log_path", lambda: tmp_path / "maintenance.log")
     monkeypatch.setattr(maintenance, "read_maintenance_status", lambda: {})
@@ -424,7 +438,9 @@ def test_maintenance_cpu_skips_torch_and_passes_cli_runtime_choice(tmp_path, mon
         worker._run(["--operation", "install_dinov3", "--backend-pid", "0", "--runtime-choice", "invalid"])
 
 
-def test_auto_gpu_repairs_cpu_only_torch_and_legacy_cpu_env_choice(tmp_path, monkeypatch):
+def test_auto_gpu_repairs_cpu_only_torch_and_legacy_cpu_env_choice(
+    tmp_path, monkeypatch, stub_gpu_dependencies,
+):
     from system.backend import dinov3_maintenance as worker
     from system.backend import maintenance
 
@@ -611,8 +627,9 @@ def test_maintenance_migrates_only_same_family_selected_classification_model(
     assert PREVIEW_ENCODER and PREVIEW_BASE
 
 
+@pytest.mark.parametrize("outdated_yolo", [False, True], ids=["pinned-yolo", "outdated-yolo"])
 def test_cpu_runtime_installs_missing_ai_edge_litert_without_torch_and_gpu_skips_it(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, stub_gpu_dependencies, outdated_yolo,
 ):
     from system.backend import dinov3_maintenance as worker
     from system.backend import maintenance
@@ -634,6 +651,10 @@ def test_cpu_runtime_installs_missing_ai_edge_litert_without_torch_and_gpu_skips
         "find_spec",
         lambda name: None if name in {"ai_edge_litert", "torch"} else object(),
     )
+
+    if outdated_yolo:
+        monkeypatch.setattr(worker, "_installed_ultralytics_version", lambda: "8.4.50")
+        monkeypatch.setattr(worker.importlib.metadata, "version", lambda name: "8.4.50")
 
     pip_commands = []
     monkeypatch.setattr(
@@ -692,4 +713,11 @@ def test_cpu_runtime_installs_missing_ai_edge_litert_without_torch_and_gpu_skips
         == 0
     )
     assert len(pytorch_installs) == 1
-    assert pip_commands == []
+    if outdated_yolo:
+        assert len(pip_commands) == 1
+        assert "--upgrade" in pip_commands[0]
+        assert f"ultralytics=={worker._tensorrt_video._ULTRALYTICS}" in pip_commands[0]
+        assert "https://pypi.tuna.tsinghua.edu.cn/simple" in pip_commands[0]
+        assert not any("ai-edge-litert" in arg for arg in pip_commands[0])
+    else:
+        assert pip_commands == []

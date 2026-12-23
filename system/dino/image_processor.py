@@ -1004,7 +1004,7 @@ class ImageProcessor:
 
         supported = "ultralytics-tracker" in TRACKER_MAP
         if require_ultralytics_tracker:
-            if not supported:
+            if yolo_version != _REQUIRED_TRACKING_ULTRALYTICS or not supported:
                 raise RuntimeError(
                     f"TGEF 全部识别需要 Ultralytics {_REQUIRED_TRACKING_ULTRALYTICS}，"
                     "请在环境维护中更新 YOLO 依赖。"

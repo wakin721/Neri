@@ -1,8 +1,42 @@
 // lib/src/models/theme_settings.dart
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const Color kDefaultSeedColor = Color(0xFFFA9D85);
+const String themeModePreferenceKey = 'theme_mode';
+const String useDynamicColorPreferenceKey = 'use_dynamic_color';
+const String seedColorPreferenceKey = 'seed_color';
+
+ThemeSettings restoreThemeSettings(SharedPreferences preferences) {
+  final themeModeIndex =
+      preferences.getInt(themeModePreferenceKey) ?? ThemeMode.system.index;
+  final useDynamic = preferences.getBool(useDynamicColorPreferenceKey) ?? false;
+  final seedValue =
+      preferences.getInt(seedColorPreferenceKey) ??
+      kDefaultSeedColor.toARGB32();
+  return ThemeSettings(
+    themeMode:
+        ThemeMode.values[themeModeIndex.clamp(0, ThemeMode.values.length - 1)],
+    useDynamicColor: useDynamic,
+    seedColor: Color(seedValue),
+  );
+}
+
+Future<void> persistThemeSettings(
+  SharedPreferences preferences,
+  ThemeSettings settings,
+) async {
+  await preferences.setInt(themeModePreferenceKey, settings.themeMode.index);
+  await preferences.setBool(
+    useDynamicColorPreferenceKey,
+    settings.useDynamicColor,
+  );
+  await preferences.setInt(
+    seedColorPreferenceKey,
+    settings.seedColor.toARGB32(),
+  );
+}
 
 /// Persistent theme preferences held in a [ValueNotifier].
 class ThemeSettings {

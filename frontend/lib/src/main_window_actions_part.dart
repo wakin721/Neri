@@ -34,11 +34,12 @@ extension _MainWindowActions on _MainWindowState {
     );
   }
 
-  // The startup response explicitly skips hardware probing. All normal
-  // settings responses are authoritative, including lost devices or engines.
+  // Only a full probe can publish a lost device or engine. A preference
+  // response can arrive after a newer startup probe has completed.
   NeriSettings _retainGpuProbe(NeriSettings incoming, NeriSettings? previous) {
     if (previous == null) return incoming;
     return incoming.copyWith(
+      gpuProbeFresh: previous.gpuProbeFresh,
       gpuAvailable: previous.gpuAvailable,
       nvidiaGpuAvailable: previous.nvidiaGpuAvailable,
       tensorrtAvailable: previous.tensorrtAvailable,
@@ -47,6 +48,14 @@ extension _MainWindowActions on _MainWindowState {
     );
   }
 
+  NeriSettings _settingsFromWrite(NeriSettings incoming) {
+    final current = _settings;
+    if (incoming.gpuProbeFresh || current == null) return incoming;
+    return _retainGpuProbe(incoming, current).copyWith(
+      availableModels: current.availableModels,
+      availableClassificationModels: current.availableClassificationModels,
+    );
+  }
 
   NeriSettings _withDetectionModelSelection(
     NeriSettings settings,
@@ -207,6 +216,26 @@ extension _MainWindowActions on _MainWindowState {
         .toList();
   }
 
+  NeriSettings _preserveQuickMarkUsage(
+    NeriSettings saved,
+    int acknowledgedRevision,
+  ) {
+    final current = _settings;
+    if (current == null || acknowledgedRevision == _quickMarkSaveRevision) {
+      return saved;
+    }
+
+    // Older snapshots can arrive while a mark or undo is waiting to save.
+    return saved.copyWith(
+      settings: {
+        ...saved.settings,
+        _MainWindowState._quickMarkUsageCountsKey:
+            current.settings[_MainWindowState._quickMarkUsageCountsKey],
+        _MainWindowState._quickMarkRecentHistoryKey:
+            current.settings[_MainWindowState._quickMarkRecentHistoryKey],
+      },
+    );
+  }
 
   void _scheduleQuickMarkSettingsSave(Map<String, dynamic> patch) {
     _pendingQuickMarkPatch = Map<String, dynamic>.from(patch);
@@ -227,11 +256,12 @@ extension _MainWindowActions on _MainWindowState {
       final saved = await _enqueueSettingsWrite(
         () => widget.apiClient.saveSettings(pending),
       );
+      _savedQuickMarkRevision = revision;
       if (mounted &&
           revision == _quickMarkSaveRevision &&
           startRevision == _startSettingsRevision &&
           _startSettingsSaveTimer?.isActive != true) {
-        _setState(() => _settings = saved);
+        _setState(() => _settings = _settingsFromWrite(saved));
       }
     } catch (_) {
       // Quick-mark preferences should never make the mark/undo action fail.
@@ -923,6 +953,7 @@ extension _MainWindowActions on _MainWindowState {
       ..addAll(patch);
     final startRevision = _startSettingsRevision;
     final quickRevision = _quickMarkSaveRevision;
+    final savedQuickMarkRevision = _savedQuickMarkRevision;
     if (mounted) {
       _setState(() => _settings = current.copyWith(settings: nextSettings));
     }
@@ -933,7 +964,12 @@ extension _MainWindowActions on _MainWindowState {
         startRevision == _startSettingsRevision &&
         quickRevision == _quickMarkSaveRevision &&
         _pendingQuickMarkPatch == null) {
-      _setState(() => _settings = saved);
+      _setState(() {
+        _settings = _preserveQuickMarkUsage(
+          _settingsFromWrite(saved),
+          savedQuickMarkRevision,
+        );
+      });
     }
   }
 
@@ -997,4 +1033,17 @@ extension _MainWindowActions on _MainWindowState {
     return _selectedPreviewIndex;
   }
 
+  void _selectTab(int index) {
+    if (!mounted || _selectedIndex == index) return;
+    final wasShowingResults = _selectedIndex == 1 || _selectedIndex == 2;
+    _setState(() {
+      _selectedIndex = index;
+      if (index == 3) _settingsRequested = true;
+    });
+    if (index == 1 || index == 2) {
+      unawaited(
+        _refreshVisibleResultsPage(refreshDirectory: !wasShowingResults),
+      );
+    }
+  }
 }

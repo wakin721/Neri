@@ -80,7 +80,7 @@ class NeriApiClient with _CoreApiRequests {
       }
     }
     _ensureDinoSuccess(response);
-    return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+    return decodeJsonObject(response.bodyBytes);
   }
 
   Future<FalsePositiveSearchJob> startFalsePositiveSearch(
@@ -98,7 +98,7 @@ class NeriApiClient with _CoreApiRequests {
     );
     _ensureDinoSuccess(response);
     return FalsePositiveSearchJob.fromJson(
-      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+      await decodeJsonObject(response.bodyBytes),
       fallbackJobId: jobId,
     );
   }
@@ -113,7 +113,7 @@ class NeriApiClient with _CoreApiRequests {
     );
     _ensureDinoSuccess(response);
     return FalsePositiveSearchJob.fromJson(
-      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+      await decodeJsonObject(response.bodyBytes),
       fallbackJobId: jobId,
     );
   }
@@ -150,7 +150,7 @@ class NeriApiClient with _CoreApiRequests {
       } catch (_) {}
       throw http.ClientException(detail);
     }
-    return jsonDecode(response.body) as Map<String, dynamic>;
+    return decodeJsonObject(response.bodyBytes);
   }
 
   Future<Map<String, dynamic>> applyDinoTgefAdaptation({
@@ -205,7 +205,7 @@ class NeriApiClient with _CoreApiRequests {
           onTimeout: () => throw TimeoutException('TGEF 本地增量应用超时，请稍后重试'),
         );
     _ensureDinoSuccess(response);
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    final decoded = await decodeJsonValue(response.bodyBytes);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('TGEF 本地增量响应格式异常');
     }
@@ -275,7 +275,7 @@ class NeriApiClient with _CoreApiRequests {
       }
       throw http.ClientException(detail);
     }
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    final decoded = await decodeJsonValue(response.bodyBytes);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('历史样本接口响应格式异常');
     }
@@ -283,7 +283,7 @@ class NeriApiClient with _CoreApiRequests {
   }
 
   Uri _dinoUri(String path, [Map<String, String>? query]) =>
-      Uri.parse('$baseUrl$path').replace(queryParameters: query);
+      _uri(path).replace(queryParameters: query);
 
   Future<ModelSyncStatus> fetchModelSyncStatus() async {
     final abort = Completer<void>();
@@ -392,7 +392,6 @@ class NeriApiClient with _CoreApiRequests {
     );
   }
 
-  @override
   Future<DinoBoxFeedbackResult> markDinoBoxFeedback({
     required String inputPath,
     required String filePath,
@@ -429,9 +428,7 @@ class NeriApiClient with _CoreApiRequests {
       }
     }
     _ensureDinoSuccess(response);
-    return DinoBoxFeedbackResult.fromJson(
-      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
-    );
+    return decodeDinoBoxFeedback(response.bodyBytes);
   }
 
   String? _feedbackErrorDetail(http.Response response) {
@@ -453,7 +450,6 @@ class NeriApiClient with _CoreApiRequests {
     return null;
   }
 
-  @override
   Future<DinoFeatureExplanation> fetchDinoFeatureExplanation(
     String classificationModelPath,
     String observationId,
@@ -465,12 +461,9 @@ class NeriApiClient with _CoreApiRequests {
       ),
     );
     _ensureDinoSuccess(response);
-    return DinoFeatureExplanation.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeDinoFeatureExplanation(response.bodyBytes);
   }
 
-  @override
   Future<Uint8List> fetchDinoObservationExample(
     String classificationModelPath,
     String observationId,
@@ -485,7 +478,6 @@ class NeriApiClient with _CoreApiRequests {
     return response.bodyBytes;
   }
 
-  @override
   Future<DinoFeedbackRevertResult> revertDinoFeedback({
     String? classificationModelPath,
     required String feedbackOperationId,
@@ -501,39 +493,7 @@ class NeriApiClient with _CoreApiRequests {
       }),
     );
     _ensureDinoSuccess(response);
-    return DinoFeedbackRevertResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
-  }
-
-  @override
-  Future<DetectionItem> markValidationItem({
-    required String inputPath,
-    required String filePath,
-    required String action,
-    String? speciesName,
-    String? speciesCount,
-    String? speciesType,
-    String? remark,
-    String? classificationModelPath,
-    String? feedbackOperationId,
-    Map<String, double>? confidenceSettings,
-    double minFrameRatio = 0,
-  }) async {
-    final updated = await super.markValidationItem(
-      inputPath: inputPath,
-      filePath: filePath,
-      action: action,
-      speciesName: speciesName,
-      speciesCount: speciesCount,
-      speciesType: speciesType,
-      remark: remark,
-      classificationModelPath: classificationModelPath,
-      feedbackOperationId: feedbackOperationId,
-      confidenceSettings: confidenceSettings,
-      minFrameRatio: minFrameRatio,
-    );
-    return updated;
+    return decodeDinoFeedbackRevert(response.bodyBytes);
   }
 
   void _ensureDinoSuccess(http.Response response) {

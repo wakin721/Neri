@@ -14,6 +14,7 @@ from system.backend import false_positive_review as review
 from system.backend import services
 from system.backend.false_positive_prebuild import ReviewPrebuilder
 from system.backend.models import CreateJobRequest, JobState, JobSummary, ProcessingOptions
+from system.dinov3 import processor
 from tests.test_dinov3_mixed_pipeline import write_pair
 from tests.test_dinov3_video_fast import Classifier, make_detector
 from tests.test_dinov3_video_job import _setup_dinov3_job_env
@@ -21,7 +22,7 @@ from tests.test_false_positive_index import collect, update_record
 from tests.test_false_positive_workflow import camera, snapshot
 
 
-def _job(monkeypatch, root, paths):
+def _job(monkeypatch, root, paths, *, boxes=1):
     monkeypatch.setenv("NERI_DINO_STATE_DIR", str(root / "state"))
     save = job_manager._save_detection_data_batch
     metadata = job_manager._build_metadata_item
@@ -32,7 +33,7 @@ def _job(monkeypatch, root, paths):
     classifier.classify_crops = lambda crops, **kw: classifier.classify_features(
         classifier.encoder.encode(crops, **kw)
     )
-    detector = make_detector(classifier)
+    detector = make_detector(classifier, boxes=boxes)
     detector.release_batch_images = lambda: None
     detector.preload_batch_data = lambda files: detector.preload_frame_data(
         [detector._read_image(p) for p in files]
@@ -53,6 +54,7 @@ def _job(monkeypatch, root, paths):
         assert job.state == JobState.COMPLETED, job.error
         assert job.failed_count == 0 and len(job.results) == len(paths)
         assert detector._dinov3_collector.review_prebuilder is None
+        return job
     finally:
         manager._executor.shutdown()
 
@@ -99,6 +101,24 @@ def test_recognition_prebuilds_exact_features_without_reopening(monkeypatch, tmp
                 assert saved is not None
                 for actual, expected in zip(saved, direct._ensure_visual(ref)):
                     np.testing.assert_array_equal(actual, expected)
+
+
+def test_empty_photo_job_completes_without_hashing_or_review_decode(monkeypatch, tmp_path):
+    photo = tmp_path / "empty.jpg"
+    Image.new("RGB", (96, 64), "green").save(photo)
+
+    def unexpected_digest(*args, **kwargs):
+        pytest.fail("Empty photos must never need a content digest")
+
+    monkeypatch.setattr(processor, "hashlib", None)
+    monkeypatch.setattr(processor.DinoV3CropCollector, "image_digest", unexpected_digest)
+    monkeypatch.setattr(match, "_reduce_photo", unexpected_digest)
+
+    job = _job(monkeypatch, tmp_path, [photo], boxes=0)
+
+    data = job.results[0].detection_data
+    assert data["detection_completed"] and data["sequence_completed"]
+    assert data["检测框"] == []
 
 
 def test_first_review_reuses_index_and_matches_uncached_search(camera, monkeypatch):

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -116,13 +117,15 @@ class ClientTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp_dir:
             target = Path(temp_dir) / 'x.part'
-            client.download_to(
+            downloaded = client.download_to(
                 'https://foo.1drv.com/a',
                 {},
                 target,
                 lambda got, total: progress.append((got, total)),
             )
             self.assertEqual(target.read_bytes(), b'abcd')
+            self.assertEqual(downloaded.size, 4)
+            self.assertEqual(downloaded.sha256, hashlib.sha256(b'abcd').hexdigest())
         self.assertEqual(progress[-1][0], 4)
 
 

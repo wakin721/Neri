@@ -4,11 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from functools import lru_cache
 from pathlib import Path
-from itertools import islice
 
 import numpy as np
+
+from .vectors import cls_norms
 
 from .encoder import DinoV3Encoder, FEATURE_DIM, _INFERENCE_LOCK, sha256
 
@@ -58,18 +58,14 @@ def compatible_model(model, digest):
         return False
 
 
-@lru_cache(maxsize=4)
-def _plan_hash(path, size, modified, created):
-    return sha256(path)
-
-
 def available_weights(device=None, *, folder=None):
     """A metadata-only probe. Do not construct a second engine to draw the UI."""
     directory = folder or _BUNDLE
     try:
         profile = json.loads((directory / _PROFILE).read_bytes())
         engine = directory / _ENGINE
-        stat = engine.stat()
+        if not engine.is_file():
+            return None
         if profile["engine_sha256"] == _failed_plan:
             return None
         import torch
@@ -84,7 +80,7 @@ def available_weights(device=None, *, folder=None):
                           device_name=torch.cuda.get_device_name(),
                           capability=torch.cuda.get_device_capability(),
                           cuda=torch.version.cuda, version=_runtime_version())
-        if _plan_hash(engine, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) == profile["engine_sha256"]:
+        if sha256(engine) == profile["engine_sha256"]:
             return profile["encoder_sha256"]
     except FileNotFoundError:
         return None
@@ -191,31 +187,24 @@ class TensorRTEncoder(DinoV3Encoder):
         # The graph's precision is fixed at build time.
         pass
 
-    def _encode_tensors(self, tensors, count):
+    def _encode_batch(self, chunk):
         global _failed_plan
         import torch
-        output = []
-        with _INFERENCE_LOCK, torch.inference_mode(), torch.cuda.device(self.device):
-            for _ in range(0, count, self.batch_size):
-                chunk = list(islice(tensors, self.batch_size))
-                if self._fallback is None:
-                    batch = torch.stack(chunk)
-                    if (batch.shape[1:] != (3, 224, 224) or batch.dtype != torch.float32
-                            or not bool(torch.isfinite(batch).all())):
-                        raise ValueError("Expected finite float32 preprocessed crops [N,3,224,224]")
-                    try:
-                        output.append(self._infer(batch))
-                        continue
-                    except Exception:
-                        if self._fallback_factory is None:
-                            raise
-                        _logger.warning("DINOv3 TensorRT failed, retrying batch on PyTorch", exc_info=True)
-                        _failed_plan = self.plan_hash
-                    self.context = self.engine = self.runtime = self.stream = None
-                    with torch.inference_mode(False):
-                        self._fallback = self._fallback_factory()
-                output.append(self._fallback.encode_preprocessed(chunk))
-        return np.concatenate(output).astype(np.float32, copy=False)
+
+        with torch.cuda.device(self.device):
+            if self._fallback is None:
+                batch = self._stack_preprocessed(chunk)
+                try:
+                    return self._infer(batch)
+                except Exception:
+                    if self._fallback_factory is None:
+                        raise
+                    _logger.warning("DINOv3 TensorRT failed, retrying batch on PyTorch", exc_info=True)
+                    _failed_plan = self.plan_hash
+                self.context = self.engine = self.runtime = self.stream = None
+                with torch.inference_mode(False):
+                    self._fallback = self._fallback_factory()
+            return self._fallback.encode_preprocessed(chunk)
 
     def _infer(self, batch):
         import torch
@@ -229,9 +218,5 @@ class TensorRTEncoder(DinoV3Encoder):
                     and self.context.execute_async_v3(self.stream.cuda_stream)):
                 raise RuntimeError("TensorRT DINOv3 inference failed")
             raw = values.cpu().numpy()
-            if not bool(np.isfinite(raw).all()):
-                raise ValueError("TensorRT returned invalid CLS features")
-            norms = np.linalg.norm(raw, axis=1)
-            if bool((norms <= 1e-12).any()):
-                raise ValueError("TensorRT returned invalid CLS features")
+            norms = cls_norms(raw, "TensorRT", zero_is_invalid=True)
             return (raw / norms[:, None]).astype(np.float32, copy=False)

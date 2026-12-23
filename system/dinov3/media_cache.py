@@ -15,8 +15,9 @@ from typing import Any, Callable
 
 import numpy as np
 
+from system.media_identity import file_identity
 from .encoder import FEATURE_DIM
-from .job_cache import _path_key, file_stamp
+from .job_cache import _path_key, file_stamp as file_stamp  # Public two-field input stamp.
 from .processor import (
     DinoV3CropRecord,
     DinoV3SequenceFinalizationError,
@@ -331,10 +332,32 @@ class DinoV3VideoCache:
             sort_keys=True,
             ensure_ascii=False,
         )
+        self._checked_db_stamp = None
         self._initialize_db()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _database_stamp(self):
+        stamps = []
+        for path in (self.path, self.path.with_name(self.path.name + "-wal")):
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                if path == self.path:
+                    return None
+                stamps.append(None)
+            except OSError:
+                return None
+            else:
+                stamps.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        return tuple(stamps)
 
     @staticmethod
     def _create_schema(conn: sqlite3.Connection) -> None:
@@ -373,21 +396,34 @@ class DinoV3VideoCache:
         return conn.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
 
     @staticmethod
+    def _enable_wal(conn: sqlite3.Connection) -> None:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        except sqlite3.OperationalError as exc:
+            # An existing read-only rollback database can still be restored.
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_READONLY:
+                raise
+
+    @staticmethod
     def _remove_cache_files(cache_path: Path) -> None:
         cache_path.unlink(missing_ok=True)
         for suffix in ("-wal", "-shm", "-journal"):
             cache_path.with_name(cache_path.name + suffix).unlink(missing_ok=True)
 
     def _rebuild_cache_file(self) -> None:
+        self._checked_db_stamp = None
         self._remove_cache_files(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn, conn:
+            self._enable_wal(conn)
             self._create_schema(conn)
             conn.execute("INSERT INTO metadata VALUES(?)", (self._signature,))
+        self._checked_db_stamp = self._database_stamp()
 
     def _initialize_db(self) -> None:
         try:
             with closing(self._connect()) as conn:
+                self._enable_wal(conn)
                 master_rows = conn.execute(
                     "SELECT name, type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
                 ).fetchall()
@@ -395,13 +431,14 @@ class DinoV3VideoCache:
                     with conn:
                         self._create_schema(conn)
                         conn.execute("INSERT INTO metadata VALUES(?)", (self._signature,))
-                    return
-                if not self._quick_check_ok(conn) or not self._has_valid_schema(conn):
-                    raise sqlite3.DatabaseError("Invalid or corrupt video cache schema")
-                previous = conn.execute("SELECT signature FROM metadata").fetchall()
-                if len(previous) != 1 or previous[0][0] != self._signature:
-                    with conn:
-                        self._reset_tables(conn)
+                else:
+                    if not self._has_valid_schema(conn) or not self._quick_check_ok(conn):
+                        raise sqlite3.DatabaseError("Invalid or corrupt video cache schema")
+                    previous = conn.execute("SELECT signature FROM metadata").fetchall()
+                    if len(previous) != 1 or previous[0][0] != self._signature:
+                        with conn:
+                            self._reset_tables(conn)
+            self._checked_db_stamp = self._database_stamp()
         except sqlite3.Error as exc:
             if not _is_corruption_or_schema_error(exc):
                 raise
@@ -440,20 +477,23 @@ class DinoV3VideoCache:
         if clean_info is None:
             return False
         try:
-            if file_stamp(item.path) != stamp:
+            identity = list(file_identity(Path(item.path).stat()))
+            if identity[:2] != stamp:
+                return False
+            if clean_info.get("source_identity") is not None and clean_info["source_identity"] != identity:
                 return False
             parsed_frames = _validate_sorted_frames(item.path, frames, clean_info["frame_points"])
             if parsed_frames is None:
                 return False
             key = _path_key(item.path)
-            stamp_json = json.dumps(stamp, allow_nan=False)
+            stamp_json = json.dumps(identity, allow_nan=False)
             item_json = item.model_dump_json()
             info_json = json.dumps(clean_info, ensure_ascii=False, allow_nan=False)
             frame_rows = [
                 _encode_frame_row(key, item.path, order, index, data, crops)
                 for order, index, data, crops in parsed_frames
             ]
-            if file_stamp(item.path) != stamp:
+            if list(file_identity(Path(item.path).stat())) != identity:
                 return False
         except (OSError, ValueError, TypeError):
             logger.warning("Cannot checkpoint DINOv3 video %s", getattr(item, "path", ""), exc_info=True)
@@ -461,6 +501,7 @@ class DinoV3VideoCache:
 
         for attempt in range(2):
             try:
+                before = self._database_stamp()
                 with closing(self._connect()) as conn:
                     if not self._has_valid_schema(conn):
                         raise sqlite3.DatabaseError("Invalid or corrupt video cache schema")
@@ -478,6 +519,8 @@ class DinoV3VideoCache:
                             "VALUES(?,?,?,?,?,?)",
                             frame_rows,
                         )
+                if before is not None and before == self._checked_db_stamp:
+                    self._checked_db_stamp = self._database_stamp()
                 return True
             except sqlite3.Error as exc:
                 if attempt == 0 and _is_corruption_or_schema_error(exc):
@@ -500,8 +543,12 @@ class DinoV3VideoCache:
         total = len(paths)
 
         try:
+            before = self._database_stamp()
             with closing(self._connect()) as conn:
-                if not self._has_valid_schema(conn) or not self._quick_check_ok(conn):
+                # A full pass reads every video blob, even for an unrelated path.
+                # Repeat it when the database or WAL changed outside our writes.
+                needs_check = before is None or before != self._checked_db_stamp
+                if not self._has_valid_schema(conn) or (needs_check and not self._quick_check_ok(conn)):
                     raise sqlite3.DatabaseError("Invalid or corrupt video cache schema")
                 sig_rows = conn.execute("SELECT signature FROM metadata").fetchall()
                 if len(sig_rows) != 1 or sig_rows[0][0] != self._signature:
@@ -541,8 +588,12 @@ class DinoV3VideoCache:
                     if video_row is None:
                         continue
                     try:
-                        stamp = _valid_stamp(json.loads(video_row[0]))
-                        if stamp is None or file_stamp(path) != stamp:
+                        # A legacy size+mtime entry cannot prove which clip was
+                        # decoded if a camera file was replaced between runs.
+                        stamp = json.loads(video_row[0])
+                        current = list(file_identity(Path(path).stat()))
+                        if (not current[-1] or stamp != current
+                                or not all(type(value) is int for value in stamp)):
                             raise ValueError("Source video changed")
                         item = DetectionItem.model_validate_json(video_row[1])
                         if item.error or (item.detection_data or {}).get("error") or _path_key(item.path) != key:
@@ -550,6 +601,8 @@ class DinoV3VideoCache:
                         info = _validate_info(json.loads(video_row[2]))
                         if info is None:
                             raise ValueError("Invalid cached video info")
+                        if info.get("source_identity") is not None and info["source_identity"] != current:
+                            raise ValueError("Inconsistent video source identity")
 
                         frame_rows = frames_by_key.get(key, [])
                         decoded_frames = []
@@ -608,6 +661,8 @@ class DinoV3VideoCache:
                     with conn:
                         for key in invalid_keys:
                             self._delete_video(conn, key)
+            if self._database_stamp() == before:
+                self._checked_db_stamp = before
         except sqlite3.Error as exc:
             if not _is_corruption_or_schema_error(exc):
                 raise

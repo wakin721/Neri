@@ -21,9 +21,7 @@ mixin _CoreApiRequests {
       _uri(probeGpu ? '/api/settings' : '/api/settings?probe_gpu=false'),
     );
     _ensureSuccess(response);
-    return NeriSettings.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeSettings(response.bodyBytes);
   }
 
   Future<NeriSettings> saveSettings(Map<String, dynamic> settings) async {
@@ -33,9 +31,7 @@ mixin _CoreApiRequests {
       body: jsonEncode({'settings': settings}),
     );
     _ensureSuccess(response);
-    return NeriSettings.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeSettings(response.bodyBytes);
   }
 
   Future<ClusterLearningResult> confirmDinoCluster({
@@ -61,9 +57,7 @@ mixin _CoreApiRequests {
         )
         .timeout(const Duration(minutes: 2));
     _ensureSuccess(response);
-    return ClusterLearningResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeClusterLearningResult(response.bodyBytes);
   }
 
   Future<ClusterLearningResult> labelPartZoomCluster({
@@ -90,9 +84,7 @@ mixin _CoreApiRequests {
       }),
     );
     _ensureSuccess(response);
-    return ClusterLearningResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeClusterLearningResult(response.bodyBytes);
   }
 
   Future<DinoClusterReviewResult> reviewDinoCluster({
@@ -122,10 +114,10 @@ mixin _CoreApiRequests {
         )
         .timeout(const Duration(minutes: 2));
     _ensureSuccess(response);
-    return DinoClusterReviewResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeDinoClusterReview(response.bodyBytes);
   }
+
+
 
   Future<Map<String, RejectionCluster>> fetchDinoRejectionClusters(
     String classificationModelPath,
@@ -144,84 +136,7 @@ mixin _CoreApiRequests {
         // subsequent requests reuse the backend's revision-scoped cache.
         .timeout(const Duration(minutes: 15));
     _ensureSuccess(response);
-    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-    return decoded.map(
-      (key, value) => MapEntry(
-        key,
-        RejectionCluster.fromJson(value as Map<String, dynamic>),
-      ),
-    );
-  }
-
-  Future<DinoBoxFeedbackResult> markDinoBoxFeedback({
-    required String inputPath,
-    required String filePath,
-    String? classificationModelPath,
-    required String observationId,
-    required String action,
-    String? speciesName,
-    List<double>? bbox,
-    List<double>? previousBbox,
-    required String feedbackOperationId,
-  }) async {
-    final response = await _httpClient.post(
-      _uri('/api/dino/feedback/box'),
-      headers: const {'content-type': 'application/json'},
-      body: jsonEncode({
-        'input_path': inputPath,
-        'file_path': filePath,
-        if (classificationModelPath != null &&
-            classificationModelPath.trim().isNotEmpty)
-          'classification_model_path': classificationModelPath.trim(),
-        'observation_id': observationId,
-        'action': action,
-        if (bbox != null) 'bbox': bbox,
-        if (previousBbox != null) 'previous_bbox': previousBbox,
-        if (speciesName != null && speciesName.trim().isNotEmpty)
-          'species_name': speciesName.trim(),
-        'feedback_operation_id': feedbackOperationId,
-      }),
-    );
-    _ensureSuccess(response);
-    return DinoBoxFeedbackResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
-  }
-
-  Future<DinoFeatureExplanation> fetchDinoFeatureExplanation(
-    String classificationModelPath,
-    String observationId,
-  ) async {
-    final uri =
-        _uri(
-          '/api/dino/feedback/observations/${Uri.encodeComponent(observationId)}/explain',
-        ).replace(
-          queryParameters: {
-            'classification_model_path': classificationModelPath,
-          },
-        );
-    final response = await _httpClient.get(uri);
-    _ensureSuccess(response);
-    return DinoFeatureExplanation.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
-  }
-
-  Future<Uint8List> fetchDinoObservationExample(
-    String classificationModelPath,
-    String observationId,
-  ) async {
-    final uri =
-        _uri(
-          '/api/dino/feedback/observations/${Uri.encodeComponent(observationId)}/example',
-        ).replace(
-          queryParameters: {
-            'classification_model_path': classificationModelPath,
-          },
-        );
-    final response = await _httpClient.get(uri);
-    _ensureSuccess(response);
-    return response.bodyBytes;
+    return decodeRejectionClusters(response.bodyBytes);
   }
 
   Future<Uint8List> fetchDinoObservationReviewImage(
@@ -234,26 +149,6 @@ mixin _CoreApiRequests {
     final response = await _httpClient.get(uri);
     _ensureSuccess(response);
     return response.bodyBytes;
-  }
-
-  Future<DinoFeedbackRevertResult> revertDinoFeedback({
-    String? classificationModelPath,
-    required String feedbackOperationId,
-  }) async {
-    final response = await _httpClient.post(
-      _uri('/api/dino/feedback/revert'),
-      headers: const {'content-type': 'application/json'},
-      body: jsonEncode({
-        if (classificationModelPath != null &&
-            classificationModelPath.trim().isNotEmpty)
-          'classification_model_path': classificationModelPath.trim(),
-        'feedback_operation_id': feedbackOperationId,
-      }),
-    );
-    _ensureSuccess(response);
-    return DinoFeedbackRevertResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
   }
 
   Future<PrivacyStatus> fetchPrivacyStatus() async {
@@ -328,10 +223,7 @@ mixin _CoreApiRequests {
     ).replace(queryParameters: {'model_path': modelPath});
     final response = await _httpClient.get(uri);
     _ensureSuccess(response);
-    return (jsonDecode(response.body) as List<dynamic>)
-        .whereType<Map<String, dynamic>>()
-        .map(ModelClassInfo.fromJson)
-        .toList();
+    return decodeModelClasses(response.bodyBytes);
   }
 
   Future<MaintenanceStartResponse> installPytorch(
@@ -486,6 +378,7 @@ mixin _CoreApiRequests {
     );
   }
 
+
   Future<ProcessingJob> createJob({
     String? inputDir,
     List<String> inputPaths = const <String>[],
@@ -548,9 +441,7 @@ mixin _CoreApiRequests {
       }),
     );
     _ensureSuccess(response);
-    return ProcessingJob.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeProcessingJob(response.bodyBytes);
   }
 
   Future<List<String>> fetchPreviewDirectories(String inputPath) async {
@@ -560,7 +451,7 @@ mixin _CoreApiRequests {
       ).replace(queryParameters: {'input_path': inputPath}),
     );
     _ensureSuccess(response);
-    return (jsonDecode(response.body) as List<dynamic>).cast<String>();
+    return decodePreviewDirectories(response.bodyBytes);
   }
 
   Future<List<DetectionItem>> fetchPreviewItems({
@@ -591,7 +482,7 @@ mixin _CoreApiRequests {
     );
     _ensureSuccess(response);
     if (response.headers['x-neri-deferred-memory'] == '1') onDeferred?.call();
-    return decodeDetectionItems(response.body);
+    return decodeDetectionItems(response.bodyBytes);
   }
 
   Future<List<DetectionItem>> fetchPreviewMemory(
@@ -611,7 +502,7 @@ mixin _CoreApiRequests {
       await _httpClient.send(request),
     );
     _ensureSuccess(response);
-    return decodeDetectionItems(response.body);
+    return decodeDetectionItems(response.bodyBytes);
   }
 
   Uri _previewProgressUri(String id) =>
@@ -649,7 +540,7 @@ mixin _CoreApiRequests {
     );
     final response = await _httpClient.get(uri);
     _ensureSuccess(response);
-    return decodeDetectionItem(response.body);
+    return decodeDetectionItem(response.bodyBytes);
   }
 
   Future<List<DetectionItem>> fetchPreviewChanges({
@@ -669,16 +560,7 @@ mixin _CoreApiRequests {
       }),
     );
     _ensureSuccess(response);
-    final decoded =
-        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
-    final items = decoded['items'];
-    if (items is! List) {
-      throw const FormatException('预览局部刷新响应缺少 items');
-    }
-    return items
-        .whereType<Map<String, dynamic>>()
-        .map(DetectionItem.fromJson)
-        .toList();
+    return decodePreviewChanges(response.bodyBytes);
   }
 
   Future<DetectionItem> markValidationItem({
@@ -717,9 +599,7 @@ mixin _CoreApiRequests {
       }),
     );
     _ensureSuccess(response);
-    return DetectionItem.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeDetectionItem(response.bodyBytes);
   }
 
   Future<List<DetectionItem>> markValidationItems({
@@ -781,10 +661,7 @@ mixin _CoreApiRequests {
       }
       return updatedItems;
     }
-    return (jsonDecode(response.body) as List<dynamic>)
-        .whereType<Map<String, dynamic>>()
-        .map(DetectionItem.fromJson)
-        .toList();
+    return decodeDetectionItems(response.bodyBytes);
   }
 
   Future<ValidationExportResult> exportValidationData({
@@ -820,29 +697,22 @@ mixin _CoreApiRequests {
       }),
     );
     _ensureSuccess(response);
-    return ValidationExportResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeValidationExport(response.bodyBytes);
   }
 
   Future<List<ProcessingJob>> listJobs({bool includeResults = true}) async {
-    final uri = includeResults
-        ? _uri('/api/jobs')
-        : _uri(
-            '/api/jobs',
-          ).replace(queryParameters: const {'include_results': 'false'});
+    final uri = _uri(
+      '/api/jobs',
+    ).replace(queryParameters: {'include_results': includeResults.toString()});
     final response = await _httpClient.get(uri);
     _ensureSuccess(response);
-    return (jsonDecode(response.body) as List<dynamic>)
-        .whereType<Map<String, dynamic>>()
-        .map(ProcessingJob.fromJson)
-        .toList();
+    return decodeProcessingJobs(response.bodyBytes);
   }
 
   Future<ProcessingJob> fetchJob(String id) async {
     final response = await _httpClient.get(_uri('/api/jobs/$id'));
     _ensureSuccess(response);
-    return decodeProcessingJob(response.body);
+    return decodeProcessingJob(response.bodyBytes);
   }
 
   /// A job may be deleted between listing summaries and loading its results.
@@ -858,25 +728,19 @@ mixin _CoreApiRequests {
   Future<ProcessingJob> cancelJob(String id) async {
     final response = await _httpClient.post(_uri('/api/jobs/$id/cancel'));
     _ensureSuccess(response);
-    return ProcessingJob.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeProcessingJob(response.bodyBytes);
   }
 
   Future<ProcessingJob> resumeJob(String id) async {
     final response = await _httpClient.post(_uri('/api/jobs/$id/resume'));
     _ensureSuccess(response);
-    return ProcessingJob.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeProcessingJob(response.bodyBytes);
   }
 
   Future<ProcessingJob> retryFailedJob(String id) async {
     final response = await _httpClient.post(_uri('/api/jobs/$id/retry-failed'));
     _ensureSuccess(response);
-    return ProcessingJob.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return decodeProcessingJob(response.bodyBytes);
   }
 
   Future<void> deleteJob(String id) async {

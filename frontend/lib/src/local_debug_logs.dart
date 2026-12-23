@@ -14,7 +14,7 @@ class LocalDebugLogReader {
   final Directory? _overrideLogsDirectory;
 
   Future<List<DebugLogInfo>> listLogs() async {
-    final logsDirectory = _logsDirectory;
+    final logsDirectory = await _logsDirectory;
     if (!await logsDirectory.exists()) return const <DebugLogInfo>[];
 
     final allowedRoot = await _allowedRoot(logsDirectory);
@@ -56,7 +56,7 @@ class LocalDebugLogReader {
       throw ArgumentError.value(maxBytes, 'maxBytes', '必须大于 0');
     }
 
-    final logsDirectory = _logsDirectory;
+    final logsDirectory = await _logsDirectory;
     final allowedRoot = await _allowedRoot(logsDirectory);
     final file = File(log.path);
     if (!await file.exists()) {
@@ -104,8 +104,8 @@ class LocalDebugLogReader {
     );
   }
 
-  Directory get _logsDirectory =>
-      _overrideLogsDirectory ?? CrashReporter.logsDirectory;
+  Future<Directory> get _logsDirectory async =>
+      _overrideLogsDirectory ?? await CrashReporter.logsDirectoryAsync;
 
   Future<String> _allowedRoot(Directory logsDirectory) {
     if (path_util.basename(logsDirectory.absolute.path).toLowerCase() !=

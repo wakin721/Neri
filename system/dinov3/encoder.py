@@ -1,6 +1,7 @@
 """Offline DINOv3 ViT-B/16 extraction using the official local source."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import lru_cache
 import hashlib
 import importlib
@@ -12,22 +13,45 @@ import threading
 
 import numpy as np
 
+from .vectors import cls_norms
+
 FEATURE_DIM = 768
 PREPROCESSING = "letterbox224_imagenet"
 _INFERENCE_LOCK = threading.RLock()
+_PIL_IMAGE_LOCK = threading.Lock()
+
+
+_DIGEST_LOCKS = tuple(threading.Lock() for _ in range(16))
+
+
+def _handle_version(stream):
+    stat = os.fstat(stream.fileno())
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def asset_version(path):
+    # On Windows path stat can expose creation time in place of change time.
+    # Always use handle metadata, including for higher-level model caches.
+    with open(path, "rb") as stream:
+        return _handle_version(stream)
 
 
 @lru_cache(maxsize=64)
-def _sha256_cached(resolved_path: str, size: int, mtime_ns: int) -> str:
-    del size, mtime_ns
+def _sha256_cached(resolved_path: str, version: tuple[int, ...]) -> str:
     with open(resolved_path, "rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if _handle_version(stream) != version:
+            raise OSError(f"Model asset changed before verification: {resolved_path}")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if _handle_version(stream) != version or asset_version(resolved_path) != version:
+            raise OSError(f"Model asset changed during verification: {resolved_path}")
+        return digest
 
 
 def sha256(path):
-    resolved = Path(path).resolve()
-    stat = resolved.stat()
-    return _sha256_cached(os.path.normcase(str(resolved)), stat.st_size, stat.st_mtime_ns)
+    resolved = os.path.normcase(str(Path(path).resolve()))
+    # lru_cache alone allows simultaneous misses to hash the same large file.
+    with _DIGEST_LOCKS[hash(resolved) % len(_DIGEST_LOCKS)]:
+        return _sha256_cached(resolved, asset_version(resolved))
 
 
 sha256.cache_clear = _sha256_cached.cache_clear
@@ -90,10 +114,18 @@ class DinoV3Encoder:
         pass
 
     def encode(self, crops, *, array_color="rgb"):
+        from PIL import Image
         from system.dino.preprocess import preprocess_image
+
         if not len(crops):
             raise ValueError("At least one crop is required")
-        tensors = (preprocess_image(crop, array_color=array_color) for crop in crops)
+
+        def preprocess(crop):
+            # Caller-owned PIL images can be lazily loaded by EXIF handling.
+            with _PIL_IMAGE_LOCK if isinstance(crop, Image.Image) else nullcontext():
+                return preprocess_image(crop, array_color=array_color)
+
+        tensors = (preprocess(crop) for crop in crops)
         return self._encode_tensors(tensors, len(crops))
 
     def encode_preprocessed(self, tensors):
@@ -104,33 +136,45 @@ class DinoV3Encoder:
 
     def _encode_tensors(self, tensors, count):
         import torch
+
         output = []
-        # Restore process-wide precision flags after every call, including OOM.
-        with _INFERENCE_LOCK, torch.inference_mode():
-            old_matmul = torch.backends.cuda.matmul.allow_tf32
-            old_cudnn = torch.backends.cudnn.allow_tf32
-            try:
-                torch.backends.cuda.matmul.allow_tf32 = False
-                torch.backends.cudnn.allow_tf32 = True
-                for begin in range(0, count, self.batch_size):
-                    batch = torch.stack(list(islice(tensors, self.batch_size)))
-                    if batch.shape[1:] != (3, 224, 224) or batch.dtype != torch.float32 or not bool(torch.isfinite(batch).all()):
-                        raise ValueError("Expected finite float32 preprocessed crops [N,3,224,224]")
-                    batch = batch.to(self.device)
-                    with torch.autocast(device_type=torch.device(self.device).type,
-                                        dtype=torch.bfloat16 if self.cuda_bfloat16 else None,
-                                        enabled=self.cuda_bfloat16):
-                        values = self.model.forward_features(batch)["x_norm_clstoken"]
-                    if values.shape != (len(batch), FEATURE_DIM):
-                        raise ValueError("DINOv3 returned invalid CLS features")
-                    raw = values.float().cpu().numpy()
-                    if not bool(np.isfinite(raw).all()):
-                        raise ValueError("DINOv3 returned invalid CLS features")
-                    norms = np.linalg.norm(raw, axis=1)
-                    if bool((norms <= 1e-12).any()):
-                        raise ValueError("DINOv3 returned zero CLS features")
-                    output.append((raw / norms[:, None]).astype(np.float32, copy=False))
-            finally:
-                torch.backends.cuda.matmul.allow_tf32 = old_matmul
-                torch.backends.cudnn.allow_tf32 = old_cudnn
+        with torch.inference_mode():
+            for _ in range(0, count, self.batch_size):
+                # Preprocessing can overlap other calls' inference, one batch at a time.
+                chunk = list(islice(tensors, self.batch_size))
+                with _INFERENCE_LOCK:
+                    output.append(self._encode_batch(chunk))
         return np.concatenate(output).astype(np.float32, copy=False)
+
+    @staticmethod
+    def _stack_preprocessed(chunk):
+        import torch
+
+        batch = torch.stack(chunk)
+        if (batch.shape[1:] != (3, 224, 224) or batch.dtype != torch.float32
+                or not bool(torch.isfinite(batch).all())):
+            raise ValueError("Expected finite float32 preprocessed crops [N,3,224,224]")
+        return batch
+
+    def _encode_batch(self, chunk):
+        import torch
+
+        # Restore process-wide precision flags before releasing the lock, even on OOM.
+        old_matmul = torch.backends.cuda.matmul.allow_tf32
+        old_cudnn = torch.backends.cudnn.allow_tf32
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = True
+            batch = self._stack_preprocessed(chunk).to(self.device)
+            with torch.autocast(device_type=torch.device(self.device).type,
+                                dtype=torch.bfloat16 if self.cuda_bfloat16 else None,
+                                enabled=self.cuda_bfloat16):
+                values = self.model.forward_features(batch)["x_norm_clstoken"]
+            if values.shape != (len(batch), FEATURE_DIM):
+                raise ValueError("DINOv3 returned invalid CLS features")
+            raw = values.float().cpu().numpy()
+            norms = cls_norms(raw, "DINOv3")
+            return (raw / norms[:, None]).astype(np.float32, copy=False)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = old_matmul
+            torch.backends.cudnn.allow_tf32 = old_cudnn

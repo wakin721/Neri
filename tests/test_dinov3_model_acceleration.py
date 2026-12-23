@@ -88,6 +88,7 @@ def test_settings_probe_and_persistence_use_same_resolution(catalog, monkeypatch
     monkeypatch.setattr(api, "load_species_types", lambda: {})
     monkeypatch.setattr(api, "missing_yolo_dependencies", lambda: [])
     monkeypatch.setattr(api, "detect_gpu_available", lambda: True)
+    monkeypatch.setattr(api, "_GPU_PROBE_CACHE", None)
     monkeypatch.setattr(trt, "nvidia_available", lambda: True)
     client = TestClient(api.app)
     initial = client.get("/api/settings?probe_gpu=false").json()
@@ -105,6 +106,7 @@ def test_settings_probe_and_persistence_use_same_resolution(catalog, monkeypatch
     assert client.put("/api/settings", json={"settings": {"model_acceleration": "garbage"}}).status_code == 400
     assert settings.load_settings()["model_acceleration"] == "auto"
     monkeypatch.setattr(trt, "nvidia_available", lambda: False)
+    api.clear_gpu_probe_cache()
     other_gpu = client.get("/api/settings").json()
     assert other_gpu["gpu_available"] and not other_gpu["nvidia_gpu_available"]
     assert not other_gpu["tensorrt_available"]

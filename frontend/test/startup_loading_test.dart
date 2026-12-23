@@ -12,6 +12,7 @@ import 'package:neri_flutter/src/api_client.dart';
 import 'package:neri_flutter/src/main_window.dart';
 import 'package:neri_flutter/src/models/model_acceleration.dart';
 import 'package:neri_flutter/src/frontend_version.dart';
+import 'package:neri_flutter/src/local_maintenance_status.dart';
 import 'package:neri_flutter/src/models/theme_settings.dart';
 import 'package:neri_flutter/src/privacy/privacy_consent_dialog.dart';
 import 'package:neri_flutter/src/privacy/privacy_status.dart';
@@ -23,6 +24,7 @@ import 'package:neri_flutter/src/widgets/summary_dialog_button.dart';
 import 'package:neri_flutter/src/widgets/detection_media_viewer.dart';
 import 'package:neri_flutter/src/widgets/expressive_loading_indicator.dart';
 import 'package:neri_flutter/src/utils/preview_snapshot_cache.dart';
+import 'package:neri_flutter/src/utils/startup_preferences.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class StartupBackend {
@@ -36,6 +38,8 @@ class StartupBackend {
   late final previewCache =
       _providedPreviewCache ?? PreviewSnapshotCache(directory: cacheDirectory);
   Completer<http.Response>? healthResponse;
+  Completer<void>? initialSettingsGate;
+  Completer<void>? summariesGate;
   Completer<http.Response>? gpuSettingsResponse;
   final preview = Completer<http.Response>();
   Completer<http.Response>? refreshedPreview;
@@ -71,6 +75,7 @@ class StartupBackend {
   List<Map<String, dynamic>> jobResults = const [];
   bool pytorchAvailable = false;
   bool gpuAvailable = false;
+  bool preferenceOnlyResponse = false;
   bool tensorrtEncoderAvailable = false;
   String? acceleratorModel;
   Completer<void>? settingsWriteGate;
@@ -156,9 +161,12 @@ class StartupBackend {
       if (path == '/api/settings') {
         if (offline) throw http.ClientException('Backend offline');
         settingsRequests++;
-        final probeGpu = request.url.queryParameters['probe_gpu'] != 'false';
+        final probeGpu =
+            request.url.queryParameters['probe_gpu'] != 'false' &&
+            !(request.method == 'PUT' && preferenceOnlyResponse);
         if (request.method == 'GET') {
           gpuProbeRequests.add(probeGpu);
+          if (!probeGpu) await initialSettingsGate?.future;
           if (probeGpu && gpuSettingsResponse != null) {
             return gpuSettingsResponse!.future;
           }
@@ -184,6 +192,7 @@ class StartupBackend {
         return http.Response(
           jsonEncode({
             'settings': savedSettings,
+            'gpu_probe_fresh': probeGpu,
             'gpu_available': gpuAvailable && probeGpu,
             if (acceleratorModel != null) ...{
               'litert_available': true,
@@ -198,11 +207,7 @@ class StartupBackend {
             'available_models': availableModels,
             'available_classification_models': [
               for (final model in availableClassificationModels)
-                {
-                  ...model,
-                  if (!probeGpu)
-                    'tensorrt_encoder_compatible': false,
-                },
+                {...model, if (!probeGpu) 'tensorrt_encoder_compatible': false},
             ],
           }),
           200,
@@ -220,6 +225,7 @@ class StartupBackend {
         }
         summaryRequests++;
         expectSync(request.url.queryParameters['include_results'], 'false');
+        await summariesGate?.future;
         return http.Response(
           jsonEncode(hasJobs ? [job('history'), job('running')] : []),
           200,
@@ -310,6 +316,7 @@ Future<void> mount(
   StartupBackend backend, {
   Map<String, Object>? preferences,
   bool legacyUser = true,
+  StartupPreferences? preferencesStore,
 }) async {
   final initialPreferences = Map<String, Object>.from(
     preferences ?? const {'last_input_path': 'startup-test-input'},
@@ -326,6 +333,10 @@ Future<void> mount(
         apiClient: backend.api,
         themeNotifier: ValueNotifier(const ThemeSettings()),
         previewCache: backend.previewCache,
+        preferences: preferencesStore,
+        maintenanceStatusStore: LocalMaintenanceStatusStore(
+          logsDirectory: backend.cacheDirectory,
+        ),
       ),
     ),
   );
@@ -485,7 +496,7 @@ void main() {
       expect(find.text('开始体验'), findsNothing);
 
       final summariesBefore = backend.summaryRequests;
-      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 10));
       await settleStartup(tester);
       expect(backend.summaryRequests, greaterThan(summariesBefore));
       expect(find.text('开始体验'), findsNothing);
@@ -787,7 +798,8 @@ void main() {
         findsOneWidget,
       );
       expect(backend.settingsRequests, 2);
-      expect(backend.dinoStatusRequests, 2);
+      expect(backend.dinoStatusRequests, 1);
+      expect(find.byType(SettingsScreen, skipOffstage: false), findsNothing);
       expect(backend.summaryRequests, 1);
       expect(backend.previewRequests, 1);
       expect(backend.details, isEmpty);
@@ -819,9 +831,81 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
       await settleStartup(tester);
       expect(backend.details, ['history']);
+      await tester.tap(find.text('设置').first);
+      await tester.pump();
+      await settleStartup(tester);
+      expect(find.byType(SettingsScreen), findsOneWidget);
+      expect(backend.dinoStatusRequests, 2);
       await cleanup(tester, backend);
     },
   );
+
+  testWidgets(
+    'idle job polling pauses while minimized and resumes on restore',
+    (tester) async {
+      final backend = StartupBackend()..hasJobs = false;
+      await mount(tester, backend, preferences: {});
+      Future<void> sendWindowEvent(String event) async {
+        await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+              'window_manager',
+              const StandardMethodCodec().encodeMethodCall(
+                MethodCall('onEvent', {'eventName': event}),
+              ),
+              null,
+            );
+      }
+
+      final startupSummaries = backend.summaryRequests;
+      await tester.pump(const Duration(seconds: 2));
+      expect(backend.summaryRequests, startupSummaries);
+      await tester.pump(const Duration(seconds: 8));
+      expect(backend.summaryRequests, startupSummaries + 1);
+
+      await sendWindowEvent('minimize');
+      await tester.pump(const Duration(seconds: 10));
+      expect(backend.summaryRequests, startupSummaries + 1);
+
+      backend.hasJobs = true;
+      await sendWindowEvent('restore');
+      await tester.pump();
+      expect(backend.summaryRequests, startupSummaries + 2);
+
+      await sendWindowEvent('minimize');
+      await tester.pump(const Duration(seconds: 2));
+      expect(backend.summaryRequests, startupSummaries + 3);
+      await cleanup(tester, backend);
+    },
+  );
+
+  testWidgets('startup requests settings and job summaries concurrently', (
+    tester,
+  ) async {
+    final settings = Completer<void>();
+    final summaries = Completer<void>();
+    final backend = StartupBackend()
+      ..initialSettingsGate = settings
+      ..summariesGate = summaries;
+    try {
+      await mount(tester, backend, preferences: {});
+      expect(backend.gpuProbeRequests, [false]);
+      expect(backend.summaryRequests, 1);
+
+      settings.complete();
+      await tester.pump();
+      expect(backend.gpuProbeRequests, [false]);
+
+      summaries.complete();
+      await settleStartup(tester);
+      expect(backend.gpuProbeRequests, [false, true]);
+      expect(backend.details, isEmpty);
+      expect(find.text('程序启动中'), findsNothing);
+    } finally {
+      if (!settings.isCompleted) settings.complete();
+      if (!summaries.isCompleted) summaries.complete();
+      await cleanup(tester, backend);
+    }
+  });
 
   testWidgets('slow GPU detection does not hold the shell or history polling', (
     tester,
@@ -876,8 +960,7 @@ void main() {
           .settings!;
       expect(initial.tensorrtEncoderAvailable, isFalse);
       expect(
-        initial.availableClassificationModels.single
-            .tensorrtEncoderCompatible,
+        initial.availableClassificationModels.single.tensorrtEncoderCompatible,
         isFalse,
       );
 
@@ -907,6 +990,66 @@ void main() {
       await cleanup(tester, backend);
     },
   );
+
+  testWidgets('a late preference response preserves a newer GPU probe', (
+    tester,
+  ) async {
+    final backend = StartupBackend()
+      ..hasJobs = false
+      ..gpuSettingsResponse = Completer<http.Response>()
+      ..preferenceOnlyResponse = true;
+    backend.preview.complete(http.Response('[]', 200));
+    await mount(tester, backend);
+    final gate = backend.settingsWriteGate = Completer<void>();
+    try {
+      await tester.tap(find.text('校验').first);
+      await tester.pump();
+      await tester
+          .widget<SpeciesValidationScreen>(find.byType(SpeciesValidationScreen))
+          .onQuickMarkUsed('赤狐');
+      await tester.pump(const Duration(milliseconds: 650));
+      expect(backend.activeSettingsWrites, 1);
+      backend.gpuSettingsResponse!.complete(
+        http.Response(
+          jsonEncode({
+            'gpu_available': true,
+            'nvidia_gpu_available': true,
+            'tensorrt_encoder_available': true,
+            'available_classification_models': [
+              {
+                'name': 'TGEF',
+                'path': 'res/model/cls/tgef.neri.json',
+                'kind': 'cls',
+                'backend': 'dinov3',
+                'tensorrt_encoder_compatible': true,
+              },
+            ],
+          }),
+          200,
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('开始').first);
+      await tester.pump();
+      StartScreen start() =>
+          tester.widget<StartScreen>(find.byType(StartScreen));
+      expect(start().settings!.gpuAvailable, isTrue);
+      gate.complete();
+      await settleStartup(tester);
+      final saved = start().settings!;
+      expect(saved.gpuAvailable, isTrue);
+      expect(saved.nvidiaGpuAvailable, isTrue);
+      expect(saved.tensorrtEncoderAvailable, isTrue);
+      expect(
+        saved.availableClassificationModels.single.tensorrtEncoderCompatible,
+        isTrue,
+      );
+      expect(backend.savedSettings['quick_mark_usage_counts'], {'赤狐': 1});
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+      await cleanup(tester, backend);
+    }
+  });
 
   testWidgets('NVIDIA probe promotes Larch and respects saved manual modes', (
     tester,
@@ -1029,35 +1172,46 @@ void main() {
     ('pytorch', 'MDV6.pt', 'PyTorch'),
     ('tensorrt_fp16', 'larch.pt', 'TensorRT FP16'),
   ]) {
-    testWidgets('NVIDIA probe respects the saved acceleration preference $entry', (tester) async {
-      const lite = 'MDV6.tflite';
-      const pt = 'MDV6.pt';
-      const larch = 'larch.pt';
-      final backend = StartupBackend()
-        ..gpuAvailable = true
-        ..pytorchAvailable = true
-        ..acceleratorModel = larch
-        ..availableModels = [
-          {'name': 'MDV6', 'path': lite, 'backend': 'litert', 'supports_video_all': false},
-          {'name': 'MDV6', 'path': pt, 'backend': 'yolo'},
-          {'name': 'Larch', 'path': larch, 'backend': 'yolo'},
-        ];
-      backend.savedSettings.addAll({
-        'selected_model': lite,
-        'model_acceleration': entry.$1,
-        'imgsz': 1920,
-        'use_fp16': false,
-        'video_mode': 'fast',
-      });
-      await mount(tester, backend);
-      final start = tester.widget<StartScreen>(find.byType(StartScreen));
-      expect(start.selectedModelPath, entry.$2);
-      expect(find.text('当前后端 · ${entry.$3}'), findsOneWidget);
-      expect(find.byKey(const ValueKey('model-acceleration-selector')), findsNothing);
-      expect(backend.savedSettings['use_fp16'], isFalse);
-      expect(backend.savedSettings['imgsz'], 1920);
-      await cleanup(tester, backend);
-    });
+    testWidgets(
+      'NVIDIA probe respects the saved acceleration preference $entry',
+      (tester) async {
+        const lite = 'MDV6.tflite';
+        const pt = 'MDV6.pt';
+        const larch = 'larch.pt';
+        final backend = StartupBackend()
+          ..gpuAvailable = true
+          ..pytorchAvailable = true
+          ..acceleratorModel = larch
+          ..availableModels = [
+            {
+              'name': 'MDV6',
+              'path': lite,
+              'backend': 'litert',
+              'supports_video_all': false,
+            },
+            {'name': 'MDV6', 'path': pt, 'backend': 'yolo'},
+            {'name': 'Larch', 'path': larch, 'backend': 'yolo'},
+          ];
+        backend.savedSettings.addAll({
+          'selected_model': lite,
+          'model_acceleration': entry.$1,
+          'imgsz': 1920,
+          'use_fp16': false,
+          'video_mode': 'fast',
+        });
+        await mount(tester, backend);
+        final start = tester.widget<StartScreen>(find.byType(StartScreen));
+        expect(start.selectedModelPath, entry.$2);
+        expect(find.text('当前后端 · ${entry.$3}'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('model-acceleration-selector')),
+          findsNothing,
+        );
+        expect(backend.savedSettings['use_fp16'], isFalse);
+        expect(backend.savedSettings['imgsz'], 1920);
+        await cleanup(tester, backend);
+      },
+    );
   }
 
   testWidgets(
@@ -1461,4 +1615,96 @@ void main() {
       await cleanup(tester, backend);
     },
   );
+
+  testWidgets('slow start settings saves preserve quick marks and undo', (
+    tester,
+  ) async {
+    const countsKey = 'quick_mark_usage_counts';
+    const historyKey = 'quick_mark_recent_history';
+    final backend = StartupBackend()..hasJobs = false;
+    backend.preview.complete(http.Response('[]', 200));
+    await mount(tester, backend);
+
+    SpeciesValidationScreen validation() => tester
+        .widget<SpeciesValidationScreen>(find.byType(SpeciesValidationScreen));
+
+    Future<Completer<void>> holdStartSave(int stride) async {
+      final gate = backend.settingsWriteGate = Completer<void>();
+      final start = tester.widget<StartScreen>(find.byType(StartScreen));
+      start.onVidStrideChanged(stride);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(backend.activeSettingsWrites, 1);
+      await tester.tap(find.text('校验').first);
+      await tester.pump();
+      return gate;
+    }
+
+    try {
+      final firstSave = await holdStartSave(4);
+      await validation().onQuickMarkUsed('赤狐');
+      await tester.pump();
+      expect(validation().quickMarkRecentHistory, ['赤狐']);
+      expect(validation().quickMarkUsageCounts, {'赤狐': 1});
+
+      await tester.pump(const Duration(milliseconds: 200));
+      firstSave.complete();
+      await tester.pump();
+      expect(backend.activeSettingsWrites, 0);
+      expect(backend.settingsPutPayloads, hasLength(1));
+
+      await validation().onQuickMarkUsed('灰雁');
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(backend.settingsPutPayloads, hasLength(2));
+      expect(backend.settingsPutPayloads.last[countsKey], {'赤狐': 1, '灰雁': 1});
+      expect(backend.settingsPutPayloads.last[historyKey], ['赤狐', '灰雁']);
+
+      await tester.tap(find.text('开始').first);
+      await tester.pump();
+      final secondSave = await holdStartSave(5);
+      await validation().onQuickMarkReverted('灰雁');
+      await tester.pump(const Duration(milliseconds: 200));
+      secondSave.complete();
+      await tester.pump();
+      expect(backend.activeSettingsWrites, 0);
+      expect(backend.settingsPutPayloads, hasLength(3));
+
+      await validation().onQuickMarkUsed('豹猫');
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(backend.settingsPutPayloads, hasLength(4));
+      expect(backend.settingsPutPayloads.last[countsKey], {'赤狐': 1, '豹猫': 1});
+      expect(backend.settingsPutPayloads.last[historyKey], ['赤狐', '豹猫']);
+    } finally {
+      final gate = backend.settingsWriteGate;
+      if (gate != null && !gate.isCompleted) gate.complete();
+      await cleanup(tester, backend);
+    }
+  });
+
+  testWidgets('startup shares one preferences load and restores last input', (
+    tester,
+  ) async {
+    final backend = StartupBackend()..hasJobs = false;
+    backend.preview.complete(http.Response('[]', 200));
+    var loads = 0;
+    final preferencesStore = StartupPreferences(
+      loader: () async {
+        loads++;
+        return SharedPreferences.getInstance();
+      },
+    );
+
+    await mount(
+      tester,
+      backend,
+      preferences: const {
+        'last_input_path': 'startup-test-input',
+        'onboarding_seen': true,
+      },
+      preferencesStore: preferencesStore,
+    );
+
+    expect(loads, 1);
+    expect(backend.previewPaths, contains('startup-test-input'));
+    await cleanup(tester, backend);
+  });
 }

@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .events import TriggerEventResolver
@@ -110,6 +110,10 @@ class TrainingQueue:
         finally:
             db.close()
 
+    def _event_batch(self):
+        batch = getattr(self.event_resolver, "batch", None)
+        return batch() if callable(batch) else nullcontext()
+
     @staticmethod
     def _key(path):
         stat = path.stat()
@@ -190,8 +194,9 @@ class TrainingQueue:
         worker_alive = self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
         if not worker_alive:
             accepted = False
-            for path, data, validated in entries:
-                accepted = self.enqueue(path, data, validated=validated) or accepted
+            with self._event_batch():
+                for path, data, validated in entries:
+                    accepted = self.enqueue(path, data, validated=validated) or accepted
             return accepted
         with self._pending_lock:
             self._pending_enqueues.extend(entries)
@@ -203,11 +208,14 @@ class TrainingQueue:
             with self._pending_lock:
                 if not self._pending_enqueues:
                     return
-                path, data, validated = self._pending_enqueues.popleft()
-            try:
-                self.enqueue(path, data, validated=validated)
-            except Exception:
-                continue
+                entries = list(self._pending_enqueues)
+                self._pending_enqueues.clear()
+            with self._event_batch():
+                for path, data, validated in entries:
+                    try:
+                        self.enqueue(path, data, validated=validated)
+                    except Exception:
+                        continue
 
     def enqueue(self, path, data: dict, validated=True):
         with self._lock, self._connect(readonly=True) as db:
@@ -217,13 +225,17 @@ class TrainingQueue:
         payload = contribution_payload(data) if validated and resolved_path.suffix.lower() in IMAGE_SUFFIXES else None
         event_key = ""
         stamp = ""
+        folder_hint = None
         if payload is not None:
             try:
                 folder_hint = self._key(resolved_path.parent)
                 stamp = self._stamp(resolved_path)
-                event_key = self.event_resolver.event_key(resolved_path, folder_key=folder_hint)
             except OSError:
                 return False
+            try:
+                event_key = self.event_resolver.event_key(resolved_path, folder_key=folder_hint)
+            except Exception:
+                event_key = ""
             payload["training_names"] = self.species_resolver.resolve_many(payload["species"])
 
         with self._lock, self._connect() as db:
@@ -255,18 +267,22 @@ class TrainingQueue:
 
             try:
                 stamp = self._stamp(path)
-                if folder != folder_hint or not event_key:
-                    event_key = self.event_resolver.event_key(path, folder_key=folder)
             except OSError:
                 return False
+            if folder != folder_hint or not event_key:
+                try:
+                    event_key = self.event_resolver.event_key(path, folder_key=folder)
+                except Exception:
+                    event_key = old["event_key"] if old else ""
 
             if not old:
-                representative = db.execute(
-                    "SELECT source_key FROM jobs WHERE event_key=? AND source_key<>? AND state IN ('pending','failed','uploading','uploaded') LIMIT 1",
-                    (event_key, key),
-                ).fetchone()
-                if representative is not None:
-                    return False
+                if event_key:
+                    representative = db.execute(
+                        "SELECT source_key FROM jobs WHERE event_key=? AND source_key<>? AND state IN ('pending','failed','uploading','uploaded') LIMIT 1",
+                        (event_key, key),
+                    ).fetchone()
+                    if representative is not None:
+                        return False
 
             encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
             if (
@@ -297,6 +313,8 @@ class TrainingQueue:
                     return False
 
             if old:
+                if not event_key:
+                    event_key = old["event_key"]
                 db.execute(
                     "UPDATE jobs SET event_key=?,revision=revision+1,payload=?,stamp=?,state='pending',operation='upload',attempts=0,next_attempt=?,empty_reserved=?,error='' WHERE source_key=?",
                     (event_key, encoded, stamp, self.clock() + self.debounce_seconds, int(empty), key),

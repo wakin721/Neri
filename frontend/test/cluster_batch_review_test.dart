@@ -1046,7 +1046,7 @@ void main() {
           const ValueKey('validation-species-list'),
         );
         final clusterRow = find
-            .descendant(of: speciesList, matching: find.text('簇1'))
+            .descendant(of: speciesList, matching: find.text('拒识（簇1）'))
             .first;
         await tester.tapAt(
           tester.getCenter(clusterRow),
@@ -1064,7 +1064,7 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('cr-cancel')));
         await tester.pumpAndSettle();
 
-        final clusterTile = find.text('簇1').first;
+        final clusterTile = find.text('拒识（簇1）').first;
         await tester.tap(clusterTile);
         await tester.pump();
         for (var i = 0; i < 8; i++) {

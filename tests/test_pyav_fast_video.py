@@ -18,9 +18,10 @@ def sparse_movie(tmp_path):
     # Nonzero start, several GOPs and colored pixels (channel/range regressions).
     with av.open(str(path), "w") as output:
         stream = output.add_stream("mpeg4", rate=25)
-        stream.width, stream.height = 128, 96
-        stream.pix_fmt = "yuv420p"
-        stream.codec_context.gop_size = 12
+        codec = stream.codec_context
+        codec.width, codec.height = 128, 96
+        codec.pix_fmt = "yuv420p"
+        codec.gop_size = 12
         for i in range(101):
             pixels = np.full((96, 128, 3), (i + 20, 120, 230 - 2 * i), np.uint8)
             pixels[:, i:i+16] = (240, 15, 63)

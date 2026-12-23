@@ -1,7 +1,10 @@
 from system.backend import export_service
 from system.backend import job_manager
 from pathlib import Path
+import builtins
 from contextlib import closing
+import hashlib
+import os
 import sqlite3
 from types import SimpleNamespace
 
@@ -10,6 +13,7 @@ import pytest
 
 from system.backend import services
 from system.backend.models import CreateJobRequest, DetectionItem, JobState, JobSummary, ProcessingOptions
+from system.dinov3 import processor
 from system.dinov3.classifier import DinoV3Prediction
 from system.dinov3.job_cache import DinoV3JobCache, file_stamp
 from system.dinov3.processor import DinoV3CropCollector, DinoV3CropRecord
@@ -49,6 +53,116 @@ def test_cache_restores_full_precision_and_empty_photos_after_reopening(tmp_path
     assert collector.get_crops_for_path(paths[1]) == []
     other = DinoV3JobCache(tmp_path / "state.json", "another-job", signature)
     assert other.restore(paths, DinoV3CropCollector()) == []
+
+
+def test_reopened_cache_hit_restores_digest_without_rereading_source(monkeypatch, tmp_path):
+    path = tmp_path / "animal.jpg"
+    encoded = b"fixture-photo-bytes"
+    path.write_bytes(encoded)
+    collector = DinoV3CropCollector()
+    collector.record_crop(crop(path))
+    collector.record_photo_source(path, encoded, processor._photo_file_version(path.stat()))
+    signature = {"model": "v1"}
+    cache = DinoV3JobCache(tmp_path / "state.json", "job", signature)
+    cache.save_batch([photo(path)], collector, {str(path): file_stamp(path)})
+
+    reopened = DinoV3JobCache(tmp_path / "state.json", "job", signature)
+    restored = DinoV3CropCollector()
+    real_open = builtins.open
+
+    def deny_source_read(file, *args, **kwargs):
+        if (isinstance(file, (str, os.PathLike))
+                and os.path.abspath(os.fspath(file)) == os.path.abspath(path)):
+            raise AssertionError("cache hit must not reread the full source photo")
+        return real_open(file, *args, **kwargs)
+
+    def deny_hash(*args, **kwargs):
+        raise AssertionError("cache hit must use the persisted content digest")
+
+    monkeypatch.setattr(builtins, "open", deny_source_read)
+    monkeypatch.setattr(processor, "_hash_image_file", deny_hash)
+    monkeypatch.setattr(processor, "_image_file_digest", deny_hash)
+
+    restored_items = reopened.restore([path], restored)
+    assert [item.path for item in restored_items] == [str(path)]
+    np.testing.assert_array_equal(
+        restored.get_crops_for_path(path)[0].raw_embedding,
+        crop(path).raw_embedding,
+    )
+    assert restored.image_digest(path) == hashlib.sha256(encoded).hexdigest()
+
+
+def test_empty_photo_checkpoint_roundtrips_without_digest(tmp_path):
+    path = tmp_path / "empty.jpg"
+    path.write_bytes(b"empty-photo")
+    cache = DinoV3JobCache(tmp_path / "state.json", "job", {"model": "v1"})
+    cache.save_batch(
+        [photo(path, empty=True)],
+        DinoV3CropCollector(),
+        {str(path): file_stamp(path)},
+    )
+    with closing(sqlite3.connect(cache.path)) as conn:
+        assert conn.execute("SELECT content_digest FROM photos").fetchone()[0] is None
+
+    restored = DinoV3CropCollector()
+    items = DinoV3JobCache(
+        tmp_path / "state.json", "job", {"model": "v1"},
+    ).restore([path], restored)
+    assert [item.path for item in items] == [str(path)]
+    assert restored.get_crops_for_path(path) == []
+    assert restored.image_digest(path) is None
+
+
+def test_atomic_replacement_with_same_stamp_invalidates_cached_features_and_digest(tmp_path):
+    path = tmp_path / "animal.jpg"
+    original = b"original"
+    replacement_bytes = b"replaced"
+    assert len(original) == len(replacement_bytes)
+    path.write_bytes(original)
+    stamp = file_stamp(path)
+    collector = DinoV3CropCollector()
+    collector.record_crop(crop(path))
+    collector.record_photo_source(path, original, processor._photo_file_version(path.stat()))
+    cache = DinoV3JobCache(tmp_path / "state.json", "job", {"model": "v1"})
+    cache.save_batch([photo(path)], collector, {str(path): stamp})
+
+    replacement = tmp_path / "replacement.jpg"
+    replacement.write_bytes(replacement_bytes)
+    os.utime(replacement, ns=(path.stat().st_atime_ns, stamp[1]))
+    replacement.replace(path)
+    assert file_stamp(path) == stamp
+
+    restored = DinoV3CropCollector()
+    reopened = DinoV3JobCache(tmp_path / "state.json", "job", {"model": "v1"})
+    assert reopened.restore([path], restored) == []
+    assert restored.get_all_crops() == []
+    assert restored.image_digest(path) is None
+
+
+def test_legacy_cache_without_source_identity_is_migrated_and_invalidated(tmp_path):
+    path = tmp_path / "legacy.jpg"
+    encoded = b"legacy-photo"
+    path.write_bytes(encoded)
+    collector = DinoV3CropCollector()
+    collector.record_crop(crop(path))
+    collector.record_photo_source(path, encoded, processor._photo_file_version(path.stat()))
+    signature = {"model": "v1"}
+    cache = DinoV3JobCache(tmp_path / "state.json", "job", signature)
+    cache.save_batch([photo(path)], collector, {str(path): file_stamp(path)})
+    with closing(sqlite3.connect(cache.path)) as conn, conn:
+        conn.execute("ALTER TABLE photos DROP COLUMN source_identity")
+
+    reopened = DinoV3JobCache(tmp_path / "state.json", "job", signature)
+    restored = DinoV3CropCollector()
+    assert reopened.restore([path], restored) == []
+    assert restored.get_all_crops() == []
+    with closing(sqlite3.connect(reopened.path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0] == 0
+
+    reopened.save_batch([photo(path)], collector, {str(path): file_stamp(path)})
+    restored_again = DinoV3CropCollector()
+    assert len(reopened.restore([path], restored_again)) == 1
+    assert restored_again.image_digest(path) == hashlib.sha256(encoded).hexdigest()
 
 
 @pytest.mark.parametrize("invalidate", ["source", "model", "blob", "indices", "incomplete"])

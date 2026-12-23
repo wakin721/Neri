@@ -79,7 +79,8 @@ def test_learning_status_uses_frozen_summary_cache_without_reloading(tmp_path, m
     }
     manifest.write_text(json.dumps(payload), encoding="utf-8")
 
-    learning._frozen_summary.cache_clear()
+    from system.dinov3 import runtime as runtime_mod
+    runtime_mod.clear_frozen_summaries()
     load_calls = 0
 
     class FakeModel:
@@ -92,8 +93,6 @@ def test_learning_status_uses_frozen_summary_cache_without_reloading(tmp_path, m
         nonlocal load_calls
         load_calls += 1
         return FakeModel()
-
-    import system.dinov3.runtime as runtime_mod
 
     monkeypatch.setattr(runtime_mod, "load_manifest_checkpoint", fake_load)
     first = learning.learning_status(manifest, include_species=True)

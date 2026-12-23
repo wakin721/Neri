@@ -74,12 +74,6 @@ def test_rgb_digest_read_preserves_pixels_hash_and_review_bytes(tmp_path):
     source_bgr = _gradient_bgr()
     _write_png(path, source_bgr)
     collector = DinoV3CropCollector()
-    remembered = []
-    collector.review_prebuilder = SimpleNamespace(
-        remember_photo=lambda item, encoded, stamp: remembered.append(
-            (Path(item), encoded, stamp)
-        )
-    )
 
     image = read_image_with_digest(path, collector, color="rgb")
 
@@ -92,7 +86,7 @@ def test_rgb_digest_read_preserves_pixels_hash_and_review_bytes(tmp_path):
     stat = path.stat()
     stamp = (stat.st_size, stat.st_mtime_ns)
     assert collector.image_digest(path) == hashlib.sha256(encoded).hexdigest()
-    assert remembered == [(path, encoded, stamp)]
+    assert collector.pop_photo_source(path) == (encoded, stamp)
 
     bgr_collector = DinoV3CropCollector()
     np.testing.assert_array_equal(

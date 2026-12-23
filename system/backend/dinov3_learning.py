@@ -29,6 +29,7 @@ _WORKERS_LOCK = threading.Lock()
 _WORKERS = {}
 _CONTEXT = threading.local()
 _CALIBRATION_CHECKS = set()
+_NO_EXISTING_SAMPLE = object()
 _UNSPECIFIED = _UNKNOWN_FOLDED | {
     '未定', '未识别', '未确定', '无法识别', '不确定', '待定', '空片', '未知动物',
     'animal', 'vehicle', 'unidentified', 'none', 'null', '动物', '其他动物',
@@ -341,8 +342,17 @@ def _import_alias(conn,source,payload,target,current,descriptor):
         raise ValueError('旧模型包含缺少补图记录的已学样本，无法安全合并；原模型已保留。')
     current=shared.register_encoder(source,payload,target,current)
     previous={}
+    operations = conn.execute('SELECT * FROM operations WHERE model=? ORDER BY rowid', (alias,)).fetchall()
+    history = {}
+    for operation in operations:
+        if operation['previous'] is not None:
+            history.setdefault(operation['observation'], []).append(operation)
+    existing_by_id = {
+        item["observation"]: item
+        for item in _prefetch_samples(conn, key, [r["observation"] for r in rows], by_path=False)
+    }
     for row in rows:
-        existing=conn.execute('SELECT * FROM samples WHERE model=? AND observation=?',(key,row['observation'])).fetchone()
+        existing = existing_by_id.pop(row['observation'], None)
         if existing is not None:
             left,right=json.loads(existing['data']),json.loads(row['data'])
             fields=('file_path','bbox','species','size','mtime_ns')
@@ -359,8 +369,7 @@ def _import_alias(conn,source,payload,target,current,descriptor):
         data=json.loads(row['data'])
         committed=dict(row)
         if data.get('sample_id') in learned:
-            for operation in conn.execute('SELECT previous FROM operations WHERE model=? AND observation=? AND previous IS NOT NULL ORDER BY rowid DESC',
-                                          (alias,row['observation'])).fetchall():
+            for operation in reversed(history.get(row['observation'], ())):
                 candidate=json.loads(operation['previous'])
                 old_data=json.loads(candidate['data'])
                 if old_data.get('sample_id') in learned and old_data.get('species')==learned[old_data['sample_id']]:
@@ -371,7 +380,7 @@ def _import_alias(conn,source,payload,target,current,descriptor):
             data['species']=learned[data['sample_id']]
             conn.execute('INSERT OR REPLACE INTO shared_learning_committed VALUES(?,?,?,?,?)',
                          (key,row['observation'],json.dumps(data,ensure_ascii=False),committed['operation'],committed['feature']))
-    for row in conn.execute('SELECT * FROM operations WHERE model=? ORDER BY rowid',(alias,)).fetchall():
+    for row in operations:
         old=row['previous']
         if old is not None:
             value=json.loads(old)
@@ -489,17 +498,30 @@ def _is_fixed_dual_evidence(model_path):
         return False
 
 
-def stage_feedback(model_path, input_path, file_path, box, action, operation_id, *, connection=None, video=None):
+def stage_feedback(
+    model_path,
+    input_path,
+    file_path,
+    box,
+    action,
+    operation_id,
+    *,
+    connection=None,
+    video=None,
+    _prepared=False,
+    _existing=_NO_EXISTING_SAMPLE,
+    _model=None,
+):
     """Stage only an explicit per-box confirmation; repeated marks replace a row."""
     from system.dinov3.observation_support import _box_bbox, make_dinov3_observation_id
     from system.dinov3.context import camera_id_for_path
 
     from .video_learning import is_video, video_metadata
-    if not model_path or _is_fixed_dual_evidence(model_path):
+    if not model_path or (not _prepared and _is_fixed_dual_evidence(model_path)):
         return
     if is_video(file_path) or box.get("frame_index") is not None:
         # Older photo-only heads must not be given an entire movie as an image.
-        if not _key(model_path).startswith("candidate:"):
+        if not (_model or _key(model_path)).startswith("candidate:"):
             return
         if action in ("update", "correct", "geometry") and video is None:
             if not is_video(file_path):
@@ -508,7 +530,8 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
                 video = video_metadata(file_path, {}, box)
             except ValueError:
                 return
-    prepare_shared_learning(model_path,connection=connection)
+    if not _prepared:
+        prepare_shared_learning(model_path, connection=connection)
     file_path = Path(file_path).resolve()
     bbox = _box_bbox(box)
     observation = str(box.get("observation_id") or "")
@@ -539,13 +562,16 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
         data["track_id"] = str(box["track_id"])
     if video is not None:
         data.update(video)
-    model = _key(model_path)
+    model = _model or _key(model_path)
     if input_path and model.startswith("candidate:"):
         source = Path(input_path).resolve()
         data["input_path"] = str(source.parent if source == file_path else source)
     with (nullcontext(connection) if connection is not None else _write_lock()) as conn:
-        old = conn.execute("SELECT * FROM samples WHERE model=? AND observation=?",
-                           (model, observation)).fetchone()
+        if _existing is _NO_EXISTING_SAMPLE:
+            old = conn.execute("SELECT * FROM samples WHERE model=? AND observation=?",
+                               (model, observation)).fetchone()
+        else:
+            old = None if _existing is None else _existing
         if action == "geometry":
             if old is None:
                 return
@@ -582,18 +608,32 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
             conn.execute("INSERT OR REPLACE INTO samples(model,observation,data,operation,applied,feature) VALUES(?,?,?,?,0,?)",
                          (model, observation, json.dumps(data, ensure_ascii=False), operation_id, feature))
             return
+        old_data = json.loads(old["data"]) if old is not None else None
+        if old_data is not None and old_data.get("frame_index") is not None:
+            # A withdrawal retains the old feature, so it must keep its frame identity.
+            if not eligible:
+                for key in ("frame_index", "timestamp", "track_id", "video_mode", "sequence"):
+                    if key in old_data:
+                        data[key] = old_data[key]
+                    else:
+                        data.pop(key, None)
+            elif data.get("frame_index") == old_data["frame_index"] and "timestamp" in old_data:
+                data.setdefault("timestamp", old_data["timestamp"])
         feature = old["feature"] if old is not None else None
         if old is not None and old["applied"]:
-            old_data = json.loads(old["data"])
+            # A metadata-only correction must not be swallowed by the
+            # idempotent early return. The cached feature can still be reused
+            # because the crop identity below is unchanged.
             if (eligible and old_data["species"] == species and old_data["mtime_ns"] == stat.st_mtime_ns
                     and old_data.get("frame_index") == data.get("frame_index")
                     and old_data.get("sequence") == data.get("sequence")
-                    and old_data["bbox"] == bbox and old_data["size"] == stat.st_size):
+                    and old_data["bbox"] == bbox and old_data["size"] == stat.st_size
+                    and all(old_data.get(key) == data.get(key)
+                            for key in ("timestamp", "track_id", "video_mode"))):
                 return
             if feature is None:
                 raise ValueError("该检测框属于旧版学习记录，缺少可撤回特征，请重新导出模型后修改训练标签。")
         if old is not None:
-            old_data = json.loads(old["data"])
             if eligible and (old_data["mtime_ns"] != stat.st_mtime_ns or old_data["bbox"] != bbox
                              or old_data.get("frame_index") != data.get("frame_index")
                              or old_data.get("size") != stat.st_size or old_data.get("file_path") != str(file_path)):
@@ -617,6 +657,70 @@ def stage_feedback(model_path, input_path, file_path, box, action, operation_id,
                          (model, observation, json.dumps(data, ensure_ascii=False), operation_id, feature))
         else:
             conn.execute("DELETE FROM samples WHERE model=? AND observation=?", (model, observation))
+
+
+_SAMPLES_BY_OBSERVATION = (
+    "SELECT s.* FROM json_each(?) AS wanted CROSS JOIN samples AS s "
+    "ON s.model=? AND s.observation=wanted.value"
+)
+_SAMPLES_BY_PATH = (
+    "SELECT s.* FROM json_each(?) AS wanted CROSS JOIN samples AS s "
+    "ON s.model=? AND json_extract(s.data,'$.file_path')=wanted.value "
+    "ORDER BY s.observation"
+)
+
+
+def _prefetch_samples(connection, model, keys, *, by_path):
+    """Read the requested rows under the caller's existing transaction."""
+    if not keys:
+        return []
+    query = _SAMPLES_BY_PATH if by_path else _SAMPLES_BY_OBSERVATION
+    return connection.execute(query, (json.dumps(sorted(keys), ensure_ascii=False), model)).fetchall()
+
+
+def stage_feedback_batch(model_path, input_path, entries, operation_id, *, connection):
+    """Stage validated boxes with one model preparation and one sample prefetch."""
+    if not entries or not model_path or _is_fixed_dual_evidence(model_path):
+        return 0
+    from .video_learning import is_video
+
+    model = _key(model_path)
+    candidate = model.startswith("candidate:")
+    actionable = []
+    for path, box, action, video in entries:
+        if is_video(path) or box.get("frame_index") is not None:
+            if not candidate:
+                continue
+        actionable.append((path, box, action, video))
+    if not actionable:
+        return 0
+
+    prepare_shared_learning(model_path, connection=connection)
+    observations = [
+        str(box.get("observation_id") or "")
+        for _path, box, _action, _video in actionable
+    ]
+    unique = {observation for observation in observations if observation}
+    rows = _prefetch_samples(connection, model, unique, by_path=False)
+    existing = {row["observation"]: row for row in rows}
+    occurrences = Counter(observations)
+    for path, box, action, video in actionable:
+        observation = str(box.get("observation_id") or "")
+        old = existing.get(observation) if occurrences[observation] == 1 else _NO_EXISTING_SAMPLE
+        stage_feedback(
+            model_path,
+            input_path,
+            path,
+            box,
+            action,
+            operation_id,
+            connection=connection,
+            video=video,
+            _prepared=True,
+            _existing=old,
+            _model=model,
+        )
+    return len(actionable)
 
 
 def revert_staged_feedback(model_path, operation_id, *, connection=None):
@@ -646,24 +750,42 @@ def revert_staged_feedback(model_path, operation_id, *, connection=None):
         conn.execute("DELETE FROM operations WHERE model=? AND operation=?", (_key(model_path), operation_id))
 
 
-def reconcile_image_samples(model_path, input_path, file_path, observation_ids, operation_id, *, connection):
-    """Withdraw this image's old crops if re-detection removed or replaced them."""
-    source = str(Path(file_path).resolve())
-    prepare_shared_learning(model_path,connection=connection)
-    rows = connection.execute(
-        "SELECT observation,data FROM samples WHERE model=? AND json_extract(data,'$.file_path')=?",
-        (_key(model_path), source),
-    ).fetchall()
+def reconcile_image_samples_batch(model_path, input_path, image_observations, operation_id, *, connection):
+    """Withdraw stale crops for many files using one indexed prefetch."""
+    if not image_observations or not model_path or _is_fixed_dual_evidence(model_path):
+        return 0
+    wanted = {}
+    for raw_path, observation_ids in image_observations.items():
+        source = str(Path(raw_path).resolve())
+        wanted.setdefault(source, set()).update(observation_ids or ())
+    if not wanted:
+        return 0
+    prepare_shared_learning(model_path, connection=connection)
+    model = _key(model_path)
+    rows = _prefetch_samples(connection, model, wanted, by_path=True)
     withdrawn = 0
     for row in rows:
         old = json.loads(row["data"])
+        observation_ids = wanted.get(old.get("file_path"), ())
         if row["observation"] in observation_ids or not old.get("species"):
             continue
-        stage_feedback(model_path, input_path, file_path,
+        stage_feedback(model_path, input_path, old["file_path"],
                        {"observation_id": row["observation"], "边界框": old["bbox"], "物种": old["species"], "learning_eligible": False},
-                       "unverified", operation_id, connection=connection)
+                       "unverified", operation_id, connection=connection,
+                       _prepared=True, _existing=row, _model=model)
         withdrawn += 1
     return withdrawn
+
+
+def reconcile_image_samples(model_path, input_path, file_path, observation_ids, operation_id, *, connection):
+    """Withdraw this image's old crops if re-detection removed or replaced them."""
+    return reconcile_image_samples_batch(
+        model_path,
+        input_path,
+        {file_path: observation_ids},
+        operation_id,
+        connection=connection,
+    )
 
 
 def _load_model(path):
@@ -720,6 +842,12 @@ def _calibration(manifest, payload):
     return _read_calibration(path, payload["encoder_sha256"])
 
 
+def _calibration_stamp(calibration, payload):
+    from system.dinov3.encoder import asset_version
+
+    return str(calibration), asset_version(calibration), payload.get("calibration_sha256")
+
+
 def _recalibrate(model, data):
     from system.dinov3.context import FastCausalHistoryIndex, adapt_with_history
 
@@ -736,7 +864,7 @@ def _recalibrate(model, data):
 
 
 @lru_cache(maxsize=16)
-def _read_original_classes(path, digest, mtime_ns, size):
+def _read_original_classes(path, digest, version):
     """Cache the verified class list for an immutable base checkpoint."""
     from system.dinov3.encoder import sha256
 
@@ -750,6 +878,7 @@ def _read_original_classes(path, digest, mtime_ns, size):
 
 
 def _original_classes(manifest, payload, info):
+    from system.dinov3.encoder import asset_version
     from system.dinov3.runtime import resolve_manifest_asset
 
     metadata = info.get("metadata", {})
@@ -762,24 +891,16 @@ def _original_classes(manifest, payload, info):
         path = resolve_manifest_asset(manifest, base["checkpoint"])
         if base["checkpoint"] == payload["checkpoint"] and base["sha256"] == payload["checkpoint_sha256"]:
             return None if metadata.get("human_learning_samples") else info["classes"]
-        stat = path.stat()
-        return _read_original_classes(path, base["sha256"], stat.st_mtime_ns, stat.st_size)
+        version = asset_version(path)
+        return _read_original_classes(path, base["sha256"], version)
     except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile):
         # Older/moved deployments can retain learned counts without the original head.
         return None
 
 
-@lru_cache(maxsize=8)
-def _frozen_summary(manifest, serialized, mtime_ns, size):
-    # Polling the settings panel must not repeatedly build screened camera banks.
-    from system.dinov3.runtime import load_manifest_checkpoint
-    model = load_manifest_checkpoint(manifest, json.loads(serialized))
-    return (tuple(model.classes.tolist()), model.threshold, model.inference_recipe,
-            getattr(model, "screened", None) is not None)
-
-
 def learning_status(model_path, include_species=False):
     from . import tgef_adaptation
+    from system.dinov3.runtime import verified_frozen_summary
     from system.dinov3.dual_evidence import FROZEN_RECIPES, RECIPE
     from system.dinov3.runtime import read_manifest, resolve_manifest_asset
 
@@ -787,9 +908,9 @@ def learning_status(model_path, include_species=False):
     payload = read_manifest(manifest)
     frozen = payload.get("inference_recipe") in FROZEN_RECIPES
     if frozen:
-        stat = resolve_manifest_asset(manifest, payload["checkpoint"]).stat()
-        names, threshold, recipe, screened = _frozen_summary(
-            manifest, json.dumps(payload, sort_keys=True), stat.st_mtime_ns, stat.st_size)
+        summary = verified_frozen_summary(manifest, payload)
+        names, threshold = summary.classes, summary.threshold
+        recipe, screened = summary.recipe, summary.screened
         label = "C1" if recipe == RECIPE else "TGEF"
         classes = list(names)
         details = dict(original_species=classes, current_species=classes) if include_species else {}
@@ -844,8 +965,7 @@ def learning_status(model_path, include_species=False):
             raise ValueError("当前模型缺少完整校准数据，请在设置中导入后自动继续学习。")
         else:
             calibration = resolve_manifest_asset(manifest, payload.get("calibration"))
-            stat = calibration.stat()
-            stamp = (str(calibration), stat.st_mtime_ns, stat.st_size, payload.get("calibration_sha256"))
+            stamp = _calibration_stamp(calibration, payload)
             if stamp not in _CALIBRATION_CHECKS:
                 _calibration(manifest, payload)
                 _CALIBRATION_CHECKS.add(stamp)

@@ -664,6 +664,7 @@ class DinoVideoDetectionOverlay extends StatelessWidget {
 
 class _MediaKitVideoBackend implements ValidationVideoBackend {
   _MediaKitVideoBackend() {
+    MediaKit.ensureInitialized();
     _player = Player();
     _controller = VideoController(_player);
   }
@@ -850,8 +851,9 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
     if (identical(focus, _lastFocus) ||
         focus.path != widget.path ||
         !_session.isOpened ||
-        !_session.isVisible)
+        !_session.isVisible) {
       return;
+    }
     final target = _focusTime(focus.box);
     if (target == null) return;
     _lastFocus = focus;
@@ -859,15 +861,17 @@ class _ValidationVideoPlayerState extends State<ValidationVideoPlayer> {
       if (!mounted ||
           !identical(widget.scoreFocus, focus) ||
           !widget.showDetections ||
-          !_session.isVisible)
+          !_session.isVisible) {
         return;
+      }
       if (_session.playIntent) await _session.togglePlayPause();
       if (!mounted ||
           !identical(widget.scoreFocus, focus) ||
           widget.path != focus.path ||
           !widget.showDetections ||
-          !_session.isVisible)
+          !_session.isVisible) {
         return;
+      }
       await _session.seek(target);
     });
   }

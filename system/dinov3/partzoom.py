@@ -257,13 +257,12 @@ class PartZoomHead:
                         dtype=torch.float16,
                         enabled=self.use_fp16,
                     ):
-                        _, embedding, _ = net.encode(tensor)
-                        _, scores, _ = net.score(embedding, visible)
+                        scores = net.infer_logits(tensor, visible)
                     scores = scores.float()
-                    learned += scores.cpu().numpy() / len(self.nets)
-                    confidence += (
-                        scores.max(1).values / net.scale.clamp(4, 32)
-                    ).cpu().numpy() / len(self.nets)
+                    conf = scores.max(1).values / net.scale.clamp(4, 32)
+                    output = torch.cat((scores, conf[:, None]), dim=1).cpu().numpy()
+                    learned += output[:, :-1] / len(self.nets)
+                    confidence += output[:, -1] / len(self.nets)
         return .5*row_zscore(logits)+.5*row_zscore(learned), self.geometry_scores(x,vis), confidence
 
     def fusion_detailed(self, x, vis, old_logits, old_score, is_dark=None):

@@ -1,14 +1,18 @@
 import io
 import hashlib
 import json
+import multiprocessing
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from PIL import Image
 
-from server.training_broker.app import Broker, BrokerConfig, BrokerError, Submission
+from server.training_broker.app import Broker, BrokerConfig, BrokerError, OpenListDrive, Submission
 
 
 class MemoryDrive:
@@ -39,6 +43,13 @@ class MemoryDrive:
         for target in response['targets']:
             path, size = self.sessions[target['upload_url']]
             self.files[path] = size
+
+
+def hold_sample_lock(config, sample_id, ready, release):
+    broker = Broker(config, MemoryDrive())
+    with broker._sample_lock(sample_id):
+        ready.set()
+        release.wait(20)
 
 
 class BrokerTests(unittest.TestCase):
@@ -259,6 +270,71 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(all('b' * 32 in p for p in self.drive.files))
         self.broker.delete('a' * 32, self.secret, 'client1')
 
+    def test_unrelated_sample_finishes_while_drive_session_is_blocked(self):
+        first = self.submission()
+        second = self.submission(sample_id='b' * 32)
+        entered = threading.Event()
+        release = threading.Event()
+        create_session = self.drive.create_session
+
+        def delayed(path, size):
+            if first.sample_id in path:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError('first drive session was not released')
+            return create_session(path, size)
+
+        peer = Broker(self.config, self.drive, clock=lambda: self.now)
+        with patch.object(self.drive, 'create_session', side_effect=delayed), ThreadPoolExecutor(2) as executor:
+            one = executor.submit(self.broker.create, first, 'client1')
+            try:
+                self.assertTrue(entered.wait(5))
+                two = executor.submit(peer.create, second, 'client2')
+                self.assertEqual(two.result(timeout=5)['sample_id'], second.sample_id)
+                self.assertFalse(one.done())
+            finally:
+                release.set()
+            self.assertEqual(len(one.result(timeout=5)['targets']), 3)
+
+    def test_cleanup_skips_sample_locked_by_another_process(self):
+        busy = self.submission()
+        idle = self.submission(sample_id='b' * 32)
+        self.drive.upload_all(self.broker.create(busy, 'client1'))
+        self.drive.upload_all(self.broker.create(idle, 'client1'))
+        self.now += 1201
+
+        context = multiprocessing.get_context('spawn')
+        ready, release = context.Event(), context.Event()
+        worker = context.Process(target=hold_sample_lock, args=(self.config, busy.sample_id, ready, release))
+        worker.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            with self.assertRaises(BlockingIOError):
+                with self.broker._sample_lock(busy.sample_id, blocking=False):
+                    self.fail('the other process still holds this lock')
+            self.broker.cleanup()
+            self.assertEqual(len(self.drive.files), 3)
+            self.assertTrue(all(busy.sample_id in path for path in self.drive.files))
+        finally:
+            release.set()
+            worker.join(10)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+        self.assertEqual(worker.exitcode, 0)
+        self.broker.cleanup()
+        self.assertFalse(self.drive.files)
+
+    def test_drive_mkdir_accepts_directory_created_concurrently(self):
+        drive = OpenListDrive(self.config)
+        failure = BrokerError(502, 'drive_operation_failed')
+        with patch.object(drive, '_call', side_effect=failure):
+            with patch.object(drive, 'stat', side_effect=[None, {'is_dir': True}]):
+                drive.mkdir('/root/species')
+            with patch.object(drive, 'stat', side_effect=[None, {'is_dir': False}]):
+                with self.assertRaises(BrokerError):
+                    drive.mkdir('/root/species')
+
     def test_daily_byte_budget_and_per_minute_limit_persist(self):
         one_submission = len(self.photo) + 24 + 16
         self.config.daily_ip_bytes = one_submission + 10
@@ -321,6 +397,43 @@ class BrokerTests(unittest.TestCase):
         self.assertFalse(old_paths & set(self.drive.files))
         self.broker.delete('a' * 32, self.secret, 'client1')
         self.assertFalse(self.drive.files)
+
+    def test_partial_session_failure_persists_urls_for_cancel_after_restart(self):
+        submission = self.submission(species=[f'物种{index}' for index in range(8)])
+        create_session = self.drive.create_session
+        created_urls = []
+
+        def fail_after_three(path, size):
+            if len(created_urls) == 3:
+                raise BrokerError(502, 'drive_unavailable')
+            result = create_session(path, size)
+            created_urls.append(result['upload_url'])
+            return result
+
+        with patch.object(self.drive, 'create_session', side_effect=fail_after_three):
+            with self.assertRaises(BrokerError) as error:
+                self.broker.create(submission, 'client1')
+        self.assertEqual(error.exception.status, 502)
+        self.assertEqual(len(created_urls), 3)
+
+        with self.broker.db() as db:
+            row = db.execute(
+                'SELECT targets FROM revisions WHERE id=? AND rev=?',
+                (submission.sample_id, submission.revision),
+            ).fetchone()
+        targets = json.loads(row['targets'])
+        persisted = {target['remote_url'] for target in targets if target.get('remote_url')}
+        self.assertEqual(persisted, set(created_urls))
+
+        token = targets[0]['token']
+        self.broker = Broker(self.config, self.drive, clock=lambda: self.now)
+        self.assertEqual(self.broker.cancel_upload(token, 'client1')['status'], 'cancelled')
+        self.assertEqual(set(self.drive.cancelled), set(created_urls))
+        with self.broker.db() as db:
+            self.assertIsNone(db.execute(
+                'SELECT 1 FROM revisions WHERE id=? AND rev=?',
+                (submission.sample_id, submission.revision),
+            ).fetchone())
 
 
 if __name__ == '__main__':

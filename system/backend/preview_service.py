@@ -11,7 +11,6 @@ from .job_manager import (
     _build_fast_metadata_item,
     _build_metadata_item,
     _candidate_detection_dbs_for_roots,
-    _load_detection_data_for_path,
     _load_detection_index as _load_full_detection_index,
     _load_validation_index as _load_full_validation_index,
     _resolve_supported_inputs,

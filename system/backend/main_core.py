@@ -211,7 +211,11 @@ def _exit_with_simulated_crash(delay: float) -> None:
 
 _SETTINGS_WRITE_LOCK = threading.Lock()
 _GPU_PROBE_LOCK = threading.Lock()
-_GPU_PROBE_CACHE: dict[str, object] | None = None
+_SETTINGS_CATALOG_LOCK = threading.Lock()
+_GPU_PROBE_TTL_SECONDS = 5.0
+_GPU_PROBE_CACHE: tuple[float, bool, bool, str | None] | None = None
+_SETTINGS_CATALOG_CACHE: tuple[list[ModelInfo], list[ModelInfo]] | None = None
+_LAST_COMPATIBILITY: tuple[str | None, frozenset[str]] | None = None
 _PREFERENCE_ONLY_SETTINGS_KEYS = frozenset({
     "quick_mark_list",
     "quick_mark_usage_counts",
@@ -233,13 +237,53 @@ _PREFERENCE_ONLY_SETTINGS_KEYS = frozenset({
 
 
 def clear_gpu_probe_cache() -> None:
-    global _GPU_PROBE_CACHE
+    global _GPU_PROBE_CACHE, _LAST_COMPATIBILITY
     with _GPU_PROBE_LOCK:
         _GPU_PROBE_CACHE = None
+        _LAST_COMPATIBILITY = None
 
 
+def _settings_gpu_probe(*, reuse_last=False) -> tuple[bool, bool, str | None]:
+    from system.dinov3 import tensorrt_encoder
+
+    global _GPU_PROBE_CACHE
+    if reuse_last:
+        # Read the immutable snapshot without queuing behind a slow CUDA
+        # initialization. A preference response never owns hardware state.
+        cached = _GPU_PROBE_CACHE
+        return cached[1:] if cached is not None else (False, False, None)
+    with _GPU_PROBE_LOCK:
+        if _GPU_PROBE_CACHE is not None:
+            expires_at, gpu, nvidia, encoder_weights = _GPU_PROBE_CACHE
+            if time.monotonic() < expires_at:
+                return gpu, nvidia, encoder_weights
+
+        gpu = detect_gpu_available()
+        nvidia = gpu and acceleration.trt.nvidia_available()
+        encoder_weights = tensorrt_encoder.available_weights() if nvidia else None
+        _GPU_PROBE_CACHE = (
+            time.monotonic() + _GPU_PROBE_TTL_SECONDS, gpu, nvidia, encoder_weights,
+        )
+        return gpu, nvidia, encoder_weights
 
 
+def _settings_model_catalog(
+    *, reuse_catalog: bool,
+) -> tuple[list[ModelInfo], list[ModelInfo]]:
+    global _SETTINGS_CATALOG_CACHE
+    cached = _SETTINGS_CATALOG_CACHE if reuse_catalog else None
+    if cached is None:
+        with _SETTINGS_CATALOG_LOCK:
+            cached = _SETTINGS_CATALOG_CACHE if reuse_catalog else None
+            if cached is None:
+                cached = (list_available_models(), list_available_classification_models())
+                _SETTINGS_CATALOG_CACHE = cached
+    detectors, classifiers = cached
+    # Settings responses annotate model compatibility for the current probe.
+    return (
+        [model.model_copy() for model in detectors],
+        [model.model_copy() for model in classifiers],
+    )
 
 
 @app.get("/api/settings", response_model=SettingsResponse)
@@ -251,9 +295,9 @@ def settings(probe_gpu: bool = True) -> SettingsResponse:
 def _build_settings_response(
     probe_gpu: bool = True,
     *,
-    reuse_cached_gpu_probe: bool = False,
+    reuse_catalog: bool = False,
 ) -> SettingsResponse:
-
+    global _LAST_COMPATIBILITY
     stored_settings = settings_manager.load_settings() or {}
     mode = acceleration.mode_of(stored_settings)
     stored_settings["model_acceleration"] = mode
@@ -283,8 +327,9 @@ def _build_settings_response(
     }
     if "quick_mark_usage_counts" not in stored_settings and quick_mark_counts:
         stored_settings["quick_mark_usage_counts"] = quick_mark_counts
-    available_models = list_available_models()
-    available_classification_models = list_available_classification_models()
+    available_models, available_classification_models = _settings_model_catalog(
+        reuse_catalog=reuse_catalog,
+    )
     has_saved_model = "selected_model" in stored_settings
     has_saved_classification = any(key in stored_settings for key in (
         "selected_classification_model", "selected_cls_model"))
@@ -363,38 +408,34 @@ def _build_settings_response(
     ):
         stored_settings["selected_classification_model"] = selected_classification_model
 
-    global _GPU_PROBE_CACHE
     from system.dinov3 import tensorrt_encoder
-    cached_probe = None
-    if reuse_cached_gpu_probe:
-        with _GPU_PROBE_LOCK:
-            cached_probe = _GPU_PROBE_CACHE
-    if cached_probe is not None:
-        gpu = bool(cached_probe["gpu"])
-        nvidia = bool(cached_probe["nvidia"])
-        encoder_weights = cached_probe["encoder_weights"]
-    elif probe_gpu:
-        gpu = detect_gpu_available()
-        nvidia = gpu and acceleration.trt.nvidia_available()
-        encoder_weights = tensorrt_encoder.available_weights() if nvidia else None
-        with _GPU_PROBE_LOCK:
-            _GPU_PROBE_CACHE = {
-                "gpu": gpu,
-                "nvidia": nvidia,
-                "encoder_weights": encoder_weights,
-            }
+    if probe_gpu:
+        gpu, nvidia, encoder_weights = _settings_gpu_probe(reuse_last=reuse_catalog)
     else:
         gpu = False
         nvidia = False
         encoder_weights = None
-    profile_weights = encoder_weights if probe_gpu else tensorrt_encoder.profile_weights()
-    if profile_weights:
+    if reuse_catalog:
+        # compatible_detector can itself initialize CUDA and read engine files.
+        engine_path, compatible = _LAST_COMPATIBILITY or (None, frozenset())
         for model in available_classification_models:
-            model.tensorrt_encoder_compatible = tensorrt_encoder.compatible_model(model, profile_weights)
-    engine_path = (
-        acceleration.trt.compatible_detector(available_models, selected_model)
-        if nvidia and not missing_yolo else None
-    )
+            model.tensorrt_encoder_compatible = model.path in compatible
+    else:
+        profile_weights = encoder_weights if probe_gpu else tensorrt_encoder.profile_weights()
+        if profile_weights:
+            for model in available_classification_models:
+                model.tensorrt_encoder_compatible = tensorrt_encoder.compatible_model(model, profile_weights)
+        engine_path = (
+            acceleration.trt.compatible_detector(available_models, selected_model)
+            if nvidia and not missing_yolo else None
+        )
+        if probe_gpu:
+            compatible = frozenset(
+                model.path for model in available_classification_models
+                if model.tensorrt_encoder_compatible
+            )
+            with _GPU_PROBE_LOCK:
+                _LAST_COMPATIBILITY = (engine_path, compatible)
     if selected_model or not has_saved_model:
         selected_model = acceleration.detector_for(
             mode, selected_model, available_models, engine_path,
@@ -415,6 +456,7 @@ def _build_settings_response(
         species_types=load_species_types(),
         # The first screen must not import PyTorch just to display settings.
         # The client requests the full GPU status after the shell is ready.
+        gpu_probe_fresh=probe_gpu and not reuse_catalog,
         gpu_available=gpu,
         nvidia_gpu_available=nvidia,
         tensorrt_available=bool(engine_path),
@@ -475,16 +517,10 @@ def update_settings(request: SettingsUpdateRequest) -> SettingsResponse:
                 if isinstance(value, (int, float)):
                     quick_mark_settings[str(key)] = int(value)
         settings_manager.save_quick_mark_species(quick_mark_settings)
-    if not effective_changed_keys or effective_changed_keys <= _PREFERENCE_ONLY_SETTINGS_KEYS:
-        with _GPU_PROBE_LOCK:
-            has_cached_probe = _GPU_PROBE_CACHE is not None
-        if has_cached_probe:
-            return _build_settings_response(
-                probe_gpu=True,
-                reuse_cached_gpu_probe=True,
-            )
-    clear_gpu_probe_cache()
-    return settings()
+    reuse_catalog = effective_changed_keys <= _PREFERENCE_ONLY_SETTINGS_KEYS
+    if not reuse_catalog:
+        clear_gpu_probe_cache()
+    return _build_settings_response(reuse_catalog=reuse_catalog)
 
 
 def _missing_job_pytorch_dependencies(request: CreateJobRequest) -> list[str]:
@@ -684,8 +720,8 @@ def export_validation(request: ValidationExportRequest) -> ValidationExportRespo
 
 
 @app.get("/api/jobs", response_model=list[JobSummary])
-def list_jobs(include_results: bool = Query(True)) -> list[JobSummary]:
-    """List all jobs known to this backend process."""
+def list_jobs(include_results: bool = False) -> list[JobSummary]:
+    """List job summaries, optionally including each job's media results."""
 
     return job_manager.list_jobs(include_results=include_results)
 

@@ -194,14 +194,31 @@ Map<dynamic, dynamic>? findRawDinoBox(
   return null;
 }
 
+final Expando<_PersistedClusterResolution> _persistedClusterCache =
+    Expando<_PersistedClusterResolution>('persisted-rejection-clusters');
 
+class _PersistedClusterResolution {
+  const _PersistedClusterResolution(this.item, this.cluster);
 
+  final DetectionItem item;
+  final RejectionCluster? cluster;
+}
+
+/// Resolves the persisted cluster for a box once per item/box lifetime.
+///
+/// Embedded maps avoid the raw-box lookup entirely. Raw fallback lookups are
+/// also cached, including misses, while [Expando] keeps items weakly reachable.
 RejectionCluster? persistedRejectionCluster(
   DetectionItem item,
   DetectionBox box,
 ) {
-  var data = box.rejectionCluster;
-  if (data.isEmpty) {
+  final cached = _persistedClusterCache[box];
+  if (cached != null && identical(cached.item, item)) return cached.cluster;
+
+  Map<dynamic, dynamic>? data;
+  if (box.rejectionCluster.isNotEmpty) {
+    data = box.rejectionCluster;
+  } else {
     var boxIndex = item.detectionBoxes.indexWhere(
       (candidate) => identical(candidate, box),
     );
@@ -215,9 +232,16 @@ RejectionCluster? persistedRejectionCluster(
     }
     final raw = findRawDinoBox(box, boxIndex, item.detectionData['检测框']);
     final saved = raw?['rejection_cluster'];
-    if (saved is Map) data = Map<String, dynamic>.from(saved);
+    if (saved is Map && saved.isNotEmpty) data = saved;
   }
-  return data.isEmpty ? null : RejectionCluster.fromJson(data);
+
+  final cluster = data == null
+      ? null
+      : RejectionCluster.fromJson(
+          data is Map<String, dynamic> ? data : Map<String, dynamic>.from(data),
+        );
+  _persistedClusterCache[box] = _PersistedClusterResolution(item, cluster);
+  return cluster;
 }
 
 bool isDinoDecision(DetectionBox box) =>

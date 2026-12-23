@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from system.model_sync.catalog import discover_models, resolve_saved_model_path
 from system.model_sync.layout import get_model_layout
@@ -62,7 +63,17 @@ class ModelCatalogTests(unittest.TestCase):
                 encoding='utf-8',
             )
 
-            models = discover_models(layout, 'cls')
+            read_text = Path.read_text
+            manifest_reads = []
+
+            def record_read(path, *args, **kwargs):
+                if path == manifest:
+                    manifest_reads.append(path)
+                return read_text(path, *args, **kwargs)
+
+            with patch.object(Path, 'read_text', record_read):
+                models = discover_models(layout, 'cls')
+            self.assertEqual(manifest_reads, [manifest])
             self.assertEqual(len(models), 1)
             self.assertEqual(models[0].name, 'Neri1.2preview·LiteRT')
             self.assertEqual(models[0].source, 'bundled')
@@ -74,6 +85,17 @@ class ModelCatalogTests(unittest.TestCase):
             self.assertEqual(resolve_saved_model_path('Neri1.2preview-litert.neri.json', models), expected)
             self.assertEqual(resolve_saved_model_path('Neri1.2preview（LiteRT FP32 CPU）', models), expected)
             self.assertEqual(resolve_saved_model_path('Neri1.2preview·LiteRT', models), expected)
+
+    def test_invalid_dinov3_manifest_keeps_referenced_assets_out_of_yolo_catalog(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            layout = get_model_layout(Path(temp_dir) / 'res')
+            for name in ('head.pt', 'encoder.pt', 'ordinary.pt'):
+                (layout.cls_user / name).write_bytes(b'fixture')
+            (layout.cls_user / 'invalid.neri.json').write_text(json.dumps({
+                'backend': 'dinov3', 'checkpoint': 'head.pt', 'encoder_weights': 'encoder.pt',
+            }), encoding='utf-8')
+
+            self.assertEqual([model.name for model in discover_models(layout, 'cls')], ['ordinary.pt'])
 
     def test_discovers_duplicate_names_from_user_and_sync(self):
         with tempfile.TemporaryDirectory() as temp_dir:

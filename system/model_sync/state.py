@@ -11,6 +11,13 @@ class VerifiedFileState:
     size: int
     mtime_ns: int
     sha256: str
+    device: int | None = None
+    file_id: int | None = None
+    change_ns: int | None = None
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result, sha256: str) -> VerifiedFileState:
+        return cls(info.st_size, info.st_mtime_ns, sha256, info.st_dev, info.st_ino, info.st_ctime_ns)
 
 
 @dataclass(frozen=True)
@@ -31,6 +38,9 @@ def load_state(path: Path) -> SyncState:
                 size=int(value['size']),
                 mtime_ns=int(value['mtime_ns']),
                 sha256=str(value['sha256']),
+                device=value.get('device'),
+                file_id=value.get('file_id'),
+                change_ns=value.get('change_ns'),
             )
             for key, value in dict(raw.get('files') or {}).items()
         }

@@ -670,11 +670,13 @@ void main() {
         ),
       );
       await settleFrames(tester);
-      expect(selectedBucketTitle(tester), '人员、家羊、噪声');
+      expect(selectedBucketTitle(tester), '人员');
       expect(
         (selectedBucketTile(tester).subtitle! as Text).data,
         '2 组 / 6 个文件',
       );
+      expect(find.text('家羊'), findsOneWidget);
+      expect(find.text('噪声'), findsOneWidget);
       expect(find.textContaining('人员、人员'), findsNothing);
       expect(tester.takeException(), isNull);
     },
@@ -1435,9 +1437,9 @@ void main() {
       ),
     );
     await settleFrames(tester);
-    await tapBucket(tester, '中亚兔、噪声');
+    await tapBucket(tester, '噪声');
 
-    expect(selectedBucketTitle(tester), '中亚兔、噪声');
+    expect(selectedBucketTitle(tester), '噪声');
     expect(isSelectedBucketValidated(tester), isFalse);
     expect(
       tester
@@ -1476,9 +1478,9 @@ void main() {
       ),
     );
     await settleFrames(tester);
-    await tapBucket(tester, '中亚兔、噪声');
+    await tapBucket(tester, '噪声');
 
-    expect(selectedBucketTitle(tester), '中亚兔、噪声');
+    expect(selectedBucketTitle(tester), '噪声');
     expect(isSelectedBucketValidated(tester), isTrue);
     expect(
       tester

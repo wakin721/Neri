@@ -35,7 +35,9 @@ def _repo_root() -> Path:
 
 
 def _has_git_dir(root: Path) -> bool:
-    return any((parent / ".git").exists() for parent in (root, *root.parents))
+    # A portable installation can live inside an unrelated checkout. Only
+    # the application's own checkout (including a worktree file) is relevant.
+    return (root / ".git").exists()
 
 
 @lru_cache(maxsize=8)

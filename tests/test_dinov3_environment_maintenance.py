@@ -14,7 +14,7 @@ import pytest
 
 def _prepare_worker_paths(tmp_path, monkeypatch):
     from system.backend import dinov3_maintenance as worker
-    from system.backend import maintenance
+    from system.backend import maintenance, tensorrt_setup
 
     monkeypatch.setattr(maintenance, "project_root", lambda: tmp_path)
     monkeypatch.setattr(
@@ -30,6 +30,7 @@ def _prepare_worker_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(maintenance, "_wait_for_process_exit", lambda _pid: None)
     monkeypatch.setattr(maintenance, "_wait_for_port_release", lambda: None)
     monkeypatch.setattr(maintenance, "_start_backend", lambda: None)
+    monkeypatch.setattr(tensorrt_setup, "prepare", lambda *_args: ([], []))
     return worker, maintenance
 
 
@@ -238,6 +239,11 @@ def test_yolo_dependency_install_runs_only_when_ultralytics_missing(
         lambda *args, **kwargs: installs.append((args, kwargs)),
     )
     monkeypatch.setattr(worker.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(
+        worker.importlib.metadata,
+        "version",
+        lambda _name: worker._tensorrt_video._ULTRALYTICS,
+    )
     worker._ensure_yolo_python_dependencies("official")
     assert installs == []
 
@@ -247,7 +253,7 @@ def test_yolo_dependency_install_runs_only_when_ultralytics_missing(
     assert status_updates == [
         {
             "state": "running",
-            "message": "正在补齐 YOLO 探测所需的 ultralytics 运行依赖...",
+            "message": f"正在补齐 YOLO 探测所需的 ultralytics=={worker._tensorrt_video._ULTRALYTICS} 运行依赖...",
             "progress": 50,
         }
     ]

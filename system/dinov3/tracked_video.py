@@ -18,7 +18,7 @@ from system.host_memory import host_memory
 
 from .detection_categories import category_from_label, detector_category_box
 from .dual_evidence import TGEF_RECIPE, crop_sharpness
-from .job_cache import file_stamp
+from system.media_identity import file_identity
 from .observation_support import make_dinov3_observation_id
 from .tensorrt_video import EngineError, disable_engine, encoder_metadata, video_engine
 
@@ -32,6 +32,57 @@ class _Point:
     category: str
     bbox: tuple[float, float, float, float]
     confidence: float
+
+
+@dataclass(frozen=True, slots=True)
+class _UnconfirmedDetection:
+    frame: int
+    category: str
+    bbox: tuple[float, float, float, float]
+    confidence: float
+
+
+def _flatten_values(value):
+    if hasattr(value, "detach"):
+        value = value.detach()
+    cpu = getattr(value, "cpu", None)
+    if callable(cpu):
+        value = cpu()
+    tolist = getattr(value, "tolist", None)
+    raw = tolist() if callable(tolist) else list(value)
+    flat = []
+
+    def visit(item):
+        if isinstance(item, (list, tuple)):
+            for child in item:
+                visit(child)
+        else:
+            flat.append(item)
+
+    visit(raw)
+    return flat
+
+
+def _valid_track_id(raw_id):
+    if isinstance(raw_id, bool):
+        raise RuntimeError("追踪器返回了无效的目标编号。")
+    try:
+        value = float(raw_id)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("追踪器返回了无效的目标编号。") from exc
+    if not math.isfinite(value) or not value.is_integer() or value <= 0:
+        raise RuntimeError("追踪器返回了无效的目标编号。")
+    return int(value)
+
+
+def _valid_detection_row(left, top, right, bottom, confidence):
+    values = (left, top, right, bottom, confidence)
+    try:
+        numeric = tuple(float(value) for value in values)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("追踪器返回了无效的检测框。") from exc
+    if not all(math.isfinite(value) for value in numeric):
+        raise RuntimeError("追踪器返回了无效的检测框。")
 
 
 def _representatives(points, width, height):
@@ -63,6 +114,9 @@ def _crop_bgr(detector, point, image):
     box = SimpleNamespace(xyxy=np.asarray([point.bbox]))
     result = detector._crop_single_box((0, 0, box, image, True))
     return result[2] if result is not None else None
+
+
+_VIEW_BATCH = 16
 
 
 def _encode_selected(detector, path, selected, check_cancelled, cache):
@@ -108,7 +162,7 @@ def _encode_selected(detector, path, selected, check_cancelled, cache):
                     raise RuntimeError(f"轨迹裁切失败，帧号 {frame}。")
                 pending.append(point)
                 crops.append(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
-                if len(crops) >= 16:
+                if len(crops) >= _VIEW_BATCH:
                     flush()
         flush()
     finally:
@@ -117,7 +171,18 @@ def _encode_selected(detector, path, selected, check_cancelled, cache):
     return encoded
 
 
-def _classify_tracks(detector, path, event, tracks, width, height, check_cancelled, cache):
+def _classify_tracks(
+    detector,
+    path,
+    event,
+    tracks,
+    width,
+    height,
+    check_cancelled,
+    cache,
+    *,
+    lazy_retry_views=False,
+):
     views = {key: _representatives(points, width, height)
              for key, points in tracks.items() if points[0].category == "animal"}
     if not views:
@@ -128,8 +193,23 @@ def _classify_tracks(detector, path, event, tracks, width, height, check_cancell
     # rejection retry cannot trigger another sequential decode.
     encoded = {}
     device = str(getattr(detector.dinov3_classifier.encoder, "device", "cpu"))
-    if not device.startswith("cpu") or not all(p in cache for p in selected):
+    cache_complete = all(p in cache for p in selected)
+    deferred = []
+    if not cache_complete:
         encoded = _encode_selected(detector, path, selected, check_cancelled, cache)
+    elif not device.startswith("cpu") and not lazy_retry_views:
+        # Defer only whole accelerator batches. Stable frame ordering preserves
+        # each tensor's neighbours and shape, even for a partial final batch.
+        ordered = sorted(selected, key=lambda point: point.frame)
+        primary = {point for first, _ in views.values() for point in first}
+        eager = []
+        for start in range(0, len(ordered), _VIEW_BATCH):
+            batch = ordered[start:start + _VIEW_BATCH]
+            if primary.isdisjoint(batch):
+                deferred.append(batch)
+            else:
+                eager.extend(batch)
+        encoded = _encode_selected(detector, path, eager, check_cancelled, cache)
 
     def predict(keys, variant):
         choices = [point for key in keys for point in views[key][variant]]
@@ -138,6 +218,9 @@ def _classify_tracks(detector, path, event, tracks, width, height, check_cancell
         check_cancelled()
         needed = [p for p in choices if p not in encoded]
         if needed:
+            if deferred:
+                wanted = set(needed)
+                needed = [p for batch in deferred if not wanted.isdisjoint(batch) for p in batch]
             encoded.update(_encode_selected(detector, path, needed, check_cancelled, cache))
         predictions = detector.dinov3_classifier.classify_features(
             np.stack([encoded[p][0] for p in choices]),
@@ -159,7 +242,7 @@ def _classify_tracks(detector, path, event, tracks, width, height, check_cancell
     return decisions
 
 
-def _finalize(path, points, decisions, event, fps):
+def _finalize(path, points, decisions, event, fps, *, unconfirmed=()):
     boxes = []
     tracks = defaultdict(list)
     counts, per_frame = Counter(), Counter()
@@ -187,10 +270,66 @@ def _finalize(path, points, decisions, event, fps):
         # An ID can fragment after occlusion. Use the same concurrent count as fast video.
         per_frame[name] += 1
         counts[name] = max(counts[name], per_frame[name])
+    for unconfirmed_index, detection in enumerate(unconfirmed):
+        observation_id = make_dinov3_observation_id(
+            path, len(points) + unconfirmed_index, detection.bbox,
+        )
+        if detection.category in {"person", "vehicle"}:
+            box = detector_category_box(
+                detection.category,
+                detection.confidence,
+                detection.bbox,
+                observation_id=observation_id,
+                event_id=event,
+                complete=False,
+            )
+            box["tracking_status"] = "unconfirmed"
+            box["tracking_confirmed"] = False
+            for candidate in box.get("候选项", ()):
+                if isinstance(candidate, dict):
+                    candidate["tracking_status"] = "unconfirmed"
+                    candidate["tracking_confirmed"] = False
+        else:
+            box = {
+                "物种": "Unknown",
+                "置信度": None,
+                "边界框": list(detection.bbox),
+                "候选项": [],
+                "name": "Unknown",
+                "conf": None,
+                "raw_det_conf": float(detection.confidence),
+                "accepted": False,
+                "box_accepted": False,
+                "sequence_accepted": False,
+                "best_known_species": "Unknown",
+                "predicted_species": "Unknown",
+                "source": "unconfirmed_detection",
+                "classification_source": "unconfirmed_detection",
+                "detector_category": detection.category,
+                "gate_mode": "unconfirmed",
+                "confidence_kind": "unconfirmed",
+                "sequence_pending": True,
+                "sequence_status": "pending",
+                "tracking_status": "unconfirmed",
+                "tracking_confirmed": False,
+                "observation_id": observation_id,
+                "event_id": event,
+            }
+        box.update(frame_index=detection.frame, timestamp=detection.frame / fps)
+        boxes.append(box)
+    if unconfirmed:
+        boxes.sort(key=lambda box: box.get("frame_index", -1))
+    numeric_confidences = [
+        float(box["置信度"])
+        for box in boxes
+        if isinstance(box.get("置信度"), (int, float))
+        and not isinstance(box.get("置信度"), bool)
+        and math.isfinite(float(box["置信度"]))
+    ]
     return {
         "物种名称": ",".join(counts) or "空",
         "物种数量": ",".join(map(str, counts.values())) or "空",
-        "最低置信度": min((box["置信度"] for box in boxes), default=None),
+        "最低置信度": min(numeric_confidences, default=None),
         "检测时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "检测框": boxes, "tracks": dict(tracks),
     }
@@ -215,8 +354,22 @@ def _tracking_batch_size(options):
     return 1 << (limit.bit_length() - 1)
 
 
-def classify_tracked_video(detector, path, options, *, check_cancelled):
-    """Retry an entire clip on accelerator OOM, never mixing partially tracked IDs."""
+def classify_tracked_video(
+    detector,
+    path,
+    options,
+    *,
+    check_cancelled,
+    lazy_retry_views=False,
+):
+    """Retry an entire clip on accelerator OOM, never mixing partially tracked IDs.
+
+    ``lazy_retry_views`` is an explicit opt-in strategy that encodes fallback
+    views only for uncertain tracks when every selected view is already
+    cached. Incomplete caches retain the original streaming path. The default
+    preserves existing batch composition and accelerator numerics.
+    """
+    lazy_retry_views = bool(lazy_retry_views)
     if getattr(detector.dinov3_classifier.model, "inference_recipe", None) != TGEF_RECIPE:
         raise ValueError("仅 TGEF 支持联合模型的视频全部识别。")
     batch = _tracking_batch_size(options)
@@ -225,7 +378,15 @@ def classify_tracked_video(detector, path, options, *, check_cancelled):
         check_cancelled()
         engine = video_engine(detector, options, batch)
         try:
-            return _track_clip(detector, path, options, check_cancelled, batch, engine)
+            return _track_clip(
+                detector,
+                path,
+                options,
+                check_cancelled,
+                batch,
+                engine,
+                **({"lazy_retry_views": True} if lazy_retry_views else {}),
+            )
         except EngineError:
             if engine is None:
                 raise
@@ -241,10 +402,19 @@ def classify_tracked_video(detector, path, options, *, check_cancelled):
         logger.warning("视频追踪显存不足，使用批处理数 %d 从头重试 %s", batch, path)
 
 
-def _track_clip(detector, path, options, check_cancelled, batch, engine):
+def _track_clip(
+    detector,
+    path,
+    options,
+    check_cancelled,
+    batch,
+    engine,
+    *,
+    lazy_retry_views=False,
+):
     check_cancelled()
     stride = max(1, int(options.vid_stride))
-    stamp = file_stamp(path)
+    identity = file_identity(os.stat(path))
     review = getattr(getattr(detector, "_dinov3_collector", None), "review_prebuilder", None)
     event = "video:" + hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()
     results, config, version = detector.video_track_stream(
@@ -255,6 +425,7 @@ def _track_clip(detector, path, options, check_cancelled, batch, engine):
     )
     points = []
     tracks = defaultdict(list)
+    unconfirmed = []
     frames = []
     cache = {}
     remaining = _crop_budget()
@@ -268,16 +439,45 @@ def _track_clip(detector, path, options, check_cancelled, batch, engine):
             boxes = result.boxes
             if boxes is None or not len(boxes):
                 continue
-            if boxes.id is None:
-                raise RuntimeError("追踪器未返回目标编号，无法按轨迹分类。")
             if review is not None:
                 # Share the already decoded image with the bounded review cache.
                 review.remember_frame(path, frame, result.orig_img)
-            for left, top, right, bottom, raw_id, conf, cls in boxes.data.cpu().tolist():
+            rows = boxes.data.cpu().tolist()
+            if not isinstance(rows, list) or not rows:
+                raise RuntimeError("追踪器返回了无效的检测框。")
+            if boxes.id is None:
+                for row in rows:
+                    if not isinstance(row, (list, tuple)) or len(row) != 6:
+                        raise RuntimeError("追踪器返回的未确认检测框格式无效。")
+                    left, top, right, bottom, conf, cls = row
+                    _valid_detection_row(left, top, right, bottom, conf)
+                    category = category_from_label(result.names[int(cls)]) or "animal"
+                    unconfirmed.append(_UnconfirmedDetection(
+                        frame=frame,
+                        category=category,
+                        bbox=(left, top, right, bottom),
+                        confidence=conf,
+                    ))
+                continue
+            ids = _flatten_values(boxes.id)
+            if len(ids) != len(rows):
+                raise RuntimeError("追踪器返回的目标编号数量与检测框不一致。")
+            for row_index, row in enumerate(rows):
+                if not isinstance(row, (list, tuple)) or len(row) not in {6, 7}:
+                    raise RuntimeError("追踪器返回的检测框格式无效。")
+                if len(row) == 7:
+                    left, top, right, bottom, embedded_id, conf, cls = row
+                    raw_id = _valid_track_id(embedded_id)
+                    if _valid_track_id(ids[row_index]) != raw_id:
+                        raise RuntimeError("追踪器返回的目标编号不一致。")
+                else:
+                    left, top, right, bottom, conf, cls = row
+                    raw_id = _valid_track_id(ids[row_index])
+                _valid_detection_row(left, top, right, bottom, conf)
                 category = category_from_label(result.names[int(cls)]) or "animal"
-                key = f"{event}:{category}:{int(raw_id)}"
+                key = f"{event}:{category}:{raw_id}"
                 if tracks[key] and tracks[key][-1].frame == frame:
-                    raise RuntimeError(f"同帧出现重复轨迹编号 {int(raw_id)}。")
+                    raise RuntimeError(f"同帧出现重复轨迹编号 {raw_id}。")
                 point = _Point(frame, key, category, (left, top, right, bottom), conf)
                 tracks[key].append(point)
                 points.append(point)
@@ -294,6 +494,8 @@ def _track_clip(detector, path, options, check_cancelled, batch, engine):
 
     if not frames:
         raise RuntimeError("视频未返回可解码帧。")
+    if unconfirmed and not points:
+        raise RuntimeError("视频追踪未返回任何已确认的轨迹编号，无法按轨迹分类。")
     cap = cv2.VideoCapture(str(path))
     try:
         fps = cap.get(cv2.CAP_PROP_FPS)
@@ -302,11 +504,21 @@ def _track_clip(detector, path, options, check_cancelled, batch, engine):
         cap.release()
     if not math.isfinite(fps) or fps <= 0:
         fps = 25.0
-    decisions = _classify_tracks(detector, path, event, tracks, width, height, check_cancelled, cache)
+    decisions = _classify_tracks(
+        detector,
+        path,
+        event,
+        tracks,
+        width,
+        height,
+        check_cancelled,
+        cache,
+        **({"lazy_retry_views": True} if lazy_retry_views else {}),
+    )
     cache.clear()
     check_cancelled()
     data = {
-        **_finalize(path, points, decisions, event, fps),
+        **_finalize(path, points, decisions, event, fps, unconfirmed=unconfirmed),
         "video_source": str(path), "video_mode": "all", "classification_scope": "video_track",
         "inference_recipe": TGEF_RECIPE, "tracker_config": config, "ultralytics_version": version,
         "detector_backend": "tensorrt" if engine is not None else "pytorch",
@@ -314,10 +526,12 @@ def _track_clip(detector, path, options, check_cancelled, batch, engine):
         "tensorrt_version": engine.version if engine is not None else None,
         "width": width, "height": height, "total_frames": total, "total_frames_processed": len(frames),
         "sampled_frames": frames, "vid_stride": stride, "tracking_batch_size": batch, "error": None,
+        "tracking_unconfirmed_frame_count": len({item.frame for item in unconfirmed}),
+        "tracking_unconfirmed_box_count": len(unconfirmed),
         "sequence_completed": True, "sequence_pending": False, "sequence_status": "complete",
     }
-    if file_stamp(path) != stamp:
+    if file_identity(os.stat(path)) != identity:
         raise RuntimeError("视频在追踪或分类期间发生变化，请重新识别。")
     if review is not None:
-        review.video(path, data, stamp)
+        review.video(path, data, list(identity[:2]))
     return data

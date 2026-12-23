@@ -42,8 +42,6 @@ class ReviewPrebuilder:
     def __init__(self, cancelled):
         self.cancelled = cancelled
         self._lock = Lock()
-        self._photos = OrderedDict()
-        self._bytes = 0
         self._frames = OrderedDict()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="neri-review")
         self._pending = None
@@ -51,23 +49,6 @@ class ReviewPrebuilder:
     def _check(self):
         if self.cancelled():
             raise _Cancelled
-
-    @_optional
-    def remember_photo(self, path, encoded, stamp):
-        # Preload threads may run ahead of inference. Keep compressed bytes
-        # only until boxes are known, so empty photos need no second decode.
-        with self._lock:
-            self._pop_photo(path)
-            self._photos[Path(path)] = (encoded, stamp)
-            self._bytes += len(encoded)
-            while self._bytes > 64 * 1024 * 1024:
-                self._bytes -= len(self._photos.popitem(last=False)[1][0])
-
-    def _pop_photo(self, path):
-        entry = self._photos.pop(Path(path), None)
-        if entry:
-            self._bytes -= len(entry[0])
-        return entry
 
     @_optional
     def remember_frame(self, path, frame_index, bgr):
@@ -86,8 +67,7 @@ class ReviewPrebuilder:
         batch = defaultdict(list)
         for item in items:
             path = Path(item.path)
-            with self._lock:
-                entry = self._pop_photo(path)
+            entry = collector.pop_photo_source(path)
             if entry and not item.error:
                 boxes = [{"边界框": list(c.bbox)} for c in collector.get_crops_for_path(path)]
                 if boxes:
@@ -294,6 +274,4 @@ class ReviewPrebuilder:
     def close(self):
         self._worker.shutdown(wait=True, cancel_futures=True)
         with self._lock:
-            self._photos.clear()
-            self._bytes = 0
             self._frames.clear()

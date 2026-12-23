@@ -4,10 +4,10 @@ from enum import Enum
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
+from system.media_identity import FileIdentity
 from .acceleration import AccelerationMode
-
 
 class JobState(str, Enum):
     """Lifecycle states exposed to the Flutter frontend."""
@@ -86,6 +86,7 @@ class SettingsResponse(BaseModel):
     selected_model: str | None = None
     selected_classification_model: str | None = None
     species_types: dict[str, str] = Field(default_factory=dict)
+    gpu_probe_fresh: bool = True
     gpu_available: bool = False
     nvidia_gpu_available: bool = False
     tensorrt_available: bool = False
@@ -257,6 +258,10 @@ class ProcessingOptions(BaseModel):
     imgsz: int = Field(default=1920, ge=320, le=4096)
     vid_stride: int = Field(default=3, ge=1, le=120)
     video_mode: Literal["all", "fast", "skip"] = "fast"
+    lazy_retry_views: bool = Field(
+        default=False,
+        description="Opt in to per-track TGEF retries on a full crop cache. May change GPU batch numerics.",
+    )
     enable_detection: bool = Field(
         default=False,
         description="When false, the job indexes supported files and EXIF metadata without loading YOLO.",
@@ -317,6 +322,9 @@ class CreateJobRequest(BaseModel):
 class DetectionItem(BaseModel):
     """A single indexed file and optional detection summary."""
 
+    # Only the in-memory item produced by the EXIF reader can certify a clock
+    # for the training event resolver. Never include this in the API or exports.
+    _event_source_stamp: FileIdentity | None = PrivateAttr(default=None)
     filename: str
     path: str
     file_type: str

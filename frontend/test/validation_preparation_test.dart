@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -65,6 +66,70 @@ void main() {
     api.close();
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();
+  });
+  testWidgets('async regroup refreshes selected group signatures', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = NeriApiClient(
+      httpClient: MockClient((_) async => http.Response('{}', 200)),
+    );
+    addTearDown(api.close);
+    final items = [
+      for (var index = 0; index < 600; index++)
+        DetectionItem(
+          filename: '$index.jpg',
+          path: '${Directory('selection-regroup-input').absolute.path}/$index.jpg',
+          fileType: 'jpg',
+          dateTaken: '2026-10-10T12:00:00',
+          species: const ['豹猫'],
+        ),
+    ];
+    await tester.pumpWidget(
+      _GroupExpansionHarness(apiClient: api, initialItems: items),
+    );
+    final state = tester.state<_GroupExpansionHarnessState>(
+      find.byType(_GroupExpansionHarness),
+    );
+    await _waitForValidationPreparation(tester);
+    await tester.pump(const Duration(milliseconds: 300));
+
+    bool headerSelected(String label, int index) {
+      final tile = find
+          .ancestor(
+            of: find.text(label).at(index),
+            matching: find.byType(ListTile),
+          )
+          .first;
+      return tester.widget<ListTile>(tile).selected;
+    }
+
+    final initialHeaders = find.text('豹猫 · 4 个文件');
+    expect(initialHeaders, findsAtLeastNWidgets(2));
+    await tester.tap(initialHeaders.first);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.tap(initialHeaders.at(1));
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(headerSelected('豹猫 · 4 个文件', 0), isTrue);
+    expect(headerSelected('豹猫 · 4 个文件', 1), isTrue);
+
+    state.regroup('burst');
+    await tester.pump();
+    await _waitForValidationPreparation(tester);
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('豹猫 · 3 个文件'), findsAtLeastNWidgets(2));
+    expect(
+      headerSelected('豹猫 · 3 个文件', 0),
+      isTrue,
+      reason: 'A selected non-active path must follow its regrouped header',
+    );
+    expect(headerSelected('豹猫 · 3 个文件', 1), isTrue);
+    expect(tester.takeException(), isNull);
   });
   testWidgets(
     'an initial empty placeholder still shows first media preparation',

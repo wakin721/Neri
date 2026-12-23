@@ -16,6 +16,7 @@ import 'package:neri_flutter/src/utils/job_result_refresh.dart';
 import 'package:neri_flutter/src/utils/local_detection_items.dart';
 import 'package:neri_flutter/src/utils/preview_decode_size.dart';
 import 'package:neri_flutter/src/utils/result_json_decoder.dart';
+import 'package:neri_flutter/src/utils/validation_selection_path_set.dart';
 import 'package:neri_flutter/src/utils/video_detection_index.dart';
 import 'package:neri_flutter/src/widgets/detection_media_viewer_impl.dart';
 import 'package:neri_flutter/src/widgets/retained_tab.dart';
@@ -27,8 +28,9 @@ void main() {
       final api = NeriApiClient(
         httpClient: MockClient((request) async {
           final id = request.url.pathSegments.last;
-          if (id == 'removed')
+          if (id == 'removed') {
             return http.Response('{"detail":"Job not found"}', 404);
+          }
           if (id == 'broken') return http.Response('{"detail":"failure"}', 500);
           return http.Response(
             '{"id":"kept","state":"completed","results":[]}',
@@ -91,23 +93,75 @@ void main() {
             ],
           },
       ];
-      final decoded = await decodeDetectionItems(jsonEncode(items));
+      final decoded = await decodeDetectionItems(
+        utf8.encode(jsonEncode(items)),
+      );
       expect(decoded.length, 5000);
       expect(decoded.last.path, 'photos/4999.jpg');
       expect(decoded.last.detectionBoxes.single.bbox, [10, 20, 30, 40]);
       final job = await decodeProcessingJob(
-        jsonEncode({
-          'id': 'job',
-          'state': 'completed',
-          'processed': 5000,
-          'results': items,
-        }),
+        utf8.encode(
+          jsonEncode({
+            'id': 'job',
+            'state': 'completed',
+            'processed': 5000,
+            'results': items,
+          }),
+        ),
       );
       expect(job.id, 'job');
       expect(job.processed, 5000);
       expect(job.results.last.detectionBoxes.single.species, '豹猫');
     },
   );
+
+  test('jobs and preview changes decode large UTF-8 HTTP responses', () async {
+    final image = {
+      'filename': '豹猫.jpg',
+      'path': '红外相机/豹猫.jpg',
+      'file_type': 'jpg',
+    };
+    final items = List.filled(2000, image);
+    final includeResults = <String?>[];
+    final api = NeriApiClient(
+      httpClient: MockClient((request) async {
+        if (request.url.path == '/api/jobs') {
+          final include = request.url.queryParameters['include_results'];
+          includeResults.add(include);
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode([
+                {
+                  'id': 'job',
+                  'state': 'completed',
+                  if (include == 'true') 'results': items,
+                },
+              ]),
+            ),
+            200,
+          );
+        }
+        return http.Response.bytes(
+          utf8.encode(jsonEncode({'items': items})),
+          200,
+        );
+      }),
+    );
+    addTearDown(api.close);
+
+    final jobs = await api.listJobs();
+    expect(jobs.single.results, hasLength(items.length));
+    expect(jobs.single.results.last.path, image['path']);
+    expect((await api.listJobs(includeResults: false)).single.results, isEmpty);
+    expect(includeResults, ['true', 'false']);
+
+    final changed = await api.fetchPreviewChanges(
+      inputPath: '红外相机',
+      paths: ['红外相机/豹猫.jpg'],
+    );
+    expect(changed, hasLength(items.length));
+    expect(changed.last.path, image['path']);
+  });
   test(
     'timer ticks coalesce and explicit refresh runs after an in-flight request',
     () async {
@@ -628,6 +682,143 @@ void main() {
     expect(boxes(), isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  test(
+    'selection path set maintains group signatures through every mutation',
+    () {
+      final signatures = <String, String?>{
+        'a/1.jpg': 'group-a',
+        'a/2.jpg': 'group-a',
+        'b/1.jpg': 'group-b',
+        'c/1.jpg': null,
+      };
+      final selection = ValidationSelectionPathSet((path) => signatures[path]);
+
+      selection.addAll(['a/1.jpg', 'a/2.jpg', 'b/1.jpg', 'c/1.jpg']);
+      expect(selection.length, 4);
+      expect(selection.add('a/1.jpg'), isFalse);
+      expect(selection.hasSelectedGroup('group-a'), isTrue);
+      expect(selection.hasSelectedGroup('group-b'), isTrue);
+
+      selection.remove('a/1.jpg');
+      expect(selection.hasSelectedGroup('group-a'), isTrue);
+      selection.remove('a/2.jpg');
+      expect(selection.hasSelectedGroup('group-a'), isFalse);
+
+      selection.removeWhere((path) => path == 'b/1.jpg');
+      expect(selection.hasSelectedGroup('group-b'), isFalse);
+
+      selection.addAll(['a/1.jpg', 'b/1.jpg']);
+      selection.retainAll(['a/1.jpg']);
+      expect(selection, {'a/1.jpg'});
+      expect(selection.hasSelectedGroup('group-a'), isTrue);
+      expect(selection.hasSelectedGroup('group-b'), isFalse);
+
+      signatures['a/1.jpg'] = 'group-renamed';
+      selection.refreshGroupSignatures();
+      expect(selection.hasSelectedGroup('group-a'), isFalse);
+      expect(selection.hasSelectedGroup('group-renamed'), isTrue);
+
+      selection.clear();
+      expect(selection, isEmpty);
+      expect(selection.selectedGroupSignatures, isEmpty);
+    },
+  );
+
+  test('large typed results decode through every async decoder branch', () async {
+    final explanationBytes = utf8.encode(jsonEncode(_largeExplanation()));
+    expect(explanationBytes.length, greaterThan(64 * 1024));
+    final explanation = await decodeDinoFeatureExplanation(explanationBytes);
+    expect(explanation.projection.points, hasLength(2400));
+    expect(explanation.projection.points.first.isCurrent, isTrue);
+    expect(explanation.projection.points.last.prototypeIndex, 2399);
+
+    final items = _largeDecodedItems(1600);
+    final clusterBytes = utf8.encode(
+      jsonEncode({
+        'operation_id': 'op-large',
+        'feature_events': items.length,
+        'learning': {'updated': items.length},
+        'items': items,
+      }),
+    );
+    expect(clusterBytes.length, greaterThan(64 * 1024));
+    final cluster = await decodeClusterLearningResult(clusterBytes);
+    expect(cluster.items, hasLength(items.length));
+    expect(cluster.items.last.detectionBoxes.single.observationId, 'obs:1599');
+
+    final exportPaths = [
+      for (var index = 0; index < 5000; index++)
+        'output/机位_${index.toString().padLeft(4, '0')}/validation-result-$index.csv',
+    ];
+    final exportBytes = utf8.encode(
+      jsonEncode({
+        'output_path': exportPaths.first,
+        'file_format': 'csv',
+        'exported_count': exportPaths.length,
+        'output_paths': exportPaths,
+      }),
+    );
+    expect(exportBytes.length, greaterThan(64 * 1024));
+    final exported = await decodeValidationExport(exportBytes);
+    expect(exported.outputPaths, hasLength(exportPaths.length));
+    expect(exported.outputPaths.last, exportPaths.last);
+
+    final classesBytes = utf8.encode(
+      jsonEncode([
+        for (var index = 0; index < 4000; index++)
+          {'id': index, 'name': 'species_$index', 'display_name': '物种 $index'},
+      ]),
+    );
+    expect(classesBytes.length, greaterThan(64 * 1024));
+    final classes = await decodeModelClasses(classesBytes);
+    expect(classes, hasLength(4000));
+    expect(classes.last.displayName, '物种 3999');
+  });
+
+  test(
+    'large API maps and explanation responses stay off the JSON hot path',
+    () async {
+      final explanation = _largeExplanation();
+      final classes = [
+        for (var index = 0; index < 3200; index++)
+          {'id': index, 'name': 'species_$index', 'display_name': '物种 $index'},
+      ];
+      final learning = {
+        'status': 'ready',
+        'species': [
+          for (var index = 0; index < 2200; index++)
+            {'name': '物种 $index', 'count': index + 1},
+        ],
+      };
+      expect(utf8.encode(jsonEncode(learning)).length, greaterThan(64 * 1024));
+      final client = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (request.url.path.endsWith('/explain')) {
+            return _decoderJsonResponse(explanation);
+          }
+          if (request.url.path == '/api/models/classes') {
+            return _decoderJsonResponse(classes);
+          }
+          if (request.url.path == '/api/dino/learning/status') {
+            return _decoderJsonResponse(learning);
+          }
+          return _decoderJsonResponse({'detail': 'unexpected path'});
+        }),
+      );
+      addTearDown(client.close);
+
+      final decodedExplanation = await client.fetchDinoFeatureExplanation(
+        'model.json',
+        'obs:1',
+      );
+      expect(decodedExplanation.projection.points, hasLength(2400));
+      final decodedClasses = await client.fetchModelClasses('model.json');
+      expect(decodedClasses, hasLength(3200));
+      final decodedLearning = await client.dinoLearning('status', 'model.json');
+      expect(decodedLearning['species'], hasLength(2200));
+    },
+  );
 }
 
 class _Counter extends StatefulWidget {
@@ -661,3 +852,51 @@ Future<void> _pumpUntilImage(WidgetTester tester) async {
   }
   expect(find.byType(Image), findsOneWidget);
 }
+
+http.Response _decoderJsonResponse(Object data) => http.Response.bytes(
+  utf8.encode(jsonEncode(data)),
+  200,
+  headers: const {'content-type': 'application/json'},
+);
+
+Map<String, dynamic> _largeExplanation() => {
+  'species': '豹猫',
+  'accepted': true,
+  'best_known_species': '豹猫',
+  'known_score': 0.95,
+  'threshold': 0.5,
+  'projection': {
+    'method': 'pca',
+    'species': ['豹猫', '野猪'],
+    'points': [
+      for (var index = 0; index < 2400; index++)
+        {
+          'kind': index == 0 ? 'current' : 'prototype',
+          'species': index.isEven ? '豹猫' : '野猪',
+          'source': 'matched-camera',
+          'prototype_index': index,
+          'x': index / 10,
+          'y': -index / 20,
+          'registration_status': 'registered',
+        },
+    ],
+  },
+  'current_example_available': true,
+};
+
+List<Map<String, dynamic>> _largeDecodedItems(int count) => [
+  for (var index = 0; index < count; index++)
+    {
+      'filename': '$index.jpg',
+      'path': '红外相机/$index.jpg',
+      'file_type': 'jpg',
+      'detection_boxes': [
+        {
+          'species': '豹猫',
+          'bbox': [0.1, 0.2, 0.3, 0.4],
+          'confidence': 0.91,
+          'observation_id': 'obs:$index',
+        },
+      ],
+    },
+];

@@ -122,6 +122,14 @@ def letterbox_rgb(rgb, size: int):
 def _nms(boxes, scores, class_ids, iou_threshold, max_detections):
     import numpy as np
 
+    if len(boxes) <= 1:
+        return list(range(len(boxes)))[:max_detections]
+
+    coordinates = boxes.T
+    left, top, right, bottom = coordinates
+    areas = (coordinates[2:] - coordinates[:2]).prod(axis=0)
+    minimum_union = np.finfo(np.float32).eps
+    # Class order is observable because max_detections applies across classes.
     keep: list[int] = []
     for class_id in np.unique(class_ids):
         order = np.flatnonzero(class_ids == class_id)
@@ -134,18 +142,16 @@ def _nms(boxes, scores, class_ids, iou_threshold, max_detections):
             rest = order[1:]
             if not len(rest):
                 break
-            intersection = np.maximum(
-                0,
-                np.minimum(boxes[best, 2:], boxes[rest, 2:])
-                - np.maximum(boxes[best, :2], boxes[rest, :2]),
-            ).prod(axis=1)
-            area_best = (boxes[best, 2:] - boxes[best, :2]).prod()
-            area_rest = (boxes[rest, 2:] - boxes[rest, :2]).prod(axis=1)
-            union = area_best + area_rest - intersection
-            order = rest[
-                intersection / np.maximum(union, np.finfo(np.float32).eps)
-                <= iou_threshold
-            ]
+            rest_left, rest_top, rest_right, rest_bottom = coordinates[:, rest]
+            width = np.maximum(
+                0, np.minimum(right[best], rest_right) - np.maximum(left[best], rest_left)
+            )
+            height = np.maximum(
+                0, np.minimum(bottom[best], rest_bottom) - np.maximum(top[best], rest_top)
+            )
+            intersection = np.multiply(width, height, dtype=areas.dtype)
+            union = areas[best] + areas[rest] - intersection
+            order = rest[intersection / np.maximum(union, minimum_union) <= iou_threshold]
     return keep[:max_detections]
 
 

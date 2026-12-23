@@ -54,7 +54,7 @@ class PartZoom5ChimeraNet(nn.Module):
             nn.Linear(24, 1),
         )
 
-    def encode(self, x5: torch.Tensor):
+    def _embeddings(self, x5: torch.Tensor):
         ad = torch.stack(
             [
                 F.normalize(x5[:, i] + 0.30 * self.adapts[i](x5[:, i]), dim=-1)
@@ -62,14 +62,18 @@ class PartZoom5ChimeraNet(nn.Module):
             ],
             dim=1,
         )
-        anchor = (1.0 - (ad * x5).sum(dim=-1)).mean()
         emb = torch.stack(
             [F.normalize(self.projs[i](ad[:, i]), dim=-1) for i in range(5)],
             dim=1,
         )
+        return ad, emb
+
+    def encode(self, x5: torch.Tensor):
+        ad, emb = self._embeddings(x5)
+        anchor = (1.0 - (ad * x5).sum(dim=-1)).mean()
         return ad, emb, anchor
 
-    def score(self, emb: torch.Tensor, vis5: torch.Tensor, drop_mask: torch.Tensor | None = None):
+    def _logits(self, emb, vis5, drop_mask=None):
         sc = self.scale.clamp(4.0, 32.0)
         all_l = torch.stack(
             [
@@ -84,6 +88,15 @@ class PartZoom5ChimeraNet(nn.Module):
             all_l
             * (sw / sw.sum(dim=1, keepdim=True).clamp_min(1e-6))[:, :, None]
         ).sum(dim=1)
+        return all_l, j_l, sc
+
+    def infer_logits(self, x5: torch.Tensor, vis5: torch.Tensor):
+        """The fusion head consumes joint logits and derives its own confidence."""
+        _, emb = self._embeddings(x5)
+        return self._logits(emb, vis5)[1]
+
+    def score(self, emb: torch.Tensor, vis5: torch.Tensor, drop_mask: torch.Tensor | None = None):
+        all_l, j_l, sc = self._logits(emb, vis5, drop_mask)
         b = emb.shape[0]
         idx = torch.arange(b, device=emb.device)
         pred_c = j_l.argmax(dim=1)

@@ -111,15 +111,20 @@ def _setup_dinov3_job_env(monkeypatch, tmp_path, files):
 def _signed_video_item(item, request):
     """A completed standalone result produced under this fixture's current model/settings."""
     from system.dinov3.job_cache import file_stamp
+    from system.media_identity import file_identity
     from system.dinov3.mixed_media import MEDIA_SEQUENCE_VERSION, video_result_signature
     legacy = job_manager
     model = legacy._resolve_model_path(request.options.model_path)
-    signature = dict(options=request.options.model_dump(mode="json"),
+    options = request.options.model_dump(mode="json")
+    if options["video_mode"] != "all" or not options["lazy_retry_views"]:
+        options.pop("lazy_retry_views")
+    signature = dict(options=options,
         manifest=legacy._dino_manifest_payload(Path(request.options.classification_model_path)),
-        detector_path=str(model), detector_stamp=file_stamp(model),
+        detector_path=str(model), detector_stamp=list(file_identity(model.stat())),
         media_sequence_version=MEDIA_SEQUENCE_VERSION, camera_clock_policy="recorded_wall_time")
     item = item.model_copy(deep=True)
     item.detection_data.update(video_source_stamp=file_stamp(item.path),
+                               video_source_identity=list(file_identity(Path(item.path).stat())),
                                video_inference_signature=video_result_signature(signature))
     return item
 

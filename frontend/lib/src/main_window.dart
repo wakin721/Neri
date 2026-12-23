@@ -4,7 +4,6 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -43,6 +42,7 @@ import 'utils/preview_change_refresh.dart';
 import 'utils/preview_work.dart';
 import 'utils/project_root_resolver.dart';
 import 'utils/settings_value_reader.dart';
+import 'utils/startup_preferences.dart';
 import 'widgets/preview_progress.dart';
 import 'utils/species_search.dart';
 import 'widgets/retained_tab.dart';
@@ -73,6 +73,8 @@ class MainWindow extends StatefulWidget {
     required this.themeNotifier,
     this.dinoStartupCheck,
     this.previewCache,
+    this.preferences,
+    this.maintenanceStatusStore,
     super.key,
   });
 
@@ -80,6 +82,8 @@ class MainWindow extends StatefulWidget {
   final ValueNotifier<ThemeSettings> themeNotifier;
   final DinoStartupCheck? dinoStartupCheck;
   final PreviewSnapshotCache? previewCache;
+  final StartupPreferences? preferences;
+  final LocalMaintenanceStatusStore? maintenanceStatusStore;
 
   @override
   State<MainWindow> createState() => _MainWindowState();
@@ -113,16 +117,21 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   ];
 
   static const _backendOutputTailMaxCharacters = 12000;
+  static const _activePollInterval = Duration(seconds: 2);
+  static const _idlePollInterval = Duration(seconds: 10);
 
   final _inputController = TextEditingController();
   final Map<String, DetectionItem> _previewMetadataCache =
       <String, DetectionItem>{};
   final Map<String, ({int version, Object token})> _previewMetadataLoading = {};
   final Set<int> _expectedBackendExitPids = <int>{};
-  final _maintenanceStatusStore = LocalMaintenanceStatusStore();
+  late final _maintenanceStatusStore =
+      widget.maintenanceStatusStore ?? LocalMaintenanceStatusStore();
   final _appUpdater = AppUpdater();
   late final DinoStartupCheck _dinoStartupCheck =
       widget.dinoStartupCheck ?? DinoStartupCheck();
+  late final StartupPreferences _preferences =
+      widget.preferences ?? StartupPreferences();
 
   NeriSettings? _settings;
   List<ProcessingJob> _jobs = const <ProcessingJob>[];
@@ -134,8 +143,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   static const _guideSeenKey = 'onboarding_seen';
   bool _guideChecked = false;
   bool _guideOpen = false;
+  bool _settingsRequested = false;
   final _availableGroupTargets = ValueNotifier<ValidationTargets?>(null);
   final _directoryScope = DirectoryBrowsingScope();
+  final _directoryMenuController = MenuController();
   ValidationGroupView _validationGroupView = defaultValidationGroupView;
   final _directoryRequests = <String>{};
   late final _previewCache = widget.previewCache ?? PreviewSnapshotCache();
@@ -147,7 +158,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   final Set<String> _expandedJobIds = {};
   final Set<String> _loadingJobDetailIds = {};
   final Set<String> _failedJobDetailIds = {};
-  Timer? _timer;
+  Timer? _pollTimer;
+  bool _pollingEnabled = false;
   Timer? _snackBarCloseTimer;
   Timer? _previewRefreshTimer;
   Timer? _inputDirectoryChangeTimer;
@@ -155,8 +167,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   Timer? _quickMarkSaveTimer;
   Map<String, dynamic>? _pendingQuickMarkPatch;
   int _quickMarkSaveRevision = 0;
+  int _savedQuickMarkRevision = 0;
   Future<void> _settingsSaveQueue = Future<void>.value();
   bool _windowHiddenToTray = false;
+  bool _windowMinimized = false;
   StreamSubscription<FileSystemEvent>? _inputDirectoryWatcher;
   int _inputDirectoryWatcherGeneration = 0;
   Process? _backendProcess;
@@ -198,6 +212,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   bool _backendReady = false;
   bool _submitting = false;
   bool _previewLoading = false;
+  bool _previewReadFailed = false;
   bool _directorySwitching = false;
   Future<void>? _settingsWrite;
   bool get _settingsSaving => _settingsWrite != null;
@@ -259,94 +274,21 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   void _setState(VoidCallback callback) => setState(callback);
 
-  Future<void> _initWindowState() async {
-    try {
-      final isMaximized = await windowManager.isMaximized();
-      if (mounted) setState(() => _isMaximized = isMaximized);
-    } catch (_) {}
-  }
-
-
-  Future<void> _loadLastInputPath() async {
-    final preferences = await SharedPreferences.getInstance();
-    final lastPath = preferences.getString(_lastInputPathKey);
-    if (!mounted || lastPath == null || lastPath.isEmpty) return;
-    final savedDirectory = preferences.getString(_lastBrowseDirectoryKey);
-    if (savedDirectory != null) {
-      try {
-        final saved = jsonDecode(savedDirectory);
-        if (saved is Map &&
-            saved['root'] == lastPath &&
-            saved['path'] is String &&
-            (saved['path'] as String).isNotEmpty) {
-          _pendingBrowseDirectoryRoot = lastPath;
-          _pendingBrowseDirectory = saved['path'] as String;
-        }
-      } on FormatException {
-        // Ignore an invalid saved selection and keep browsing all directories.
-      }
-    }
-    setState(() => _inputController.text = lastPath);
-    _schedulePreviewRefresh();
-  }
-
-
-  Future<void> _loadCloseBehavior() async {
-    final revision = _closeBehaviorRevision;
-    final preferences = await SharedPreferences.getInstance();
-    final behavior = normalizeCloseBehavior(
-      preferences.getString(closeBehaviorSettingKey),
-    );
-    if (!mounted || revision != _closeBehaviorRevision) return;
-    setState(() => _closeBehavior = behavior);
-  }
-
-
-  Future<void> _loadLastCloseAction() async {
-    final revision = _lastCloseActionRevision;
-    final preferences = await SharedPreferences.getInstance();
-    final savedAction = normalizeLastCloseAction(
-      preferences.getString(lastCloseActionSettingKey),
-    );
-    if (!mounted || revision != _lastCloseActionRevision) return;
-    setState(() {
-      _selectedCloseAction = savedAction == closeBehaviorExit
-          ? CloseAction.exit
-          : CloseAction.hideToTray;
-    });
-  }
-
-
-  void _onPollTick() {
-    if (_windowHiddenToTray && !_jobs.any((job) => job.isWorkerActive)) {
-      return;
-    }
-    unawaited(_refresh(silent: true, coalesce: true));
-  }
-
-
   @override
   void initState() {
     super.initState();
     windowManager.addListener(this);
     unawaited(windowManager.setPreventClose(true));
-    _initWindowState();
+    unawaited(_restoreStartupState());
     if (Platform.isWindows) {
       _windowsShellChannel.setMethodCallHandler(_handleWindowsShellCall);
     }
-
-    try {
-      MediaKit.ensureInitialized();
-    } catch (_) {}
 
     _inputController.addListener(() {
       _schedulePreviewRefresh();
       unawaited(_updateInputDirectoryWatcher());
       unawaited(_updateWindowsShellStatus());
     });
-    _loadLastInputPath();
-    _loadCloseBehavior();
-    _loadLastCloseAction();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_updateWindowsShellStatus());
       unawaited(_startBackendAndInitialRefresh());
@@ -361,7 +303,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     if (Platform.isWindows) {
       _windowsShellChannel.setMethodCallHandler(null);
     }
-    _timer?.cancel();
+    _stopPolling();
     _snackBarCloseTimer?.cancel();
     _previewRefreshTimer?.cancel();
     _inputDirectoryChangeTimer?.cancel();
@@ -424,7 +366,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           await _resumeJob(job);
         }
       case 'openSettings':
-        if (mounted) setState(() => _selectedIndex = 3);
+        _selectTab(3);
         await _showAndFocusWindow();
       case 'exit':
         await _showAndFocusWindow();
@@ -465,11 +407,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         await windowManager.restore();
       }
       await windowManager.focus();
-      final wasHidden = _windowHiddenToTray;
+      final wasInBackground = _windowInBackground;
       _windowHiddenToTray = false;
-      if (wasHidden && _backendReady && mounted) {
-        unawaited(_refresh(silent: true, coalesce: true));
-      }
+      _windowMinimized = false;
+      if (wasInBackground) _refreshAfterWindowRestore();
     } catch (_) {}
   }
 
@@ -598,6 +539,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     try {
       await windowManager.hide();
       _windowHiddenToTray = true;
+      _schedulePoll();
     } catch (error) {
       if (mounted) _showSnackBar('隐藏到任务托盘失败：$error');
     }
@@ -654,8 +596,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     if (_closing) return;
     final flowId = ++_closeFlowId;
     _closing = true;
-    _timer?.cancel();
-    _timer = null;
+    _stopPolling();
     _previewRefreshTimer?.cancel();
     _previewRefreshTimer = null;
     _previewRefreshRequestId++;
@@ -699,7 +640,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     } catch (_) {}
     if (!mounted || flowId != _closeFlowId) return;
 
-    CrashWatchdog.markNormalExit();
+    await CrashWatchdog.markNormalExit();
     try {
       await windowManager.destroy().timeout(const Duration(milliseconds: 300));
     } catch (_) {}
@@ -750,6 +691,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   @override
   void onWindowMaximize() {
     if (mounted) setState(() => _isMaximized = true);
+    _restoreMinimizedWindow();
   }
 
   @override
@@ -757,9 +699,81 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     if (mounted) setState(() => _isMaximized = false);
   }
 
+  @override
+  void onWindowMinimize() {
+    _windowMinimized = true;
+    _schedulePoll();
+  }
 
+  @override
+  void onWindowRestore() => _restoreMinimizedWindow();
 
+  void _restoreMinimizedWindow() {
+    if (!_windowMinimized) return;
+    _windowMinimized = false;
+    if (!_windowHiddenToTray) _refreshAfterWindowRestore();
+  }
 
+  Future<void> _restoreStartupState() async {
+    final closeRevision = _closeBehaviorRevision;
+    final actionRevision = _lastCloseActionRevision;
+    bool? isMaximized;
+    try {
+      isMaximized = await windowManager.isMaximized();
+    } catch (_) {}
+    SharedPreferences? preferences;
+    try {
+      preferences = await _preferences.instance;
+    } catch (_) {
+      // Keep the defaults if local preferences cannot be loaded.
+    }
+    if (!mounted) return;
+
+    final lastPath = preferences?.getString(_lastInputPathKey);
+    final restorePath =
+        lastPath != null &&
+        lastPath.isNotEmpty &&
+        _inputController.text.isEmpty;
+    final savedDirectory = restorePath
+        ? preferences?.getString(_lastBrowseDirectoryKey)
+        : null;
+    if (savedDirectory != null) {
+      try {
+        final saved = jsonDecode(savedDirectory);
+        if (saved is Map &&
+            saved['root'] == lastPath &&
+            saved['path'] is String &&
+            (saved['path'] as String).isNotEmpty) {
+          _pendingBrowseDirectoryRoot = lastPath;
+          _pendingBrowseDirectory = saved['path'] as String;
+        }
+      } on FormatException {
+        // Ignore an invalid saved selection and keep browsing all directories.
+      }
+    }
+    final closeBehavior = normalizeCloseBehavior(
+      preferences?.getString(closeBehaviorSettingKey),
+    );
+    final lastCloseAction = normalizeLastCloseAction(
+      preferences?.getString(lastCloseActionSettingKey),
+    );
+    final maximizedChanged = isMaximized != null && _isMaximized != isMaximized;
+    if (preferences == null && !maximizedChanged) return;
+    setState(() {
+      if (isMaximized != null) _isMaximized = isMaximized;
+      if (preferences != null) {
+        if (closeRevision == _closeBehaviorRevision) {
+          _closeBehavior = closeBehavior;
+        }
+        if (actionRevision == _lastCloseActionRevision) {
+          _selectedCloseAction = lastCloseAction == closeBehaviorExit
+              ? CloseAction.exit
+              : CloseAction.hideToTray;
+        }
+        if (restorePath) _inputController.text = lastPath;
+      }
+    });
+  }
 
   Future<void> _updateLastCloseAction(CloseAction action) async {
     if (_selectedCloseAction == action) return;
@@ -780,7 +794,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   Future<void> _saveLastCloseAction(CloseAction action) async {
-    final preferences = await SharedPreferences.getInstance();
+    final preferences = await _preferences.instance;
     await preferences.setString(
       lastCloseActionSettingKey,
       action == CloseAction.exit ? closeBehaviorExit : closeBehaviorHideToTray,
@@ -795,7 +809,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       setState(() => _closeBehavior = normalized);
     }
     try {
-      final preferences = await SharedPreferences.getInstance();
+      final preferences = await _preferences.instance;
       await preferences.setString(closeBehaviorSettingKey, normalized);
     } catch (_) {
       if (mounted && revision == _closeBehaviorRevision) {
@@ -818,10 +832,13 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     if (_backendStarting) return;
     _backendStarting = true;
     final timing = StartupTiming();
-    if (mounted) {
+    final needsPrivacyReset =
+        _privacyStatus?.isConsentComplete != true &&
+        (!_privacyLoading || _privacyLoadError != null);
+    if (mounted && (!_loading || needsPrivacyReset)) {
       setState(() {
         _loading = true;
-        if (_privacyStatus?.isConsentComplete != true) {
+        if (needsPrivacyReset) {
           _privacyLoading = true;
           _privacyLoadError = null;
         }
@@ -863,10 +880,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       }
       await _refreshInitialPageData(timing: timing);
       if (!mounted || _closeFlowBlocksBackendStartup) return;
-      _timer ??= Timer.periodic(
-        const Duration(seconds: 2),
-        (_) => _onPollTick(),
-      );
+      _startPolling();
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -887,7 +901,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   Future<bool> _loadPrivacyStatus() async {
-    if (mounted) {
+    if (mounted && (!_privacyLoading || _privacyLoadError != null)) {
       setState(() {
         _privacyLoading = true;
         _privacyLoadError = null;
@@ -922,16 +936,44 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     });
     await _refreshInitialPageData();
     if (!mounted || _closeFlowBlocksBackendStartup) return;
-    _timer ??= Timer.periodic(
-      const Duration(seconds: 2),
-      (_) => _onPollTick(),
-    );
+    _startPolling();
   }
 
+  bool get _windowInBackground => _windowHiddenToTray || _windowMinimized;
 
+  void _startPolling() {
+    _pollingEnabled = true;
+    _schedulePoll();
+  }
 
+  void _stopPolling() {
+    _pollingEnabled = false;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+  }
 
+  void _schedulePoll() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    if (!mounted || !_pollingEnabled || _closeFlowBlocksBackendStartup) return;
+    final hasActiveJobs = _jobs.any((job) => job.isWorkerActive);
+    if (_windowInBackground && !hasActiveJobs) return;
+    // Keep detecting changes made outside this window while it is idle.
+    final interval = hasActiveJobs || !_backendReady
+        ? _activePollInterval
+        : _idlePollInterval;
+    _pollTimer = Timer(interval, () {
+      _pollTimer = null;
+      unawaited(_refresh(silent: true, coalesce: true));
+    });
+  }
 
+  void _refreshAfterWindowRestore() {
+    if (!mounted || !_pollingEnabled || _closeFlowBlocksBackendStartup) return;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    unawaited(_refresh(silent: true));
+  }
 
   Future<void> _waitForActiveEnvironmentMaintenance() async {
     var status = await _maintenanceStatusStore.tryRead();
@@ -998,7 +1040,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       return;
     }
     _guideChecked = true;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _preferences.instance;
     if (!mounted ||
         _closeFlowBlocksBackendStartup ||
         prefs.getBool(_guideSeenKey) == true) {
@@ -1029,18 +1071,27 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   Future<void> _dismissGuide() async {
     setState(() => _guideOpen = false);
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _preferences.instance;
     await prefs.setBool(_guideSeenKey, true);
   }
 
   Future<GuideInstallResult> _installGuideModel(String runtime) async {
-    final settings = _settingsKey.currentState;
-    if (settings == null || !_backendReady || _settingsSaving) {
-      return (accepted: false, message: '本地服务还未就绪，请稍后重试。');
+    const unavailable = (accepted: false, message: '本地服务还未就绪，请稍后重试。');
+    if (!mounted || !_guideOpen || !_backendReady || _settingsSaving) {
+      return unavailable;
     }
     if (_submitting || _jobs.any((job) => job.isWorkerActive)) {
       return (accepted: false, message: '正在处理任务，请等任务结束后再安装。');
     }
+    if (_settingsKey.currentState == null) {
+      setState(() => _settingsRequested = true);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || !_guideOpen || !_backendReady || _settingsSaving) {
+        return unavailable;
+      }
+    }
+    final settings = _settingsKey.currentState;
+    if (settings == null) return unavailable;
     return settings.installFromGuide(runtime);
   }
 
@@ -1060,6 +1111,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       setState(() {
         final current = _settings!;
         final next = current.copyWith(
+          gpuProbeFresh: probed.gpuProbeFresh,
           gpuAvailable: probed.gpuAvailable,
           nvidiaGpuAvailable: probed.nvidiaGpuAvailable,
           tensorrtAvailable: probed.tensorrtAvailable,
@@ -1082,12 +1134,13 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   Future<void> _saveLastInputPath(String path) async {
-    final preferences = await SharedPreferences.getInstance();
+    final preferences = await _preferences.instance;
+    if (preferences.getString(_lastInputPathKey) == path) return;
     await preferences.setString(_lastInputPathKey, path);
   }
 
   Future<void> _saveBrowseDirectory(String root, String? path) async {
-    final preferences = await SharedPreferences.getInstance();
+    final preferences = await _preferences.instance;
     await preferences.setString(
       _lastBrowseDirectoryKey,
       jsonEncode({'root': root, 'path': path}),
@@ -1095,10 +1148,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   Future<void> _saveThemeSettings(ThemeSettings settings) async {
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.setInt('theme_mode', settings.themeMode.index);
-    await preferences.setBool('use_dynamic_color', settings.useDynamicColor);
-    await preferences.setInt('seed_color', settings.seedColor.toARGB32());
+    final preferences = await _preferences.instance;
+    await persistThemeSettings(preferences, settings);
   }
 
   void _updateTheme(ThemeSettings updated) {
@@ -1265,14 +1316,24 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
   }
 
-  Future<void> _refreshVisibleResultsPage() async {
+  Future<void> _refreshVisibleResultsPage({
+    bool refreshDirectory = true,
+  }) async {
     await _refresh(silent: true);
-    if (!mounted || (_selectedIndex != 1 && _selectedIndex != 2)) return;
+    if (!refreshDirectory ||
+        !mounted ||
+        (_selectedIndex != 1 && _selectedIndex != 2)) {
+      return;
+    }
     if (_previewWork.comparing || _directorySwitching) return;
-    // Re-scan the input directory whenever a results page is opened. Reusing
-    // the list cached for the same path would keep files that were deleted
-    // outside Neri visible in both preview and validation.
-    await _refreshPreviewItems(force: true);
+    final inputPath = _inputController.text.trim();
+    final watchesSubdirectories =
+        (Platform.isWindows || Platform.isMacOS) &&
+        _watchedInputDirectory == inputPath;
+    // Reconcile external changes if recursive watching is unavailable.
+    await _refreshPreviewItems(
+      force: !watchesSubdirectories || _previewReadFailed,
+    );
   }
 
   Future<void> _updateInputDirectoryWatcher() async {
@@ -1310,7 +1371,15 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
 
     try {
-      _inputDirectoryWatcher = directory
+      late final StreamSubscription<FileSystemEvent> watcher;
+      void watcherStopped() {
+        if (!identical(_inputDirectoryWatcher, watcher)) return;
+        _inputDirectoryWatcher = null;
+        _watchedInputDirectory = null;
+        unawaited(watcher.cancel());
+      }
+
+      watcher = directory
           .watch(
             events:
                 FileSystemEvent.create |
@@ -1318,7 +1387,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
                 FileSystemEvent.move,
             recursive: true,
           )
-          .listen(_handleInputDirectoryEvent, onError: (_) {});
+          .listen(
+            _handleInputDirectoryEvent,
+            onError: (Object _) => watcherStopped(),
+            onDone: watcherStopped,
+          );
+      _inputDirectoryWatcher = watcher;
       _watchedInputDirectory = inputPath;
     } on FileSystemException {
       // Re-scanning when a results page is opened remains the fallback for
@@ -1503,8 +1577,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         // Rebase on its snapshot so the child cannot discard loaded siblings.
         if (operation.cancelled ||
             identical(previous, _previewItems) ||
-            requestId != _previewRefreshRequestId)
+            requestId != _previewRefreshRequestId) {
           break;
+        }
       }
       if (operation.cancelled ||
           !mounted ||
@@ -1534,6 +1609,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         );
         _scopedPreviewVersion++;
         _previewLoading = false;
+        _previewReadFailed = false;
         _previewContentVersion++;
         _directoryScope.update(_previewItems, inputPath);
         final selected = _directoryScope.items.indexWhere(
@@ -1571,6 +1647,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       _showSnackBar('无法读取输入文件夹预览：$error');
       setState(() {
         _previewLoading = false;
+        _previewReadFailed = true;
       });
     } finally {
       _editsDuringScans.remove(edits);
@@ -1637,7 +1714,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           _previewItems = _withSavedEdits(sorted, edits);
           _previewLoadedPath = root;
           _previewLoadedScopePath = root;
-          if (_directoryScope.selected == null) _previewLoading = false;
+          if (_directoryScope.selected == null) {
+            _previewLoading = false;
+            _previewReadFailed = false;
+          }
           _previewMetadataCache.clear();
           if (_directoryScope.selected == null) _previewContentVersion++;
           _directoryScope.update(_previewItems, root);
@@ -1667,7 +1747,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     } catch (error) {
       if (current() && _directoryScope.selected == null) {
         _showSnackBar('无法读取输入文件夹预览：$error');
-        setState(() => _previewLoading = false);
+        setState(() {
+          _previewLoading = false;
+          _previewReadFailed = true;
+        });
       }
     } finally {
       _editsDuringScans.remove(edits);
@@ -2177,6 +2260,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         probeGpu: probeGpu,
       );
     }, coalesce: coalesce);
+    _schedulePoll();
   }
 
   Future<void> _performRefresh({
@@ -2188,18 +2272,28 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }) async {
     if (_closeFlowBlocksBackendStartup) return;
     if (!silent) {
-      setState(() => _loading = true);
+      if (!_loading) setState(() => _loading = true);
     }
 
     var backendResponded = false;
     try {
       final shouldFetchSettings =
           reloadSettings || !silent || _settings == null || !_backendReady;
-      final fetchedSettings = shouldFetchSettings
-          ? await widget.apiClient
+      final savedQuickMarkRevision = _savedQuickMarkRevision;
+      final settingsRequest = shouldFetchSettings
+          ? widget.apiClient
                 .fetchSettings(probeGpu: probeGpu)
                 .timeout(const Duration(seconds: 15))
-          : _settings;
+          : Future<NeriSettings?>.value(_settings);
+      final summariesRequest = widget.apiClient
+          .listJobs(includeResults: false)
+          .timeout(const Duration(seconds: 15));
+      await Future.wait<void>([
+        settingsRequest,
+        summariesRequest,
+      ], eagerError: true);
+      final fetchedSettings = await settingsRequest;
+      final summaries = await summariesRequest;
       final settings = fetchedSettings == null
           ? null
           : (probeGpu
@@ -2210,9 +2304,6 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         silent: silent,
         resultsPageVisible: _selectedIndex == 1 || _selectedIndex == 2,
       );
-      final summaries = await widget.apiClient
-          .listJobs(includeResults: false)
-          .timeout(const Duration(seconds: 15));
       if (!mounted || _closeFlowBlocksBackendStartup) return;
       backendResponded = true;
       final becameReady = !_backendReady;
@@ -2314,10 +2405,14 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       _expandedJobIds.removeWhere((id) => !currentIds.contains(id));
       _failedJobDetailIds.removeAll(fetchedById.keys);
 
-      if (settingsChanged || jobsChanged || becameReady) {
+      final clearLoading = !silent && finishLoading && _loading;
+      if (settingsChanged || jobsChanged || becameReady || clearLoading) {
         setState(() {
           if (settingsChanged) {
-            _settings = settings;
+            _settings = _preserveQuickMarkUsage(
+              settings,
+              savedQuickMarkRevision,
+            );
           }
           final modelPaths = selectableDetectionModelPaths(settings);
           if (_selectedModelPath == null ||
@@ -2408,6 +2503,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
             );
             _selectedPreviewIndex = selected < 0 ? 0 : selected;
           }
+          if (clearLoading) _loading = false;
         });
       }
       if (settingsChanged || jobsChanged || becameReady) {
@@ -2418,11 +2514,6 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         _warmSpeciesSearch(settings);
         // A retry can deliver the first usable settings after startup.
         if (firstLoad) unawaited(_offerGuide());
-      }
-
-      // 清理加载状态
-      if (!silent && finishLoading && _loading) {
-        setState(() => _loading = false);
       }
     } catch (error) {
       if (!mounted) return;
@@ -2507,13 +2598,18 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           _startSettingsWrite != null) {
         await _persistStartSettings();
       }
-      final saved = await _enqueueSettingsWrite(
-        () => widget.apiClient.saveSettings(settings),
+      final savedQuickMarkRevision = _savedQuickMarkRevision;
+      final patch = Map<String, dynamic>.from(settings)
+        ..remove(_quickMarkUsageCountsKey)
+        ..remove(_quickMarkRecentHistoryKey);
+      final response = await _enqueueSettingsWrite(
+        () => widget.apiClient.saveSettings(patch),
       );
       if (!mounted) return;
-      await _applyPreviewCacheSettings(saved);
+      await _applyPreviewCacheSettings(response);
       if (!mounted) return;
       setState(() {
+        final saved = _settingsFromWrite(response);
         final savedSelection = _savedModelSelection(
           saved,
           'selected_model',
@@ -2526,7 +2622,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           requestedMode: modelAccelerationModeFromSettings(saved),
         );
         _selectedModelPath = selectedModelPath;
-        _settings = _withDetectionModelSelection(saved, selectedModelPath);
+        _settings = _withDetectionModelSelection(
+          _preserveQuickMarkUsage(saved, savedQuickMarkRevision),
+          selectedModelPath,
+        );
         _selectedClassificationModelPath = _savedModelSelection(
           saved,
           'selected_classification_model',
@@ -2724,13 +2823,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
                             selectedIndex: _selectedIndex,
                             entries: _navigationItems,
                             onDestinationSelected: (index) {
-                              if (_selectedIndex != index) {
-                                HapticFeedback.lightImpact();
-                              }
-                              setState(() => _selectedIndex = index);
-                              if (index == 1 || index == 2) {
-                                unawaited(_refreshVisibleResultsPage());
-                              }
+                              if (_selectedIndex == index) return;
+                              HapticFeedback.lightImpact();
+                              _selectTab(index);
                             },
                           ),
                           Expanded(

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
+import anyio
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,6 +22,7 @@ from .local_component import LocalComponentOverlay
 from .component_mirrors import ComponentMirrorStore
 
 _RANGE_RE = re.compile(r"^bytes=\d+-\d*$")
+_STREAM_END = object()
 
 
 def bounded_proxy_stream(chunks, expected_size: int):
@@ -29,6 +34,71 @@ def bounded_proxy_stream(chunks, expected_size: int):
         yield chunk
     if received != expected_size:
         raise StorageError("drive_stream_size_mismatch")
+
+
+def _next_stream_item(iterator):
+    try:
+        return next(iterator)
+    except StopIteration:
+        return _STREAM_END
+
+
+def _close_streams(*streams):
+    for stream in streams:
+        close = getattr(stream, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+
+
+async def _bounded_proxy_stream_async(chunks, expected_size: int, executor):
+    loop = asyncio.get_running_loop()
+    source = iter(chunks)
+    stream = bounded_proxy_stream(source, expected_size)
+    pending = None
+    wrapped = None
+    try:
+        while True:
+            pending = executor.submit(_next_stream_item, stream)
+            wrapped = asyncio.wrap_future(pending, loop=loop)
+            chunk = await asyncio.shield(wrapped)
+            pending = None
+            wrapped = None
+            if chunk is _STREAM_END:
+                break
+            yield chunk
+    finally:
+        if pending is not None and not pending.done():
+            with anyio.CancelScope(shield=True):
+                try:
+                    await asyncio.shield(wrapped)
+                except BaseException:
+                    pass
+        with anyio.CancelScope(shield=True):
+            close_future = asyncio.wrap_future(
+                executor.submit(_close_streams, stream, source),
+                loop=loop,
+            )
+            try:
+                await asyncio.shield(close_future)
+            except BaseException:
+                pass
+
+
+class _ProxyStreamingResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await close()
+                    except Exception:
+                        pass
 
 
 def valid_range_header(value: str | None) -> bool:
@@ -99,6 +169,18 @@ def _budget_secret(config: DistributionConfig) -> bytes:
     ).digest()
 
 
+def _refresh_requested(request: Request, refresh: bool) -> bool:
+    if refresh:
+        return True
+    query = request.scope.get("query_string")
+    if not query:
+        return False
+    if isinstance(query, bytes):
+        query = query.decode("latin-1")
+    values = parse_qs(query).get("refresh", ())
+    return any(value.lower() in {"1", "true", "yes", "on"} for value in values)
+
+
 def create_app(
     config: DistributionConfig | None = None,
     service: DistributionService | None = None,
@@ -121,6 +203,7 @@ def create_app(
                 gpu_root=config.dinov3_gpu_drive_root, cpu_root=config.dinov3_cpu_drive_root)
         service = DistributionService(config.state_dir, store,
                                       ttl_seconds=config.capability_ttl_seconds,
+                                      manifest_ttl_seconds=config.manifest_ttl_seconds,
                                       current_classifiers=bool(config.dinov3_current_root))
     budget = budget or BudgetStore(
         config.state_dir,
@@ -129,7 +212,19 @@ def create_app(
         daily_ip_bytes=config.daily_proxy_ip_bytes,
         daily_total_bytes=config.daily_proxy_total_bytes,
     )
-    app = FastAPI(title="Neri Model Distribution", version="1")
+    proxy_executor = ThreadPoolExecutor(
+        max_workers=8,
+        thread_name_prefix="neri-model-proxy",
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            proxy_executor.shutdown(wait=False, cancel_futures=True)
+
+    app = FastAPI(title="Neri Model Distribution", version="1", lifespan=lifespan)
 
     @app.exception_handler(DistributionError)
     async def handle_distribution_error(_request: Request, exc: DistributionError):
@@ -161,9 +256,14 @@ def create_app(
         return {"status": "ok", "schema_version": 1}
 
     @app.get("/v1/manifest")
-    def manifest(request: Request):
+    def manifest(request: Request, refresh: bool = False):
         consume_request_budget(request)
-        return snapshot_payload(service.manifest())
+        snapshot = (
+            service.manifest(refresh=True)
+            if _refresh_requested(request, refresh)
+            else service.manifest()
+        )
+        return snapshot_payload(snapshot)
 
     @app.post("/v1/direct")
     def direct(payload: DirectRequest, request: Request):
@@ -171,9 +271,18 @@ def create_app(
         return service.direct(payload.manifest_id, payload.path, payload.sha256)
 
     @app.get("/v1/dinov3/manifest")
-    def dinov3_manifest(request: Request, runtime: Literal['cpu', 'gpu'] = 'gpu'):
+    def dinov3_manifest(
+        request: Request,
+        runtime: Literal['cpu', 'gpu'] = 'gpu',
+        refresh: bool = False,
+    ):
         consume_request_budget(request)
-        return snapshot_payload(service.dinov3_manifest(runtime))
+        snapshot = (
+            service.dinov3_manifest(runtime, refresh=True)
+            if _refresh_requested(request, refresh)
+            else service.dinov3_manifest(runtime)
+        )
+        return snapshot_payload(snapshot)
 
     @app.post("/v1/dinov3/direct")
     def dinov3_direct(payload: DinoV3DirectRequest, request: Request):
@@ -185,15 +294,29 @@ def create_app(
         )
 
     @app.get("/v1/dinov3/current/manifest")
-    def classifier_manifest(request: Request, runtime: Literal["cpu", "gpu"]):
+    def classifier_manifest(
+        request: Request,
+        runtime: Literal["cpu", "gpu"],
+        refresh: bool = False,
+    ):
         consume_request_budget(request)
-        return snapshot_payload(service.classifier_manifest(runtime))
+        snapshot = (
+            service.classifier_manifest(runtime, refresh=True)
+            if _refresh_requested(request, refresh)
+            else service.classifier_manifest(runtime)
+        )
+        return snapshot_payload(snapshot)
 
     # Preserve the live service's old protocol for clients which still use it.
     @app.get("/v1/dinov2/manifest")
-    def dinov2_manifest(request: Request):
+    def dinov2_manifest(request: Request, refresh: bool = False):
         consume_request_budget(request)
-        return snapshot_payload(service.dinov2_manifest())
+        snapshot = (
+            service.dinov2_manifest(refresh=True)
+            if _refresh_requested(request, refresh)
+            else service.dinov2_manifest()
+        )
+        return snapshot_payload(snapshot)
 
     @app.post("/v1/dinov2/direct")
     def dinov2_direct(payload: DinoV2DirectRequest, request: Request):
@@ -225,10 +348,11 @@ def create_app(
             headers["Content-Range"] = (
                 f"bytes {start}-{start + reserved_bytes - 1}/{bound.size}"
             )
-        return StreamingResponse(
-            bounded_proxy_stream(
+        return _ProxyStreamingResponse(
+            _bounded_proxy_stream_async(
                 service.store.iter_bytes(link, range_header=range_header),
                 reserved_bytes,
+                proxy_executor,
             ),
             media_type="application/octet-stream",
             status_code=206 if range_header else 200,

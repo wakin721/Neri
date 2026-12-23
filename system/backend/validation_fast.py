@@ -87,28 +87,46 @@ def make_mark_validation_items(services_module: Any):
             data = detection_indexes[directory].get(path.stem)
             return dict(data) if isinstance(data, dict) else {}
 
+        from .annotation_review import review_snapshot
+        from .video_learning import is_video, video_metadata
+
         operation_id = request.feedback_operation_id or uuid.uuid4().hex
         staged_boxes = []
+        ids_by_path = {}
         updates: list[tuple[Path, dict[str, Any], bool | None]] = []
         updated_items = []
         species_database_updates: set[tuple[str, str]] = set()
+        validation_flags = services_module._validation_flags_by_directory(paths)
+        review_history = review_snapshot()
         for path in paths:
+            item = services_module._build_fast_metadata_item(path)
             detection_data, validated = services_module._build_validation_update(
                 request,
                 path,
                 detection_data_for(path),
+                validation_flags=validation_flags,
+                metadata_item=item,
+                review_history=review_history,
             )
             if joint_model or frozen_model or (not model_path and _has_joint_detection_boxes(detection_data)):
                 from .dinov3_image_feedback import prepare_image_feedback
-                staged_boxes.extend((path, box, queue_action) for box, queue_action in
-                                    prepare_image_feedback(detection_data, path, request.action, operation_id,
-                                                           allow_learning=joint_model))
+                for box, queue_action in prepare_image_feedback(
+                    detection_data, path, request.action, operation_id, allow_learning=joint_model,
+                ):
+                    ids_by_path.setdefault(path, set()).add(box["observation_id"])
+                    video = None
+                    if is_video(path):
+                        try:
+                            video = video_metadata(path, detection_data, box)
+                        except ValueError:
+                            # Save the annotation, but never learn an unidentified frame.
+                            continue
+                    staged_boxes.append((path, box, queue_action, video))
             updates.append((path, detection_data, validated))
 
-            item = services_module._build_fast_metadata_item(path)
             item = item.model_copy(update={"validated": validated})
             if detection_data:
-                item = services_module._apply_detection_data(item, detection_data)
+                item = services_module._apply_detection_data(item, detection_data, review_history=review_history)
             updated_items.append(item)
 
             if request.species_type is not None:
@@ -118,19 +136,44 @@ def make_mark_validation_items(services_module: Any):
                     species_database_updates.add((species_name, species_type))
 
         persistence_started = time.perf_counter()
-        from .dinov3_learning import _write_lock, stage_feedback, reconcile_image_samples
+        from .dinov3_learning import (
+            _write_lock,
+            reconcile_image_samples,
+            reconcile_image_samples_batch,
+            stage_feedback,
+            stage_feedback_batch,
+        )
         withdrawn = 0
-        ids_by_path = {}
-        for path, box, _action in staged_boxes:
-            ids_by_path.setdefault(path, set()).add(box["observation_id"])
         with (_write_lock() if joint_model else nullcontext()) as connection:
             if joint_model:
-                for path, detection_data, _validated in updates:
-                    ids = ids_by_path.get(path, set())
-                    withdrawn += reconcile_image_samples(model_path, input_path, path, ids, operation_id, connection=connection)
-            for path, box, queue_action in staged_boxes:
-                stage_feedback(model_path, input_path, path, box, queue_action, operation_id,
-                               connection=connection)
+                if len(updates) == 1:
+                    path = updates[0][0]
+                    withdrawn += reconcile_image_samples(
+                        model_path, input_path, path, ids_by_path.get(path, set()),
+                        operation_id, connection=connection,
+                    )
+                else:
+                    withdrawn += reconcile_image_samples_batch(
+                        model_path,
+                        input_path,
+                        {
+                            path: ids_by_path.get(path, set())
+                            for path, _detection_data, _validated in updates
+                        },
+                        operation_id,
+                        connection=connection,
+                    )
+            if len(staged_boxes) == 1:
+                path, box, queue_action, video = staged_boxes[0]
+                stage_feedback(
+                    model_path, input_path, path, box, queue_action, operation_id,
+                    connection=connection, video=video,
+                )
+            elif staged_boxes:
+                stage_feedback_batch(
+                    model_path, input_path, staged_boxes, operation_id,
+                    connection=connection,
+                )
             services_module._persist_validation_updates(updates, input_path)
         if staged_boxes or withdrawn:
             from .dinov3_learning import schedule_learning

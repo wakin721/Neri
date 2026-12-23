@@ -17,6 +17,8 @@ from typing import Any, Callable, Iterator
 
 import cv2
 
+from system.media_identity import file_identity
+
 logger = logging.getLogger(__name__)
 
 RAW_FRAME_BUFFER_BYTES = 128 * 1024 * 1024
@@ -195,9 +197,10 @@ def sample_video_frames(
     check_cancelled()
     try:
         stat = path.stat()
-        source_stamp = [stat.st_size, stat.st_mtime_ns]
+        identity = list(file_identity(stat))
     except OSError:
-        source_stamp = None
+        identity = None
+    source_stamp = identity[:2] if identity else None
     points_read: list[int] = []
 
     def finish(width, height, fps, total_frames):
@@ -206,13 +209,14 @@ def sample_video_frames(
         if source_stamp is not None:
             try:
                 current = path.stat()
-                unchanged = source_stamp == [current.st_size, current.st_mtime_ns]
+                unchanged = identity == list(file_identity(current))
             except OSError:
                 unchanged = False
             if not unchanged:
                 raise RuntimeError("视频源文件在解码期间已变化，请重新处理")
         return dict(frame_points=points_read, width=width, height=height,
-                    fps=fps, total_frames=total_frames, source_stamp=source_stamp)
+                    fps=fps, total_frames=total_frames, source_stamp=source_stamp,
+                    source_identity=identity)
 
     av = _pyav() if frame_stride is None and source_stamp is not None else None
     if av is not None:

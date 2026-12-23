@@ -4,11 +4,12 @@ from system.backend import job_manager
 
 import importlib.util
 from pathlib import Path
+import threading
 
 import numpy as np
 import pytest
 
-from system.dino.litert_detector import LiteRtDetector, read_model_classes
+from system.dino.litert_detector import LiteRtDetector, _nms, read_model_classes
 from system.dino.litert_image_processor import LiteRtImageProcessor
 from system.model_sync.catalog import discover_models
 from system.model_sync.layout import ModelLayout
@@ -94,6 +95,120 @@ def test_end2end_detector_decodes_normalized_boxes(tmp_path):
     assert detections[0].y1 == pytest.approx(25.0, abs=1e-3)
     assert detections[0].x2 == pytest.approx(75.0, abs=1e-3)
     assert detections[0].y2 == pytest.approx(75.0, abs=1e-3)
+
+
+@pytest.mark.parametrize("channels_first", [True, False])
+def test_raw_detector_preserves_inclusive_thresholds_class_order_and_ties(tmp_path, channels_first):
+    output = np.zeros((1, 7, 8), dtype=np.float32)
+    output[0, :, :4] = [
+        [16, 16, 32, 48],  # cx
+        [16, 16, 16, 16],  # cy
+        [32, 32, 32, 32],  # w
+        [32, 32, 32, 32],  # h
+        [0, 0.5, 0.5, 0.5],
+        [0.9, 0, 0, 0],
+        [0, 0, 0, 0],
+    ]
+    if not channels_first:
+        output = output.transpose(0, 2, 1)
+    detector = LiteRtDetector(
+        _model_file(tmp_path),
+        interpreter_factory=lambda **_kwargs: FakeInterpreter(output),
+        max_detections=3,
+    )
+    rgb = np.zeros((640, 640, 3), dtype=np.uint8)
+
+    # The first and third class-0 anchors have exactly 1/3 IoU.
+    result = detector.predict(rgb, confidence=0.5, iou=1 / 3)
+    assert [(box.class_id, box.x1) for box in result] == [(0, 0), (0, 16), (0, 32)]
+    result = detector.predict(rgb, confidence=0.5, iou=0.3)
+    assert [(box.class_id, box.x1) for box in result] == [(0, 0), (0, 32), (1, 0)]
+    result = detector.predict(rgb, confidence=0.5, iou=0.3, classes=[1])
+    assert [(box.class_id, box.x1) for box in result] == [(1, 0)]
+
+
+def test_nms_clamps_small_union_before_thresholding():
+    box = [0, 0, 0.0001, 0.0001]
+    boxes = np.asarray([box, box], dtype=np.float32)
+    scores = np.array([0.8, 0.8], dtype=np.float32)
+    assert _nms(boxes, scores, np.zeros(2, dtype=int), 0.5, 300) == [0, 1]
+
+
+def test_litert_photo_preload_respects_worker_limit_order_and_color(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from system.host_memory import PhotoMemoryGuard
+
+    processor = LiteRtImageProcessor.__new__(LiteRtImageProcessor)
+    guard = PhotoMemoryGuard()
+    paths = [str(tmp_path / str(index)) for index in range(4)]
+    admitted = []
+    guard.ensure_decode = lambda paths: admitted.append(paths)
+    guard.decode_workers = lambda paths: 2
+    processor._photo_memory_guard = guard
+    first_wave = threading.Barrier(2)
+    passed_second = threading.Event()
+
+    def limited_workers(*, max_workers, **kwargs):
+        assert max_workers == 2
+        return ThreadPoolExecutor(max_workers=max_workers, **kwargs)
+
+    monkeypatch.setattr("system.dino.litert_image_processor.ThreadPoolExecutor", limited_workers)
+
+    def read(path):
+        index = int(Path(path).name)
+        if index < 2:
+            first_wave.wait(timeout=5)
+        if index == 0:
+            assert passed_second.wait(timeout=5)
+        if index == 1:
+            passed_second.set()
+            return None
+        return np.array([[[index, 10, 20]]], dtype=np.int32)
+
+    processor._image_reader = read
+    indices, processed, rgb = processor.preload_batch_data(paths)
+    assert indices == [0, 2, 3]
+    assert rgb is not processed
+    for index, prepared, original in zip(indices, processed, rgb):
+        assert original is prepared
+        np.testing.assert_array_equal(original, np.array([[[20, 10, index]]], dtype=np.uint8))
+        assert original.dtype == np.uint8
+    assert admitted[0] == paths
+    assert sorted(admitted[1:]) == [[path] for path in sorted(paths)]
+
+
+def test_litert_photo_prefetch_cancels_before_starting_next_decode_wave(tmp_path):
+    from system.backend.inference_batching import prefetched_path_batches
+    from system.host_memory import MIB, PhotoMemoryGuard
+
+    processor = LiteRtImageProcessor.__new__(LiteRtImageProcessor)
+    guard = PhotoMemoryGuard(lambda: None)
+    guard.estimate = lambda path: 4 * MIB
+    guard.decode_workers = lambda paths: 2
+    processor._photo_memory_guard = guard
+    first_wave = threading.Barrier(2)
+    cancelled = threading.Event()
+    reads = []
+
+    def check_cancelled():
+        if cancelled.is_set():
+            raise RuntimeError("stop photo preload")
+
+    def read(path):
+        reads.append(path)
+        first_wave.wait(timeout=5)
+        cancelled.set()
+        return np.zeros((1, 1, 3), dtype=np.uint8)
+
+    processor._image_reader = read
+    paths = [str(tmp_path / str(index)) for index in range(6)]
+    with pytest.raises(RuntimeError, match="stop photo preload"):
+        list(prefetched_path_batches(
+            paths, lambda: len(paths), processor.preload_batch_data,
+            memory_guard=guard, check_cancelled=check_cancelled,
+        ))
+    assert sorted(reads) == paths[:2]
 
 
 def test_image_processor_matches_backend_detection_contract(tmp_path):

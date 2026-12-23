@@ -211,6 +211,9 @@ def test_deleted_photo_is_not_used_as_evidence_or_saved(tmp_path, monkeypatch, w
 
 
 def test_standalone_video_resume_requires_matching_source_and_inference_signature(tmp_path):
+    import os
+    from system.media_identity import file_identity
+
     path = tmp_path / "clip.avi"
     path.write_bytes(b"video")
     stamp = path.stat()
@@ -218,8 +221,15 @@ def test_standalone_video_resume_requires_matching_source_and_inference_signatur
         "sequence_completed": True, "capture_time": {"timestamp_reliable": False},
         "video_source_stamp": [stamp.st_size, stamp.st_mtime_ns], "video_inference_signature": "model-and-settings-A",
     })
+    assert not mixed_media.completed_video_is_current(item, "model-and-settings-A")
+    item.detection_data["video_source_identity"] = list(file_identity(stamp))
     assert mixed_media.completed_video_is_current(item, "model-and-settings-A")
     assert not mixed_media.completed_video_is_current(item, "model-and-settings-B")
+    replacement = tmp_path / "another.avi"
+    replacement.write_bytes(b"other")
+    os.utime(replacement, ns=(stamp.st_mtime_ns, stamp.st_mtime_ns))
+    os.replace(replacement, path)
+    assert not mixed_media.completed_video_is_current(item, "model-and-settings-A")
     path.write_bytes(b"replaced video with new capture metadata")
     assert not mixed_media.completed_video_is_current(item, "model-and-settings-A")
 

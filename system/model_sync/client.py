@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -22,6 +24,13 @@ _TOKEN = re.compile(r'^[A-Za-z0-9_-]{20,128}$')
 
 class ModelDistributionError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class DownloadedFile:
+    size: int
+    sha256: str
+    stat: os.stat_result
 
 
 class SafeDirectRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -92,9 +101,10 @@ class ModelDistributionClient:
         headers: Mapping[str, str],
         target: Path,
         on_progress: Callable[[int, int | None], None] | None = None,
-    ) -> None:
+    ) -> DownloadedFile:
         request = urllib.request.Request(url, headers=dict(headers), method='GET')
         opener = self.direct_opener if valid_direct_url(url) else self.opener
+        digest = hashlib.sha256()
         try:
             with opener(request, timeout=20) as response, open(target, 'wb') as handle:
                 total = response.headers.get('Content-Length') if hasattr(response, 'headers') else None
@@ -104,9 +114,14 @@ class ModelDistributionClient:
                     chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
-                    handle.write(chunk)
+                    if handle.write(chunk) != len(chunk):
+                        raise OSError('incomplete_download_write')
+                    digest.update(chunk)
                     received += len(chunk)
                     if on_progress:
                         on_progress(received, total_bytes)
+                handle.flush()
+                stat = os.fstat(handle.fileno())
         except Exception as exc:
             raise ModelDistributionError('model_download_failed') from exc
+        return DownloadedFile(received, digest.hexdigest(), stat)

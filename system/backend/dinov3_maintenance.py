@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -344,23 +346,69 @@ def _install_dino_python_dependencies(
     )
 
 
+_VERSION_ASSIGNMENT_RE = re.compile(
+    r"""^\s*__version__\s*=\s*["']([^"']+)["']""",
+    re.MULTILINE,
+)
+
+
+def _installed_ultralytics_version() -> str | None:
+    spec = importlib.util.find_spec("ultralytics")
+    if spec is None:
+        return None
+    origin = getattr(spec, "origin", None)
+    if origin:
+        try:
+            text = Path(origin).read_text("utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        match = _VERSION_ASSIGNMENT_RE.search(text)
+        if match:
+            return match.group(1).strip()
+    try:
+        return importlib.metadata.version("ultralytics")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def _ensure_yolo_python_dependencies(
     package_source: str = "auto",
     *,
     progress_start: int = 50,
     progress_end: int = 60,
 ) -> None:
-    if importlib.util.find_spec("ultralytics") is not None:
+    required = _tensorrt_video._ULTRALYTICS
+    installed = _installed_ultralytics_version()
+    if installed == required:
         return
-    message = "正在补齐 YOLO 探测所需的 ultralytics 运行依赖..."
+    metadata_version: str | None = None
+    if installed is not None:
+        try:
+            metadata_version = importlib.metadata.version("ultralytics")
+        except importlib.metadata.PackageNotFoundError:
+            metadata_version = None
+    force_reinstall = bool(installed and metadata_version == required and installed != required)
+    message = (
+        f"正在将 ultralytics 从 {installed} 更新到 {required}..."
+        if installed
+        else f"正在补齐 YOLO 探测所需的 ultralytics=={required} 运行依赖..."
+    )
     _maintenance._write_status(
         {"state": "running", "message": message, "progress": progress_start}
     )
-    _maintenance._run_ultralytics_install(
-        package_source,
-        progress_start=progress_start,
-        progress_end=progress_end,
-    )
+    if force_reinstall:
+        _maintenance._run_ultralytics_install(
+            package_source,
+            progress_start=progress_start,
+            progress_end=progress_end,
+            force_reinstall=True,
+        )
+    else:
+        _maintenance._run_ultralytics_install(
+            package_source,
+            progress_start=progress_start,
+            progress_end=progress_end,
+        )
 
 
 def _tensorrt_bundle_root() -> Path:
@@ -860,7 +908,7 @@ def _encoder_status(runtime, acceleration, component):
 
 
 def _assert_repair_only_target(resolved_runtime: str) -> dict[str, Any]:
-    status = dinov3_component_status(root=_component_root())
+    status = dinov3_component_status(root=_component_root(), deep=True)
     if not status.get("installed") or not status.get("healthy"):
         detail = str(status.get("message") or "组件未安装或不健康")
         raise RuntimeError(

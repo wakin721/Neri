@@ -36,7 +36,7 @@ _BOX_METRIC_KEYS = (
 )
 _GEOMETRY_BOX_KEYS = ("边界框", "bbox", "box", "xyxy")
 
-_MODEL_CACHE: dict[tuple[str, int], tuple[Any, dict[str, np.ndarray]]] = {}
+_MODEL_CACHE: dict[tuple[str, tuple[int, ...]], tuple[Any, dict[str, np.ndarray]]] = {}
 _MODEL_CACHE_LOCK = threading.Lock()
 
 
@@ -218,10 +218,8 @@ def _build_centroids(model: Any) -> dict[str, np.ndarray]:
 
 
 def _model_and_centroids(checkpoint_path: Path) -> tuple[Any, dict[str, np.ndarray]]:
-    try:
-        key = (str(checkpoint_path.resolve()), checkpoint_path.stat().st_mtime_ns)
-    except OSError:
-        key = (str(checkpoint_path), 0)
+    from .encoder import asset_version
+    key = (str(checkpoint_path.resolve()), asset_version(checkpoint_path))
     with _MODEL_CACHE_LOCK:
         cached = _MODEL_CACHE.get(key)
         if cached is None:
@@ -229,6 +227,9 @@ def _model_and_centroids(checkpoint_path: Path) -> tuple[Any, dict[str, np.ndarr
 
             model = DinoV3RidgeWithinModel.load(checkpoint_path)
             cached = (model, _build_centroids(model))
+            for previous in tuple(_MODEL_CACHE):
+                if previous[0] == key[0]:
+                    del _MODEL_CACHE[previous]
             _MODEL_CACHE[key] = cached
         return cached
 

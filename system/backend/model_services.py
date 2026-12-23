@@ -87,13 +87,24 @@ def _load_dinov3_model_classes(
         from .dinov3_learning import resolve_learning_snapshot
         manifest_path,manifest=resolve_learning_snapshot(manifest_path,manifest)
 
-    model = load_manifest_checkpoint(manifest_path, manifest)
-    if manifest.get("inference_recipe") == "tgef":
-        from .tgef_adaptation import resolve
-        model, _ = resolve(model, manifest)
+    from system.dinov3.dual_evidence import FROZEN_RECIPES, TGEF_RECIPE
+    from system.dinov3.runtime import verified_frozen_summary
+
+    recipe = manifest.get("inference_recipe")
+    if recipe == TGEF_RECIPE:
+        from . import tgef_adaptation
+    if recipe == TGEF_RECIPE and tgef_adaptation.snapshot_id(manifest):
+        # A configured local gate may add species outside the frozen inventory.
+        base = load_manifest_checkpoint(manifest_path, manifest)
+        adapted, _ = tgef_adaptation.resolve(base, manifest)
+        classes = adapted.classes
+    elif recipe in FROZEN_RECIPES:
+        classes = verified_frozen_summary(manifest_path, manifest).classes
+    else:
+        classes = load_manifest_checkpoint(manifest_path, manifest).classes
     return [
         ModelClassInfo(id=index, name=str(name), display_name=str(name))
-        for index, name in enumerate(model.classes)
+        for index, name in enumerate(classes)
     ]
 
 

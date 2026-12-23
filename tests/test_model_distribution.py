@@ -393,6 +393,129 @@ class CapabilityTests(unittest.TestCase):
 
 
 class DistributionServiceTests(unittest.TestCase):
+    def test_overlapping_manifest_reads_share_a_build_and_following_reads_respect_ttl(self):
+        from concurrent.futures import Future, ThreadPoolExecutor
+        from threading import Event
+        from server.model_distribution.service import DistributionError, DistributionService
+
+        path = '/Neri_Data/Model/detect/a.pt'
+        for fail_first in (False, True):
+            with self.subTest(fail_first=fail_first), tempfile.TemporaryDirectory() as temp_dir:
+                started, joined, release = Event(), Event(), Event()
+                now = [100.0]
+
+                class GatedStore(FakeStore):
+                    detect_lists = 0
+
+                    def list_dir(self, path):
+                        if path.endswith('/detect'):
+                            self.detect_lists += 1
+                            if self.detect_lists == 1:
+                                started.set()
+                                if not release.wait(5):
+                                    raise RuntimeError('test_build_timed_out')
+                                if fail_first:
+                                    raise ManifestError('test_build_failed')
+                        return super().list_dir(path)
+
+                class ObservableFuture(Future):
+                    def result(self, timeout=None):
+                        joined.set()
+                        return super().result(timeout)
+
+                store = GatedStore({path: {'data': b'aaa', 'modified': '1'}})
+                service = DistributionService(
+                    Path(temp_dir),
+                    store,
+                    manifest_ttl_seconds=30,
+                    clock=lambda: now[0],
+                )
+                with patch('server.model_distribution.service.Future', ObservableFuture):
+                    with ThreadPoolExecutor(max_workers=2) as executor:
+                        first = executor.submit(service.manifest)
+                        try:
+                            self.assertTrue(started.wait(5))
+                            second = executor.submit(service.manifest)
+                            self.assertTrue(joined.wait(5))
+                        finally:
+                            release.set()
+                        if fail_first:
+                            for request in (first, second):
+                                with self.assertRaisesRegex(ManifestError, 'test_build_failed'):
+                                    request.result(timeout=5)
+                        else:
+                            original = first.result(timeout=5)
+                            self.assertIs(second.result(timeout=5), original)
+
+                self.assertEqual(store.detect_lists, 1)
+                self.assertEqual(store.read_count, 0 if fail_first else 1)
+                if fail_first:
+                    original = service.manifest()
+                    self.assertEqual(store.detect_lists, 2)
+                    self.assertEqual(store.read_count, 1)
+                else:
+                    self.assertEqual(service.manifest(), original)
+                    self.assertEqual(store.detect_lists, 1)
+                store.files[path] = {'data': b'bbb', 'modified': '2'}
+                self.assertIs(service.manifest(), original)
+                self.assertEqual(store.detect_lists, 2 if fail_first else 1)
+                now[0] = 130.0
+                current = service.manifest()
+                self.assertEqual(store.detect_lists, 3 if fail_first else 2)
+                self.assertEqual(current.files[0].sha256, hashlib.sha256(b'bbb').hexdigest())
+                entry = original.files[0]
+                with self.assertRaisesRegex(DistributionError, 'stale_manifest'):
+                    service.direct(original.manifest_id, entry.path, entry.sha256)
+
+    def test_explicit_manifest_refresh_bypasses_ttl_and_preserves_last_good_snapshot(self):
+        from server.model_distribution.service import DistributionService
+
+        path = '/Neri_Data/Model/detect/a.pt'
+        with tempfile.TemporaryDirectory() as temp_dir:
+            now = [100.0]
+            store = FakeStore({path: {'data': b'aaa', 'modified': '1'}})
+            service = DistributionService(
+                Path(temp_dir),
+                store,
+                manifest_ttl_seconds=60,
+                clock=lambda: now[0],
+            )
+            original = service.manifest()
+            store.files[path] = {'data': b'bbb', 'modified': '2'}
+            self.assertIs(service.manifest(), original)
+            self.assertEqual(store.read_count, 1)
+
+            refreshed = service.manifest(refresh=True)
+            self.assertNotEqual(refreshed.manifest_id, original.manifest_id)
+            self.assertEqual(
+                refreshed.files[0].sha256,
+                hashlib.sha256(b'bbb').hexdigest(),
+            )
+            self.assertEqual(store.read_count, 2)
+            self.assertIs(service.manifest(), refreshed)
+
+            store.files[path] = {'data': b'ccc', 'modified': '3'}
+            original_list_dir = store.list_dir
+            fail_next_list = [True]
+
+            def fail_once(path):
+                if fail_next_list[0]:
+                    fail_next_list[0] = False
+                    raise ManifestError('test_refresh_failed')
+                return original_list_dir(path)
+
+            store.list_dir = fail_once
+            with self.assertRaisesRegex(ManifestError, 'test_refresh_failed'):
+                service.manifest(refresh=True)
+            self.assertIs(service.manifest(), refreshed)
+
+            after_failure = service.manifest(refresh=True)
+            self.assertEqual(
+                after_failure.files[0].sha256,
+                hashlib.sha256(b'ccc').hexdigest(),
+            )
+            self.assertEqual(store.read_count, 3)
+
     def test_anonymous_client_uses_server_auth_and_receives_onedrive_link(self):
         import json
         from unittest.mock import patch
@@ -513,6 +636,53 @@ class DistributionRouteTests(unittest.TestCase):
             proxy_reserved_bytes(100, 'bytes=100-')
         with self.assertRaises(ValueError):
             proxy_reserved_bytes(100, 'bytes=20-10')
+
+    def test_manifest_route_caches_within_ttl_and_refreshes_explicitly(self):
+        from fastapi.testclient import TestClient
+        from server.model_distribution.app import create_app
+        from server.model_distribution.config import DistributionConfig
+        from server.model_distribution.service import DistributionService
+
+        path = '/Neri_Data/Model/detect/a.pt'
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_dir = Path(temp_dir) / 'state'
+            store = FakeStore({path: {'data': b'aaa', 'modified': '1'}})
+            service = DistributionService(
+                state_dir,
+                store,
+                manifest_ttl_seconds=600,
+                clock=lambda: 100.0,
+            )
+            app = create_app(
+                DistributionConfig(state_dir, openlist_token='secret'),
+                service=service,
+            )
+            with TestClient(app) as client:
+                first = client.get('/v1/manifest').json()
+                self.assertEqual(store.read_count, 1)
+                store.files[path] = {'data': b'bbb', 'modified': '2'}
+                cached = client.get('/v1/manifest').json()
+                self.assertEqual(cached['manifest_id'], first['manifest_id'])
+                self.assertEqual(store.read_count, 1)
+
+                forced = client.get('/v1/manifest?refresh=1').json()
+                self.assertNotEqual(forced['manifest_id'], first['manifest_id'])
+                self.assertEqual(
+                    forced['files'][0]['sha256'],
+                    hashlib.sha256(b'bbb').hexdigest(),
+                )
+                self.assertEqual(store.read_count, 2)
+                after = client.get('/v1/manifest').json()
+                self.assertEqual(after['manifest_id'], forced['manifest_id'])
+                self.assertEqual(store.read_count, 2)
+
+                old_entry = first['files'][0]
+                stale = client.post('/v1/direct', json={
+                    'manifest_id': first['manifest_id'],
+                    'path': old_entry['path'],
+                    'sha256': old_entry['sha256'],
+                })
+                self.assertEqual(stale.status_code, 409)
 
     def test_public_routes_use_real_client_budget_and_proxy_byte_budget(self):
         from server.model_distribution.app import DirectRequest, create_app

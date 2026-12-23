@@ -4,7 +4,6 @@ import 'dart:ui' show PlatformDispatcher;
 
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart'; // 確保 import 放在所有變數和宣告的最上方
 
 import 'src/api_client.dart';
@@ -14,23 +13,25 @@ import 'src/crash_watchdog.dart';
 import 'src/dino_startup_check.dart';
 import 'src/models/theme_settings.dart';
 import 'src/main_window.dart';
+import 'src/utils/startup_preferences.dart';
 import 'src/widgets/expressive_dialog.dart';
-
-// SharedPreferences keys
-const _kThemeModeKey = 'theme_mode';
-const _kUseDynamicColorKey = 'use_dynamic_color';
-const _kSeedColorKey = 'seed_color';
 
 void main(List<String> args) {
   runZonedGuarded(
     () async {
       WidgetsFlutterBinding.ensureInitialized();
       if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
-        PaintingBinding.instance.imageCache.maximumSizeBytes = 256 * 1024 * 1024;
+        PaintingBinding.instance.imageCache.maximumSizeBytes =
+            256 * 1024 * 1024;
       }
       CrashReporter.initialize();
       if (args.contains(CrashWatchdog.crashReportModeArg)) {
-        await _runCrashReportMode(await _loadThemeSettings());
+        final preferences = StartupPreferences();
+        final (_, themeSettings) = await (
+          CrashReporter.runDeferredStartupMaintenance(),
+          _loadThemeSettings(preferences),
+        ).wait;
+        await _runCrashReportMode(themeSettings);
         return;
       }
       unawaited(CrashWatchdog.start());
@@ -43,25 +44,22 @@ void main(List<String> args) {
         return true;
       };
 
-      // 初始化桌面視窗管理器 (取代預設標題列)
-      await windowManager.ensureInitialized();
-      WindowOptions windowOptions = const WindowOptions(
-        size: Size(1280, 800),
-        center: true,
-        skipTaskbar: false,
-        titleBarStyle: TitleBarStyle.hidden, // 隱藏系統原生標題列
+      final windowReady = windowManager.ensureInitialized().then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stackTrace) {
+          CrashReporter.record(error, stackTrace, origin: '窗口初始化');
+        },
       );
-      windowManager.waitUntilReadyToShow(windowOptions, () async {
-        await windowManager.show();
-        await windowManager.focus();
+      final preferences = StartupPreferences();
+      final themeSettings = await _loadThemeSettings(preferences);
+      final themeNotifier = ValueNotifier<ThemeSettings>(themeSettings);
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(CrashReporter.runDeferredStartupMaintenance());
       });
-
-      final themeNotifier = ValueNotifier<ThemeSettings>(
-        await _loadThemeSettings(),
-      );
-
       // 保持使用您原本的 NeriApp 類別，而不是 MyApp
-      runApp(NeriApp(themeNotifier: themeNotifier));
+      runApp(NeriApp(themeNotifier: themeNotifier, preferences: preferences));
+      unawaited(_showMainWindowWhenReady(windowReady));
     },
     (error, stackTrace) {
       CrashReporter.record(error, stackTrace, origin: 'Dart Zone');
@@ -69,19 +67,34 @@ void main(List<String> args) {
   );
 }
 
-Future<ThemeSettings> _loadThemeSettings() async {
-  final prefs = await SharedPreferences.getInstance();
-  final themeModeIndex = prefs.getInt(_kThemeModeKey) ?? ThemeMode.system.index;
-  final useDynamic = prefs.getBool(_kUseDynamicColorKey) ?? false;
-  final seedValue =
-      prefs.getInt(_kSeedColorKey) ?? kDefaultSeedColor.toARGB32();
+Future<ThemeSettings> _loadThemeSettings(StartupPreferences preferences) async {
+  return restoreThemeSettings(await preferences.instance);
+}
 
-  return ThemeSettings(
-    themeMode:
-        ThemeMode.values[themeModeIndex.clamp(0, ThemeMode.values.length - 1)],
-    useDynamicColor: useDynamic,
-    seedColor: Color(seedValue),
+Future<void> _showMainWindowWhenReady(Future<void> windowReady) async {
+  await windowReady;
+  const windowOptions = WindowOptions(
+    size: Size(1280, 800),
+    center: true,
+    skipTaskbar: false,
+    titleBarStyle: TitleBarStyle.hidden,
   );
+  try {
+    await windowManager.waitUntilReadyToShow(windowOptions, () {
+      unawaited(_showAndFocusMainWindow());
+    });
+  } catch (error, stackTrace) {
+    CrashReporter.record(error, stackTrace, origin: '窗口初始化');
+  }
+}
+
+Future<void> _showAndFocusMainWindow() async {
+  try {
+    await windowManager.show();
+    await windowManager.focus();
+  } catch (error, stackTrace) {
+    CrashReporter.record(error, stackTrace, origin: '窗口初始化');
+  }
 }
 
 Future<void> _runCrashReportMode(ThemeSettings settings) async {
@@ -249,9 +262,10 @@ class _CrashReportOnlyScreenState extends State<_CrashReportOnlyScreen> {
 }
 
 class NeriApp extends StatefulWidget {
-  const NeriApp({required this.themeNotifier, super.key});
+  const NeriApp({required this.themeNotifier, this.preferences, super.key});
 
   final ValueNotifier<ThemeSettings> themeNotifier;
+  final StartupPreferences? preferences;
 
   @override
   State<NeriApp> createState() => _NeriAppState();
@@ -298,6 +312,7 @@ class _NeriAppState extends State<NeriApp> {
                 apiClient: _apiClient,
                 themeNotifier: widget.themeNotifier,
                 dinoStartupCheck: _dinoStartupCheck,
+                preferences: widget.preferences,
               ),
             );
           },

@@ -5,19 +5,33 @@ import 'api_client.dart';
 import 'crash_reporter.dart';
 
 class LocalMaintenanceStatusStore {
+  LocalMaintenanceStatusStore({Directory? logsDirectory})
+    : _logsDirectory = logsDirectory;
+
   static const activeStates = <String>{
     'starting',
     'waiting_for_backend',
     'running',
     'restarting',
   };
+  final Directory? _logsDirectory;
 
   File get statusFile => File(
     [
-      CrashReporter.logsDirectory.path,
+      (_logsDirectory ?? CrashReporter.logsDirectory).path,
       'backend_maintenance_status.json',
     ].join(Platform.pathSeparator),
   );
+
+  Future<File> get _statusFileAsync async {
+    final directory = _logsDirectory ?? await CrashReporter.logsDirectoryAsync;
+    return File(
+      [
+        directory.path,
+        'backend_maintenance_status.json',
+      ].join(Platform.pathSeparator),
+    );
+  }
 
   bool isActive(MaintenanceStatus status) =>
       activeStates.contains(status.state);
@@ -33,7 +47,9 @@ class LocalMaintenanceStatusStore {
   }
 
   Future<MaintenanceStatus> read({String? path}) async {
-    final file = path == null || path.isEmpty ? statusFile : File(path);
+    final file = path == null || path.isEmpty
+        ? await _statusFileAsync
+        : File(path);
     final decoded = jsonDecode(await file.readAsString(encoding: utf8));
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('维护状态文件格式无效');
@@ -86,7 +102,7 @@ class LocalMaintenanceStatusStore {
 
   Future<void> markInterrupted(MaintenanceStatus status) async {
     final file = status.statusPath == null || status.statusPath!.isEmpty
-        ? statusFile
+        ? await _statusFileAsync
         : File(status.statusPath!);
     Map<String, dynamic> data = <String, dynamic>{};
     try {

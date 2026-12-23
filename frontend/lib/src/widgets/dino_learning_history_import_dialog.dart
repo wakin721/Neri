@@ -162,6 +162,11 @@ class _DinoLearningHistoryImportDialogState
   _HistoryTask? _scanTask;
   _HistoryJobKind _jobKind = _HistoryJobKind.scan;
   List<_HistoryGroup> _groups = const <_HistoryGroup>[];
+  List<_HistoryGroup> _visibleGroups = const <_HistoryGroup>[];
+  Map<Key, int> _visibleGroupPositions = const <Key, int>{};
+  List<String> _regionOptions = const <String>[];
+  List<String> _cameraOptions = const <String>[];
+  List<String> _speciesOptions = const <String>[];
   final Set<String> _selectedGroups = <String>{};
   final Set<String> _regions = <String>{};
   final Set<String> _cameras = <String>{};
@@ -217,18 +222,40 @@ class _DinoLearningHistoryImportDialogState
     return options;
   }
 
-  List<_HistoryGroup> get _visibleGroups {
-    return _groups
+  void _refreshGroupView() {
+    _visibleGroups = _groups
         .where((group) {
-          if (_regions.isNotEmpty && !_regions.contains(group.region))
+          if (_regions.isNotEmpty && !_regions.contains(group.region)) {
             return false;
-          if (_cameras.isNotEmpty && !_cameras.contains(group.camera))
+          }
+          if (_cameras.isNotEmpty && !_cameras.contains(group.camera)) {
             return false;
-          if (_species.isNotEmpty && !_species.contains(group.species))
+          }
+          if (_species.isNotEmpty && !_species.contains(group.species)) {
             return false;
+          }
           return true;
         })
         .toList(growable: false);
+    _visibleGroupPositions = {
+      for (final (index, group) in _visibleGroups.indexed)
+        ValueKey('dino-history-group-${group.id}'): index,
+    };
+    _regionOptions = _optionValues(
+      (group) => group.region,
+      cameras: _cameras,
+      species: _species,
+    );
+    _cameraOptions = _optionValues(
+      (group) => group.camera,
+      regions: _regions,
+      species: _species,
+    );
+    _speciesOptions = _optionValues(
+      (group) => group.species,
+      regions: _regions,
+      cameras: _cameras,
+    );
   }
 
   List<_HistoryGroup> get _selectedVisibleGroups {
@@ -379,6 +406,7 @@ class _DinoLearningHistoryImportDialogState
       _regions.clear();
       _cameras.clear();
       _species.clear();
+      _refreshGroupView();
       _actionError = null;
       _refreshError = null;
       _importNotified = false;
@@ -459,6 +487,7 @@ class _DinoLearningHistoryImportDialogState
         _regions.clear();
         _cameras.clear();
         _species.clear();
+        _refreshGroupView();
       }
     });
     if (task.state == 'scanning' || task.state == 'importing') {
@@ -591,6 +620,7 @@ class _DinoLearningHistoryImportDialogState
       _regions.clear();
       _cameras.clear();
       _species.clear();
+      _refreshGroupView();
       _starting = false;
       _cancelling = false;
       _importNotified = false;
@@ -646,6 +676,7 @@ class _DinoLearningHistoryImportDialogState
       final after = _regions.length + _cameras.length + _species.length;
       if (after == before) break;
     }
+    _refreshGroupView();
     _selectedGroups.retainAll(_visibleGroups.map((group) => group.id).toSet());
   }
 
@@ -1138,10 +1169,13 @@ class _DinoLearningHistoryImportDialogState
     final colors = theme.colorScheme;
     final groups = _groups;
     final visible = _visibleGroups;
-    final selected = _selectedVisibleGroups;
+    final positions = _visibleGroupPositions;
+    final selected = _selectedGroups.isEmpty
+        ? const <_HistoryGroup>[]
+        : _selectedVisibleGroups;
     final selectedBoxes = selected.fold<int>(
       0,
-      (total, group) => total + group.count,
+      (sum, group) => sum + group.count,
     );
     final partialFailure =
         task.message.contains('失败') ||
@@ -1293,9 +1327,12 @@ class _DinoLearningHistoryImportDialogState
               constraints: const BoxConstraints(maxHeight: 250),
               child: ListView.separated(
                 key: const ValueKey('dino-history-groups'),
-                shrinkWrap: true,
+                // Fit short results without leaving whitespace. Larger lists
+                // get a bounded viewport that lays out only nearby rows.
+                shrinkWrap: visible.length <= 5,
                 primary: false,
                 itemCount: visible.length,
+                findItemIndexCallback: (key) => positions[key],
                 separatorBuilder: (_, _) => const SizedBox(height: 6),
                 itemBuilder: (context, index) {
                   final group = visible[index];
@@ -1373,40 +1410,25 @@ class _DinoLearningHistoryImportDialogState
   }
 
   Widget _buildFilterPanels() {
-    final regionOptions = _optionValues(
-      (group) => group.region,
-      cameras: _cameras,
-      species: _species,
-    );
-    final cameraOptions = _optionValues(
-      (group) => group.camera,
-      regions: _regions,
-      species: _species,
-    );
-    final speciesOptions = _optionValues(
-      (group) => group.species,
-      regions: _regions,
-      cameras: _cameras,
-    );
     final panels = <Widget>[
       _buildFilterPanel(
         dimension: _FilterDimension.region,
         title: '调查区域',
-        options: regionOptions,
+        options: _regionOptions,
         selected: _regions,
         enabled: !_starting && !_cancelling,
       ),
       _buildFilterPanel(
         dimension: _FilterDimension.camera,
         title: '机位',
-        options: cameraOptions,
+        options: _cameraOptions,
         selected: _cameras,
         enabled: !_starting && !_cancelling,
       ),
       _buildFilterPanel(
         dimension: _FilterDimension.species,
         title: '物种',
-        options: speciesOptions,
+        options: _speciesOptions,
         selected: _species,
         enabled: !_starting && !_cancelling,
       ),
@@ -1954,7 +1976,7 @@ class _DinoLearningHistoryImportDialogState
     return _task?.state == 'ready' &&
         scanTask != null &&
         scanTask.jobId.isNotEmpty &&
-        _selectedVisibleGroups.isNotEmpty &&
+        _selectedGroups.isNotEmpty &&
         !_starting &&
         !_cancelling;
   }

@@ -7,8 +7,9 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Mapping
 
+from .client import DownloadedFile
 from .layout import ModelLayout
 from .protocol import ModelManifestEntry
 from .state import SyncState, VerifiedFileState, load_state, save_state
@@ -100,16 +101,29 @@ class ModelSyncManager:
                 digest.update(chunk)
         return digest.hexdigest()
 
-    def _matches(self, target: Path, entry: ModelManifestEntry, cached: VerifiedFileState | None) -> bool:
+    @staticmethod
+    def _snapshot(target: Path, entry: ModelManifestEntry) -> VerifiedFileState:
+        # Keep path- and handle-based ctime semantics consistent on Windows.
+        with target.open('rb') as handle:
+            return VerifiedFileState.from_stat(os.fstat(handle.fileno()), entry.sha256)
+
+    def _verified_target(
+        self, target: Path, entry: ModelManifestEntry, cached: VerifiedFileState | None,
+    ) -> VerifiedFileState | None:
         try:
-            stat = target.stat()
-        except OSError:
-            return False
-        if stat.st_size != entry.size:
-            return False
-        if cached and cached.size == stat.st_size and cached.mtime_ns == stat.st_mtime_ns and cached.sha256 == entry.sha256:
-            return True
-        return self._sha256(target) == entry.sha256
+            current = self._snapshot(target, entry)
+        except FileNotFoundError:
+            return None
+        if current.size != entry.size:
+            return None
+        # Old records and filesystems without stable IDs need a fresh digest.
+        if current.file_id and cached == current:
+            return current
+        if self._sha256(target) != entry.sha256:
+            return None
+        if current != self._snapshot(target, entry):
+            raise ValueError('model_changed_during_verification')
+        return current
 
     def _progress(self, logical: str, received: int, total: int | None):
         with self._lock:
@@ -121,12 +135,35 @@ class ModelSyncManager:
                 total_bytes=total,
             )
 
-    def _verify_candidate(self, part: Path, entry: ModelManifestEntry) -> None:
-        stat = part.stat()
-        if stat.st_size != entry.size or self._sha256(part) != entry.sha256:
+    def _download_candidate(
+        self, url: str, headers: Mapping[str, str], part: Path, entry: ModelManifestEntry,
+    ) -> VerifiedFileState:
+        downloaded = self.client.download_to(
+            url, headers, part,
+            lambda got, total: self._progress(entry.path, got, total),
+        )
+        # Match download_to's handle-based timestamps. On Windows a path
+        # stat can report a different ctime for the same unchanged file.
+        with open(part, 'rb') as handle:
+            stat = os.fstat(handle.fileno())
+        if stat.st_size != entry.size:
             raise ValueError('download_integrity_mismatch')
+        if isinstance(downloaded, DownloadedFile):
+            if downloaded.size != entry.size or downloaded.sha256 != entry.sha256:
+                raise ValueError('download_integrity_mismatch')
+            written = downloaded.stat
+            if (os.path.samestat(stat, written)
+                    and stat.st_size == written.st_size
+                    and stat.st_mtime_ns == written.st_mtime_ns
+                    and stat.st_ctime_ns == written.st_ctime_ns):
+                return VerifiedFileState.from_stat(stat, entry.sha256)
+        # Verify the on-disk candidate if the stream digest cannot be tied to it.
+        verified = VerifiedFileState.from_stat(stat, entry.sha256)
+        if self._sha256(part) != entry.sha256 or self._snapshot(part, entry) != verified:
+            raise ValueError('download_integrity_mismatch')
+        return verified
 
-    def _download_entry(self, manifest_id: str, entry: ModelManifestEntry, target: Path) -> None:
+    def _download_entry(self, manifest_id: str, entry: ModelManifestEntry, target: Path) -> VerifiedFileState:
         capability = self.client.request_download(manifest_id, entry)
         part = Path(str(target) + '.part')
         part.parent.mkdir(parents=True, exist_ok=True)
@@ -135,13 +172,9 @@ class ModelSyncManager:
             direct_error = None
             if capability.direct_url:
                 try:
-                    self.client.download_to(
-                        capability.direct_url,
-                        capability.direct_headers,
-                        part,
-                        lambda got, total: self._progress(entry.path, got, total),
+                    candidate = self._download_candidate(
+                        capability.direct_url, capability.direct_headers, part, entry,
                     )
-                    self._verify_candidate(part, entry)
                 except Exception as exc:
                     direct_error = exc
                     part.unlink(missing_ok=True)
@@ -150,15 +183,19 @@ class ModelSyncManager:
 
             if direct_error is not None:
                 proxy_url = self.client.proxy_url(capability.proxy_token)
-                self.client.download_to(
-                    proxy_url,
-                    {},
-                    part,
-                    lambda got, total: self._progress(entry.path, got, total),
-                )
-                self._verify_candidate(part, entry)
+                candidate = self._download_candidate(proxy_url, {}, part, entry)
 
+            if self._snapshot(part, entry) != candidate:
+                raise ValueError('download_candidate_changed')
             os.replace(part, target)
+            installed = self._snapshot(target, entry)
+            # A rename can update ctime. Only carry a verified digest across
+            # the rename if the file itself and its content stamp survived.
+            if replace(candidate, change_ns=installed.change_ns) != installed:
+                raise ValueError('download_target_changed')
+            if not candidate.file_id and self._verified_target(target, entry, None) != installed:
+                raise ValueError('download_integrity_mismatch')
+            return installed
         finally:
             part.unlink(missing_ok=True)
 
@@ -177,7 +214,7 @@ class ModelSyncManager:
             if not directory.is_dir():
                 continue
             for path in directory.iterdir():
-                if not path.is_file() or path.name.endswith('.part'):
+                if path.name == '.gitkeep' or path.name.endswith('.part') or not path.is_file():
                     continue
                 logical = prefix + path.name
                 if logical not in wanted:
@@ -191,10 +228,14 @@ class ModelSyncManager:
         previous = load_state(self.layout.state_file)
         cached_files = previous.normalized_files()
         required: list[tuple[ModelManifestEntry, Path]] = []
+        verified: dict[str, VerifiedFileState] = {}
         for entry in manifest.files:
             target = self._target(entry)
-            if not self._matches(target, entry, cached_files.get(entry.path)):
+            current = self._verified_target(target, entry, cached_files.get(entry.path))
+            if current is None:
                 required.append((entry, target))
+            else:
+                verified[entry.path] = current
 
         with self._lock:
             self._status = replace(
@@ -213,7 +254,7 @@ class ModelSyncManager:
         failures: list[str] = []
         for entry, target in required:
             try:
-                self._download_entry(manifest.manifest_id, entry, target)
+                verified[entry.path] = self._download_entry(manifest.manifest_id, entry, target)
                 with self._lock:
                     self._status = replace(self._status, completed_files=self._status.completed_files + 1)
             except Exception:
@@ -229,14 +270,12 @@ class ModelSyncManager:
                 )
             return
 
-        wanted = {entry.path for entry in manifest.files}
-        self._delete_stale(wanted)
-        verified: dict[str, VerifiedFileState] = {}
+        # Never bind an earlier digest to a later replacement or prune the
+        # previous installation if a file changed while other downloads ran.
         for entry in manifest.files:
-            target = self._target(entry)
-            if target.is_file():
-                stat = target.stat()
-                verified[entry.path] = VerifiedFileState(stat.st_size, stat.st_mtime_ns, entry.sha256)
+            if self._snapshot(self._target(entry), entry) != verified[entry.path]:
+                raise ValueError('model_changed_during_sync')
+        self._delete_stale(set(verified))
         now = datetime.now(timezone.utc).isoformat()
         save_state(self.layout.state_file, SyncState(now, manifest.manifest_id, verified))
         with self._lock:

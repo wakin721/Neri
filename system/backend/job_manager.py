@@ -21,11 +21,13 @@ import threading
 import time
 import uuid
 from bisect import bisect_left
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from threading import Event, Lock, get_ident
 from typing import Any, Iterable
 
 from system.config import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS, XPU_ENABLED
@@ -34,8 +36,9 @@ from system.dinov3.observation_support import (
 )
 from system.dinov3.display import model_display_name
 from system.metadata_extractor import ImageMetadataExtractor
+from system.media_identity import file_identity
 from system.utils import resource_path
-from .preview_fast import load_media_indexes
+from .preview_fast import load_media_indexes, load_source_media_state
 from .inference_batching import InferenceBatcher, prefetched_path_batches
 from .acceleration import backend_summary, resolve_request
 from system.dinov3.tensorrt_video import ENGINE_MAX_BATCH, backend_metadata, configure_detector
@@ -497,30 +500,30 @@ def _is_generated_favorite_export_path(path: Path) -> bool:
         for part in path.parts
     )
 
-def _file_size(path: Path) -> int | None:
+def _file_size_and_modified_at(path: Path) -> tuple[int | None, str | None]:
     try:
-        return path.stat().st_size
+        info = path.stat()
     except OSError:
-        return None
-
-def _file_modified_at(path: Path) -> str | None:
+        return None, None
     try:
-        return datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+        modified_at = datetime.fromtimestamp(info.st_mtime).isoformat()
     except OSError:
-        return None
+        modified_at = None
+    return info.st_size, modified_at
 
 def _build_fast_metadata_item(path: Path) -> DetectionItem:
+    size_bytes, modified_at = _file_size_and_modified_at(path)
     return DetectionItem(
         filename=path.name,
         path=str(path),
         file_type=path.suffix.lower().lstrip("."),
-        modified_at=_file_modified_at(path),
-        size_bytes=_file_size(path),
+        modified_at=modified_at,
+        size_bytes=size_bytes,
         review_status="pending",
     )
 
 def _build_metadata_item(path: Path) -> DetectionItem:
-    size_bytes = _file_size(path)
+    size_bytes, modified_at = _file_size_and_modified_at(path)
 
     if path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS:
         from .media_time import video_capture_time
@@ -530,7 +533,7 @@ def _build_metadata_item(path: Path) -> DetectionItem:
             filename=path.name,
             path=str(path),
             file_type=path.suffix.lower().lstrip("."),
-            modified_at=_file_modified_at(path),
+            modified_at=modified_at,
             size_bytes=size_bytes,
             date_taken=capture_time.get("date_taken"),
             detection_data={"capture_time": capture_time},
@@ -541,11 +544,27 @@ def _build_metadata_item(path: Path) -> DetectionItem:
         metadata, image = ImageMetadataExtractor.extract_metadata(str(path), path.name)
         width = metadata.get("宽度")
         height = metadata.get("高度")
-        if image is not None:
-            width = width or image.width
-            height = height or image.height
-            image.close()
         captured_at = metadata.get("拍摄日期对象")
+        event_stamp = None
+        if image is not None:
+            try:
+                width = width or image.width
+                height = height or image.height
+                if isinstance(captured_at, datetime):
+                    # Pillow keeps getexif() in memory. The display parser also
+                    # accepts sub-IFD dates and day-first dates. Reuse only a
+                    # clock the existing training reader would have chosen.
+                    root_exif = image.getexif()
+                    raw = str(root_exif.get(36867) or root_exif.get(306) or "").strip()
+                    if raw in (captured_at.strftime("%Y:%m:%d %H:%M:%S"),
+                               captured_at.strftime("%Y-%m-%d %H:%M:%S")):
+                        stat = os.fstat(image.fp.fileno())
+                        event_stamp = file_identity(stat)
+            except (AttributeError, OSError, ValueError):
+                # Unsupported reader or closed file handle: rely on EXIF at enqueue.
+                pass
+            finally:
+                image.close()
         if isinstance(captured_at, datetime):
             date_taken = captured_at.isoformat()
         else:
@@ -553,28 +572,59 @@ def _build_metadata_item(path: Path) -> DetectionItem:
             capture_time = metadata.get("拍摄时间")
             if date_taken and capture_time:
                 date_taken = f"{date_taken}T{capture_time}"
-        return DetectionItem(
+        item = DetectionItem(
             filename=path.name,
             path=str(path),
             file_type=path.suffix.lower().lstrip("."),
             date_taken=str(date_taken) if date_taken else None,
-            modified_at=_file_modified_at(path),
+            modified_at=modified_at,
             width=int(width) if width else None,
             height=int(height) if height else None,
             size_bytes=size_bytes,
             review_status="pending",
         )
+        item._event_source_stamp = event_stamp
+        return item
     except Exception as exc:  # noqa: BLE001 - per-file errors should not fail the whole job
         return DetectionItem(
             filename=path.name,
             path=str(path),
             file_type=path.suffix.lower().lstrip("."),
-            modified_at=_file_modified_at(path),
+            modified_at=modified_at,
             size_bytes=size_bytes,
             error=str(exc),
             review_status="pending",
         )
 
+def _trusted_image_capture_time(path: Path, item: DetectionItem) -> dict[str, Any] | None:
+    stamp = getattr(item, "_event_source_stamp", None)
+    if stamp is None:
+        return None
+    raw_date = item.date_taken
+    if not isinstance(raw_date, str):
+        return None
+    text = raw_date.strip()
+    if not text or ("T" not in text and " " not in text):
+        return None
+    from .media_time import _result_from_datetime, parse_embedded_capture_time
+
+    captured = parse_embedded_capture_time(text)
+    if captured is None:
+        return None
+    try:
+        info = path.stat()
+        if not stamp[-1] or stamp != file_identity(info):
+            # The file changed between metadata extraction and inference.
+            # Never bind a previous photo's capture time to its replacement.
+            return None
+    except (OSError, ValueError, OverflowError):
+        return None
+    metadata = _result_from_datetime(captured, "image:exif")
+    if metadata.get("timestamp_reliable") is not True:
+        return None
+    metadata["source_stamp"] = list(stamp[:2])
+    metadata["source_identity"] = list(stamp)
+    return metadata
 
 def _validate_dino_job_options(
     model_path: str | None,
@@ -602,14 +652,10 @@ def _validate_dino_job_options(
 
 def _load_detector(model_path: str | None, classification_model_path: str | None = None,
                    model_acceleration: str = "auto"):
-    import importlib.util
-
     from system.dino.image_processor import ImageProcessor
 
     resolved_model_path = _resolve_model_path(model_path) if model_path else None
-    resolved_classification_path = _resolve_classification_model_path(
-        classification_model_path
-    )
+    resolved_classification_path = _resolve_classification_model_path(classification_model_path)
     if classification_model_path and resolved_classification_path is None:
         raise FileNotFoundError(f"分类模型文件不存在: {classification_model_path}")
     if resolved_model_path is None and resolved_classification_path is None:
@@ -880,34 +926,9 @@ def _load_detection_data_for_path(
     recursive: bool = True,
 ) -> dict[str, Any]:
     """Read a source-local legacy DB; retain arguments for existing callers."""
-    base_name = path.stem
-    # A bare filename in another directory's legacy DB has no reliable
-    # association with this file, even when the selected input is its ancestor.
-    for db_path in _candidate_detection_dbs_for_roots([path.parent], recursive=False):
-        try:
-            with closing(sqlite3.connect(str(db_path))) as conn:
-                row = conn.execute(
-                    (
-                        "SELECT image_filename, detection_json "
-                        "FROM detections WHERE base_name = ?"
-                    ),
-                    (base_name,),
-                ).fetchone()
-                try:
-                    validation = conn.execute(
-                        "SELECT is_validated FROM validation WHERE image_filename = ?", (path.name,),
-                    ).fetchone()
-                except sqlite3.OperationalError:
-                    validation = None
-            if row is None or str(row[0]) != path.name:
-                continue
-            data = json.loads(row[1])
-            if isinstance(data, dict):
-                from system.dinov3.detection_categories import normalize_detector_categories
-                return normalize_detector_categories(data, human_confirmed=bool(validation and validation[0]))
-        except Exception:
-            continue
-    return {}
+    databases = _candidate_detection_dbs_for_roots([path.parent], recursive=False)
+    detection, _ = load_source_media_state(path, databases, include_validation=False)
+    return detection
 
 def _apply_validation_state(
     item: DetectionItem,
@@ -1106,13 +1127,17 @@ def _boxes_from_tracks(raw_tracks: Any) -> list[dict[str, Any]]:
             boxes.append(box_data)
     return boxes
 
-def _apply_detection_data(item: DetectionItem, detection_data: dict[str, Any]) -> DetectionItem:
+def _apply_detection_data(
+    item: DetectionItem, detection_data: dict[str, Any], *, review_history=None,
+) -> DetectionItem:
     from .annotation_review import review_status_from_reviewed_data, with_annotation_review
     from .dinov3_image_feedback import restore_frozen_image_labels
     from system.dinov3.detection_categories import normalize_detector_categories
     detection_data = restore_frozen_image_labels(detection_data, Path(item.path))
     detection_data = normalize_detector_categories(detection_data, human_confirmed=item.validated is True)
-    detection_data = with_annotation_review(Path(item.path), detection_data, item.validated is True)
+    detection_data = with_annotation_review(
+        Path(item.path), detection_data, item.validated is True, history=review_history,
+    )
     status = review_status_from_reviewed_data(detection_data)
     if "fp_features" in detection_data:
         detection_data = {k: v for k, v in detection_data.items() if k != "fp_features"}
@@ -1349,6 +1374,9 @@ def _detect_image_batch(
                 if not isinstance(detection, dict):
                     detection = {}
                 detection_data = _serialize_detector_output(detector, detection)
+                capture_time = _trusted_image_capture_time(path, item)
+                if capture_time is not None:
+                    detection_data["capture_time"] = capture_time
                 if item.detection_data.get("burst_group_id") is not None:
                     detection_data["burst_group_id"] = item.detection_data["burst_group_id"]
                 detection_payloads.append((path, detection_data))
@@ -1397,6 +1425,9 @@ def _detect_image(detector, path: Path, item: DetectionItem, request: CreateJobR
         )
         detection = detections[0] if detections else {}
         detection_data = _serialize_detector_output(detector, detection)
+        capture_time = _trusted_image_capture_time(path, item)
+        if capture_time is not None:
+            detection_data["capture_time"] = capture_time
         _save_detection_data_for_path(path, detection_data, input_path)
         return _apply_detection_data(item, detection_data)
     except MediaStorageError:
@@ -1435,6 +1466,7 @@ def _detect_video_track(
 
             data = classify_tracked_video(
                 detector, path, request.options, check_cancelled=lambda: _raise_if_cancelled(cancelled),
+                lazy_retry_views=getattr(request.options, "lazy_retry_views", False),
             )
             _raise_if_cancelled(cancelled)
             _save_detection_data_for_path(path, data, input_path)
@@ -1587,6 +1619,7 @@ def _detect_video_fast_batch(
                     if result_signature is not None:
                         data["video_inference_signature"] = result_signature
                         data["video_source_stamp"] = info.get("source_stamp")
+                        data["video_source_identity"] = info.get("source_identity")
                 result = _apply_detection_data(items[index], data)
                 payloads.append((paths[index], data))
             ready.append((index, result))
@@ -1851,6 +1884,51 @@ def _export_job_results(output_dir: str | None, results: list[DetectionItem]):
     return _export_results(output_dir, results)
 
 
+class _JobCheckpointLock:
+    """Run each mutation's checkpoints in order after releasing the job lock."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._writer = Lock()
+        self._owner = None
+        self._pending = []
+        self._queue = deque()
+
+    def acquire(self, blocking=True, timeout=-1):
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self._owner = get_ident()
+        return acquired
+
+    __enter__ = acquire
+
+    def held_by_current_thread(self):
+        return self._owner == get_ident()
+
+    def defer(self, callback):
+        self._pending.append(callback)
+
+    def release(self):
+        done = None
+        if self._pending:
+            done = Event()
+            self._queue.append((self._pending, done))
+            self._pending = []
+        self._owner = None
+        self._lock.release()
+
+        if done is not None and not done.is_set():
+            with self._writer:
+                while not done.is_set():
+                    callbacks, finished = self._queue.popleft()
+                    try:
+                        for callback in callbacks:
+                            callback()
+                    finally:
+                        finished.set()
+
+    def __exit__(self, *_):
+        self.release()
 
 class ProcessingJobManager:
     'Small in-memory job runner for local Neri deployments.'
@@ -1859,6 +1937,8 @@ class ProcessingJobManager:
     def __init__(self, max_workers: int = 1) -> None:
         self._resume_checkpoint_at: dict[str, float] = {}
         self._unloaded_job_ids: set[str] = set()
+        self._checkpoint_lock = _JobCheckpointLock()
+        self._history_load_lock = Lock()
         from .job_state_store import JobStateStore
 
         self._state_store = JobStateStore(job_state_path())
@@ -1872,7 +1952,19 @@ class ProcessingJobManager:
         self._deleted_jobs: set[str] = set()
         self._active_job_ids: set[str] = set()
         self._lock = threading.Lock()
-        self._load_state()
+        try:
+            self._load_state()
+        except (sqlite3.DatabaseError, OSError, ValueError, KeyError, TypeError):
+            # Never checkpoint an empty or partially loaded history over a bad DB.
+            recovery = job_state_path().with_suffix(".recovery.json")
+            logger.exception("Cannot load %s. Preserving it and using %s",
+                             self._state_store.path, recovery.with_suffix(".sqlite3"))
+            self._jobs.clear()
+            self._job_requests.clear()
+            self._unloaded_job_ids.clear()
+            self._state_store = JobStateStore(recovery)
+            self._load_state(migrate=False)
+        self._lock = self._checkpoint_lock
 
     def create_job(
         self,
@@ -1914,8 +2006,8 @@ class ProcessingJobManager:
         return snapshot
 
     def cancel_job(self, job_id: str) -> JobSummary:
+        self._hydrate_results(job_id)
         """Request cancellation for a queued or running job."""
-
         with self._lock:
             job = self._get_job_unlocked(job_id)
             if job.state in {JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED}:
@@ -1932,8 +2024,8 @@ class ProcessingJobManager:
         return snapshot
 
     def resume_job(self, job_id: str) -> JobSummary:
+        self._hydrate_results(job_id)
         """Continue a cancelled or failed job in-place."""
-
         with self._lock:
             job = self._get_job_unlocked(job_id)
             if job_id in self._active_job_ids:
@@ -1957,27 +2049,31 @@ class ProcessingJobManager:
             self._save_state_unlocked()
             request = request.model_copy(deep=True)
             snapshot = self._snapshot_unlocked(job_id)
-
         self._executor.submit(self._run_job, job_id, request, initial_results)
         return snapshot
 
     def retry_failed_job(self, job_id: str) -> JobSummary:
+        self._hydrate_results(job_id)
         """Start a separate, explicitly selected task for failed source files."""
         with self._lock:
             job = self._get_job_unlocked(job_id)
-            if job_id in self._active_job_ids or job.state in {JobState.QUEUED, JobState.RUNNING}:
+            if (
+                job_id in self._active_job_ids
+                or job.state in {JobState.QUEUED, JobState.RUNNING}
+            ):
                 raise ValueError("任务仍在运行，请等待任务结束后重试失败文件。")
             request = self._job_requests.get(job_id)
             if request is None:
                 raise ValueError("缺少原始任务参数，无法重试。")
-            failed_paths = list(dict.fromkeys(item.path for item in job.results if item.error))
+            failed_paths = list(dict.fromkeys(
+                item.path for item in job.results if item.error
+            ))
             if not failed_paths:
                 raise ValueError("没有需要重试的失败文件。")
             retry_request = request.model_copy(
-                update={"input_paths": failed_paths, "output_dir": None}, deep=True,
+                update={"input_paths": failed_paths, "output_dir": None},
+                deep=True,
             )
-        # Keep the previous results and exports. The retry is its own selected
-        # input scope and never overwrites the successful parent task's table.
         return self.create_job(retry_request)
 
     def delete_job(self, job_id: str) -> None:
@@ -2006,15 +2102,19 @@ class ProcessingJobManager:
         self._remove_photo_features(inactive)
 
     def get_job(self, job_id: str) -> JobSummary:
-        """Return a snapshot of a job."""
-
+        self._hydrate_results(job_id)
         with self._lock:
             raw_job, active, raw_results = self._collect_snapshot_unlocked(job_id)
-        return self._finalize_job_snapshot(raw_job, active, raw_results, include_results=True)
+        return self._finalize_job_snapshot(
+            raw_job, active, raw_results, include_results=True,
+        )
 
     def list_jobs(self, *, include_results: bool = True) -> list[JobSummary]:
-        """Return all jobs with newest first."""
-
+        if include_results:
+            with self._lock:
+                unloaded = tuple(self._unloaded_job_ids)
+            for job_id in unloaded:
+                self._hydrate_results(job_id)
         with self._lock:
             collected = [
                 self._collect_snapshot_unlocked(
@@ -2038,13 +2138,6 @@ class ProcessingJobManager:
         job = self._jobs.get(job_id)
         if job is None:
             raise JobNotFoundError(job_id)
-        if not include_results or job_id not in getattr(self, "_unloaded_job_ids", ()):
-            return job
-        results = [DetectionItem(**raw) for raw in self._state_store.load_results(job_id)]
-        job = job.model_copy(update={"results": results})
-        self._jobs[job_id] = job
-        self._state_store.remember_job(job_id, job, self._job_requests.get(job_id))
-        self._unloaded_job_ids.remove(job_id)
         return job
 
     def _collect_snapshot_unlocked(
@@ -2101,6 +2194,8 @@ class ProcessingJobManager:
         )
 
     def _mutate_job(self, job_id: str, *, persist: bool = True, **changes: object) -> None:
+        if "results" in changes or changes.get("appended_results") is not None:
+            self._hydrate_results(job_id)
         with self._lock:
             current = self._jobs.get(job_id)
             if current is None or job_id in self._deleted_jobs:
@@ -2118,8 +2213,6 @@ class ProcessingJobManager:
     ) -> None:
         checkpoint_progress = False
         if appended_results is not None or "results" in changes:
-            if job_id in self._unloaded_job_ids:
-                current = self._get_job_unlocked(job_id)
             checkpoint_progress = self._should_checkpoint_detection_progress(job_id, current, changes)
         if not persist and checkpoint_progress:
             now = time.monotonic()
@@ -2138,9 +2231,7 @@ class ProcessingJobManager:
         changes["updated_at"] = utc_now()
         self._jobs[job_id] = current.model_copy(update=changes, deep=False)
         if persist:
-            self._save_state_unlocked()
-            if checkpoint_progress and self._state_store.has_saved(job_id, self._jobs[job_id]):
-                self._resume_checkpoint_at[job_id] = time.monotonic()
+            self._save_state_unlocked(progress_job_id=job_id if checkpoint_progress else None)
 
     def _is_cancelled(self, job_id: str) -> bool:
         with self._lock:
@@ -2162,9 +2253,11 @@ class ProcessingJobManager:
             changes["processed"] = len(results)
         self._mutate_job(job_id, **changes)
 
-    def _load_state(self) -> None:
+    def _load_state(self, *, migrate=True) -> None:
         data = self._state_store.load(include_results=False)
         if data is None:
+            if not migrate:
+                return
             # Import the previous JSON checkpoint once; retain it for recovery.
             state_path = job_state_path()
             if not state_path.exists():
@@ -2215,16 +2308,14 @@ class ProcessingJobManager:
                 })
         self._save_state_unlocked()
 
-    def _save_state_unlocked(self) -> None:
-        """Commit changed jobs and new results without rewriting historical results."""
-        try:
-            self._unloaded_job_ids.intersection_update(self._jobs)
-            self._state_store.save(
-                self._jobs, self._job_requests, unloaded_job_ids=self._unloaded_job_ids,
-                append_only_result_lists=True,
-            )
-        except Exception:
-            logger.warning("Failed to checkpoint job progress", exc_info=True)
+    def _save_state_unlocked(self, *, progress_job_id: str | None = None) -> None:
+        """Capture job metadata and result prefixes before releasing the state lock."""
+        lock = self._checkpoint_lock
+        if not lock.held_by_current_thread():
+            with lock:
+                self._defer_checkpoint(progress_job_id)
+            return
+        self._defer_checkpoint(progress_job_id)
 
     def _resolve_inputs(self, job_id: str, request: CreateJobRequest) -> tuple[Path, list[Path]]:
         # Scope the snapshot to this task and the settings that affect discovery.
@@ -2258,12 +2349,15 @@ class ProcessingJobManager:
         with self._lock:
             if job_id not in self._jobs or job_id in self._deleted_jobs:
                 raise RuntimeError("用户取消任务")
-            try:
-                self._save_state_unlocked()
-                self._state_store.save_inputs(job_id, input_key, root, files)
-            except Exception:
-                # A cache write failure must not lose completed detection progress.
-                logger.warning("Failed to cache discovered job inputs", exc_info=True)
+            self._save_state_unlocked()
+
+            def write_inputs():
+                try:
+                    self._state_store.save_inputs(job_id, input_key, root, files)
+                except Exception:
+                    logger.warning("Failed to cache discovered job inputs", exc_info=True)
+
+            self._checkpoint_lock.defer(write_inputs)
         return root, files
 
     def _run_job(
@@ -2380,8 +2474,12 @@ class ProcessingJobManager:
                     "options": request.options.model_dump(mode="json"),
                     "manifest": joint_payload,
                     "detector_path": str(model_path),
-                    "detector_stamp": file_stamp(model_path) if model_path.exists() else None,
+                    "detector_stamp": list(file_identity(model_path.stat())) if model_path.exists() else None,
                 }
+                # The default is numerically identical to the previous batching
+                # policy. Do not invalidate existing photo or video caches.
+                if request.options.video_mode != "all" or not request.options.lazy_retry_views:
+                    signature["options"].pop("lazy_retry_views", None)
                 if "partzoom" in joint_payload:
                     signature["partzoom_inference_version"] = 3
                 if joint_payload.get("inference_recipe") == "dual_evidence_c1":
@@ -2927,7 +3025,7 @@ class ProcessingJobManager:
                     base_results = list(results)
 
                     def collect_video_features(index, item, frames, info):
-                        from system.dinov3.media_cache import file_stamp
+                        from system.dinov3.job_cache import file_stamp
                         data = _build_fast_video_detection_data(
                             detector, Path(item.path), info,
                             [(order, frame_index, frame_data) for order, frame_index, frame_data, _ in frames],
@@ -3229,6 +3327,7 @@ class ProcessingJobManager:
         finally:
             if review_prebuilder is not None:
                 restored_collector.review_prebuilder = None
+                restored_collector.release_photo_sources()
                 review_prebuilder.close()
             if detector is not None:
                 runtime = getattr(detector, "dino_runtime", None)
@@ -3278,6 +3377,30 @@ class ProcessingJobManager:
                 logger.info("Batch log saved: %s", batch_log_session.path)
                 batch_log_session.close()
 
+    def _hydrate_results(self, job_id: str) -> None:
+        with self._lock:
+            if job_id not in self._unloaded_job_ids:
+                return
+
+        # Limit concurrent materialization of historical rows. Live jobs and
+        # summary polling never wait on this lock.
+        with self._history_load_lock:
+            with self._lock:
+                if job_id not in self._unloaded_job_ids:
+                    return
+            try:
+                results = [DetectionItem(**raw) for raw in self._state_store.load_results(job_id)]
+            except Exception:
+                with self._lock:
+                    if job_id in self._unloaded_job_ids:
+                        raise
+                return
+            with self._lock:
+                if job_id in self._unloaded_job_ids:
+                    job = self._jobs[job_id]
+                    self._jobs[job_id] = job.model_copy(update={"results": results})
+                    self._state_store.remember_results(job_id, results)
+                    self._unloaded_job_ids.remove(job_id)
 
     def _should_checkpoint_detection_progress(
         self,
@@ -3298,6 +3421,37 @@ class ProcessingJobManager:
             and next_processed > current.processed
         )
 
+    def _defer_checkpoint(self, progress_job_id: str | None) -> None:
+        try:
+            self._unloaded_job_ids.intersection_update(self._jobs)
+            snapshot = self._state_store.capture(
+                self._jobs, self._job_requests, unloaded_job_ids=self._unloaded_job_ids,
+                append_only_result_lists=True,
+            )
+        except Exception:
+            logger.warning("Failed to capture job progress", exc_info=True)
+            return
+
+        if progress_job_id is not None:
+            checkpoint_at = time.monotonic()
+            self._resume_checkpoint_at[progress_job_id] = checkpoint_at
+
+        def write_checkpoint():
+            try:
+                self._state_store.save_snapshot(snapshot)
+            except Exception:
+                if progress_job_id is not None:
+                    with self._checkpoint_lock:
+                        if self._resume_checkpoint_at.get(progress_job_id) == checkpoint_at:
+                            self._resume_checkpoint_at.pop(progress_job_id, None)
+                logger.warning("Failed to checkpoint job progress", exc_info=True)
+            else:
+                if progress_job_id is not None:
+                    with self._checkpoint_lock:
+                        if self._resume_checkpoint_at.get(progress_job_id) == checkpoint_at:
+                            self._resume_checkpoint_at[progress_job_id] = time.monotonic()
+
+        self._checkpoint_lock.defer(write_checkpoint)
 
     def _remove_photo_features(self, job_ids) -> None:
         from system.dinov3.job_cache import DinoV3JobCache

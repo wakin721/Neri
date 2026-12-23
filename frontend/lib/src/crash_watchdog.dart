@@ -1,15 +1,64 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import 'crash_reporter.dart';
 import 'python_runtime.dart';
+import 'utils/project_root_resolver.dart';
+
+/// A close request may arrive while startup is still resolving paths or
+/// flushing the initial record. Once closed, this session cannot be restarted.
+class WatchdogSession {
+  File? _file;
+  int _offset = 0;
+  Future<void>? _running;
+  Future<void>? _closing;
+
+  bool get closing => _closing != null;
+
+  Future<bool> begin(File file, int offset) async {
+    if (closing) return false;
+    _file = file;
+    _offset = offset;
+    _running = _write(file, 'running');
+    await _running;
+    return !closing;
+  }
+
+  Future<void> close() => _closing ??= _finish();
+
+  Future<void> _finish() async {
+    final file = _file;
+    if (file == null) return;
+    await _running;
+    await _write(file, 'normal');
+  }
+
+  Future<void> _write(File file, String status) async {
+    try {
+      await file.writeAsString(
+        jsonEncode({
+          'status': status,
+          'pid': pid,
+          'updated_at': DateTime.now().toIso8601String(),
+          'crash_log_start_offset': _offset,
+        }),
+        encoding: utf8,
+        flush: true,
+      );
+    } on FileSystemException {
+      // A read-only installation must not prevent startup or normal exit.
+    }
+  }
+}
 
 class CrashWatchdog {
   CrashWatchdog._();
 
   static const crashReportModeArg = '--neri-crash-report';
 
-  static File? _sessionFile;
+  static WatchdogSession _session = WatchdogSession();
   static Future<bool>? _startTask;
   static bool _started = false;
 
@@ -17,13 +66,14 @@ class CrashWatchdog {
     await ensureStarted();
   }
 
-  static Future<bool> ensureStarted() {
+  static Future<bool> ensureStarted({Directory? projectRootOverride}) {
+    if (_session.closing) return Future<bool>.value(false);
     if (_started) return Future<bool>.value(true);
     final activeTask = _startTask;
     if (activeTask != null) return activeTask;
 
     late final Future<bool> task;
-    task = _start().whenComplete(() {
+    task = _start(projectRootOverride: projectRootOverride).whenComplete(() {
       if (!_started && identical(_startTask, task)) {
         _startTask = null;
       }
@@ -32,10 +82,17 @@ class CrashWatchdog {
     return task;
   }
 
-  static Future<bool> _start() async {
-    final projectRoot = _resolveProjectRoot();
+  @visibleForTesting
+  static void resetForTesting() {
+    _session = WatchdogSession();
+    _startTask = null;
+    _started = false;
+  }
+
+  static Future<bool> _start({Directory? projectRootOverride}) async {
+    final projectRoot = projectRootOverride ?? await _resolveProjectRootAsync();
     if (projectRoot == null) {
-      _appendDiagnostic(
+      await _appendDiagnostic(
         null,
         'Project root not found. cwd=${Directory.current.absolute.path}; '
         'executable=${Platform.resolvedExecutable}',
@@ -57,17 +114,17 @@ class CrashWatchdog {
         'crash_watcher.ps1',
       ].join(Platform.pathSeparator),
     );
-    final pythonExe = _resolvePython(projectRoot);
-    final powershellExe = _resolvePowerShell();
     if (!Platform.isWindows) {
-      _appendDiagnostic(
+      await _appendDiagnostic(
         projectRoot,
         'Crash watchdog is only enabled on Windows.',
       );
       return false;
     }
-    if (!pythonWatcherScript.existsSync() && !watcherScript.existsSync()) {
-      _appendDiagnostic(
+    final pythonExe = await _resolvePythonAsync(projectRoot);
+    final powershellExe = await _resolvePowerShellAsync();
+    if (!await pythonWatcherScript.exists() && !await watcherScript.exists()) {
+      await _appendDiagnostic(
         projectRoot,
         'Watcher script not found: ${pythonWatcherScript.path} or '
         '${watcherScript.path}',
@@ -79,10 +136,10 @@ class CrashWatchdog {
       [projectRoot.path, 'logs'].join(Platform.pathSeparator),
     );
     try {
-      logsDirectory.createSync(recursive: true);
-      CrashReporter.prepareForNewCrashSession();
+      await logsDirectory.create(recursive: true);
+      await CrashReporter.prepareForNewCrashSession();
     } catch (error, stackTrace) {
-      _appendDiagnostic(
+      await _appendDiagnostic(
         projectRoot,
         'Failed to create watchdog directories.',
         error,
@@ -98,19 +155,14 @@ class CrashWatchdog {
       ].join(Platform.pathSeparator),
     );
     final backendLog = frontendLog;
-    final crashLogStartOffset = CrashReporter.crashLogSize();
+    final crashLogStartOffset = await CrashReporter.crashLogSizeAsync();
     final sessionFile = File(
       [
         logsDirectory.path,
         'crash_watchdog_$pid.json',
       ].join(Platform.pathSeparator),
     );
-    _sessionFile = sessionFile;
-    _writeSession(
-      sessionFile,
-      'running',
-      crashLogStartOffset: crashLogStartOffset,
-    );
+    if (!await _session.begin(sessionFile, crashLogStartOffset)) return false;
     final diagnosticLog = File(
       [logsDirectory.path, 'crash_watchdog.log'].join(Platform.pathSeparator),
     );
@@ -122,7 +174,9 @@ class CrashWatchdog {
     );
     final restartExecutable = File(Platform.resolvedExecutable).absolute;
 
-    if (pythonExe != null && pythonWatcherScript.existsSync()) {
+    if (pythonExe != null &&
+        await pythonWatcherScript.exists() &&
+        !_session.closing) {
       final started = await _startPythonWatcher(
         projectRoot: projectRoot,
         pythonExe: pythonExe,
@@ -138,24 +192,25 @@ class CrashWatchdog {
     }
 
     if (powershellExe == null) {
-      _appendDiagnostic(projectRoot, 'PowerShell executable not found.');
+      await _appendDiagnostic(projectRoot, 'PowerShell executable not found.');
       return false;
     }
-    if (!watcherScript.existsSync()) {
-      _appendDiagnostic(
+    if (!await watcherScript.exists()) {
+      await _appendDiagnostic(
         projectRoot,
         'PowerShell watcher script not found: ${watcherScript.path}',
       );
       return false;
     }
 
-    _appendDiagnostic(
+    await _appendDiagnostic(
       projectRoot,
       'Starting watchdog. mainPid=$pid; session=${sessionFile.path}; '
       'script=${watcherScript.path}; powershell=${powershellExe.path}',
     );
 
     try {
+      if (_session.closing) return false;
       final process = await Process.start(
         powershellExe.path,
         <String>[
@@ -184,13 +239,13 @@ class CrashWatchdog {
         runInShell: false,
       );
       _started = true;
-      _appendDiagnostic(
+      await _appendDiagnostic(
         projectRoot,
         'Watchdog process started. pid=${process.pid}',
       );
       return true;
     } catch (error, stackTrace) {
-      _appendDiagnostic(
+      await _appendDiagnostic(
         projectRoot,
         'Failed to start watchdog process.',
         error,
@@ -211,13 +266,14 @@ class CrashWatchdog {
     required File startupReport,
     required File restartExecutable,
   }) async {
-    _appendDiagnostic(
+    await _appendDiagnostic(
       projectRoot,
       'Starting Python watchdog. mainPid=$pid; session=${sessionFile.path}; '
       'script=${watcherScript.path}; python=${pythonExe.path}',
     );
 
     try {
+      if (_session.closing) return false;
       final process = await Process.start(
         pythonExe.path,
         <String>[
@@ -250,13 +306,13 @@ class CrashWatchdog {
         runInShell: false,
       );
       _started = true;
-      _appendDiagnostic(
+      await _appendDiagnostic(
         projectRoot,
         'Python watchdog process started. pid=${process.pid}',
       );
       return true;
     } catch (error, stackTrace) {
-      _appendDiagnostic(
+      await _appendDiagnostic(
         projectRoot,
         'Failed to start Python watchdog process.',
         error,
@@ -266,44 +322,14 @@ class CrashWatchdog {
     }
   }
 
-  static void markNormalExit() {
-    final sessionFile = _sessionFile;
-    if (sessionFile == null) return;
-    _writeSession(sessionFile, 'normal');
-  }
+  static Future<void> markNormalExit() => _session.close();
 
-  static void _writeSession(
-    File file,
-    String status, {
-    int? crashLogStartOffset,
-  }) {
-    try {
-      var payload = <String, Object?>{};
-      if (file.existsSync()) {
-        try {
-          final decoded = jsonDecode(file.readAsStringSync(encoding: utf8));
-          if (decoded is Map<String, dynamic>) {
-            payload = Map<String, Object?>.from(decoded);
-          }
-        } catch (_) {}
-      }
-      payload
-        ..['status'] = status
-        ..['pid'] = pid
-        ..['updated_at'] = DateTime.now().toIso8601String();
-      if (crashLogStartOffset != null) {
-        payload['crash_log_start_offset'] = crashLogStartOffset;
-      }
-      file.writeAsStringSync(jsonEncode(payload), encoding: utf8, flush: true);
-    } catch (_) {}
-  }
-
-  static void _appendDiagnostic(
+  static Future<void> _appendDiagnostic(
     Directory? projectRoot,
     String message, [
     Object? error,
     StackTrace? stackTrace,
-  ]) {
+  ]) async {
     try {
       final directory = projectRoot == null
           ? Directory(
@@ -313,7 +339,7 @@ class CrashWatchdog {
               ].join(Platform.pathSeparator),
             )
           : Directory([projectRoot.path, 'logs'].join(Platform.pathSeparator));
-      directory.createSync(recursive: true);
+      await directory.create(recursive: true);
       final file = File(
         [directory.path, 'crash_watchdog.log'].join(Platform.pathSeparator),
       );
@@ -327,7 +353,7 @@ class CrashWatchdog {
           ..writeln('Stack trace:')
           ..writeln(stackTrace);
       }
-      file.writeAsStringSync(
+      await file.writeAsString(
         buffer.toString(),
         encoding: utf8,
         mode: FileMode.append,
@@ -336,28 +362,26 @@ class CrashWatchdog {
     } catch (_) {}
   }
 
-  static Directory? _resolveProjectRoot() {
-    final candidates = <Directory>[
-      Directory.current.absolute,
-      File(Platform.resolvedExecutable).parent.absolute,
-    ];
-    final visited = <String>{};
-    for (final candidate in candidates) {
-      var current = candidate;
-      for (var depth = 0; depth < 8; depth++) {
-        final path = current.path;
-        if (visited.add(path) && _looksLikeProjectRoot(current)) {
-          return current;
-        }
-        final parent = current.parent;
-        if (parent.path == current.path) break;
-        current = parent;
-      }
-    }
-    return null;
+  static Future<Directory?> _resolveProjectRootAsync() {
+    return ProjectRootResolver.findAsync(
+      isProjectRoot: (directory) async =>
+          await ProjectRootResolver.fileUnder(directory, [
+            'system',
+            'backend',
+            'main.py',
+          ]).exists() &&
+          (await ProjectRootResolver.fileUnder(directory, [
+                'system',
+                'crash_watcher.py',
+              ]).exists() ||
+              await ProjectRootResolver.fileUnder(directory, [
+                'system',
+                'crash_watcher.ps1',
+              ]).exists()),
+    );
   }
 
-  static File? _resolvePython(Directory projectRoot) {
+  static Future<File?> _resolvePythonAsync(Directory projectRoot) async {
     final candidates = <File>[
       File(
         [
@@ -375,12 +399,12 @@ class CrashWatchdog {
       ),
     ];
     for (final candidate in candidates) {
-      if (candidate.existsSync()) return candidate;
+      if (await candidate.exists()) return candidate;
     }
     return null;
   }
 
-  static File? _resolvePowerShell() {
+  static Future<File?> _resolvePowerShellAsync() async {
     final systemRoot = Platform.environment['SystemRoot'] ?? r'C:\Windows';
     final candidates = <File>[
       File(
@@ -395,23 +419,10 @@ class CrashWatchdog {
       File('powershell.exe'),
     ];
     for (final candidate in candidates) {
-      if (candidate.existsSync() || candidate.path == 'powershell.exe') {
+      if (await candidate.exists() || candidate.path == 'powershell.exe') {
         return candidate;
       }
     }
     return null;
-  }
-
-  static bool _looksLikeProjectRoot(Directory directory) {
-    final separator = Platform.pathSeparator;
-    return File(
-          [directory.path, 'system', 'backend', 'main.py'].join(separator),
-        ).existsSync() &&
-        (File(
-              [directory.path, 'system', 'crash_watcher.py'].join(separator),
-            ).existsSync() ||
-            File(
-              [directory.path, 'system', 'crash_watcher.ps1'].join(separator),
-            ).existsSync());
   }
 }

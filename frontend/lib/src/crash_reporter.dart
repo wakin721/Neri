@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import 'utils/project_root_resolver.dart';
 import 'widgets/expressive_dialog.dart';
 
 class CrashReport {
@@ -34,26 +36,67 @@ class CrashReporter {
       ValueNotifier<CrashReport?>(null);
 
   static Directory? _logsDirectory;
+  static Directory? _projectRoot;
+  static Directory? _projectRootOverrideForTesting;
+  static Future<Directory>? _logsDirectoryFuture;
+  static Future<void>? _deferredMaintenance;
+  static final Set<String> _activeBackendLogPaths = <String>{};
+  static Future<void> _backendLogQueue = Future<void>.value();
   static bool _initialized = false;
 
   static Directory get logsDirectory {
     initialize();
-    return _logsDirectory ?? Directory.current.absolute;
+    return _logsDirectory ??= _resolveLogsDirectory();
+  }
+
+  static Future<Directory> get logsDirectoryAsync {
+    initialize();
+    final directory = _logsDirectory;
+    if (directory != null) return Future<Directory>.value(directory);
+    return _logsDirectoryFuture ??= _ensureLogsDirectoryAsync();
   }
 
   static void initialize() {
     if (_initialized) return;
-    _logsDirectory = _resolveLogsDirectory();
     _initialized = true;
-    _loadPendingStartupReport();
   }
 
-  static void prepareForNewCrashSession() {
+  static Future<void> runDeferredStartupMaintenance() {
     initialize();
-    _deleteLogFile(_legacyCrashLogFileName);
-    _deleteLogFile('backend_runtime.log');
-    _deleteLogFile('crash_watchdog.log');
-    _deleteBackendProcessLogs();
+    return _deferredMaintenance ??= _runDeferredStartupMaintenance();
+  }
+
+  static Future<void> _runDeferredStartupMaintenance() async {
+    try {
+      await logsDirectoryAsync;
+      await _loadPendingStartupReportAsync();
+    } catch (_) {
+      // Diagnostics must never block startup.
+    }
+  }
+
+  @visibleForTesting
+  static void resetForTesting({Directory? projectRootOverride}) {
+    _initialized = false;
+    _logsDirectory = null;
+    _projectRoot = null;
+    _projectRootOverrideForTesting = projectRootOverride;
+    _logsDirectoryFuture = null;
+    _deferredMaintenance = null;
+    _activeBackendLogPaths.clear();
+    _backendLogQueue = Future<void>.value();
+    latestReport.value = null;
+  }
+
+  static Future<void> prepareForNewCrashSession() async {
+    initialize();
+    final directory = await logsDirectoryAsync;
+    await _serializeBackendLogOperation(() async {
+      await _deleteFileAsync(_fileIn(directory, _legacyCrashLogFileName));
+      await _deleteFileAsync(_fileIn(directory, 'backend_runtime.log'));
+      await _deleteFileAsync(_fileIn(directory, 'crash_watchdog.log'));
+      await _deleteBackendProcessLogsAsync(directory);
+    });
   }
 
   static int crashLogSize() {
@@ -61,6 +104,17 @@ class CrashReporter {
     try {
       final file = _logFile(crashLogFileName);
       return file.existsSync() ? file.lengthSync() : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  static Future<int> crashLogSizeAsync() async {
+    try {
+      final directory = await logsDirectoryAsync;
+      final file = _fileIn(directory, crashLogFileName);
+      final stat = await file.stat();
+      return stat.type == FileSystemEntityType.notFound ? 0 : stat.size;
     } catch (_) {
       return 0;
     }
@@ -112,21 +166,34 @@ class CrashReporter {
     exit(simulatedFrontendCrashExitCode);
   }
 
-  static File createBackendLogFile() {
+  static Future<File> createBackendLogFile() async {
     initialize();
-    _deleteBackendProcessLogs();
-    final file = _logFile('backend_${_timestampForFilename()}.log');
-    file.writeAsStringSync(
-      '[${DateTime.now().toIso8601String()}] Backend process log started\n',
-      encoding: utf8,
-      mode: FileMode.write,
-      flush: true,
-    );
-    return file;
+    final directory = await logsDirectoryAsync;
+    return _serializeBackendLogOperation(() async {
+      await _deleteBackendProcessLogsAsync(directory);
+      final file = _fileIn(directory, 'backend_${_timestampForFilename()}.log');
+      final activePath = file.absolute.path;
+      _activeBackendLogPaths.add(activePath);
+      try {
+        await file.writeAsString(
+          '[${DateTime.now().toIso8601String()}] Backend process log started\n',
+          encoding: utf8,
+          mode: FileMode.write,
+          flush: true,
+        );
+        return file;
+      } catch (_) {
+        _activeBackendLogPaths.remove(activePath);
+        rethrow;
+      }
+    });
   }
 
-  static void deleteBackendLogFile(File file) {
-    _deleteFile(file);
+  static Future<void> deleteBackendLogFile(File file) {
+    return _serializeBackendLogOperation(() async {
+      _activeBackendLogPaths.remove(file.absolute.path);
+      await _deleteFileAsync(file);
+    });
   }
 
   static void recordBackendCrash({
@@ -176,8 +243,8 @@ class CrashReporter {
     return file.path;
   }
 
-  static void _loadPendingStartupReport() {
-    final projectRoot = _resolveProjectRoot();
+  static Future<void> _loadPendingStartupReportAsync() async {
+    final projectRoot = _projectRootOverrideForTesting ?? _projectRoot;
     if (projectRoot == null) return;
     final candidates = <File>[
       File(
@@ -195,17 +262,21 @@ class CrashReporter {
         ].join(Platform.pathSeparator),
       ),
     ];
-    final file = candidates.firstWhere(
-      (candidate) => candidate.existsSync(),
-      orElse: () => candidates.first,
-    );
-    if (!file.existsSync()) return;
+    File? file;
+    for (final candidate in candidates) {
+      if (await candidate.exists()) {
+        file = candidate;
+        break;
+      }
+    }
+    if (file == null) return;
 
     try {
-      final decoded = jsonDecode(file.readAsStringSync(encoding: utf8));
+      final decoded = jsonDecode(await file.readAsString(encoding: utf8));
       if (decoded is! Map<String, dynamic>) return;
       final createdAtText = decoded['createdAt'];
-      latestReport.value = CrashReport(
+      // A crash from this run takes priority over the previous session.
+      latestReport.value ??= CrashReport(
         title: _jsonString(decoded['title'], '程序崩溃提示'),
         message: _jsonString(decoded['message'], 'Neri 上次运行异常退出。'),
         details: _trimDialogDetails(_jsonString(decoded['details'], '')),
@@ -229,7 +300,7 @@ class CrashReporter {
       );
     } finally {
       try {
-        file.deleteSync();
+        await file.delete();
       } catch (_) {}
     }
   }
@@ -263,7 +334,9 @@ class CrashReporter {
   }
 
   static Directory _resolveLogsDirectory() {
-    final projectRoot = _resolveProjectRoot();
+    final projectRoot =
+        _projectRootOverrideForTesting ?? _projectRoot ?? _resolveProjectRoot();
+    _projectRoot ??= projectRoot;
     final baseDirectory = projectRoot ?? Directory.current.absolute;
     final logsDirectory = Directory(
       [baseDirectory.path, 'logs'].join(Platform.pathSeparator),
@@ -276,67 +349,114 @@ class CrashReporter {
     }
   }
 
-  static Directory? _resolveProjectRoot() {
-    final candidates = <Directory>[
-      Directory.current.absolute,
-      File(Platform.resolvedExecutable).parent.absolute,
-    ];
-    final visited = <String>{};
-    for (final candidate in candidates) {
-      var current = candidate;
-      for (var depth = 0; depth < 8; depth++) {
-        final path = current.path;
-        if (visited.add(path) && _looksLikeProjectRoot(current)) {
-          return current;
-        }
-        final parent = current.parent;
-        if (parent.path == current.path) break;
-        current = parent;
-      }
+  static Future<Directory> _ensureLogsDirectoryAsync() async {
+    final existing = _logsDirectory;
+    if (existing != null) return existing;
+    final projectRoot =
+        _projectRootOverrideForTesting ??
+        _projectRoot ??
+        await _resolveProjectRootAsync();
+    _projectRoot ??= projectRoot;
+    final baseDirectory = projectRoot ?? Directory.current.absolute;
+    final directory = Directory(
+      [baseDirectory.path, 'logs'].join(Platform.pathSeparator),
+    );
+    try {
+      await directory.create(recursive: true);
+      _logsDirectory ??= directory;
+      return _logsDirectory!;
+    } catch (_) {
+      _logsDirectory ??= Directory.current.absolute;
+      return _logsDirectory!;
     }
-    return null;
   }
 
-  static bool _looksLikeProjectRoot(Directory directory) {
-    final separator = Platform.pathSeparator;
-    return File(
-          '${directory.path}${separator}system${separator}backend${separator}main.py',
-        ).existsSync() ||
-        File(
-          '${directory.path}${separator}res${separator}logo.png',
-        ).existsSync();
+  static Directory? _resolveProjectRoot() {
+    return ProjectRootResolver.find(
+      isProjectRoot: (directory) =>
+          ProjectRootResolver.fileUnder(directory, [
+            'system',
+            'backend',
+            'main.py',
+          ]).existsSync() ||
+          ProjectRootResolver.fileUnder(directory, [
+            'res',
+            'logo.png',
+          ]).existsSync(),
+    );
+  }
+
+  static Future<Directory?> _resolveProjectRootAsync() {
+    return ProjectRootResolver.findAsync(
+      isProjectRoot: (directory) async =>
+          await ProjectRootResolver.fileUnder(directory, [
+            'system',
+            'backend',
+            'main.py',
+          ]).exists() ||
+          await ProjectRootResolver.fileUnder(directory, [
+            'res',
+            'logo.png',
+          ]).exists(),
+    );
+  }
+
+  static File _fileIn(Directory directory, String name) {
+    return File([directory.path, name].join(Platform.pathSeparator));
   }
 
   static File _logFile(String name) {
     initialize();
-    final directory = _logsDirectory ?? Directory.current.absolute;
-    return File([directory.path, name].join(Platform.pathSeparator));
+    return _fileIn(logsDirectory, name);
   }
 
-  static void _deleteLogFile(String name) {
-    _deleteFile(_logFile(name));
-  }
-
-  static void _deleteBackendProcessLogs() {
-    final directory = _logsDirectory;
-    if (directory == null || !directory.existsSync()) return;
+  static Future<void> _deleteBackendProcessLogsAsync(
+    Directory directory,
+  ) async {
     try {
-      for (final entity in directory.listSync()) {
+      if (!await directory.exists()) return;
+      final candidates = <File>[];
+      await for (final entity in directory.list(followLinks: false)) {
         if (entity is! File) continue;
         final name = entity.path.split(Platform.pathSeparator).last;
         if (name == 'backend_maintenance.log') continue;
         if (name.startsWith('backend_') && name.endsWith('.log')) {
-          _deleteFile(entity);
+          if (_activeBackendLogPaths.contains(entity.absolute.path)) continue;
+          candidates.add(entity);
         }
+      }
+      for (final file in candidates) {
+        await _deleteFileAsync(file);
       }
     } catch (_) {}
   }
 
-  static void _deleteFile(File file) {
+  static Future<T> _serializeBackendLogOperation<T>(
+    Future<T> Function() action,
+  ) {
+    final completer = Completer<T>();
+    _backendLogQueue = _backendLogQueue.then<void>(
+      (_) async {
+        try {
+          completer.complete(await action());
+        } catch (error, stackTrace) {
+          completer.completeError(error, stackTrace);
+        }
+      },
+      onError: (Object _, StackTrace __) async {
+        try {
+          completer.complete(await action());
+        } catch (error, stackTrace) {
+          completer.completeError(error, stackTrace);
+        }
+      },
+    );
+    return completer.future;
+  }
+
+  static Future<void> _deleteFileAsync(File file) async {
     try {
-      if (file.existsSync()) {
-        file.deleteSync();
-      }
+      if (await file.exists()) await file.delete();
     } catch (_) {}
   }
 

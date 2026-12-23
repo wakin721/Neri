@@ -97,12 +97,13 @@ def init_db(db_path: str):
         _init_schema(conn, db_path)
 
 
-def upsert_media_batch(db_path: str, payloads, validations):
+def upsert_media_batch(db_path: str, payloads, validations, *, validation_deletes=()):
     """Commit detection data and validation together using one connection."""
     rows = [(str(base), str(name), json.dumps(data or {}, ensure_ascii=False))
             for base, name, data in payloads if base and name]
     validation_rows = [(str(name), int(bool(validated))) for name, validated in validations if name]
-    if not rows and not validation_rows:
+    deleted_rows = [(name,) for name in validation_deletes if name]
+    if not rows and not validation_rows and not deleted_rows:
         return
     with _get_conn(db_path) as conn:
         _init_schema(conn, db_path)
@@ -114,6 +115,8 @@ def upsert_media_batch(db_path: str, payloads, validations):
                 detection_json=excluded.detection_json,
                 updated_at=excluded.updated_at
         """, rows)
+        if deleted_rows:
+            conn.executemany("DELETE FROM validation WHERE image_filename=?", deleted_rows)
         conn.executemany("""
             INSERT INTO validation (image_filename, is_validated) VALUES (?, ?)
             ON CONFLICT(image_filename) DO UPDATE SET is_validated=excluded.is_validated

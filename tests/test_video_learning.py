@@ -10,8 +10,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from system.backend import dinov3_learning as learning, video_learning as video
+from system.backend import dinov3_learning as learning, services, video_learning as video
 from system.backend.dino_feedback_api import dino_feedback_router
+from system.backend.models import ValidationMarkRequest
 from system.dinov3 import runtime
 from system.dinov3.observation_support import (
     make_dinov3_observation_id, revert_dinov3_feedback_operation,
@@ -49,7 +50,8 @@ def clip(tmp_path, mode='all', *, broken=False):
         writer.release()
     boxes = []
     for i in range(9):
-        b = _box('甲', frame_index=i, track_id='t', event_id='clip', inference_recipe='tgef')
+        b = _box('甲', frame_index=i, timestamp=i/5., track_id='t', event_id='clip',
+                 inference_recipe='tgef')
         b['observation_id'] = make_dinov3_observation_id(path, i, b['边界框'])
         boxes.append(b)
     _write_detection_db(root, [(path,dict(检测框=boxes, video_mode=mode, width=96, height=96,
@@ -66,6 +68,15 @@ def feedback(client, model, path, box, operation, action='correct', **values):
     return result.json()
 
 
+def mark(model, path, species, count, operation, action='update'):
+    return services.mark_validation_item(ValidationMarkRequest(
+        input_path=str(path.parent), file_path=str(path),
+        classification_model_path=None if model is None else str(model),
+        species_name=species, species_count=count, action=action,
+        feedback_operation_id=operation,
+    ))
+
+
 def active(model):
     with closing(learning._connect()) as db:
         rows = db.execute("SELECT data,feature FROM samples WHERE model=? AND applied=1",
@@ -78,6 +89,138 @@ def active(model):
     return result
 
 
+def sample(model):
+    with closing(learning._connect()) as db:
+        rows = db.execute(
+            "SELECT data,feature,operation,applied FROM samples WHERE model=?",
+            (learning._key(model),),
+        ).fetchall()
+    assert len(rows) == 1
+    row = rows[0]
+    return json.loads(row['data']), row['feature'], row['operation'], row['applied']
+
+
+def assert_video_metadata(record, path, boxes, mode, frame=0):
+    expected = video.video_metadata(path, {'video_mode': mode}, boxes[frame])
+    assert record['frame_index'] == frame
+    assert record['timestamp'] == pytest.approx(boxes[frame]['timestamp'])
+    assert record['track_id'] == 't'
+    assert record['video_mode'] == mode
+    assert record['sequence'] == expected['sequence']
+
+
+@pytest.mark.parametrize('mode', ['fast', 'all'])
+def test_whole_video_cancel_relabel_and_undo_preserve_metadata(client, manifest, tmp_path, mode):
+    path, boxes = clip(tmp_path, mode)
+    mark(manifest, path, '甲', '1', operation='video-mark')
+    pending, feature, _, applied = sample(manifest)
+    assert applied == 0 and feature is None
+    assert_video_metadata(pending, path, boxes, mode)
+    learning.update_model(manifest)
+    record, _, _, applied = sample(manifest)
+    assert applied == 1
+    assert_video_metadata(record, path, boxes, mode)
+
+    mark(manifest, path, None, None, operation='video-cancel', action='unverified')
+    pending, feature, _, applied = sample(manifest)
+    assert applied == 0 and feature is not None and pending['species'] == ''
+    assert_video_metadata(pending, path, boxes, mode)
+    learning.update_model(manifest)
+    withdrawn, _, _, applied = sample(manifest)
+    assert applied == 1 and withdrawn['species'] == ''
+    assert_video_metadata(withdrawn, path, boxes, mode)
+
+    mark(manifest, path, '乙', '1', operation='video-relabel')
+    learning.update_model(manifest)
+    relabeled, _, _, applied = sample(manifest)
+    assert applied == 1 and relabeled['species'] == '乙'
+    assert_video_metadata(relabeled, path, boxes, mode)
+
+    learning.revert_staged_feedback(manifest, 'video-relabel')
+    learning.update_model(manifest)
+    withdrawn, _, _, applied = sample(manifest)
+    assert applied == 1 and withdrawn['species'] == ''
+    assert_video_metadata(withdrawn, path, boxes, mode)
+
+    learning.revert_staged_feedback(manifest, 'video-cancel')
+    learning.update_model(manifest)
+    restored, _, _, applied = sample(manifest)
+    assert applied == 1 and restored['species'] == '甲'
+    assert_video_metadata(restored, path, boxes, mode)
+
+
+def test_reapplying_same_video_label_repairs_applied_metadata(client, manifest, tmp_path):
+    path, boxes = clip(tmp_path, 'fast')
+    feedback(client, manifest, path, boxes[0], 'original', action='update', species_name='甲')
+    learning.update_model(manifest)
+    original, feature, _, applied = sample(manifest)
+    assert applied == 1
+    vector = active(manifest)[0][1].copy()
+    sample_id = original['sample_id']
+
+    corrupted = dict(original, video_mode='all')
+    with learning._write_lock() as conn:
+        conn.execute(
+            "UPDATE samples SET data=? WHERE model=? AND observation=?",
+            (json.dumps(corrupted, ensure_ascii=False), learning._key(manifest),
+             boxes[0]['observation_id']),
+        )
+
+    feedback(client, manifest, path, boxes[0], 'repair', action='update', species_name='甲')
+    pending, pending_feature, _, applied = sample(manifest)
+    assert applied == 0 and pending_feature == feature
+    assert_video_metadata(pending, path, boxes, 'fast')
+    learning.update_model(manifest)
+    repaired, repaired_feature, _, applied = sample(manifest)
+    assert applied == 1 and repaired_feature == feature
+    assert repaired['sample_id'] == sample_id
+    assert_video_metadata(repaired, path, boxes, 'fast')
+    assert np.array_equal(active(manifest)[0][1], vector)
+
+
+def test_changed_video_frame_redo_then_undo_restores_original_identity(client, manifest, tmp_path):
+    path, boxes = clip(tmp_path, 'fast')
+    feedback(client, manifest, path, boxes[0], 'original', action='update', species_name='甲')
+    learning.update_model(manifest)
+    original, original_feature, _, applied = sample(manifest)
+    assert applied == 1
+    original_vector = active(manifest)[0][1].copy()
+
+    moved = dict(boxes[4], observation_id=boxes[0]['observation_id'])
+    learning.stage_feedback(
+        manifest, path.parent, path, moved, 'update', 'moved-frame',
+        video=video.video_metadata(path, {'video_mode': 'fast'}, moved),
+    )
+    pending, pending_feature, _, applied = sample(manifest)
+    assert applied == 0 and pending_feature is None
+    assert_video_metadata(pending, path, boxes, 'fast', frame=4)
+    with learning._write_lock() as conn:
+        operation = conn.execute(
+            "SELECT previous FROM operations WHERE model=? AND observation=? AND operation=?",
+            (learning._key(manifest), boxes[0]['observation_id'], 'moved-frame'),
+        ).fetchone()
+    snapshot = json.loads(operation['previous'])
+    snapshot_data = json.loads(snapshot['data'])
+    assert_video_metadata(snapshot_data, path, boxes, 'fast')
+    assert snapshot_data['sample_id'] == original['sample_id']
+    assert bytes.fromhex(snapshot['feature']) == original_feature
+
+    learning.update_model(manifest)
+    moved_record, moved_feature, _, applied = sample(manifest)
+    assert applied == 1 and moved_feature is not None and moved_feature != original_feature
+    assert_video_metadata(moved_record, path, boxes, 'fast', frame=4)
+    assert moved_record['sample_id'] != original['sample_id']
+
+    learning.revert_staged_feedback(manifest, 'moved-frame')
+    restored, restored_feature, operation_name, applied = sample(manifest)
+    assert applied == 0 and restored_feature == original_feature and operation_name == 'original'
+    assert_video_metadata(restored, path, boxes, 'fast')
+    assert restored['sample_id'] == original['sample_id']
+    learning.update_model(manifest)
+    assert set(active(manifest)) == {0}
+    assert np.array_equal(active(manifest)[0][1], original_vector)
+
+
 def test_fast_frame_zero_update_and_undo(client, manifest, tmp_path):
     path,boxes = clip(tmp_path,'fast')
     for i in [0,2,5,8]:
@@ -87,6 +230,9 @@ def test_fast_frame_zero_update_and_undo(client, manifest, tmp_path):
     assert set(learned) == {0,2,5,8}
     for i,(record, vector) in learned.items():
         assert record['video_mode']=='fast' and record['track_id']=='t'
+        assert record['timestamp'] == pytest.approx(i/5.)
+        assert record['sequence'] == video.video_metadata(
+            path, {'video_mode': 'fast'}, boxes[i])['sequence']
         assert abs(int(vector.argmax())-(20+i*20))<=2
     assert apply(manifest,['甲'])['tgef_adaptation']['positive_count']==1
     result=feedback(client,manifest,path,boxes[2],'change','update',species_name='乙')

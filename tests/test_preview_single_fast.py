@@ -22,12 +22,6 @@ class _Services:
     def _build_metadata_item(self, path):
         return _Item(path)
 
-    def _detection_db_search_roots(self, input_path, output_dir):
-        return [input_path]
-
-    def _load_detection_data_for_path(self, path, roots, recursive=False):
-        return {'物种名称': '豹猫'}
-
     def _apply_detection_data(self, item, data):
         return _Item(item.path, data=data, validated=item.validated)
 
@@ -71,7 +65,7 @@ def _database(path: Path):
     conn.close()
 
 
-def test_single_preview_and_reload_use_targeted_validation_lookup(tmp_path):
+def test_single_preview_and_reload_use_one_connection_each(tmp_path, monkeypatch):
     input_dir = tmp_path / 'input'
     input_dir.mkdir()
     path = input_dir / 'a.jpg'
@@ -79,6 +73,14 @@ def test_single_preview_and_reload_use_targeted_validation_lookup(tmp_path):
     db_path = input_dir / 'detections.db'
     _database(db_path)
     services = _Services(db_path)
+    original_connect = sqlite3.connect
+    connections = []
+
+    def connect(database, *args, **kwargs):
+        connections.append(database)
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, 'connect', connect)
 
     preview = make_preview_media_item(services)
     preview_item = preview(str(path), input_dir=str(input_dir))
@@ -89,3 +91,4 @@ def test_single_preview_and_reload_use_targeted_validation_lookup(tmp_path):
     reloaded = reload_item(path, input_dir)
     assert reloaded.validated is True
     assert reloaded.data == {'物种名称': '豹猫'}
+    assert connections == [str(db_path), str(db_path)]

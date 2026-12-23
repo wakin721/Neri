@@ -10,8 +10,8 @@ from pathlib import Path
 
 from system.model_sync.layout import get_model_layout
 
-from .encoder import sha256
-from .runtime import read_manifest, resolve_manifest_asset
+from .encoder import FEATURE_DIM, sha256
+from .runtime import read_manifest, resolve_manifest_asset, verified_frozen_summary
 from .experiment import PREVIEW_DISPLAY_NAME, PRODUCTION_RECIPE, head_type
 from .runtime_selection import (
     RUNTIME_CHOICES,
@@ -98,10 +98,6 @@ def _component_manifests(root: Path) -> list[tuple[Path, dict]]:
     return valid
 
 
-def _select_valid_manifest(root: Path) -> tuple[Path, dict]:
-    return _component_manifests(root)[0]
-
-
 def _model_manifest_summary(checkpoint: Path) -> tuple[int, int]:
     with zipfile.ZipFile(checkpoint, mode="r") as archive:
         names = set(archive.namelist())
@@ -124,7 +120,7 @@ def _model_manifest_summary(checkpoint: Path) -> tuple[int, int]:
     return len(classes), int(payload["dimension"])
 
 
-def _validate_assets(manifest_path, payload, checked):
+def _validate_assets(manifest_path, payload, checked, *, deep=False):
     from .dual_evidence import FROZEN_RECIPES
 
     def verify(path, digest, message):
@@ -135,6 +131,7 @@ def _validate_assets(manifest_path, payload, checked):
 
     checkpoint = resolve_manifest_asset(manifest_path, payload["checkpoint"])
     weights = resolve_manifest_asset(manifest_path, payload["encoder_weights"])
+    frozen = payload.get("inference_recipe") in FROZEN_RECIPES
     verify(checkpoint, payload["checkpoint_sha256"], "模型文件 SHA-256 不匹配。")
     encoder_backend = payload.get("encoder_backend", "pytorch")
     if encoder_backend == "litert":
@@ -154,36 +151,43 @@ def _validate_assets(manifest_path, payload, checked):
             raise ValueError("编码器源码不完整。")
     if "calibration" in payload:
         calibration = resolve_manifest_asset(manifest_path, payload["calibration"])
-        if sha256(calibration) != payload["calibration_sha256"]:
-            raise ValueError("校准集 SHA-256 不匹配。")
+        verify(calibration, payload["calibration_sha256"], "校准集 SHA-256 不匹配。")
     for key, asset in payload.get("partzoom", {}).items():
         verify(
             resolve_manifest_asset(manifest_path, asset["path"]),
             asset["sha256"],
             f"Part-Zoom {key} SHA-256 不匹配。",
         )
-    if payload.get("inference_recipe") in FROZEN_RECIPES:
-        from .runtime import load_manifest_checkpoint
-
-        model = load_manifest_checkpoint(manifest_path, payload)
-        return len(model.classes), model.dimension
+    if frozen:
+        summary = verified_frozen_summary(manifest_path, payload, deep=deep)
+        return len(summary.classes), FEATURE_DIM
     return _model_manifest_summary(checkpoint)
 
 
-def _component_health(
-    root: Path,
-) -> tuple[bool, str, dict | None, int | None, int | None]:
+@dataclass(frozen=True)
+class _ComponentHealth:
+    healthy: bool
+    message: str
+    payload: dict | None = None
+    class_count: int | None = None
+    feature_dim: int | None = None
+    manifest_name: str | None = None
+    manifests: tuple[tuple[Path, dict], ...] = ()
+
+
+def _component_health(root: Path, *, deep=False) -> _ComponentHealth:
     if not root.is_dir() or not any(root.iterdir()):
-        return False, "联合模型组件未安装。", None, None, None
+        return _ComponentHealth(False, "联合模型组件未安装。")
     try:
         manifests = _component_manifests(root)
         checked = {}
-        summaries = [_validate_assets(path, item, checked) for path, item in manifests]
-        payload = manifests[0][1]
+        summaries = [_validate_assets(path, item, checked, deep=deep) for path, item in manifests]
+        manifest, payload = manifests[0]
         class_count, feature_dim = summaries[0]
     except Exception as exc:  # noqa: BLE001 - status boundary
-        return False, str(exc), None, None, None
-    return True, f"{payload.get('display_name') or DINO_COMPONENT_DISPLAY_NAME} 已安装。", payload, class_count, feature_dim
+        return _ComponentHealth(False, str(exc))
+    message = f"{payload.get('display_name') or DINO_COMPONENT_DISPLAY_NAME} 已安装。"
+    return _ComponentHealth(True, message, payload, class_count, feature_dim, manifest.name, tuple(manifests))
 
 
 def _read_runtime_metadata(root: Path, resolved_runtime: str | None) -> str | None:
@@ -220,26 +224,20 @@ def _write_runtime_metadata(root: Path, runtime_choice: str, resolved_runtime: s
     )
 
 
-def dinov3_component_status(*, root: Path | None = None) -> dict:
+def dinov3_component_status(*, root: Path | None = None, deep: bool = False) -> dict:
+    """Poll verified metadata, or validate all model values for maintenance."""
     component_root = _component_root(root)
     installed = component_root.is_dir() and any(component_root.iterdir())
-    healthy, message, payload, class_count, feature_dim = _component_health(
-        component_root
-    )
-    manifest_name = None
-    if healthy:
-        try:
-            manifest_name = _select_valid_manifest(component_root)[0].name
-        except (OSError, ValueError):
-            manifest_name = None
+    health = _component_health(component_root, deep=deep)
+    payload = health.payload
     encoder_backend = (
-        str(payload.get("encoder_backend", "pytorch")) if healthy and payload else None
+        str(payload.get("encoder_backend", "pytorch")) if payload else None
     )
     resolved_runtime = runtime_choice_from_encoder_backend(encoder_backend)
     recorded_choice = _read_runtime_metadata(component_root, resolved_runtime)
     result = {
         "installed": installed,
-        "healthy": healthy,
+        "healthy": health.healthy,
         "architecture": DINO_COMPONENT_ARCHITECTURE,
         "component_version": COMPONENT_VERSION,
         "display_name": (
@@ -247,15 +245,20 @@ def dinov3_component_status(*, root: Path | None = None) -> dict:
             if payload
             else DINO_COMPONENT_DISPLAY_NAME
         ),
-        "class_count": class_count,
-        "feature_dim": feature_dim,
-        "manifest": manifest_name,
-        "message": message,
+        "class_count": health.class_count,
+        "feature_dim": health.feature_dim,
+        "manifest": health.manifest_name,
+        "message": health.message,
         "encoder_backend": encoder_backend,
         "runtime_choice": recorded_choice,
         "resolved_runtime_choice": resolved_runtime,
     }
     return result
+
+
+def verified_component_manifests(*, root: Path | None = None) -> tuple[tuple[Path, dict], ...]:
+    """Return exactly the validated inventory snapshot, or no models on failure."""
+    return _component_health(_component_root(root)).manifests
 
 
 def installed_dinov3_manifests(*, root: Path | None = None) -> list[Path]:
@@ -380,10 +383,10 @@ def install_dinov3_component(
                     runtime=resolved_runtime,
                 )
 
-        healthy, message, payload, _classes, _dim = _component_health(staging)
-        if not healthy:
-            raise RuntimeError(message)
-        actual_backend = str((payload or {}).get("encoder_backend", "pytorch"))
+        health = _component_health(staging, deep=True)
+        if not health.healthy:
+            raise RuntimeError(health.message)
+        actual_backend = str(health.payload.get("encoder_backend", "pytorch"))
         if seed_dir is None and resolved_runtime is not None:
             expected_backend = expected_encoder_backend(resolved_runtime)
             if actual_backend != expected_backend:

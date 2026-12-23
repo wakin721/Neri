@@ -132,6 +132,8 @@ class BudgetStore:
         self.daily_ip_bytes = max(0, int(daily_ip_bytes))
         self.daily_total_bytes = max(0, int(daily_total_bytes))
         self.clock = clock
+        self._last_request_prune = None
+        self._last_proxy_prune = None
         with closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS request_budgets(
@@ -165,7 +167,9 @@ class BudgetStore:
         with write_transaction(self.db_path) as db:
             _REQUESTS.reserve(db, (self._ip_hash(client_ip), minute), 1,
                               self.requests_per_minute, BudgetError("request_rate_limited"))
-            db.execute("DELETE FROM request_budgets WHERE minute_bucket < ?", (minute - 2,))
+            if minute != self._last_request_prune:
+                db.execute("DELETE FROM request_budgets WHERE minute_bucket < ?", (minute - 2,))
+                self._last_request_prune = minute
 
     def reserve_proxy_bytes(self, client_ip: str, byte_count: int) -> None:
         size = int(byte_count)
@@ -177,5 +181,7 @@ class BudgetStore:
                               self.daily_ip_bytes, BudgetError("proxy_ip_budget_exceeded"))
             _PROXY_TOTAL.reserve(db, (day,), size, self.daily_total_bytes,
                                  BudgetError("proxy_total_budget_exceeded"))
-            db.execute("DELETE FROM proxy_ip_budgets WHERE day_bucket < ?", (day - 2,))
-            db.execute("DELETE FROM proxy_total_budgets WHERE day_bucket < ?", (day - 2,))
+            if day != self._last_proxy_prune:
+                db.execute("DELETE FROM proxy_ip_budgets WHERE day_bucket < ?", (day - 2,))
+                db.execute("DELETE FROM proxy_total_budgets WHERE day_bucket < ?", (day - 2,))
+                self._last_proxy_prune = day

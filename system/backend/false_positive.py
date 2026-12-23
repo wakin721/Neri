@@ -278,12 +278,13 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
 
 
 def annotate_records(records: dict[Path, dict], validated: set[Path], *, for_export=False,
-                     index_cache=None, check_current=None, cancelled=None, progress=None):
+                     index_cache=None, check_current=None, cancelled=None, progress=None,
+                     review_history=None):
     """Return a copy-on-write projection for a complete directory scan or export."""
     _raise_if_cancelled(cancelled)
     grouped = defaultdict(dict)
     output = {}
-    history = review_snapshot()
+    history = review_snapshot() if review_history is None else review_history
     for path, data in records.items():
         _raise_if_cancelled(cancelled)
         # Do not trust a stale projection serialized by another client.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, suppress
 import json
 import logging
 import sqlite3
@@ -9,8 +9,31 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-_SQLITE_IN_CHUNK = 400
+_PROGRESS_INTERVAL = 400
 logger = logging.getLogger(__name__)
+
+_DETECTION_INDEX_SQL = (
+    "SELECT base_name, image_filename, detection_json FROM detections "
+    "WHERE image_filename IN (SELECT value FROM json_each(?))"
+)
+_VALIDATION_INDEX_SQL = (
+    "SELECT image_filename, is_validated FROM validation "
+    "WHERE image_filename IN (SELECT value FROM json_each(?))"
+)
+_COMBINED_INDEX_SQL = (
+    "SELECT 0, base_name, image_filename, detection_json, NULL FROM detections "
+    "WHERE image_filename IN (SELECT value FROM json_each(?)) "
+    "UNION ALL "
+    "SELECT 1, NULL, image_filename, NULL, is_validated FROM validation "
+    "WHERE image_filename IN (SELECT value FROM json_each(?))"
+)
+_SINGLE_SOURCE_SQL = (
+    "SELECT d.detection_json, v.is_validated "
+    "FROM (SELECT ? AS base_name, ? AS image_filename) AS wanted "
+    "LEFT JOIN detections AS d "
+    "ON d.base_name=wanted.base_name AND d.image_filename=wanted.image_filename "
+    "LEFT JOIN validation AS v ON v.image_filename=wanted.image_filename"
+)
 
 
 def _raise_if_cancelled(cancelled) -> None:
@@ -18,23 +41,32 @@ def _raise_if_cancelled(cancelled) -> None:
         raise RuntimeError('Preview scan superseded')
 
 
-def _batch_count(count: int) -> int:
-    return (count + _SQLITE_IN_CHUNK - 1) // _SQLITE_IN_CHUNK
+def _filename_payload(filenames: Iterable[str]) -> str:
+    return json.dumps(sorted(filenames), ensure_ascii=False)
 
 
-def _chunks(values: Iterable[str], size: int = _SQLITE_IN_CHUNK):
-    batch: list[str] = []
-    for value in values:
-        batch.append(value)
-        if len(batch) >= size:
-            yield batch
-            batch = []
-    if batch:
-        yield batch
+def _incomplete_schema(error: sqlite3.OperationalError) -> bool:
+    return str(error).lower().startswith(('no such table:', 'no such column:'))
 
 
-def _in_clause(size: int) -> str:
-    return ','.join('?' for _ in range(size))
+def _index_rows(conn, payload: str, *, include_validation: bool):
+    """Stream matching records, including when a legacy DB lacks one table."""
+    if include_validation:
+        try:
+            rows = conn.execute(_COMBINED_INDEX_SQL, (payload, payload))
+        except sqlite3.OperationalError as exc:
+            if not _incomplete_schema(exc):
+                raise
+        else:
+            yield from rows
+            return
+    with suppress(sqlite3.OperationalError):
+        for base, filename, raw in conn.execute(_DETECTION_INDEX_SQL, (payload,)):
+            yield 0, base, filename, raw, None
+    if include_validation:
+        with suppress(sqlite3.OperationalError):
+            for filename, flag in conn.execute(_VALIDATION_INDEX_SQL, (payload,)):
+                yield 1, None, filename, None, flag
 
 
 def load_detection_index_for_filenames(
@@ -51,9 +83,9 @@ def load_detection_index_for_filenames(
 
     paths = tuple(Path(path) for path in db_paths)
     started = time.perf_counter()
-    ordered_filenames = sorted(filenames)
+    payload = _filename_payload(filenames)
     detection_index: dict[str, dict[str, Any]] = {}
-    total_batches = len(paths) * _batch_count(len(ordered_filenames))
+    total_batches = len(paths)
     completed_batches = 0
     _raise_if_cancelled(cancelled)
     if progress is not None and total_batches:
@@ -63,28 +95,21 @@ def load_detection_index_for_filenames(
         try:
             with closing(sqlite3.connect(str(raw_db_path))) as conn:
                 _raise_if_cancelled(cancelled)
-                for chunk in _chunks(ordered_filenames):
+                rows = conn.execute(_DETECTION_INDEX_SQL, (payload,))
+                for base_name, image_filename, detection_json in rows:
                     _raise_if_cancelled(cancelled)
-                    placeholders = _in_clause(len(chunk))
-                    rows = conn.execute(
-                        'SELECT base_name, image_filename, detection_json '
-                        f'FROM detections WHERE image_filename IN ({placeholders})',
-                        chunk,
-                    )
-                    for base_name, image_filename, detection_json in rows:
-                        _raise_if_cancelled(cancelled)
-                        key = str(image_filename if key_by_filename else base_name)
-                        if key in detection_index:
-                            continue
-                        try:
-                            data = json.loads(detection_json)
-                        except (TypeError, json.JSONDecodeError):
-                            continue
-                        if isinstance(data, dict):
-                            detection_index[key] = data
-                    completed_batches += 1
-                    if progress is not None and total_batches:
-                        progress(completed_batches, total_batches)
+                    key = str(image_filename if key_by_filename else base_name)
+                    if key in detection_index:
+                        continue
+                    try:
+                        data = json.loads(detection_json)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(data, dict):
+                        detection_index[key] = data
+                completed_batches += 1
+                if progress is not None and total_batches:
+                    progress(completed_batches, total_batches)
         except (OSError, sqlite3.Error):
             continue
     logger.info(
@@ -109,9 +134,9 @@ def load_validation_index_for_filenames(
 
     paths = tuple(Path(path) for path in db_paths)
     started = time.perf_counter()
-    ordered_filenames = sorted(filenames)
+    payload = _filename_payload(filenames)
     validation_index: dict[str, bool] = {}
-    total_batches = len(paths) * _batch_count(len(ordered_filenames))
+    total_batches = len(paths)
     completed_batches = 0
     _raise_if_cancelled(cancelled)
     if progress is not None and total_batches:
@@ -121,23 +146,16 @@ def load_validation_index_for_filenames(
         try:
             with closing(sqlite3.connect(str(raw_db_path))) as conn:
                 _raise_if_cancelled(cancelled)
-                for chunk in _chunks(ordered_filenames):
+                rows = conn.execute(_VALIDATION_INDEX_SQL, (payload,))
+                for image_filename, is_validated in rows:
                     _raise_if_cancelled(cancelled)
-                    placeholders = _in_clause(len(chunk))
-                    rows = conn.execute(
-                        'SELECT image_filename, is_validated '
-                        f'FROM validation WHERE image_filename IN ({placeholders})',
-                        chunk,
+                    validation_index.setdefault(
+                        str(image_filename),
+                        bool(is_validated),
                     )
-                    for image_filename, is_validated in rows:
-                        _raise_if_cancelled(cancelled)
-                        validation_index.setdefault(
-                            str(image_filename),
-                            bool(is_validated),
-                        )
-                    completed_batches += 1
-                    if progress is not None and total_batches:
-                        progress(completed_batches, total_batches)
+                completed_batches += 1
+                if progress is not None and total_batches:
+                    progress(completed_batches, total_batches)
         except (OSError, sqlite3.Error):
             continue
     logger.info(
@@ -154,11 +172,38 @@ def load_preview_indexes(
     filenames: set[str],
 ) -> tuple[dict[str, dict[str, Any]], dict[str, bool]]:
     """Load only rows needed by the current preview file list."""
+    return _load_targeted_indexes(db_paths, filenames, key_by_filename=False, include_validation=True)
+
+
+def _load_targeted_indexes(db_paths, filenames, *, key_by_filename, include_validation, cancelled=None):
     paths = tuple(Path(path) for path in db_paths)
-    return (
-        load_detection_index_for_filenames(paths, filenames),
-        load_validation_index_for_filenames(paths, filenames),
-    )
+    if not filenames or not paths:
+        return {}, {}
+    payload = _filename_payload(filenames)
+    detections: dict[str, dict[str, Any]] = {}
+    validations: dict[str, bool] = {}
+    for raw_db_path in paths:
+        _raise_if_cancelled(cancelled)
+        try:
+            with closing(sqlite3.connect(str(raw_db_path))) as conn:
+                rows = _index_rows(conn, payload, include_validation=include_validation)
+                for kind, base_name, image_filename, detection_json, flag in rows:
+                    _raise_if_cancelled(cancelled)
+                    if kind == 0:
+                        key = str(image_filename if key_by_filename else base_name)
+                        if key in detections:
+                            continue
+                        try:
+                            data = json.loads(detection_json)
+                        except (TypeError, json.JSONDecodeError):
+                            continue
+                        if isinstance(data, dict):
+                            detections[key] = data
+                    elif kind == 1:
+                        validations.setdefault(str(image_filename), bool(flag))
+        except (OSError, sqlite3.Error):
+            continue
+    return detections, validations
 
 
 def load_media_indexes(
@@ -194,73 +239,14 @@ def load_media_indexes(
         _raise_if_cancelled(cancelled)
         filenames = {path.name for path in paths}
         parent_total = len(paths)
-        detection_batches = len(databases) * _batch_count(len(filenames))
-        total_batches = detection_batches * (2 if include_validation else 1)
-        batches_done = 0
-
-        def report_batch_progress() -> None:
-            nonlocal last_reported
-            if progress is None or total_batches <= 0:
-                return
-            parent_done = min(
-                parent_total,
-                parent_total * batches_done // total_batches,
-            )
-            done = completed_files + parent_done
-            if done == last_reported:
-                return
-            last_reported = done
-            progress(done, total_files)
-
-        ordered_filenames = sorted(filenames)
-        local_detections: dict[str, dict[str, Any]] = {}
-        local_validations: dict[str, bool] = {}
-        for raw_db_path in databases:
-            _raise_if_cancelled(cancelled)
-            try:
-                with closing(sqlite3.connect(str(raw_db_path))) as conn:
-                    _raise_if_cancelled(cancelled)
-                    for chunk in _chunks(ordered_filenames):
-                        _raise_if_cancelled(cancelled)
-                        placeholders = _in_clause(len(chunk))
-                        rows = conn.execute(
-                            'SELECT base_name, image_filename, detection_json '
-                            f'FROM detections WHERE image_filename IN ({placeholders})',
-                            chunk,
-                        )
-                        for _base_name, image_filename, detection_json in rows:
-                            _raise_if_cancelled(cancelled)
-                            key = str(image_filename)
-                            if key in local_detections:
-                                continue
-                            try:
-                                data = json.loads(detection_json)
-                            except (TypeError, json.JSONDecodeError):
-                                continue
-                            if isinstance(data, dict):
-                                local_detections[key] = data
-                        batches_done += 1
-                        report_batch_progress()
-                    if include_validation:
-                        for chunk in _chunks(ordered_filenames):
-                            _raise_if_cancelled(cancelled)
-                            placeholders = _in_clause(len(chunk))
-                            rows = conn.execute(
-                                'SELECT image_filename, is_validated '
-                                f'FROM validation WHERE image_filename IN ({placeholders})',
-                                chunk,
-                            )
-                            for image_filename, is_validated in rows:
-                                _raise_if_cancelled(cancelled)
-                                local_validations.setdefault(
-                                    str(image_filename),
-                                    bool(is_validated),
-                                )
-                            batches_done += 1
-                            report_batch_progress()
-            except (OSError, sqlite3.Error):
-                continue
-        for path in paths:
+        local_detections, local_validations = _load_targeted_indexes(
+            databases, filenames, key_by_filename=True, include_validation=include_validation,
+            cancelled=cancelled,
+        )
+        for index, path in enumerate(paths):
+            if progress is not None and index and index % _PROGRESS_INTERVAL == 0:
+                last_reported = completed_files + index
+                progress(last_reported, total_files)
             _raise_if_cancelled(cancelled)
             if path.name in local_detections:
                 detections[str(path)] = local_detections[path.name]
@@ -317,6 +303,7 @@ def make_preview_media_items(services_module: Any):
 
         detection_index: dict[str, dict[str, Any]] = {}
         validation_index: dict[str, bool] = {}
+        review_history = None
         if include_cached:
             index_progress = None
             if progress is not None:
@@ -334,11 +321,16 @@ def make_preview_media_items(services_module: Any):
                 **index_kwargs,
             )
             _raise_if_cancelled(cancelled)
+            if detection_index:
+                from .annotation_review import review_snapshot
+
+                review_history = review_snapshot()
             if detection_index and not defer_false_positives:
                 from .false_positive import annotate_records
                 projected = annotate_records(
                     {path: detection_index[str(path)] for path in files if str(path) in detection_index},
                     {path for path in files if validation_index.get(str(path)) is True},
+                    review_history=review_history,
                     **({"cancelled": cancelled} if cancelled is not None else {}),
                 )
                 detection_index = {str(path): data for path, data in projected.items()}
@@ -361,7 +353,7 @@ def make_preview_media_items(services_module: Any):
                 if data:
                     if strip_markers is not None:
                         data = strip_markers(data)
-                    item = services_module._apply_detection_data(item, data)
+                    item = services_module._apply_detection_data(item, data, review_history=review_history)
             _raise_if_cancelled(cancelled)
             items.append(item)
             if progress is not None:
@@ -371,6 +363,88 @@ def make_preview_media_items(services_module: Any):
 
     setattr(preview_media_items, '_neri_filtered_preview_sql', True)
     return preview_media_items
+
+
+def load_source_media_state(
+    path: Path,
+    db_paths: Iterable[Path],
+    *,
+    include_validation: bool = True,
+) -> tuple[dict[str, Any], bool | None]:
+    """Get the first matching detection and validation from source-local databases."""
+    from system.dinov3.detection_categories import normalize_detector_categories
+
+    detection = None
+    validated = None
+    for db_path in db_paths:
+        detection_json = None
+        local_validation = None
+        try:
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                if detection is None:
+                    try:
+                        row = conn.execute(
+                            _SINGLE_SOURCE_SQL,
+                            (path.stem, path.name),
+                        ).fetchone()
+                    except sqlite3.OperationalError as exc:
+                        if not _incomplete_schema(exc):
+                            raise
+                        with suppress(sqlite3.OperationalError):
+                            row = conn.execute(
+                                'SELECT detection_json FROM detections '
+                                'WHERE base_name=? AND image_filename=?',
+                                (path.stem, path.name),
+                            ).fetchone()
+                            detection_json = row[0] if row is not None else None
+                        with suppress(sqlite3.OperationalError):
+                            validation_row = conn.execute(
+                                'SELECT is_validated FROM validation WHERE image_filename=?',
+                                (path.name,),
+                            ).fetchone()
+                            if validation_row is not None:
+                                local_validation = bool(validation_row[0])
+                    else:
+                        if row is not None:
+                            detection_json, flag = row
+                            if flag is not None:
+                                local_validation = bool(flag)
+                elif include_validation and validated is None:
+                    with suppress(sqlite3.OperationalError):
+                        validation_row = conn.execute(
+                            'SELECT is_validated FROM validation WHERE image_filename=?',
+                            (path.name,),
+                        ).fetchone()
+                        if validation_row is not None:
+                            local_validation = bool(validation_row[0])
+        except (OSError, sqlite3.Error):
+            continue
+        if local_validation is not None and validated is None:
+            validated = local_validation
+        if detection_json is not None:
+            try:
+                data = json.loads(detection_json)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(data, dict):
+                # Category normalization depends on the flag from this detection's DB.
+                detection = normalize_detector_categories(
+                    data, human_confirmed=local_validation is True,
+                )
+        if detection is not None and (validated is not None or not include_validation):
+            break
+    return detection if detection is not None else {}, validated
+
+
+def _build_single_media_item(services_module: Any, path: Path):
+    item = services_module._build_metadata_item(path)
+    db_paths = services_module._candidate_detection_dbs_for_roots(
+        [path.parent], recursive=False,
+    )
+    detection, validated = load_source_media_state(path, db_paths)
+    validation_index = {path.name: validated} if validated is not None else {}
+    item = services_module._apply_validation_state(item, path.name, validation_index)
+    return services_module._apply_detection_data(item, detection) if detection else item
 
 
 def make_preview_media_item(services_module: Any):
@@ -390,25 +464,7 @@ def make_preview_media_item(services_module: Any):
         if supported and path.suffix.lower() not in supported:
             raise ValueError(f'不支持的媒体文件: {path}')
 
-        item = services_module._build_metadata_item(path)
-        roots: list[Path] = [path.parent]
-        db_paths = services_module._candidate_detection_dbs_for_roots(
-            roots,
-            recursive=False,
-        )
-        validation_index = load_validation_index_for_filenames(
-            db_paths,
-            {path.name},
-        )
-        item = services_module._apply_validation_state(item, path.name, validation_index)
-        data = services_module._load_detection_data_for_path(
-            path,
-            roots,
-            recursive=False,
-        )
-        if data:
-            item = services_module._apply_detection_data(item, data)
-        return item
+        return _build_single_media_item(services_module, path)
 
     setattr(preview_media_item, '_neri_filtered_single_preview_sql', True)
     return preview_media_item
@@ -418,23 +474,7 @@ def make_reload_validation_item(services_module: Any):
     """Build a validation reload helper that avoids a full validation scan."""
 
     def reload_validation_item(path: Path, input_path: Path):
-        roots = [path.parent]
-        item = services_module._build_metadata_item(path)
-        data = services_module._load_detection_data_for_path(path, roots, recursive=False)
-        db_paths = services_module._candidate_detection_dbs_for_roots(
-            roots,
-            recursive=False,
-        )
-        validation_index = load_validation_index_for_filenames(
-            db_paths,
-            {path.name},
-        )
-        item = services_module._apply_validation_state(
-            item,
-            path.name,
-            validation_index,
-        )
-        return services_module._apply_detection_data(item, data) if data else item
+        return _build_single_media_item(services_module, path)
 
     setattr(
         reload_validation_item,

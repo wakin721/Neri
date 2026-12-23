@@ -28,7 +28,7 @@ def clip(tmp_path):
 class TrackBoxes:
     def __init__(self, values):
         self.values = values
-        self.id = [v[4] for v in values]
+        self.id = [v[4] for v in values] if values and len(values[0]) == 7 else None
         self.data = self
 
     def __len__(self):
@@ -76,6 +76,10 @@ def prediction(name, accepted=True):
 
 def point(tid, category=0, conf=0.9):
     return [10, 8, 32, 37, tid, conf, category]
+
+
+def unconfirmed_point(conf=0.8, category=0):
+    return [10, 8, 32, 37, conf, category]
 
 
 def run(clip, rows, fn=None):
@@ -145,6 +149,132 @@ def test_empty_frames_and_generic_categories_never_use_tgef(clip):
     result = run(clip, [[point(5, 1), point(6, 2)]])
     assert result["物种名称"] == "人员,车辆"
     assert all(b["classification_source"] == "detector_category" for b in result["检测框"])
+
+
+def test_unconfirmed_detection_frames_preserve_boxes_without_creating_tracks(clip):
+    calls = []
+
+    def classify(features, *, sequence_ids, frame_order, **kwargs):
+        calls.append((list(sequence_ids), list(frame_order)))
+        return [prediction("鹿") for _ in sequence_ids]
+
+    rows = [
+        [point(1)],
+        [unconfirmed_point(.8, 0), unconfirmed_point(.7, 2)],
+        [point(1)],
+    ]
+    data = run(clip, rows, classify)
+
+    assert len(calls) == 1
+    assert calls[0][1] == [0, 4]
+    assert len(set(calls[0][0])) == 1
+    assert len(data["tracks"]) == 1
+    assert data["物种名称"] == "鹿" and data["物种数量"] == "1"
+    assert data["tracking_unconfirmed_frame_count"] == 1
+    assert data["tracking_unconfirmed_box_count"] == 2
+    assert len(data["检测框"]) == 4
+    unconfirmed = [box for box in data["检测框"] if box.get("frame_index") == 2]
+    assert len(unconfirmed) == 2
+    by_species = {box["物种"]: box for box in unconfirmed}
+    animal = by_species["Unknown"]
+    vehicle = by_species["车辆"]
+    for box in (animal, vehicle):
+        assert "track_id" not in box
+        assert box["sequence_pending"] is True
+        assert box["sequence_status"] == "pending"
+        assert box["tracking_status"] == "unconfirmed"
+        assert box["tracking_confirmed"] is False
+    assert animal["置信度"] is None and animal["raw_det_conf"] == pytest.approx(.8)
+    assert vehicle["置信度"] == pytest.approx(.7)
+    assert select_track_detections(data, {})[0] == {"鹿": 1}
+    normalized = job_manager._normalize_detection_boxes(data, file_path=clip)
+    pending = [box for box in normalized if box.get("sequence_status") == "pending"]
+    assert len(normalized) == 4 and len(pending) == 2
+    assert all("track_id" not in box and box["sequence_pending"] is True for box in pending)
+
+
+def test_all_unconfirmed_detection_frames_fail(clip):
+    def classify(*_args, **_kwargs):
+        pytest.fail("Unconfirmed detections must not be classified as tracks")
+
+    rows = [[unconfirmed_point(.8)], [unconfirmed_point(.7)]]
+    with pytest.raises(RuntimeError, match="未返回任何已确认的轨迹编号"):
+        run(clip, rows, classify)
+
+
+@pytest.mark.parametrize("raw_id", [float("nan"), float("inf"), 1.5, 0, -1])
+def test_invalid_track_ids_fail(clip, raw_id):
+    with pytest.raises(RuntimeError, match="无效的目标编号"):
+        run(clip, [[point(raw_id)]])
+
+
+@pytest.mark.parametrize("version,trackers", [
+    ("8.4.50", {"ultralytics-tracker": object()}),
+    ("8.4.244", {"botsort": object()}),
+])
+def test_tracked_video_requires_pinned_ultralytics_tracker_runtime(
+    monkeypatch, version, trackers,
+):
+    import sys
+    from system.dino import image_processor as image_processor_module
+
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(__version__=version))
+    monkeypatch.setitem(sys.modules, "ultralytics.cfg", SimpleNamespace(
+        DEFAULT_CFG_DICT={"half": False},
+    ))
+    monkeypatch.setitem(sys.modules, "ultralytics.trackers.track", SimpleNamespace(
+        TRACKER_MAP=trackers,
+    ))
+    processor = image_processor_module.ImageProcessor.__new__(
+        image_processor_module.ImageProcessor,
+    )
+    processor._determine_device = lambda _fp16: ("cpu", False)
+    processor.model = SimpleNamespace(track=lambda **_kwargs: pytest.fail("Unexpected tracker call"))
+    with pytest.raises(RuntimeError, match="8.4.244"):
+        processor.video_track_stream(
+            "clip.mp4",
+            use_fp16=False,
+            iou=.3,
+            conf=.25,
+            augment=False,
+            agnostic_nms=True,
+            vid_stride=3,
+            imgsz=640,
+            require_ultralytics_tracker=True,
+        )
+
+
+def test_tracked_video_reports_model_without_tracking_support(monkeypatch, tmp_path):
+    import sys
+    from system.dino import image_processor as image_processor_module
+    from system.model_sync import layout
+
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(__version__="8.4.244"))
+    monkeypatch.setitem(sys.modules, "ultralytics.cfg", SimpleNamespace(
+        DEFAULT_CFG_DICT={"half": False},
+    ))
+    monkeypatch.setitem(sys.modules, "ultralytics.trackers.track", SimpleNamespace(
+        TRACKER_MAP={"ultralytics-tracker": object()},
+    ))
+    monkeypatch.setattr(layout, "resolve_tracker_config", lambda **_kwargs: "tracker.yaml")
+    monkeypatch.setattr(image_processor_module, "_runtime_logs_dir", lambda *_: str(tmp_path))
+    processor = image_processor_module.ImageProcessor.__new__(
+        image_processor_module.ImageProcessor,
+    )
+    processor._determine_device = lambda _fp16: ("cpu", False)
+    processor.model = SimpleNamespace()
+    with pytest.raises(RuntimeError, match="不支持视频追踪"):
+        processor.video_track_stream(
+            "clip.mp4",
+            use_fp16=False,
+            iou=.3,
+            conf=.25,
+            augment=False,
+            agnostic_nms=True,
+            vid_stride=3,
+            imgsz=640,
+            require_ultralytics_tracker=False,
+        )
 
 
 def test_cancel_or_duplicate_id_does_not_write_partial_detection(clip, monkeypatch):

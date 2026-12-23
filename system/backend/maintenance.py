@@ -18,6 +18,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -85,8 +86,9 @@ _PYTORCH_PACKAGE_ARTIFACTS = {
     "torchaudio": ("torchaudio", "torchaudio.lib", "torchaudio.libs"),
 }
 
-_package_source_cache: tuple[float, str] | None = None
+_package_source_cache: tuple[float, bool] | None = None
 _package_source_cache_lock = threading.Lock()
+_package_source_probe: Future[bool] | None = None
 _intel_driver_status_cache: tuple[float, dict[str, Any]] | None = None
 _intel_driver_status_cache_lock = threading.Lock()
 
@@ -470,25 +472,39 @@ def _automatic_package_source() -> str:
 def is_mainland_china() -> bool:
     """Return whether the shared automatic source detector selects mainland China."""
 
-    global _package_source_cache
-
-    now = time.monotonic()
+    global _package_source_cache, _package_source_probe
     with _package_source_cache_lock:
         if (
             _package_source_cache is not None
-            and now - _package_source_cache[0] < PACKAGE_SOURCE_CACHE_SECONDS
+            and time.monotonic() - _package_source_cache[0] < PACKAGE_SOURCE_CACHE_SECONDS
         ):
-            return _package_source_cache[1] == "aliyun"
+            return _package_source_cache[1]
+        active_probe = _package_source_probe
+        if active_probe is None:
+            probe: Future[bool] = Future()
+            _package_source_probe = probe
+    if active_probe is not None:
+        return active_probe.result()
 
+    try:
         # A mainland-China timezone is a reliable, zero-network-cost hint for
         # the common case. The public-IP lookup remains the authority elsewhere.
         mainland_china = (
             _local_timezone_indicates_mainland_china()
             or _public_ip_country_code() == "CN"
         )
-        source = "aliyun" if mainland_china else "official"
-        _package_source_cache = (now, source)
+        with _package_source_cache_lock:
+            if _package_source_probe is probe:
+                _package_source_cache = (time.monotonic(), mainland_china)
+        probe.set_result(mainland_china)
         return mainland_china
+    except BaseException as exc:
+        probe.set_exception(exc)
+        raise
+    finally:
+        with _package_source_cache_lock:
+            if _package_source_probe is probe:
+                _package_source_probe = None
 
 
 def _local_timezone_indicates_mainland_china() -> bool:
@@ -511,9 +527,10 @@ def _local_timezone_indicates_mainland_china() -> bool:
 def _reset_package_source_cache() -> None:
     """Clear automatic source state for tests and explicit runtime refreshes."""
 
-    global _package_source_cache
+    global _package_source_cache, _package_source_probe
     with _package_source_cache_lock:
         _package_source_cache = None
+        _package_source_probe = None
 
 
 def resolve_package_source(package_source: str = "auto") -> tuple[str, str, str]:
@@ -870,9 +887,11 @@ def _run_ultralytics_install(
     *,
     progress_start: int = 70,
     progress_end: int = 90,
+    force_reinstall: bool = False,
 ) -> None:
     python_exe = toolkit_python()
     _, source_label, _ = resolve_package_source(package_source)
+    install_flags = ["--force-reinstall", "--no-deps"] if force_reinstall else ["--upgrade"]
     command = [
         str(python_exe),
         *PYTHON_ISOLATION_ARGS,
@@ -887,7 +906,7 @@ def _run_ultralytics_install(
         str(PIP_NETWORK_RETRIES),
         "--cache-dir",
         str(maintenance_pip_cache_dir()),
-        "--upgrade",
+        *install_flags,
         ULTRALYTICS_PACKAGE_SPEC,
         *_pip_source_args(package_source),
     ]

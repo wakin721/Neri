@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import gc
+from inspect import Parameter, signature
 import logging
 import math
 import time
@@ -35,6 +36,16 @@ def prefetched_path_batches(paths, batch_size: Callable[[], int], preload=None, 
             offset = end
         return
     guard = memory_guard or PhotoMemoryGuard()
+    preload_kwargs = {}
+    if check_cancelled is not None:
+        try:
+            parameter = signature(preload).parameters.get("check_cancelled")
+        except (TypeError, ValueError):
+            parameter = None
+        if parameter is not None and parameter.kind in (
+            Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY,
+        ):
+            preload_kwargs["check_cancelled"] = check_cancelled
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="neri-image-preload")
     offset = 0
     pending = None
@@ -44,7 +55,7 @@ def prefetched_path_batches(paths, batch_size: Callable[[], int], preload=None, 
         batch = paths[start:start+count]
         def guarded_load():
             guard.ensure_decode(batch)
-            return preload([str(path) for path in batch])
+            return preload([str(path) for path in batch], **preload_kwargs)
         return start, batch, executor.submit(guarded_load), cost
 
     try:

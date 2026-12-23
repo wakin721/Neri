@@ -1459,6 +1459,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         }
       }
     }
+    _invalidateValidationRows();
     return merged;
   }
 

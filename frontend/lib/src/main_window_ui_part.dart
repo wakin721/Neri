@@ -26,7 +26,7 @@ extension _MainWindowUi on _MainWindowState {
   Widget _buildTabWrapper(int tabIndex, Widget Function() builder) {
     return RetainedTab(
       active: _selectedIndex == tabIndex,
-      preload: tabIndex == 3,
+      preload: tabIndex == 3 && _settingsRequested,
       refreshKey: tabIndex == 3
           ? (
               _settings,
@@ -34,6 +34,9 @@ extension _MainWindowUi on _MainWindowState {
               _autoGroupInferredBurstSize,
               _backendReady,
               _backendStartupGeneration,
+              widget.apiClient,
+              widget.themeNotifier,
+              _canOpenGuide,
             )
           : null,
       builder: (_) => builder(),
@@ -153,11 +156,12 @@ extension _MainWindowUi on _MainWindowState {
     int saveRevision;
     do {
       final quickRevision = _quickMarkSaveRevision;
+      final savedQuickMarkRevision = _savedQuickMarkRevision;
       final snapshot = _settings;
       if (snapshot == null) return;
       saveRevision = _startSettingsRevision;
       try {
-        final saved = await _enqueueSettingsWrite(() {
+        final response = await _enqueueSettingsWrite(() {
           final current = _settings;
           if (current == null) {
             return Future<NeriSettings>.value(snapshot);
@@ -168,6 +172,8 @@ extension _MainWindowUi on _MainWindowState {
             // Only Detection Settings owns the backend preference. A delayed
             // start-page save must not send an older value back to the server.
             ..remove(modelAccelerationSettingKey)
+            ..remove(_MainWindowState._quickMarkUsageCountsKey)
+            ..remove(_MainWindowState._quickMarkRecentHistoryKey)
             ..['selected_model'] = detectionModel
             ..['selected_classification_model'] = classificationModel
             ..['video_mode'] = _effectiveVideoMode()
@@ -177,6 +183,8 @@ extension _MainWindowUi on _MainWindowState {
         });
         if (!mounted) return;
         _setState(() {
+          final saved = _settingsFromWrite(response);
+          final merged = _preserveQuickMarkUsage(saved, savedQuickMarkRevision);
           if (saveRevision == _startSettingsRevision &&
               quickRevision == _quickMarkSaveRevision) {
             final selectedModelPath = preferredDetectionModelPath(
@@ -185,18 +193,18 @@ extension _MainWindowUi on _MainWindowState {
               requestedMode: modelAccelerationModeFromSettings(saved),
             );
             _selectedModelPath = selectedModelPath;
-            _settings = _withDetectionModelSelection(saved, selectedModelPath);
+            _settings = _withDetectionModelSelection(merged, selectedModelPath);
             _videoMode = _effectiveVideoMode();
             return;
           }
-          final latestSettings = Map<String, dynamic>.from(saved.settings)
+          final latestSettings = Map<String, dynamic>.from(merged.settings)
             ..['selected_model'] = _selectedModelPath ?? ''
             ..['selected_classification_model'] =
                 _selectedClassificationModelPath ?? ''
             ..['video_mode'] = _effectiveVideoMode()
             ..['vid_stride'] = _videoStride()
             ..['use_fp16'] = _useFp16;
-          _settings = saved.copyWith(
+          _settings = merged.copyWith(
             settings: latestSettings,
             selectedModel: _selectedModelPath ?? '',
             selectedClassificationModel: _selectedClassificationModelPath ?? '',
@@ -432,10 +440,9 @@ extension _MainWindowUi on _MainWindowState {
     var noticeClosed = false;
     unawaited(notice?.closed.then((_) => noticeClosed = true));
     try {
-      // Paint the loading state and finish the Snackbar entrance before the
-      // directory contents change. Large validation preparation yields frames.
+      // Paint feedback before changing the contents. Slow scans and validation
+      // preparation keep the feedback visible until their results are ready.
       await WidgetsBinding.instance.endOfFrame;
-      await Future<void>.delayed(const Duration(milliseconds: 250));
       if (!mounted ||
           _closeFlowBlocksBackendStartup ||
           root != _inputController.text.trim()) {
@@ -446,14 +453,16 @@ extension _MainWindowUi on _MainWindowState {
       while (!await _directoryScope.selectAsync(path)) {
         if (!mounted ||
             _closeFlowBlocksBackendStartup ||
-            root != _inputController.text.trim())
+            root != _inputController.text.trim()) {
           return;
+        }
         if (path != null && !_directoryScope.directories.contains(path)) return;
       }
       if (!mounted ||
           _closeFlowBlocksBackendStartup ||
-          root != _inputController.text.trim())
+          root != _inputController.text.trim()) {
         return;
+      }
       _applyDirectorySelection(path);
       if (_previewLoading || _previewLoadedScopePath != root) {
         final refresh = _refreshPreviewItems(force: true);
@@ -552,24 +561,21 @@ extension _MainWindowUi on _MainWindowState {
         !_validationBusy &&
         !_previewDetecting &&
         !_directorySwitching;
-    final mediaQuery = MediaQuery.of(context);
     // Leave room below the AppBar so long menus scroll instead of covering it.
     final maxMenuHeight =
-        (mediaQuery.size.height -
-                mediaQuery.padding.vertical -
-                mediaQuery.viewInsets.vertical -
+        (MediaQuery.sizeOf(context).height -
+                MediaQuery.paddingOf(context).vertical -
+                MediaQuery.viewInsetsOf(context).vertical -
                 kToolbarHeight -
                 24)
             .clamp(0.0, 480.0);
-    final options = [
-      const AppMenuOption(value: '', label: '全部目录'),
-      for (final path in _directoryScope.directories)
-        AppMenuOption(value: path, label: _directoryScope.label(path)),
-    ];
     void toggle(MenuController controller) =>
         controller.isOpen ? controller.close() : controller.open();
     const key = ValueKey('directory-scope-selector');
     return MenuAnchor(
+      controller: _directoryMenuController,
+      onOpen: () => _setState(() {}),
+      onClose: () => _setState(() {}),
       alignmentOffset: const Offset(0, 8),
       style: appDropdownMenuStyle(context).copyWith(
         alignment: AlignmentDirectional.bottomStart,
@@ -578,27 +584,27 @@ extension _MainWindowUi on _MainWindowState {
         ),
       ),
       menuChildren: [
-        for (final option in options)
-          MenuItemButton(
-            style: appMenuItemStyle(
-              context,
-              selected: option.value == (_directoryScope.selected ?? ''),
+        if (_directoryMenuController.isOpen)
+          for (final path in [null, ..._directoryScope.directories])
+            MenuItemButton(
+              style: appMenuItemStyle(
+                context,
+                selected: path == _directoryScope.selected,
+              ),
+              leadingIcon: path == _directoryScope.selected
+                  ? const Icon(Icons.check_rounded)
+                  : const SizedBox(width: 24),
+              onPressed: enabled
+                  ? () => unawaited(_selectBrowseDirectory(path))
+                  : null,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
+                child: Text(
+                  path == null ? '全部目录' : _directoryScope.label(path),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ),
-            leadingIcon: option.value == (_directoryScope.selected ?? '')
-                ? const Icon(Icons.check_rounded)
-                : const SizedBox(width: 24),
-            onPressed: enabled
-                ? () => unawaited(
-                    _selectBrowseDirectory(
-                      option.value.isEmpty ? null : option.value,
-                    ),
-                  )
-                : null,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 360),
-              child: Text(option.label, overflow: TextOverflow.ellipsis),
-            ),
-          ),
       ],
       builder: (context, controller, child) => Tooltip(
         message: compact ? '切换浏览目录 · $label' : '切换浏览目录（包含子目录）',

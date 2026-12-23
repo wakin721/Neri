@@ -8,6 +8,12 @@ extension _SpeciesValidationPreparation on SpeciesValidationScreenState {
     _preparationFuture = _prepareBuckets(generation, reason);
   }
 
+  void _invalidateValidationRows({bool refreshGroupSignatures = false}) {
+    _validationRowsRevision++;
+    if (refreshGroupSignatures) {
+      _selectedPaths.refreshGroupSignatures();
+    }
+  }
 
   bool get _requiresPreparation {
     if (widget.items.length >= 512) return true;
@@ -279,6 +285,7 @@ extension _SpeciesValidationPreparation on SpeciesValidationScreenState {
       _bucketCacheItemIndexByPath = itemIndices;
       _bucketCacheGroupByPath = groupByPath;
       _bucketCacheGroupBySignature = groupBySignature;
+      _invalidateValidationRows(refreshGroupSignatures: true);
       // Only detail-only changes can arrive without superseding this generation.
       if (!identical(items, widget.items)) {
         _publishPreviewDetails({

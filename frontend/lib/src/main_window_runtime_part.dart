@@ -259,8 +259,7 @@ extension _MainWindowRuntime on _MainWindowState {
 
   Future<void> _exitForSoftwareUpdate() async {
     _closing = true;
-    _timer?.cancel();
-    _timer = null;
+    _stopPolling();
     _previewRefreshTimer?.cancel();
     _previewRefreshTimer = null;
     _backendReady = false;
@@ -273,7 +272,7 @@ extension _MainWindowRuntime on _MainWindowState {
           .setPreventClose(false)
           .timeout(const Duration(milliseconds: 300));
     } catch (_) {}
-    CrashWatchdog.markNormalExit();
+    await CrashWatchdog.markNormalExit();
     try {
       await windowManager.destroy().timeout(const Duration(milliseconds: 500));
     } catch (_) {}
@@ -296,8 +295,7 @@ extension _MainWindowRuntime on _MainWindowState {
     if (_closeFlowBlocksBackendStartup || _backendStarting) return;
     _previewWork.changeScope(cancelRoot: true);
     _deferredMemory = false;
-    _timer?.cancel();
-    _timer = null;
+    _stopPolling();
     _previewRefreshTimer?.cancel();
     _previewRefreshTimer = null;
     if (mounted) {
@@ -333,9 +331,9 @@ extension _MainWindowRuntime on _MainWindowState {
       throw StateError('未找到 ${pythonExe.path}。');
     }
 
-    final backendLogFile = CrashReporter.createBackendLogFile();
+    final backendLogFile = await CrashReporter.createBackendLogFile();
     _backendOutputTail = '';
-    backendLogFile.writeAsStringSync(
+    await backendLogFile.writeAsString(
       'Command: ${pythonExe.path} ${pythonIsolationArguments.join(' ')} -m uvicorn system.backend.main:app --app-dir . --host 127.0.0.1 --port 721\n'
       'Working directory: ${projectRoot.path}\n\n',
       encoding: utf8,
@@ -366,7 +364,7 @@ extension _MainWindowRuntime on _MainWindowState {
         runInShell: false,
       );
     } catch (_) {
-      CrashReporter.deleteBackendLogFile(backendLogFile);
+      await CrashReporter.deleteBackendLogFile(backendLogFile);
       rethrow;
     }
     _backendProcess = process;
@@ -419,7 +417,7 @@ extension _MainWindowRuntime on _MainWindowState {
                 await logSink.flush();
                 await logSink.close();
               } else {
-                logFile.writeAsStringSync(
+                await logFile.writeAsString(
                   exitLine,
                   encoding: utf8,
                   mode: FileMode.append,
@@ -431,6 +429,7 @@ extension _MainWindowRuntime on _MainWindowState {
             if (identical(_backendProcess, process)) {
               _backendProcess = null;
               _backendReady = false;
+              _schedulePoll();
             }
             if (!expectedExit && exitCode != 0) {
               if (mounted) {
@@ -442,7 +441,7 @@ extension _MainWindowRuntime on _MainWindowState {
                 outputTail: _backendOutputTail,
               );
             }
-            CrashReporter.deleteBackendLogFile(logFile);
+            await CrashReporter.deleteBackendLogFile(logFile);
           })
           .catchError((_) {}),
     );

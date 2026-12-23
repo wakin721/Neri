@@ -214,12 +214,9 @@ def test_catalog_deduplicates_installed_models_by_name_and_encoder_backend(
     litert_manifest.write_text(json.dumps(litert_payload), encoding="utf-8")
 
     monkeypatch.setattr(
-        catalog, "dinov3_component_status", lambda *, root: {"healthy": True}
-    )
-    monkeypatch.setattr(
-        catalog,
-        "installed_dinov3_manifests",
-        lambda *, root: [pytorch_manifest, duplicate_manifest, litert_manifest],
+        catalog, "verified_component_manifests",
+        lambda *, root: [(pytorch_manifest, pytorch_payload), (duplicate_manifest, duplicate_payload),
+                         (litert_manifest, litert_payload)],
     )
 
     models = discover_models(layout, "cls")

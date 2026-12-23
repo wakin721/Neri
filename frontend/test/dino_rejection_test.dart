@@ -1179,6 +1179,63 @@ void main() {
       expect(dinoFeedbackPanelTitle(modelBox, [modelBox]), '#1 岩松鼠 · 检测框校验');
     },
   );
+
+  test('persisted rejection clusters are parsed once and isolated by item', () {
+    const box = DetectionBox(
+      species: '拒识/Unknown',
+      bbox: [0.1, 0.1, 0.4, 0.4],
+      observationId: 'obs-shared',
+    );
+    final rawA = <Map<String, dynamic>>[
+      {
+        'observation_id': 'obs-shared',
+        'bbox': [0.1, 0.1, 0.4, 0.4],
+        'rejection_cluster': {
+          'cluster_id': 'model-a:1',
+          'candidate_number': 1,
+          'status': 'clustered',
+          'density_verified': true,
+        },
+      },
+    ];
+    final rawB = <Map<String, dynamic>>[
+      {
+        'observation_id': 'obs-shared',
+        'bbox': [0.1, 0.1, 0.4, 0.4],
+        'rejection_cluster': {
+          'cluster_id': 'model-b:2',
+          'candidate_number': 2,
+          'status': 'clustered',
+          'density_verified': true,
+        },
+      },
+    ];
+    final itemA = DetectionItem(
+      filename: 'a.jpg',
+      path: 'a.jpg',
+      fileType: 'jpg',
+      detectionBoxes: const [box],
+      detectionData: {'检测框': rawA},
+    );
+    final itemB = DetectionItem(
+      filename: 'b.jpg',
+      path: 'b.jpg',
+      fileType: 'jpg',
+      detectionBoxes: const [box],
+      detectionData: {'检测框': rawB},
+    );
+
+    final firstA = persistedRejectionCluster(itemA, box);
+    final secondA = persistedRejectionCluster(itemA, box);
+    final firstB = persistedRejectionCluster(itemB, box);
+
+    expect(firstA, isNotNull);
+    expect(secondA, same(firstA));
+    expect(firstA!.id, 'model-a:1');
+    expect(firstB, isNotNull);
+    expect(firstB, isNot(same(firstA)));
+    expect(firstB!.id, 'model-b:2');
+  });
 }
 
 Future<void> _waitForDecodedImage(WidgetTester tester) async {
@@ -1189,8 +1246,9 @@ Future<void> _waitForDecodedImage(WidgetTester tester) async {
     await tester.pump();
     if (tester
         .widgetList<RawImage>(find.byType(RawImage))
-        .any((widget) => widget.image != null))
+        .any((widget) => widget.image != null)) {
       return;
+    }
   }
   fail('The selected photo did not finish decoding');
 }

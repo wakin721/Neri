@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -366,6 +367,60 @@ def test_default_preview_still_annotates_records(tmp_path, monkeypatch):
     assert items[0].data['automatic'] is True
 
 
+def test_preview_reads_size_and_modified_time_with_one_stat(tmp_path, monkeypatch):
+    from system.backend import preview_service, services
+
+    existing = tmp_path / 'a.jpg'
+    missing = tmp_path / 'b.jpg'
+    existing.write_bytes(b'photo')
+    modified_at = datetime.fromtimestamp(existing.stat().st_mtime).isoformat()
+    calls = []
+    path_stat = Path.stat
+
+    def record_stat(path, *args, **kwargs):
+        if path in {existing, missing}:
+            calls.append(path)
+        return path_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', record_stat)
+    monkeypatch.setattr(preview_service, '_resolve_supported_inputs', lambda *args, **kwargs: iter([existing, missing]))
+
+    items = services.preview_media_items(str(tmp_path), include_cached=False)
+
+    assert calls == [existing, missing]
+    assert [(item.size_bytes, item.modified_at) for item in items] == [(5, modified_at), (None, None)]
+
+
+@pytest.mark.parametrize('defer_false_positives', [False, True])
+def test_preview_reads_legacy_review_history_once(tmp_path, monkeypatch, defer_false_positives):
+    from system.backend import annotation_review, services
+
+    files = [tmp_path / name for name in ('a.jpg', 'b.jpg')]
+    rect = [10, 10, 40, 40]
+    box = {'物种': '空', '边界框': rect, 'feedback_status': 'confirmed', 'label_source': 'box_annotation'}
+    conn = _make_db(tmp_path / 'detections.db')
+    for path in files:
+        path.write_bytes(b'photo')
+        conn.execute(
+            'INSERT INTO detections(base_name, image_filename, detection_json) VALUES(?,?,?)',
+            (path.stem, path.name, json.dumps({'检测框': [box]})),
+        )
+    conn.commit()
+    conn.close()
+
+    calls = []
+
+    def read_history():
+        calls.append(True)
+        return {path: [('', tuple(rect), None)] for path in files}
+
+    monkeypatch.setattr(annotation_review, '_legacy_index', read_history)
+    items = services.preview_media_items(str(tmp_path), defer_false_positives=defer_false_positives)
+
+    assert len(calls) == 1
+    assert [item.detection_data['annotation_review']['kind'] for item in items] == ['risk', 'risk']
+
+
 def test_preview_reports_listing_indexing_and_preparing_progress(tmp_path):
     from system.backend.preview_fast import make_preview_media_items
 
@@ -416,6 +471,40 @@ def test_preview_reports_listing_indexing_and_preparing_progress(tmp_path):
     assert set(stages[:indexed_at]) == {'listing'}
     assert set(stages[indexed_at:prepared_at]) == {'indexing'}
     assert set(stages[prepared_at:]) == {'preparing'}
+
+
+@pytest.mark.parametrize('missing_table', ['detections', 'validation'])
+def test_load_media_indexes_reads_available_table(missing_table, monkeypatch):
+    db_path = Path('camera') / 'detections.db'
+    image = db_path.with_name('a.jpg')
+    data = {'物种名称': '豹猫'}
+    conn = _make_db(Path(':memory:'))
+    conn.execute(
+        'INSERT INTO detections(base_name, image_filename, detection_json) VALUES(?,?,?)',
+        (image.stem, image.name, json.dumps(data)),
+    )
+    conn.execute(
+        'INSERT INTO validation(image_filename, is_validated) VALUES(?,?)',
+        (image.name, 1),
+    )
+    conn.execute(f'DROP TABLE {missing_table}')
+    conn.commit()
+
+    connections = []
+
+    def connect(path):
+        connections.append(path)
+        return conn
+
+    monkeypatch.setattr(sqlite3, 'connect', connect)
+    detections, validations = load_media_indexes(
+        [image],
+        lambda roots, recursive: [db_path],
+    )
+
+    assert connections == [str(db_path)]
+    assert detections == ({} if missing_table == 'detections' else {str(image): data})
+    assert validations == ({} if missing_table == 'validation' else {str(image): True})
 
 
 def test_load_media_indexes_reports_batch_progress_and_honours_cancellation(

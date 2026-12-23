@@ -58,12 +58,18 @@ Future<Map<String, dynamic>?> showFalsePositiveSettings(
 }
 
 class _CandidateEntry {
-  _CandidateEntry(this.index, this.candidate)
-    : pathKey = previewPathKey(candidate.path);
+  _CandidateEntry(this.index, this.candidate, this.score)
+    : pathKey = previewPathKey(candidate.path),
+      cardKey = ValueKey('fp-candidate-card-$index');
 
   final String pathKey;
+  final ValueKey<String> cardKey;
   final int index;
   final FalsePositiveCandidate candidate;
+  final double score;
+  late final FalsePositiveKeepSize? discardWhenKeeping = _discardWhenKeeping(
+    candidate,
+  );
 }
 
 enum FalsePositiveKeepSize { larger, smaller }
@@ -114,9 +120,9 @@ List<FalsePositiveOtherBox> _validOtherBoxes(FalsePositiveCandidate candidate) {
       .toList(growable: false);
 }
 
-FalsePositiveKeepSize? _recommendedKeepSize(FalsePositiveCandidate candidate) {
+FalsePositiveKeepSize? _discardWhenKeeping(FalsePositiveCandidate candidate) {
   if (candidate.onlyBox || _bboxArea(candidate.bbox) <= 0) return null;
-  return candidate.recommendedKeep?.trim().toLowerCase() == 'smaller'
+  return _isCurrentBoxTheLargerOne(candidate)
       ? FalsePositiveKeepSize.smaller
       : FalsePositiveKeepSize.larger;
 }
@@ -153,8 +159,13 @@ class _FalsePositiveReviewDialogState
     extends State<_FalsePositiveReviewDialog> {
   late final List<_CandidateEntry> _entries;
   late final Map<int, _CandidateEntry> _entriesByIndex;
-  late final double _scoreScale;
+  late List<_CandidateEntry> _visibleEntries;
+  late Map<Key, int> _visiblePositions;
+  late int _visibleUnique;
   final Set<int> _selected = <int>{};
+  final _selectedPaths = <String, int>{};
+  final _selectedBursts = <String?, int>{};
+  final _discardCounts = <FalsePositiveKeepSize, int>{};
   double _threshold = 0;
   double _thumbnailSize = 140;
   bool _lowFirst = false;
@@ -164,20 +175,18 @@ class _FalsePositiveReviewDialogState
   @override
   void initState() {
     super.initState();
-    _scoreScale =
+    final scoreScale =
         widget.candidates.any(
           (candidate) => candidate.score.isFinite && candidate.score > 1.000001,
         )
         ? 100.0
         : 1.0;
     final entries = <_CandidateEntry>[
-      for (var index = 0; index < widget.candidates.length; index++)
-        _CandidateEntry(index, widget.candidates[index]),
+      for (final (index, candidate) in widget.candidates.indexed)
+        _CandidateEntry(index, candidate, _scoreFor(candidate, scoreScale)),
     ];
     entries.sort((left, right) {
-      final byScore = _scoreFor(
-        right.candidate,
-      ).compareTo(_scoreFor(left.candidate));
+      final byScore = right.score.compareTo(left.score);
       if (byScore != 0) return byScore;
       if (left.candidate.seed != right.candidate.seed) {
         return left.candidate.seed ? -1 : 1;
@@ -188,82 +197,99 @@ class _FalsePositiveReviewDialogState
     _entriesByIndex = <int, _CandidateEntry>{
       for (final entry in _entries) entry.index: entry,
     };
-    for (final entry in _entries) {
-      if (entry.candidate.seed && !entry.candidate.onlyBox) {
-        _selected.add(entry.index);
-      }
-    }
     if (_entries.isNotEmpty) {
-      final seeds = _entries.where((entry) => entry.candidate.seed);
-      _activeIndex = seeds.isNotEmpty
-          ? seeds.first.index
-          : _entries.first.index;
+      for (final entry in _entries) {
+        if (!entry.candidate.seed) continue;
+        _activeIndex ??= entry.index;
+        if (!entry.candidate.onlyBox) _updateSelection(entry, true);
+      }
+      _activeIndex ??= _entries.first.index;
+    }
+    _refreshVisibleEntries();
+  }
+
+  double _scoreFor(FalsePositiveCandidate candidate, double scale) {
+    if (!candidate.score.isFinite) return 0;
+    return (candidate.score / scale).clamp(0.0, 1.0).toDouble();
+  }
+
+  String _scoreText(_CandidateEntry entry) {
+    return '${(entry.score * 100).round()}%';
+  }
+
+  void _refreshVisibleEntries() {
+    final minimum = _threshold - 1e-9;
+    _visibleEntries = <_CandidateEntry>[];
+    _visiblePositions = <Key, int>{};
+    _visibleUnique = 0;
+    for (final entry in _entries) {
+      if (!entry.candidate.seed && entry.score < minimum) continue;
+      _visiblePositions[entry.cardKey] = _visibleEntries.length;
+      _visibleEntries.add(entry);
+      if (entry.candidate.onlyBox) _visibleUnique++;
     }
   }
 
-  double _scoreFor(FalsePositiveCandidate candidate) {
-    if (!candidate.score.isFinite) return 0;
-    return (candidate.score / _scoreScale).clamp(0.0, 1.0).toDouble();
+  void _updateSelection(_CandidateEntry entry, bool selected) {
+    final changed = selected
+        ? _selected.add(entry.index)
+        : _selected.remove(entry.index);
+    if (!changed) return;
+    final change = selected ? 1 : -1;
+    final burst = widget.burstKeys[entry.pathKey];
+    _updateCount(_selectedPaths, entry.pathKey, change);
+    _updateCount(_selectedBursts, burst == '' ? null : burst, change);
+    final keepSize = entry.discardWhenKeeping;
+    if (keepSize != null) _updateCount(_discardCounts, keepSize, change);
   }
 
-  String _scoreText(FalsePositiveCandidate candidate) {
-    return '${(_scoreFor(candidate) * 100).round()}%';
+  void _updateCount<T>(Map<T, int> counts, T key, int change) {
+    final count = (counts[key] ?? 0) + change;
+    if (count == 0) {
+      counts.remove(key);
+    } else {
+      counts[key] = count;
+    }
   }
 
-  List<_CandidateEntry> get _visibleEntries {
-    if (_entries.isEmpty) return const <_CandidateEntry>[];
-    final minimum = _threshold - 1e-9;
-    final ordered = _lowFirst ? _entries.reversed : _entries;
-    return ordered
-        .where(
-          (entry) =>
-              entry.candidate.seed || _scoreFor(entry.candidate) >= minimum,
-        )
-        .toList(growable: false);
+  void _resetSelection() {
+    _selected.clear();
+    _selectedPaths.clear();
+    _selectedBursts.clear();
+    _discardCounts.clear();
   }
 
-  List<_CandidateEntry> get _selectedEntries {
-    return _entries
-        .where((entry) => _selected.contains(entry.index))
-        .toList(growable: false);
-  }
-
-  List<_CandidateEntry> _entriesToDiscardFor(FalsePositiveKeepSize keepSize) {
-    return _selectedEntries
-        .where((entry) {
-          if (_recommendedKeepSize(entry.candidate) == null) return false;
-          final currentSize = _isCurrentBoxTheLargerOne(entry.candidate)
-              ? FalsePositiveKeepSize.larger
-              : FalsePositiveKeepSize.smaller;
-          return currentSize != keepSize;
-        })
-        .toList(growable: false);
-  }
+  Iterable<_CandidateEntry> get _selectedEntries =>
+      _entries.where((entry) => _selected.contains(entry.index));
 
   void _keepSize(FalsePositiveKeepSize keepSize) {
-    final discard = _entriesToDiscardFor(keepSize);
+    final discard = [
+      for (final entry in _selectedEntries)
+        if (entry.discardWhenKeeping == keepSize) entry.candidate,
+    ];
     if (discard.isEmpty) return;
     Navigator.of(context).pop<List<FalsePositiveCandidate>>(
-      FalsePositiveReviewSelection(
-        candidates: [for (final entry in discard) entry.candidate],
-        keepSize: keepSize,
-      ),
+      FalsePositiveReviewSelection(candidates: discard, keepSize: keepSize),
     );
   }
 
   void _setThreshold(double value) {
     final next = value.clamp(0.0, 1.0).toDouble();
+    if (next == _threshold) return;
     setState(() {
       _threshold = next;
-      _selected.removeWhere((index) {
-        final entry = _entriesByIndex[index];
-        if (entry == null || entry.candidate.seed) return false;
-        return _scoreFor(entry.candidate) < next - 1e-9;
-      });
-      final visible = _visibleEntries;
-      if (_activeIndex != null &&
-          !visible.any((entry) => entry.index == _activeIndex)) {
-        _activeIndex = visible.isEmpty ? null : visible.first.index;
+      _refreshVisibleEntries();
+      for (final index in _selected.toList(growable: false)) {
+        final entry = _entriesByIndex[index]!;
+        if (!_visiblePositions.containsKey(entry.cardKey)) {
+          _updateSelection(entry, false);
+        }
+      }
+      final active = _entriesByIndex[_activeIndex];
+      if (active != null && !_visiblePositions.containsKey(active.cardKey)) {
+        _activeIndex = _visibleEntries.isEmpty
+            ? null
+            : (_lowFirst ? _visibleEntries.last : _visibleEntries.first).index;
       }
     });
   }
@@ -287,19 +313,18 @@ class _FalsePositiveReviewDialogState
       includeUnique = choice;
     }
     setState(() {
-      _selected
-        ..clear()
-        ..addAll(
-          visible
-              .where((entry) => includeUnique || !entry.candidate.onlyBox)
-              .map((entry) => entry.index),
-        );
+      _resetSelection();
+      for (final entry in visible) {
+        if (includeUnique || !entry.candidate.onlyBox) {
+          _updateSelection(entry, true);
+        }
+      }
     });
   }
 
   int get _practiceSteps => widget.burst ? 4 : 5;
 
-  ReviewGuideStep? _guideFor(int visible, int unique) {
+  ReviewGuideStep? _guideFor(int visible, int unique, int? groupCount) {
     if (widget.practice == null) return null;
     if (widget.practice == EmptyReviewPractice.keepAnimal) {
       return const ReviewGuideStep(
@@ -325,7 +350,7 @@ class _FalsePositiveReviewDialogState
         '核对树框后，点「全选」选择当前显示的误检框。',
       );
     }
-    final total = widget.burst || _groupCount(_selectedEntries) == 1 ? 4 : 5;
+    final total = widget.burst || groupCount == 1 ? 4 : 5;
     return ReviewGuideStep(
       3,
       total,
@@ -339,26 +364,18 @@ class _FalsePositiveReviewDialogState
     setState(() {
       for (final entry in visible) {
         if (entry.candidate.onlyBox) continue;
-        if (!_selected.add(entry.index)) {
-          _selected.remove(entry.index);
-        }
+        _updateSelection(entry, !_selected.contains(entry.index));
       }
     });
   }
 
   void _clearSelection() {
     if (_selected.isEmpty) return;
-    setState(_selected.clear);
+    setState(_resetSelection);
   }
 
-  void _toggleCandidate(int index, bool? value) {
-    setState(() {
-      if (value == true) {
-        _selected.add(index);
-      } else {
-        _selected.remove(index);
-      }
-    });
+  void _toggleCandidate(_CandidateEntry entry, bool? value) {
+    setState(() => _updateSelection(entry, value == true));
   }
 
   void _openOriginal(FalsePositiveCandidate candidate) {
@@ -371,24 +388,24 @@ class _FalsePositiveReviewDialogState
   }
 
   // Null means we cannot establish the burst for every selected file.
-  int? _groupCount(List<_CandidateEntry> chosen) {
-    if (chosen.isEmpty) return 0;
-    if (widget.burst || chosen.length == 1) return 1;
-    final paths = chosen.map((entry) => entry.pathKey).toSet();
-    if (paths.length == 1 && paths.single.isNotEmpty) return 1;
-    final groups = {for (final path in paths) widget.burstKeys[path]};
-    if (groups.contains(null) || groups.contains('')) return null;
-    return groups.length;
+  int? get _groupCount {
+    if (_selected.isEmpty) return 0;
+    if (widget.burst || _selected.length == 1) return 1;
+    if (_selectedPaths.length == 1 && _selectedPaths.keys.single.isNotEmpty) {
+      return 1;
+    }
+    return _selectedBursts.containsKey(null) ? null : _selectedBursts.length;
   }
 
   Future<void> _confirmAndSubmit() async {
-    final chosen = _selectedEntries;
+    final chosen = _selectedEntries.toList(growable: false);
     if (chosen.isEmpty) return;
+    final groupCount = _groupCount;
     final summaries = <_BatchCandidateSummary>[
       for (final entry in chosen)
         _BatchCandidateSummary(
           filename: _displayFilename(entry.candidate),
-          scoreText: _scoreText(entry.candidate),
+          scoreText: _scoreText(entry),
           onlyBox: entry.candidate.onlyBox,
         ),
     ];
@@ -397,7 +414,7 @@ class _FalsePositiveReviewDialogState
       barrierDismissible: false,
       builder: (_) => _BatchFalsePositiveConfirmDialog(
         candidates: summaries,
-        groupCount: _groupCount(chosen),
+        groupCount: groupCount,
         practice: widget.practice != null,
       ),
     );
@@ -412,17 +429,9 @@ class _FalsePositiveReviewDialogState
     final visible = _visibleEntries;
     final active = _entriesByIndex[_activeIndex];
     final threshold = '${(_threshold * 100).round()}%';
-    final unique = visible.where((entry) => entry.candidate.onlyBox).length;
-    final guide = _guideFor(visible.length, unique);
-    final chosen = _selectedEntries;
-    final count = _groupCount(chosen);
-    final files = chosen.map((entry) => entry.pathKey).toSet().length;
-    final canKeepLarger = _entriesToDiscardFor(
-      FalsePositiveKeepSize.larger,
-    ).isNotEmpty;
-    final canKeepSmaller = _entriesToDiscardFor(
-      FalsePositiveKeepSize.smaller,
-    ).isNotEmpty;
+    final unique = _visibleUnique;
+    final count = _groupCount;
+    final guide = _guideFor(visible.length, unique, count);
     final originalDecodeWidth =
         (MediaQuery.sizeOf(context).width *
                 MediaQuery.devicePixelRatioOf(context))
@@ -482,7 +491,7 @@ class _FalsePositiveReviewDialogState
             ? () => _invertSelection(visible)
             : null,
         onClear: _selected.isEmpty ? null : _clearSelection,
-        selectedCount: chosen.length,
+        selectedCount: _selected.length,
         badges: [
           if (unique > 0) ReviewChip(label: '唯一有效框 $unique', warning: true),
         ],
@@ -502,19 +511,21 @@ class _FalsePositiveReviewDialogState
                     : 'fp-stacked-preview',
               ),
               candidate: active.candidate,
-              scoreText: _scoreText(active.candidate),
+              scoreText: _scoreText(active),
               selected: _selected.contains(active.index),
               cacheWidth: originalDecodeWidth,
               onOpenOriginal: () => _openOriginal(active.candidate),
             ),
       footer: _buildFooter(
         context,
-        chosen.length,
-        files,
+        _selected.length,
+        _selectedPaths.length,
         count,
         guide,
-        canKeepLarger: canKeepLarger,
-        canKeepSmaller: canKeepSmaller,
+        canKeepLarger: _discardCounts.containsKey(FalsePositiveKeepSize.larger),
+        canKeepSmaller: _discardCounts.containsKey(
+          FalsePositiveKeepSize.smaller,
+        ),
       ),
     );
   }
@@ -565,20 +576,23 @@ class _FalsePositiveReviewDialogState
     if (visible.isEmpty) {
       return const Center(child: Text('没有达到当前相似度阈值的候选框。'));
     }
-    final positions = {
-      for (final (i, entry) in visible.indexed)
-        ValueKey('fp-candidate-card-${entry.index}'): i,
-    };
+    final positions = _visiblePositions;
+    final lowFirst = _lowFirst;
     return GridView.builder(
       key: const ValueKey('fp-grid-scroll'),
-      findChildIndexCallback: (key) => positions[key],
+      findChildIndexCallback: (key) {
+        final position = positions[key];
+        return position == null || !lowFirst
+            ? position
+            : visible.length - 1 - position;
+      },
       padding: const EdgeInsets.only(bottom: 6),
       gridDelegate: reviewGrid(_thumbnailSize),
       itemCount: visible.length,
       addAutomaticKeepAlives: false,
       scrollCacheExtent: const ScrollCacheExtent.pixels(120),
       itemBuilder: (context, index) {
-        final entry = visible[index];
+        final entry = visible[lowFirst ? visible.length - 1 - index : index];
         final candidate = entry.candidate;
         final scheme = Theme.of(context).colorScheme;
         final theme = Theme.of(context).textTheme;
@@ -586,9 +600,9 @@ class _FalsePositiveReviewDialogState
         final filename = _displayFilename(candidate);
         final height = reviewImageHeight(_thumbnailSize);
         final reason = _reason(candidate);
-        final score = _scoreText(candidate);
+        final score = _scoreText(entry);
         return ReviewTile(
-          key: ValueKey('fp-candidate-card-${entry.index}'),
+          key: entry.cardKey,
           active: _activeIndex == entry.index,
           selected: _selected.contains(entry.index),
           onTap: () => setState(() => _activeIndex = entry.index),
@@ -613,7 +627,7 @@ class _FalsePositiveReviewDialogState
                         child: Checkbox(
                           key: ValueKey('fp-candidate-checkbox-${entry.index}'),
                           value: _selected.contains(entry.index),
-                          onChanged: (v) => _toggleCandidate(entry.index, v),
+                          onChanged: (v) => _toggleCandidate(entry, v),
                           visualDensity: VisualDensity.compact,
                           materialTapTargetSize:
                               MaterialTapTargetSize.shrinkWrap,
@@ -1908,14 +1922,16 @@ class _SharedPreviewImageCache {
     if (cached != null) return Future.value(cached);
     final pending = _inflight[path];
     if (pending != null) return pending;
-    final future = _readAndDecode(path).then((entry) {
-      _inflight.remove(path);
-      _put(path, entry);
-      return entry;
-    }).catchError((Object error, StackTrace stackTrace) {
-      _inflight.remove(path);
-      Error.throwWithStackTrace(error, stackTrace);
-    });
+    final future = _readAndDecode(path)
+        .then((entry) {
+          _inflight.remove(path);
+          _put(path, entry);
+          return entry;
+        })
+        .catchError((Object error, StackTrace stackTrace) {
+          _inflight.remove(path);
+          Error.throwWithStackTrace(error, stackTrace);
+        });
     _inflight[path] = future;
     return future;
   }

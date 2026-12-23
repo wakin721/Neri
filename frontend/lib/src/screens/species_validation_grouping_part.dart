@@ -10,8 +10,7 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     final clusters = view.targets.clusters;
     // With burst grouping disabled, a single image may occur in separate
     // species and cluster buckets. Intersect their groups, not whole buckets.
-    final speciesGroups =
-        !widget.autoGroup && species.isNotEmpty && clusters.isNotEmpty
+    final speciesGroups = species.isNotEmpty && clusters.isNotEmpty
         ? <_ValidationMediaGroup>{
             for (final bucket in source)
               if (bucket.targets.species.any(species.contains))
@@ -712,6 +711,7 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
         if (replacement != null) bucket.items[i] = replacement;
       }
     }
+    _invalidateValidationRows();
     StartupTiming(logFileName: 'validation_timing.log').mark(
       'preview_details items=${widget.items.length} changed=${changes.length}',
     );
@@ -968,6 +968,7 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     }
     _bucketCacheGroupByPath = groupByPath;
     _bucketCacheGroupBySignature = groupBySignature;
+    _invalidateValidationRows(refreshGroupSignatures: true);
   }
 
   void _deferRegroupForItems(Iterable<DetectionItem> items) {
@@ -1338,9 +1339,15 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     final signature = _groupSignature(group);
     return _groupSpeciesLabelCache.putIfAbsent(signature, () {
       final raw = _primarySpeciesForGroup(group);
-      return widget.autoGroup && _usesDinoClusterGrouping(group)
-          ? _clusterBucketLabels(group, raw).map((e) => e.title).join('、')
-          : raw;
+      if (widget.autoGroup && _usesDinoClusterGrouping(group)) {
+        final titles = _clusterBucketLabels(
+          group,
+          raw,
+        ).map((e) => e.title).toList(growable: false);
+        if (titles.length <= 3) return titles.join('、');
+        return '${titles.take(3).join('、')} 等 ${titles.length} 项';
+      }
+      return raw;
     });
   }
 

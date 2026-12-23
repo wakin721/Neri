@@ -178,6 +178,27 @@ def test_roundtrip_preserves_metadata_precision_order_and_progress(tmp_path):
         assert frame_cols.isdisjoint({"bgr", "rgb", "pixels", "image", "frame_bytes"})
 
 
+def test_same_stamp_replacement_invalidates_video_checkpoint(tmp_path):
+    import os
+    from system.media_identity import file_identity
+    path = tmp_path / "sample.mp4"
+    path.write_bytes(b"clip1")
+    cache = DinoV3VideoCache(tmp_path / "jobs.json", "job", {"model": "v1"})
+    item = _make_video_item(path)
+    frames = [(0, 5, _make_frame_data([], frame_digest="d5"), [])]
+    stamp = file_stamp(path)
+    info = _make_info([5], source_identity=list(file_identity(path.stat())))
+    assert cache.save(item, frames, info, stamp)
+    assert cache.restore([path])[str(path)][2]["source_identity"] == info["source_identity"]
+    replacement = tmp_path / "new.mp4"
+    replacement.write_bytes(b"clip2")
+    os.utime(replacement, ns=(stamp[1], stamp[1]))
+    os.replace(replacement, path)
+    assert file_stamp(path) == stamp
+    assert not cache.restore([path])
+    assert not cache.save(item, frames, info, stamp)
+
+
 def test_empty_zero_box_frames_valid_and_zero_frame_video_rejected(tmp_path):
     state_path = tmp_path / "state.json"
     empty_video = tmp_path / "empty.mp4"
@@ -743,6 +764,41 @@ def test_restore_recovers_from_query_corruption_or_schema_changed_after_construc
     assert str(video_path) in cache.restore([video_path])
 
 
+def test_legacy_video_cache_enables_wal_without_rechecking_own_writes(tmp_path, monkeypatch):
+    state_path = tmp_path / "state.json"
+    signature = {"model": "v1"}
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = DinoV3VideoCache(state_path, "job-1", signature)
+    item = _make_video_item(video)
+    frames = [(0, 10, _make_frame_data([0]), [_make_crop(video, 10)])]
+    assert cache.save(item, frames, _make_info([10]), file_stamp(video))
+    with closing(sqlite3.connect(cache.path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+
+    calls = []
+    quick_check = DinoV3VideoCache._quick_check_ok
+
+    def record(conn):
+        calls.append(1)
+        return quick_check(conn)
+
+    monkeypatch.setattr(DinoV3VideoCache, "_quick_check_ok", staticmethod(record))
+    reopened = DinoV3VideoCache(state_path, "job-1", signature)
+    with closing(reopened._connect()) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
+    assert str(video) in reopened.restore([video])
+    assert reopened.save(item, frames, _make_info([10]), file_stamp(video))
+    assert str(video) in reopened.restore([video])
+    assert len(calls) == 1
+
+    with closing(sqlite3.connect(cache.path)) as conn, conn:
+        conn.execute("UPDATE videos SET info=?", ("x" * 8192,))
+    assert reopened.restore([video]) == {}
+    assert len(calls) == 2
+
+
 def test_real_lock_permission_and_io_errors_surface_without_destroying_cache(tmp_path, monkeypatch):
     state_path = tmp_path / "state.json"
     video_path = tmp_path / "clip.mp4"
@@ -756,10 +812,11 @@ def test_real_lock_permission_and_io_errors_surface_without_destroying_cache(tmp
         stamp,
     ) is True
 
-    # Locked database surfaces OperationalError and preserves cached records.
+    # Exclusive locking mode blocks readers even when WAL is active.
     real_connect = sqlite3.connect
     lock_conn = real_connect(cache.path)
     try:
+        lock_conn.execute("PRAGMA locking_mode=EXCLUSIVE")
         lock_conn.execute("BEGIN EXCLUSIVE")
         with monkeypatch.context() as mp:
             mp.setattr(

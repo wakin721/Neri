@@ -18,10 +18,22 @@ REQUIRED_ACCELERATION_FILES = (
 FORBIDDEN_ACCELERATION_BUNDLES = ("toolkit/video_trt", "toolkit/dinov3_trt")
 
 
+def _runtime_helpers(root):
+    # Only the probe subprocess should inherit the packaged import root.
+    # Leaving it on the host path shadows the real app in spawned workers.
+    sys.path.insert(0, str(root))
+    try:
+        from system import python_runtime
+        return python_runtime
+    finally:
+        sys.path.pop(0)
+
+
 def verify(application_root, *, python_executable=None, isolation_args=None):
     root = Path(application_root).resolve(strict=True)
-    sys.path.insert(0, str(root))
-    from system.python_runtime import PYTHON_ISOLATION_ARGS, python_module_command
+    runtime = _runtime_helpers(root)
+    PYTHON_ISOLATION_ARGS = runtime.PYTHON_ISOLATION_ARGS
+    python_module_command = runtime.python_module_command
 
     executable = Path(python_executable) if python_executable else root / "toolkit/python.exe"
     arguments = PYTHON_ISOLATION_ARGS if isolation_args is None else isolation_args
@@ -131,8 +143,9 @@ def verify_acceleration_bootstrap(application_root, *, python_executable=None, i
             + ", ".join(bundled + engines)
         )
 
-    sys.path.insert(0, str(root))
-    from system.python_runtime import PYTHON_ISOLATION_ARGS, python_environment
+    runtime = _runtime_helpers(root)
+    PYTHON_ISOLATION_ARGS = runtime.PYTHON_ISOLATION_ARGS
+    python_environment = runtime.python_environment
 
     executable = Path(python_executable) if python_executable else root / "toolkit/python.exe"
     arguments = PYTHON_ISOLATION_ARGS if isolation_args is None else isolation_args

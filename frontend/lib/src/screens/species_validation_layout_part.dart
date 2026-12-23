@@ -369,7 +369,6 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
       (bucket) => bucket.key == _selectedBucketKey,
     );
     final selectedPhotoIndex = _selectedPhotoRowIndex(visibleRows);
-    final selectedGroupSignatures = _computeSelectedGroupSignatures();
     final speciesRatio = switch (_activeList) {
       _ValidationListFocus.species => 0.66,
       _ValidationListFocus.photos => 0.34,
@@ -385,396 +384,341 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
           0.0,
           double.infinity,
         );
+        final speciesList = RepaintBoundary(
+          child: SelectableListCard<_SpeciesBucket>(
+            key: const ValueKey('validation-species-list'),
+            items: buckets,
+            selectedIndex: selectedBucketIndex,
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            menuChildrenBuilder: (context, index, bucket) {
+              final choices = _bucketClusterChoices(bucket);
+              if (choices.isEmpty) {
+                return const <Widget>[
+                  MenuItemButton(onPressed: null, child: Text('当前分组没有可批量标注的簇')),
+                ];
+              }
+              final enabled = !_marking && !_interactionBlocked;
+              return <Widget>[
+                for (final choice in choices)
+                  MenuItemButton(
+                    leadingIcon: const Icon(Icons.fact_check_rounded),
+                    onPressed: enabled
+                        ? () => unawaited(_reviewClusterBatch(choice.$2))
+                        : null,
+                    child: Text(
+                      choices.length == 1
+                          ? '按簇批量标注（簇${choice.$1}）'
+                          : '批量标注簇${choice.$1}',
+                    ),
+                  ),
+              ];
+            },
+            // 使用 Icon 区分已校验和未校验状态
+            leadingBuilder: (bucket) {
+              final selected = bucket.key == _selectedBucketKey;
+              final IconData icon;
+              final Color color;
+              final String semanticLabel;
+              if (bucket.isAnnotationConflict) {
+                icon = Icons.error_outline_rounded;
+                color = colorScheme.error;
+                semanticLabel = '标注冲突';
+              } else if (bucket.isAnnotationRisk) {
+                icon = Icons.report_problem_rounded;
+                color = Colors.deepOrange;
+                semanticLabel = '标注风险';
+              } else if (bucket.isFalsePositive) {
+                icon = Icons.warning_amber_rounded;
+                color = Colors.deepOrange;
+                semanticLabel = '疑似误检';
+              } else if (bucket.isValidated) {
+                icon = Icons.check_circle_rounded;
+                color = selected
+                    ? colorScheme.onSecondaryContainer
+                    : colorScheme.primary;
+                semanticLabel = '已校验';
+              } else {
+                icon = Icons.pending_actions_rounded;
+                color = selected
+                    ? colorScheme.onSecondaryContainer
+                    : colorScheme.onSurfaceVariant;
+                semanticLabel = '待校验';
+              }
+              return Tooltip(
+                message: bucket.clusterId == null
+                    ? bucket.species
+                    : '${bucket.species}\n${bucket.clusterId}',
+                child: Icon(icon, semanticLabel: semanticLabel, color: color),
+              );
+            },
+            titleBuilder: (bucket) => bucket.species,
+            subtitleBuilder: (bucket) => widget.autoGroup
+                ? '${bucket.groups.length} 组 / ${bucket.items.length} 个文件'
+                : '${bucket.items.length} 个文件',
+            trailingBuilder: (bucket) {
+              if (bucket.key != _selectedBucketKey) return null;
+              if (bucket.clusterNumber != null &&
+                  bucket.key.contains('hdbscan::')) {
+                final targets = _reviewTargets(bucket);
+                final keys = targets.keys.toList()
+                  ..sort(
+                    (a, b) => a.$1 != b.$1
+                        ? a.$1.compareTo(b.$1)
+                        : a.$2.compareTo(b.$2),
+                  );
+                final enabled = !_marking && !_interactionBlocked;
+                void review((int, String) key) =>
+                    _reviewPartZoom(key.$2, targets[key]!.values.toList());
+                final batchButton = _buildClusterBatchReviewButton(
+                  _bucketClusterChoices(bucket),
+                  enabled: enabled,
+                );
+                if (keys.length > 1) {
+                  final legacy = PopupMenuButton<(int, String)>(
+                    tooltip: '按簇审核',
+                    icon: const Icon(Icons.fact_check_outlined),
+                    enabled: enabled,
+                    onSelected: review,
+                    itemBuilder: (_) => [
+                      for (final key in keys)
+                        PopupMenuItem(value: key, child: Text('审核簇${key.$1}')),
+                    ],
+                  );
+                  return Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [legacy, if (batchButton != null) batchButton],
+                  );
+                }
+                if (keys.isNotEmpty) {
+                  final legacy = IconButton(
+                    tooltip: '按簇审核',
+                    icon: const Icon(Icons.fact_check_outlined),
+                    onPressed: enabled ? () => review(keys.single) : null,
+                  );
+                  return Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [legacy, if (batchButton != null) batchButton],
+                  );
+                }
+                if (batchButton != null) return batchButton;
+              }
+              if (bucket.clusterId != null &&
+                  !bucket.key.contains('hdbscan::')) {
+                final legacy = IconButton(
+                  tooltip: '确认簇物种并学习',
+                  icon: const Icon(Icons.school_outlined),
+                  onPressed:
+                      _marking ||
+                          _interactionBlocked ||
+                          (widget.classificationModelPath?.trim().isEmpty ??
+                              true)
+                      ? null
+                      : () => _confirmClusterSpecies(bucket),
+                );
+                final batchButton = _buildClusterBatchReviewButton(
+                  _bucketClusterChoices(bucket),
+                  enabled: !_marking && !_interactionBlocked,
+                );
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [legacy, if (batchButton != null) batchButton],
+                );
+              }
+              if (bucket.isAnnotationConflict || bucket.isAnnotationRisk) {
+                return Icon(
+                  bucket.isAnnotationConflict
+                      ? Icons.error_outline_rounded
+                      : Icons.report_problem_rounded,
+                  color: bucket.isAnnotationConflict
+                      ? colorScheme.error
+                      : Colors.deepOrange,
+                  size: 20,
+                );
+              }
+              return Icon(
+                Icons.check_circle_rounded,
+                key: const ValueKey('selected-bucket-selection-mark'),
+                color: colorScheme.primary,
+                size: 20,
+              );
+            },
+            onSelected: (index, bucket) {
+              if (_selectedBucketKey == bucket.key) {
+                _setState(() => _activeList = _ValidationListFocus.species);
+                return;
+              }
+              final first = bucket.isAnnotationReview
+                  ? bucket.items.firstWhere(
+                      (item) =>
+                          annotationReviewFor(item)?.kindValue ==
+                          bucket.annotationReviewKind,
+                      orElse: () => bucket.items.first,
+                    )
+                  : bucket.isFalsePositive
+                  ? bucket.items.firstWhere(
+                      (item) => item.detectionBoxes.any(
+                        (box) =>
+                            box.isSuspect &&
+                            bucket.key.endsWith(_reviewKey(item, box)),
+                      ),
+                      orElse: () => bucket.items.first,
+                    )
+                  : bucket.items.first;
+              _setState(() {
+                _activeList = _ValidationListFocus.species;
+                _selectedBucketKey = bucket.key;
+                _selectedObservationId = null;
+                _selectedPath = first.path;
+                _selectedPaths
+                  ..clear()
+                  ..add(first.path);
+                _selectionAnchorPath = first.path;
+                _setSelectedGroupFromPath(first.path, buckets: buckets);
+                _resetPendingMark();
+              });
+              unawaited(widget.onLoadMetadata(first));
+            },
+          ),
+        );
+        final photoList = SelectableListCard<_ValidationFileRow>(
+          key: ValueKey(_selectedBucketKey),
+          items: visibleRows,
+          selectedIndex: selectedPhotoIndex,
+          isSelected: (_, row) => _isRowSelected(row),
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          leadingBuilder: (row) {
+            final selected = _isRowSelected(row);
+            return Icon(
+              row.isGroupHeader
+                  ? Icons.folder_copy_rounded
+                  : _fileIcon(row.item),
+              color: selected
+                  ? colorScheme.onSecondaryContainer
+                  : colorScheme.onSurfaceVariant,
+            );
+          },
+          titleBuilder: (row) {
+            if (row.isGroupHeader) {
+              return _groupHeaderTitle(row);
+            }
+            return row.item.filename;
+          },
+          subtitleBuilder: (row) {
+            if (row.isGroupHeader) {
+              return _groupHeaderSubtitle(row);
+            }
+            return _fileListSubtitle(row);
+          },
+          tileColorBuilder: (index, row) {
+            if (!widget.autoGroup) return null;
+            if (row.visibleGroupIndex.isEven) return null;
+            return colorScheme.surfaceContainerHighest.withValues(alpha: 0.42);
+          },
+          trailingBuilder: (row) {
+            final selected = _isRowSelected(row);
+            final hasError = row.isGroupHeader
+                ? row.group.items.any((candidate) => candidate.error != null)
+                : row.item.error != null;
+            final showDownArrow =
+                row.isGroupHeader && !row.groupExpanded && !selected;
+            final showUpArrow = row.isGroupHeader && row.groupExpanded;
+            final showSelectedCheck =
+                selected && !(row.isGroupHeader && row.groupExpanded);
+
+            Widget groupToggleButton({
+              required IconData icon,
+              required Color color,
+              required String tooltip,
+            }) {
+              return IconButton(
+                tooltip: tooltip,
+                visualDensity: VisualDensity.standard,
+                constraints: const BoxConstraints.tightFor(
+                  width: 48,
+                  height: 48,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: () => _toggleGroupExpansionForRow(row),
+                icon: Icon(icon, size: 20, color: color),
+              );
+            }
+
+            if (showUpArrow) {
+              return groupToggleButton(
+                icon: Icons.expand_less_rounded,
+                color: colorScheme.onSurfaceVariant,
+                tooltip: '折叠分组',
+              );
+            }
+
+            if (!selected &&
+                !hasError &&
+                !showDownArrow &&
+                !showSelectedCheck) {
+              return null;
+            }
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (hasError)
+                  Icon(
+                    Icons.error_outline_rounded,
+                    semanticLabel: '错误',
+                    color: colorScheme.error,
+                    size: 20,
+                  ),
+                if (showDownArrow) ...[
+                  if (hasError) const SizedBox(width: 6),
+                  groupToggleButton(
+                    icon: Icons.expand_more_rounded,
+                    color: colorScheme.onSurfaceVariant,
+                    tooltip: '展开分组',
+                  ),
+                ],
+                if (showSelectedCheck) ...[
+                  if (hasError || row.isGroupHeader) const SizedBox(width: 6),
+                  row.isGroupHeader
+                      ? groupToggleButton(
+                          icon: Icons.check_circle_rounded,
+                          color: colorScheme.onSecondaryContainer,
+                          tooltip: row.groupExpanded ? '折叠分组' : '展开分组',
+                        )
+                      : Icon(
+                          Icons.check_circle_rounded,
+                          color: colorScheme.onSecondaryContainer,
+                          size: 20,
+                        ),
+                ],
+              ],
+            );
+          },
+          onSelected: (index, row) {
+            _setState(() => _activeList = _ValidationListFocus.photos);
+            _selectItemWithKeyboard(row.item, visibleItems, row: row);
+          },
+          onMenuOpening: (index, row) {
+            _prepareBatchContextMenu(row);
+          },
+          menuChildrenBuilder: (context, index, row) {
+            return _buildBatchMenuChildren(row, visibleItems);
+          },
+          onLongPress: (index, row) {
+            _toggleItemSelection(row.item, row: row);
+          },
+        );
         return TweenAnimationBuilder<double>(
           tween: Tween<double>(end: speciesRatio),
           duration: MediaQuery.disableAnimationsOf(context)
               ? Duration.zero
               : const Duration(milliseconds: 240),
           curve: Curves.easeInOutCubic,
-          builder: (context, ratio, _) {
+          child: speciesList,
+          builder: (context, ratio, child) {
             return Column(
               children: [
-                SizedBox(
-                  height: usableHeight * ratio,
-                  child: RepaintBoundary(
-                    child: SelectableListCard<_SpeciesBucket>(
-                      key: const ValueKey('validation-species-list'),
-                      items: buckets,
-                      selectedIndex: selectedBucketIndex,
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      menuChildrenBuilder: (context, index, bucket) {
-                        final choices = _bucketClusterChoices(bucket);
-                        if (choices.isEmpty) {
-                          return const <Widget>[
-                            MenuItemButton(
-                              onPressed: null,
-                              child: Text('当前分组没有可批量标注的簇'),
-                            ),
-                          ];
-                        }
-                        final enabled = !_marking && !_interactionBlocked;
-                        return <Widget>[
-                          for (final choice in choices)
-                            MenuItemButton(
-                              leadingIcon: const Icon(Icons.fact_check_rounded),
-                              onPressed: enabled
-                                  ? () => unawaited(
-                                      _reviewClusterBatch(choice.$2),
-                                    )
-                                  : null,
-                              child: Text(
-                                choices.length == 1
-                                    ? '按簇批量标注（簇${choice.$1}）'
-                                    : '批量标注簇${choice.$1}',
-                              ),
-                            ),
-                        ];
-                      },
-                      // 使用 Icon 区分已校验和未校验状态
-                      leadingBuilder: (bucket) {
-                        final selected = bucket.key == _selectedBucketKey;
-                        final IconData icon;
-                        final Color color;
-                        final String semanticLabel;
-                        if (bucket.isAnnotationConflict) {
-                          icon = Icons.error_outline_rounded;
-                          color = colorScheme.error;
-                          semanticLabel = '标注冲突';
-                        } else if (bucket.isAnnotationRisk) {
-                          icon = Icons.report_problem_rounded;
-                          color = Colors.deepOrange;
-                          semanticLabel = '标注风险';
-                        } else if (bucket.isFalsePositive) {
-                          icon = Icons.warning_amber_rounded;
-                          color = Colors.deepOrange;
-                          semanticLabel = '疑似误检';
-                        } else if (bucket.isValidated) {
-                          icon = Icons.check_circle_rounded;
-                          color = selected
-                              ? colorScheme.onSecondaryContainer
-                              : colorScheme.primary;
-                          semanticLabel = '已校验';
-                        } else {
-                          icon = Icons.pending_actions_rounded;
-                          color = selected
-                              ? colorScheme.onSecondaryContainer
-                              : colorScheme.onSurfaceVariant;
-                          semanticLabel = '待校验';
-                        }
-                        return Tooltip(
-                          message: bucket.clusterId == null
-                              ? bucket.species
-                              : '${bucket.species}\n${bucket.clusterId}',
-                          child: Icon(
-                            icon,
-                            semanticLabel: semanticLabel,
-                            color: color,
-                          ),
-                        );
-                      },
-                      titleBuilder: (bucket) => bucket.species,
-                      subtitleBuilder: (bucket) => widget.autoGroup
-                          ? '${bucket.groups.length} 组 / ${bucket.items.length} 个文件'
-                          : '${bucket.items.length} 个文件',
-                      trailingBuilder: (bucket) {
-                        if (bucket.key != _selectedBucketKey) return null;
-                        if (bucket.clusterNumber != null &&
-                            bucket.key.contains('hdbscan::')) {
-                          final targets = _reviewTargets(bucket);
-                          final keys = targets.keys.toList()
-                            ..sort(
-                              (a, b) => a.$1 != b.$1
-                                  ? a.$1.compareTo(b.$1)
-                                  : a.$2.compareTo(b.$2),
-                            );
-                          final enabled = !_marking && !_interactionBlocked;
-                          void review((int, String) key) => _reviewPartZoom(
-                            key.$2,
-                            targets[key]!.values.toList(),
-                          );
-                          final batchButton = _buildClusterBatchReviewButton(
-                            _bucketClusterChoices(bucket),
-                            enabled: enabled,
-                          );
-                          if (keys.length > 1) {
-                            final legacy = PopupMenuButton<(int, String)>(
-                              tooltip: '按簇审核',
-                              icon: const Icon(Icons.fact_check_outlined),
-                              enabled: enabled,
-                              onSelected: review,
-                              itemBuilder: (_) => [
-                                for (final key in keys)
-                                  PopupMenuItem(
-                                    value: key,
-                                    child: Text('审核簇${key.$1}'),
-                                  ),
-                              ],
-                            );
-                            return Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                legacy,
-                                if (batchButton != null) batchButton,
-                              ],
-                            );
-                          }
-                          if (keys.isNotEmpty) {
-                            final legacy = IconButton(
-                              tooltip: '按簇审核',
-                              icon: const Icon(Icons.fact_check_outlined),
-                              onPressed: enabled
-                                  ? () => review(keys.single)
-                                  : null,
-                            );
-                            return Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                legacy,
-                                if (batchButton != null) batchButton,
-                              ],
-                            );
-                          }
-                          if (batchButton != null) return batchButton;
-                        }
-                        if (bucket.clusterId != null &&
-                            !bucket.key.contains('hdbscan::')) {
-                          final legacy = IconButton(
-                            tooltip: '确认簇物种并学习',
-                            icon: const Icon(Icons.school_outlined),
-                            onPressed:
-                                _marking ||
-                                    _interactionBlocked ||
-                                    (widget.classificationModelPath
-                                            ?.trim()
-                                            .isEmpty ??
-                                        true)
-                                ? null
-                                : () => _confirmClusterSpecies(bucket),
-                          );
-                          final batchButton = _buildClusterBatchReviewButton(
-                            _bucketClusterChoices(bucket),
-                            enabled: !_marking && !_interactionBlocked,
-                          );
-                          return Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              legacy,
-                              if (batchButton != null) batchButton,
-                            ],
-                          );
-                        }
-                        if (bucket.isAnnotationConflict ||
-                            bucket.isAnnotationRisk) {
-                          return Icon(
-                            bucket.isAnnotationConflict
-                                ? Icons.error_outline_rounded
-                                : Icons.report_problem_rounded,
-                            color: bucket.isAnnotationConflict
-                                ? colorScheme.error
-                                : Colors.deepOrange,
-                            size: 20,
-                          );
-                        }
-                        return Icon(
-                          Icons.check_circle_rounded,
-                          key: const ValueKey('selected-bucket-selection-mark'),
-                          color: colorScheme.primary,
-                          size: 20,
-                        );
-                      },
-                      onSelected: (index, bucket) {
-                        if (_selectedBucketKey == bucket.key) {
-                          _setState(
-                            () => _activeList = _ValidationListFocus.species,
-                          );
-                          return;
-                        }
-                        final first = bucket.isAnnotationReview
-                            ? bucket.items.firstWhere(
-                                (item) =>
-                                    annotationReviewFor(item)?.kindValue ==
-                                    bucket.annotationReviewKind,
-                                orElse: () => bucket.items.first,
-                              )
-                            : bucket.isFalsePositive
-                            ? bucket.items.firstWhere(
-                                (item) => item.detectionBoxes.any(
-                                  (box) =>
-                                      box.isSuspect &&
-                                      bucket.key.endsWith(
-                                        _reviewKey(item, box),
-                                      ),
-                                ),
-                                orElse: () => bucket.items.first,
-                              )
-                            : bucket.items.first;
-                        _setState(() {
-                          _activeList = _ValidationListFocus.species;
-                          _selectedBucketKey = bucket.key;
-                          _selectedObservationId = null;
-                          _selectedPath = first.path;
-                          _selectedPaths
-                            ..clear()
-                            ..add(first.path);
-                          _selectionAnchorPath = first.path;
-                          _setSelectedGroupFromPath(
-                            first.path,
-                            buckets: buckets,
-                          );
-                          _resetPendingMark();
-                        });
-                        unawaited(widget.onLoadMetadata(first));
-                      },
-                    ),
-                  ),
-                ),
+                SizedBox(height: usableHeight * ratio, child: child),
                 const SizedBox(height: gap),
-                SizedBox(
-                  height: usableHeight * (1 - ratio),
-                  child: SelectableListCard<_ValidationFileRow>(
-                    key: ValueKey(_selectedBucketKey),
-                    items: visibleRows,
-                    selectedIndex: selectedPhotoIndex,
-                    isSelected: (_, row) => _isRowSelected(
-                      row,
-                      selectedGroupSignatures: selectedGroupSignatures,
-                    ),
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    leadingBuilder: (row) {
-                      final selected = _isRowSelected(
-                        row,
-                        selectedGroupSignatures: selectedGroupSignatures,
-                      );
-                      return Icon(
-                        row.isGroupHeader
-                            ? Icons.folder_copy_rounded
-                            : _fileIcon(row.item),
-                        color: selected
-                            ? colorScheme.onSecondaryContainer
-                            : colorScheme.onSurfaceVariant,
-                      );
-                    },
-                    titleBuilder: (row) {
-                      if (row.isGroupHeader) {
-                        return _groupHeaderTitle(row);
-                      }
-                      return row.item.filename;
-                    },
-                    subtitleBuilder: (row) {
-                      if (row.isGroupHeader) {
-                        return _groupHeaderSubtitle(row);
-                      }
-                      return _fileListSubtitle(row);
-                    },
-                    tileColorBuilder: (index, row) {
-                      if (!widget.autoGroup) return null;
-                      if (row.visibleGroupIndex.isEven) return null;
-                      return colorScheme.surfaceContainerHighest.withValues(
-                        alpha: 0.42,
-                      );
-                    },
-                    trailingBuilder: (row) {
-                      final selected = _isRowSelected(
-                        row,
-                        selectedGroupSignatures: selectedGroupSignatures,
-                      );
-                      final hasError = row.isGroupHeader
-                          ? row.group.items.any(
-                              (candidate) => candidate.error != null,
-                            )
-                          : row.item.error != null;
-                      final showDownArrow =
-                          row.isGroupHeader && !row.groupExpanded && !selected;
-                      final showUpArrow =
-                          row.isGroupHeader && row.groupExpanded;
-                      final showSelectedCheck =
-                          selected && !(row.isGroupHeader && row.groupExpanded);
-
-                      Widget groupToggleButton({
-                        required IconData icon,
-                        required Color color,
-                        required String tooltip,
-                      }) {
-                        return IconButton(
-                          tooltip: tooltip,
-                          visualDensity: VisualDensity.standard,
-                          constraints: const BoxConstraints.tightFor(
-                            width: 48,
-                            height: 48,
-                          ),
-                          padding: EdgeInsets.zero,
-                          onPressed: () => _toggleGroupExpansionForRow(row),
-                          icon: Icon(icon, size: 20, color: color),
-                        );
-                      }
-
-                      if (showUpArrow) {
-                        return groupToggleButton(
-                          icon: Icons.expand_less_rounded,
-                          color: colorScheme.onSurfaceVariant,
-                          tooltip: '折叠分组',
-                        );
-                      }
-
-                      if (!selected &&
-                          !hasError &&
-                          !showDownArrow &&
-                          !showSelectedCheck) {
-                        return null;
-                      }
-                      return Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (hasError)
-                            Icon(
-                              Icons.error_outline_rounded,
-                              semanticLabel: '错误',
-                              color: colorScheme.error,
-                              size: 20,
-                            ),
-                          if (showDownArrow) ...[
-                            if (hasError) const SizedBox(width: 6),
-                            groupToggleButton(
-                              icon: Icons.expand_more_rounded,
-                              color: colorScheme.onSurfaceVariant,
-                              tooltip: '展开分组',
-                            ),
-                          ],
-                          if (showSelectedCheck) ...[
-                            if (hasError || row.isGroupHeader)
-                              const SizedBox(width: 6),
-                            row.isGroupHeader
-                                ? groupToggleButton(
-                                    icon: Icons.check_circle_rounded,
-                                    color: colorScheme.onSecondaryContainer,
-                                    tooltip: row.groupExpanded
-                                        ? '折叠分组'
-                                        : '展开分组',
-                                  )
-                                : Icon(
-                                    Icons.check_circle_rounded,
-                                    color: colorScheme.onSecondaryContainer,
-                                    size: 20,
-                                  ),
-                          ],
-                        ],
-                      );
-                    },
-                    onSelected: (index, row) {
-                      _setState(() => _activeList = _ValidationListFocus.photos);
-                      _selectItemWithKeyboard(row.item, visibleItems, row: row);
-                    },
-                    onMenuOpening: (index, row) {
-                      _prepareBatchContextMenu(row);
-                    },
-                    menuChildrenBuilder: (context, index, row) {
-                      return _buildBatchMenuChildren(row, visibleItems);
-                    },
-                    onLongPress: (index, row) {
-                      _toggleItemSelection(row.item, row: row);
-                    },
-                  ),
-                ),
+                SizedBox(height: usableHeight * (1 - ratio), child: photoList),
               ],
             );
           },

@@ -6,6 +6,7 @@ import re
 import sqlite3
 import sys
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -69,26 +70,40 @@ def _learnable_observations_for_file(
     """Keep joint-model annotations local; reviewed learning has its own service."""
     return []
 
+def _validation_flags_by_directory(paths: Iterable[Path]):
+    """Read existing flags once for each camera with a legacy detection to repair."""
+    from .preview_fast import load_validation_index_for_filenames
+
+    filenames_by_dir: dict[Path, set[str]] = {}
+    for path in paths:
+        filenames_by_dir.setdefault(path.parent, set()).add(path.name)
+
+    @lru_cache(maxsize=None)
+    def flags(directory: Path) -> dict[str, bool]:
+        return load_validation_index_for_filenames(
+            _candidate_detection_dbs_for_roots([directory], recursive=False),
+            filenames_by_dir[directory],
+        )
+
+    return flags
 
 def _build_validation_update(
     request: ValidationMarkRequest | ValidationBatchMarkRequest,
     path: Path,
     existing_data: dict[str, Any],
+    *,
+    validation_flags=None,
+    metadata_item: DetectionItem | None = None,
+    review_history=None,
 ) -> tuple[dict[str, Any], bool | None]:
     from system.dinov3.detection_categories import normalize_detector_categories
     repaired = normalize_detector_categories(existing_data)
     human_confirmed = False
     if repaired is not existing_data:
-        from .preview_fast import load_validation_index_for_filenames
-        flags = load_validation_index_for_filenames(
-            _candidate_detection_dbs_for_roots([path.parent], recursive=False), {path.name})
-        human_confirmed = flags.get(path.name) is True
+        if validation_flags is None:
+            validation_flags = _validation_flags_by_directory([path])
+        human_confirmed = validation_flags(path.parent).get(path.name) is True
     existing_data = dict(existing_data if human_confirmed else repaired)
-    existing_item = _build_fast_metadata_item(path)
-    if human_confirmed:
-        existing_item = existing_item.model_copy(update={"validated": True})
-    if existing_data:
-        existing_item = _apply_detection_data(existing_item, existing_data)
     validated: bool | None = True
     detection_data = existing_data
 
@@ -135,7 +150,11 @@ def _build_validation_update(
                     )
             else:
                 species_name = species_name or str(detection_data.get("物种名称") or "").strip()
-                if not species_name and existing_item.species:
+                if not species_name and existing_data:
+                    existing_item = metadata_item if metadata_item is not None else _build_fast_metadata_item(path)
+                    if human_confirmed:
+                        existing_item = existing_item.model_copy(update={"validated": True})
+                    existing_item = _apply_detection_data(existing_item, existing_data, review_history=review_history)
                     species_name = ",".join(existing_item.species)
                 species_count = species_count or str(detection_data.get("物种数量") or "").strip()
                 if not species_count:
@@ -181,52 +200,37 @@ def _persist_validation_updates(
     updates: Iterable[tuple[Path, dict[str, Any], bool | None]],
     input_path: Path,
 ) -> None:
-    from system.detection_db import (
-        delete_validation_bulk,
-        get_db_path,
-        init_db,
-        upsert_detections_bulk,
-        upsert_validation_bulk,
-    )
+    from system.detection_db import get_db_path, upsert_media_batch
 
     payloads_by_root: dict[Path, list[tuple[str, str, dict[str, Any]]]] = {}
     validation_upserts_by_root: dict[Path, list[tuple[str, bool]]] = {}
     validation_deletes_by_root: dict[Path, list[str]] = {}
+    directories: dict[Path, Path | None] = {}
 
     for path, detection_data, validated in updates:
-        roots = [path.parent]
-
-        seen: set[Path] = set()
-        for root in roots:
+        root = path.parent
+        if root not in directories:
             try:
                 resolved = root.resolve()
             except OSError:
                 resolved = root
-            if resolved in seen or not resolved.exists() or not resolved.is_dir():
-                continue
-            seen.add(resolved)
-            payloads_by_root.setdefault(resolved, []).append(
-                (path.stem, path.name, detection_data)
-            )
-            if validated is None:
-                validation_deletes_by_root.setdefault(resolved, []).append(
-                    path.name
-                )
-            else:
-                validation_upserts_by_root.setdefault(resolved, []).append(
-                    (path.name, validated)
-                )
+            directories[root] = resolved if resolved.is_dir() else None
+        directory = directories[root]
+        if directory is None:
+            continue
+        payloads_by_root.setdefault(directory, []).append((path.stem, path.name, detection_data))
+        if validated is None:
+            validation_deletes_by_root.setdefault(directory, []).append(path.name)
+        else:
+            validation_upserts_by_root.setdefault(directory, []).append((path.name, validated))
 
     for root, payloads in payloads_by_root.items():
-        db_path = get_db_path(str(root))
-        init_db(db_path)
-        upsert_detections_bulk(db_path, payloads)
-        deletes = validation_deletes_by_root.get(root, [])
-        if deletes:
-            delete_validation_bulk(db_path, deletes)
-        upserts = validation_upserts_by_root.get(root, [])
-        if upserts:
-            upsert_validation_bulk(db_path, upserts)
+        upsert_media_batch(
+            get_db_path(str(root)),
+            payloads,
+            validation_upserts_by_root.get(root, []),
+            validation_deletes=validation_deletes_by_root.get(root, []),
+        )
 
 _helpers = sys.modules[__name__]
 mark_validation_items = make_mark_validation_items(_helpers)

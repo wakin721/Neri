@@ -461,11 +461,11 @@ def test_dependency_closure_includes_transitive_and_lazy_local_modules(tmp_path)
     assert len(discovered) == len(set(discovered))
 
 
-def test_workspace_closure_includes_new_shared_vector_module():
+def test_workspace_closure_includes_new_shared_identity_module():
     repo_root = Path(__file__).resolve().parents[1]
     discovered = deploy_mod.collect_deployment_files(repo_root)
 
-    assert "system/dinov3/vectors.py" in discovered
+    assert "system/media_identity.py" in discovered
     assert "system/backend/models.py" in discovered
     assert "system/backend/job_manager.py" in discovered
     assert "system/dinov3/processor.py" in discovered

@@ -1286,7 +1286,15 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
   List<_ValidationFileRow> _visibleRows(List<_SpeciesBucket> buckets) {
     if (_selectedBucketKey == null) return const [];
     final bucket = _selectedBucketFrom(buckets);
+    if (identical(_visibleRowsBucketIdentity, bucket) &&
+        _visibleRowsRevision == _validationRowsRevision &&
+        _visibleRowsCollapsedGroups == _useCollapsedGroups) {
+      return _visibleRowsCache;
+    }
     final rows = <_ValidationFileRow>[];
+    final visibleItems = <DetectionItem>[];
+    final rowIndexByPath = <String, int>{};
+    final groupHeaderIndexBySignature = <String, int>{};
     var visibleGroupIndex = 0;
 
     for (var index = 0; index < bucket.groups.length; index++) {
@@ -1303,6 +1311,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
 
       if (isGroup) {
         final representative = _preferredGroupItem(group);
+        groupHeaderIndexBySignature.putIfAbsent(signature, () => rows.length);
         rows.add(
           _ValidationFileRow(
             item: representative,
@@ -1316,6 +1325,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
 
         if (expanded) {
           for (final item in group.items) {
+            rowIndexByPath[item.path] = rows.length;
             rows.add(
               _ValidationFileRow(
                 item: item,
@@ -1326,10 +1336,14 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
                 visibleGroupIndex: visibleGroupIndex,
               ),
             );
+            visibleItems.add(item);
           }
+        } else {
+          visibleItems.add(representative);
         }
       } else {
         for (final item in group.items) {
+          rowIndexByPath[item.path] = rows.length;
           rows.add(
             _ValidationFileRow(
               item: item,
@@ -1340,24 +1354,23 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
               visibleGroupIndex: visibleGroupIndex,
             ),
           );
+          visibleItems.add(item);
         }
       }
       visibleGroupIndex++;
     }
+    _visibleRowsBucketIdentity = bucket;
+    _visibleRowsRevision = _validationRowsRevision;
+    _visibleRowsCollapsedGroups = _useCollapsedGroups;
+    _visibleRowsCache = rows;
+    _visibleItemsCache = visibleItems;
+    _visibleRowIndexByPath = rowIndexByPath;
+    _visibleGroupHeaderIndexBySignature = groupHeaderIndexBySignature;
     return rows;
   }
 
-  Set<String> _computeSelectedGroupSignatures() {
-    final signatures = <String>{};
-    for (final path in _selectedPaths) {
-      final signature = _groupSignatureForPath(path);
-      if (signature != null) signatures.add(signature);
-    }
-    return signatures;
-  }
-
-
   List<DetectionItem> _itemsFromRows(List<_ValidationFileRow> rows) {
+    if (identical(rows, _visibleRowsCache)) return _visibleItemsCache;
     final items = <DetectionItem>[];
     for (final row in rows) {
       if (row.isGroupHeader) {
@@ -1374,6 +1387,14 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
   int _selectedPhotoRowIndex(List<_ValidationFileRow> rows) {
     final selectedPath = _selectedPath;
     if (selectedPath != null) {
+      if (identical(rows, _visibleRowsCache)) {
+        final itemIndex = _visibleRowIndexByPath[selectedPath];
+        if (itemIndex != null) return itemIndex;
+        final signature =
+            _bucketCacheGroupByPath[selectedPath]?.signature ?? '';
+        final headerIndex = _visibleGroupHeaderIndexBySignature[signature];
+        if (headerIndex != null) return headerIndex;
+      }
       final itemIndex = rows.indexWhere(
         (row) => !row.isGroupHeader && row.item.path == selectedPath,
       );
@@ -1386,19 +1407,27 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
       );
       if (headerIndex >= 0) return headerIndex;
     }
-    final selectedGroupSignatures = _computeSelectedGroupSignatures();
-    return rows.indexWhere(
-      (row) =>
-          _isRowSelected(row, selectedGroupSignatures: selectedGroupSignatures),
-    );
+    return rows.indexWhere(_isRowSelected);
   }
 
   bool _hasVisibleSelection(List<_ValidationFileRow> rows) {
-    final selectedGroupSignatures = _computeSelectedGroupSignatures();
-    return rows.any(
-      (row) =>
-          _isRowSelected(row, selectedGroupSignatures: selectedGroupSignatures),
-    );
+    if (identical(rows, _visibleRowsCache)) {
+      if (_selectedPath != null) {
+        if (_visibleRowIndexByPath.containsKey(_selectedPath)) return true;
+        final signature =
+            _bucketCacheGroupByPath[_selectedPath!]?.signature ?? '';
+        if (_visibleGroupHeaderIndexBySignature.containsKey(signature)) {
+          return true;
+        }
+      }
+      for (final signature in _selectedPaths.selectedGroupSignatures) {
+        if (_visibleGroupHeaderIndexBySignature.containsKey(signature)) {
+          return true;
+        }
+      }
+      return _selectedPaths.any(_visibleRowIndexByPath.containsKey);
+    }
+    return rows.any(_isRowSelected);
   }
 
   void _applyRowSelection(_ValidationFileRow row) {
@@ -1421,21 +1450,13 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
       final selectedItem = _itemByPath(_selectedPath!);
       if (selectedItem != null) return selectedItem;
     }
-    final selectedGroupSignatures = _computeSelectedGroupSignatures();
     for (final row in rows) {
-      if (!row.isGroupHeader &&
-          _isRowSelected(
-            row,
-            selectedGroupSignatures: selectedGroupSignatures,
-          )) {
+      if (!row.isGroupHeader && _isRowSelected(row)) {
         return row.item;
       }
     }
     for (final row in rows) {
-      if (_isRowSelected(
-        row,
-        selectedGroupSignatures: selectedGroupSignatures,
-      )) {
+      if (_isRowSelected(row)) {
         return row.item;
       }
     }
@@ -1446,19 +1467,15 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
     return _bucketCacheItemByPath[path];
   }
 
-  bool _isRowSelected(
-    _ValidationFileRow row, {
-    Set<String>? selectedGroupSignatures,
-  }) {
+  bool _isRowSelected(_ValidationFileRow row) {
     if (row.isGroupHeader) {
       final groupHasActivePath =
           _selectedPath != null &&
-          _groupSignatureForPath(_selectedPath) == row.group.signature;
-      final groupHasSelectedPath = selectedGroupSignatures != null
-          ? selectedGroupSignatures.contains(row.group.signature)
-          : _selectedPaths.any(
-              (path) => _groupSignatureForPath(path) == row.group.signature,
-            );
+          _bucketCacheGroupByPath[_selectedPath!]?.signature ==
+              row.group.signature;
+      final groupHasSelectedPath = _selectedPaths.hasSelectedGroup(
+        row.group.signature,
+      );
       if (!row.groupExpanded) {
         return groupHasActivePath || groupHasSelectedPath;
       }

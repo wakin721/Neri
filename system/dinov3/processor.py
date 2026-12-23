@@ -13,10 +13,13 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+from threading import Lock
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
+
+from system.media_identity import FileIdentity as _PhotoVersion, file_identity as _photo_file_version
 
 from .context import (
     FastCausalHistoryIndex,
@@ -37,6 +40,7 @@ SEQUENCE_STATUS_PARTIAL = "partial"
 SEQUENCE_STATUS_PENDING = "pending"
 SEQUENCE_STATUS_FAILED = "failed"
 _SEQUENCE_SAVE_CHUNK_SIZE = 512
+_PHOTO_SOURCE_BYTES_LIMIT = 64 * 1024 * 1024
 
 
 class DinoV3SequenceFinalizationError(RuntimeError):
@@ -81,20 +85,23 @@ def _source_size(item, crop, frame_meta):
     return None, None
 
 
+def _hash_image_file(source) -> str:
+    file_digest = getattr(hashlib, "file_digest", None)
+    if file_digest is not None:
+        return file_digest(source, "sha256").hexdigest()
+    digest = hashlib.sha256()
+    while chunk := source.read(65536):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _image_file_digest(path: str | Path) -> str:
-    """Compute SHA-256 hex digest of image file for content identity."""
+    """Compute the content identity for inputs without a decoded source version."""
     try:
-        with open(path, "rb") as f:
-            return hashlib.file_digest(f, "sha256").hexdigest()
-    except (AttributeError, OSError):
-        h = hashlib.sha256()
-        try:
-            with open(path, "rb") as f:
-                while chunk := f.read(65536):
-                    h.update(chunk)
-            return h.hexdigest()
-        except Exception:
-            return hashlib.sha256(os.path.normcase(os.path.abspath(str(path))).encode("utf-8")).hexdigest()
+        with open(path, "rb") as source:
+            return _hash_image_file(source)
+    except OSError:
+        return hashlib.sha256(os.path.normcase(os.path.abspath(str(path))).encode("utf-8")).hexdigest()
 
 
 def read_image_with_digest(
@@ -103,27 +110,24 @@ def read_image_with_digest(
     *,
     color: str = "bgr",
 ):
-    """Decode and fingerprint the same file bytes during the initial read."""
+    """Decode the photo and retain its source for fingerprinting on demand."""
     import cv2
 
     if color not in {"bgr", "rgb"}:
         raise ValueError(f"Unsupported image color order: {color}")
     with open(path, "rb") as source:
-        before = os.fstat(source.fileno())
+        before = _photo_file_version(os.fstat(source.fileno()))
         encoded = source.read()
-        after = os.fstat(source.fileno())
+        after = _photo_file_version(os.fstat(source.fileno()))
+    if not encoded or before != after or len(encoded) != after[0]:
+        return None
     rgb_flag = getattr(cv2, "IMREAD_COLOR_RGB", None)
     flag = rgb_flag if color == "rgb" and rgb_flag is not None else cv2.IMREAD_COLOR
     image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), flag)
     if image is not None and color == "rgb" and rgb_flag is None:
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    if image is not None and (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
-        collector.record_image_digest(
-            path, hashlib.sha256(encoded).hexdigest(), (after.st_size, after.st_mtime_ns),
-        )
-        review = getattr(collector, "review_prebuilder", None)
-        if review is not None:
-            review.remember_photo(path, encoded, (after.st_size, after.st_mtime_ns))
+    if image is not None:
+        collector.record_photo_source(path, encoded, after)
     return image
 
 
@@ -135,24 +139,114 @@ class DinoV3CropCollector:
         # in job size, while deduplicating OOM retries.
         self._records_by_path: dict[str, dict[int, DinoV3CropRecord]] = {}
         self._image_digests: dict[str, tuple[tuple[int, int], str]] = {}
+        self._photo_versions: dict[str, _PhotoVersion] = {}
+        self._photo_sources: dict[str, bytes] = {}
+        self._photo_source_bytes = 0
+        self._photo_lock = Lock()
         self.review_prebuilder = None
 
-    def record_image_digest(self, path, digest, stamp) -> None:
+    def record_photo_source(self, path, encoded: bytes, version: _PhotoVersion) -> None:
         key = os.path.normcase(os.path.abspath(str(path)))
-        self._image_digests[key] = (tuple(stamp), digest)
+        with self._photo_lock:
+            if self._photo_versions.get(key) != version:
+                self._image_digests.pop(key, None)
+            self._photo_versions[key] = version
+            previous = self._photo_sources.pop(key, b"")
+            self._photo_source_bytes -= len(previous)
+            if self._photo_source_bytes + len(encoded) <= _PHOTO_SOURCE_BYTES_LIMIT:
+                self._photo_sources[key] = encoded
+                self._photo_source_bytes += len(encoded)
+                return
+            if key in self._image_digests:
+                return
+        # A prefetch must not evict compressed images still in inference. Under
+        # pressure hash the incoming buffer before dropping it, outside the lock.
+        # This can hash an empty photo, but never reopens it on a network share.
+        digest = hashlib.sha256(encoded).hexdigest()
+        with self._photo_lock:
+            if self._photo_versions.get(key) == version:
+                self._image_digests[key] = (version[:2], digest)
+
+    def pop_photo_source(self, path) -> tuple[bytes, tuple[int, int]] | None:
+        """Hand the original compressed bytes to review and release our reference."""
+        key = os.path.normcase(os.path.abspath(str(path)))
+        with self._photo_lock:
+            encoded = self._photo_sources.pop(key, None)
+            if encoded is not None:
+                self._photo_source_bytes -= len(encoded)
+                return encoded, self._photo_versions[key][:2]
+        return None
+
+    def release_photo_sources(self) -> None:
+        with self._photo_lock:
+            self._photo_sources.clear()
+            self._photo_source_bytes = 0
+
+    def photo_source_matches(self, path, stat: os.stat_result) -> bool:
+        """Validate the decode version when a checkpoint is about to commit."""
+        key = os.path.normcase(os.path.abspath(str(path)))
+        with self._photo_lock:
+            version = self._photo_versions.get(key)
+            cached = self._image_digests.get(key)
+        if version is not None:
+            return version == _photo_file_version(stat)
+        return cached is None or cached[0] == (stat.st_size, stat.st_mtime_ns)
+
+    def record_image_digest(self, path, digest, stamp, *, source_stat: os.stat_result | None = None) -> None:
+        key = os.path.normcase(os.path.abspath(str(path)))
+        with self._photo_lock:
+            if source_stat is not None:
+                self._photo_versions[key] = _photo_file_version(source_stat)
+            self._image_digests[key] = (tuple(stamp), digest)
 
     def image_digest(self, path, stamp=None) -> str | None:
         key = os.path.normcase(os.path.abspath(str(path)))
-        cached = self._image_digests.get(key)
-        if cached is None:
+        with self._photo_lock:
+            cached = self._image_digests.get(key)
+            version = self._photo_versions.get(key)
+            encoded = self._photo_sources.get(key)
+        if cached is None and version is None:
             return None
-        if stamp is None:
+        if stamp is None or version is not None:
             try:
-                stat = os.stat(path)
-                stamp = (stat.st_size, stat.st_mtime_ns)
+                current_version = _photo_file_version(os.stat(path))
             except OSError:
                 return None
-        return cached[1] if cached[0] == tuple(stamp) else None
+            if version is not None and version != current_version:
+                return None
+            if stamp is not None and tuple(stamp) != current_version[:2]:
+                return None
+            stamp = current_version[:2]
+        if cached is not None and cached[0] == tuple(stamp):
+            return cached[1]
+        if version is None:
+            return None
+
+        try:
+            if encoded is not None:
+                digest = hashlib.sha256(encoded).hexdigest()
+            else:
+                # A caller may have explicitly released the source before saving.
+                with open(path, "rb") as source:
+                    if _photo_file_version(os.fstat(source.fileno())) != version:
+                        return None
+                    digest = _hash_image_file(source)
+                    if _photo_file_version(os.fstat(source.fileno())) != version:
+                        return None
+            if _photo_file_version(os.stat(path)) != version:
+                return None
+        except OSError:
+            return None
+        with self._photo_lock:
+            if self._photo_versions.get(key) != version:
+                return None
+            self._image_digests[key] = (version[:2], digest)
+        return digest
+
+    def has_photo_identity(self, path) -> bool:
+        key = os.path.normcase(os.path.abspath(str(path)))
+        with self._photo_lock:
+            return key in self._photo_versions or key in self._image_digests
 
     def record_crop(self, record: DinoV3CropRecord) -> None:
         path = os.path.normcase(os.path.abspath(record.image_path))
@@ -181,7 +275,11 @@ class DinoV3CropCollector:
 
     def clear(self) -> None:
         self._records_by_path.clear()
-        self._image_digests.clear()
+        with self._photo_lock:
+            self._image_digests.clear()
+            self._photo_versions.clear()
+            self._photo_sources.clear()
+            self._photo_source_bytes = 0
 
 
 def _annotate_sequence_state(
@@ -634,7 +732,10 @@ def finalize_photo_job(
             p = str(item.path)
             if p not in image_digests:
                 context = (media_metadata or {}).get(p, {})
-                image_digests[p] = context.get("content_digest") or collector.image_digest(p) or _image_file_digest(p)
+                digest = context.get("content_digest") or collector.image_digest(p)
+                if digest is None and collector.has_photo_identity(p):
+                    raise DinoV3SequenceFinalizationError(f"无法验证照片源内容，请重新处理：{p}")
+                image_digests[p] = digest or _image_file_digest(p)
                 report("计算照片指纹", len(image_digests), digest_total)
 
         dual_evidence = getattr(classifier, "uses_dual_evidence", False) is True

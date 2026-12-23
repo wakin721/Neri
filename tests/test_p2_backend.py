@@ -15,6 +15,43 @@ from system.backend import job_manager, validation_service
 BACKEND = Path(__file__).resolve().parents[1] / "system" / "backend"
 
 
+@pytest.mark.parametrize("damage", ["sqlite", "json"])
+def test_unreadable_job_history_is_preserved_and_new_jobs_survive_restart(
+    tmp_path, monkeypatch, damage,
+):
+    path = tmp_path / "jobs.json"
+    database = path.with_suffix(".sqlite3")
+    if damage == "sqlite":
+        database.write_bytes(b"invalid SQLite header")
+    else:
+        db = sqlite3.connect(database)
+        try:
+            db.executescript("""
+                CREATE TABLE metadata(key, value);
+                INSERT INTO metadata VALUES ('initialized', '1');
+                CREATE TABLE jobs(id, payload, request);
+                INSERT INTO jobs VALUES ('bad', '{', NULL);
+            """)
+        finally:
+            db.close()
+    original = database.read_bytes()
+    monkeypatch.setattr(job_manager, "job_state_path", lambda: path)
+    camera = tmp_path / "camera"
+    camera.mkdir()
+    manager = job_manager.ProcessingJobManager()
+    try:
+        assert not manager.list_jobs()
+        job = manager.create_job(models.CreateJobRequest(input_dir=str(camera)))
+    finally:
+        manager._executor.shutdown(wait=True)
+    restarted = job_manager.ProcessingJobManager()
+    try:
+        assert restarted.get_job(job.id).id == job.id
+        assert database.read_bytes() == original
+    finally:
+        restarted._executor.shutdown(wait=True)
+
+
 def test_legacy_backend_modules_are_removed():
     for name in ("main_core_legacy.py", "models_legacy.py", "services_legacy.py"):
         assert not (BACKEND / name).exists()

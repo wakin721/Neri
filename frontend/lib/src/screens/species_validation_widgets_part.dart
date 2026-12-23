@@ -151,6 +151,12 @@ class _SpeciesBucket {
   static int compare(_SpeciesBucket a, _SpeciesBucket b) {
     final priority = a._sortPriority.compareTo(b._sortPriority);
     if (priority != 0) return priority;
+    if (a._sortPriority == 2 && b._sortPriority == 2) {
+      final groupCount = b.groups.length.compareTo(a.groups.length);
+      if (groupCount != 0) return groupCount;
+      final itemCount = b.items.length.compareTo(a.items.length);
+      if (itemCount != 0) return itemCount;
+    }
     final aNumbers = _clusterNumberPattern
         .allMatches(a.species)
         .map((m) => int.parse(m[1]!))

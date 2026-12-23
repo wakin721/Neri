@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
+import threading
 import time
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,8 @@ class JobStateStore:
     def __init__(self, legacy_path: Path):
         self.path = legacy_path.with_suffix(".sqlite3")
         self._saved: dict[str, _SavedJob] = {}
+        self._hydrated: dict[str, tuple[list, int]] = {}
+        self._hydrated_lock = threading.Lock()
 
     def load(self, *, include_results: bool = True):
         if not self.path.exists():
@@ -56,30 +59,25 @@ class JobStateStore:
                 "SELECT payload FROM results WHERE job_id=? ORDER BY position", (job_id,)
             )]
 
-    def remember_job(self, job_id, job, request):
-        previous = self._saved.get(job_id)
-        # Retain an older baseline after a failed metadata checkpoint, so
-        # hydrating results does not accidentally mark unsaved state as saved.
-        self._saved[job_id] = _SavedJob(
-            previous.job if previous is not None else job,
-            previous.request if previous is not None else request,
-            job.results,
-            len(job.results),
-        )
+    def remember_results(self, job_id, results):
+        # Loading result rows establishes a baseline for those rows only.
+        with self._hydrated_lock:
+            self._hydrated[job_id] = results, len(results)
 
-    def remember(self, jobs, requests, *, unloaded_job_ids=frozenset(), append_only_result_lists=False):
+    @staticmethod
+    def capture(jobs, requests, *, unloaded_job_ids=frozenset(), append_only_result_lists=False):
         saved = {}
         for key, job in jobs.items():
             results = None
             if key not in unloaded_job_ids:
-                # The manager holds its lock and replaces the list for corrections.
+                # The manager owns the list, appends under its lock, and replaces
+                # it for corrections. Store the prefix length at capture time.
                 results = job.results if append_only_result_lists else tuple(job.results)
             saved[key] = _SavedJob(job, requests.get(key), results, len(results) if results is not None else 0)
-        self._saved = saved
+        return saved
 
-    def has_saved(self, job_id, job):
-        previous = self._saved.get(job_id)
-        return previous is not None and previous.job is job
+    def remember(self, jobs, requests, *, unloaded_job_ids=frozenset()):
+        self._saved = self.capture(jobs, requests, unloaded_job_ids=unloaded_job_ids)
 
     def load_inputs(self, job_id: str, input_key: str):
         """Load a completed discovery snapshot without traversing source media."""
@@ -114,54 +112,74 @@ class JobStateStore:
                     (job_id, input_key, str(root), json.dumps([str(path) for path in paths], ensure_ascii=False)),
                 )
 
+    @staticmethod
+    def _initialize_schema(conn):
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
+        conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+                return
+            conn.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT)")
+            conn.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,payload TEXT NOT NULL,request TEXT)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS results("
+                "job_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,position INTEGER,payload TEXT NOT NULL,"
+                "PRIMARY KEY(job_id,position))"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS job_inputs("
+                "job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,"
+                "input_key TEXT NOT NULL,root TEXT NOT NULL,paths TEXT NOT NULL)"
+            )
+            conn.execute("PRAGMA user_version=1")
+
     def save(self, jobs, requests, *, unloaded_job_ids=frozenset(), append_only_result_lists=False):
+        self.save_snapshot(self.capture(
+            jobs, requests, unloaded_job_ids=unloaded_job_ids,
+            append_only_result_lists=append_only_result_lists,
+        ))
+
+    def save_snapshot(self, snapshot):
         started = time.perf_counter()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=5)
         try:
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA journal_mode=WAL")
+            self._initialize_schema(conn)
+            with self._hydrated_lock:
+                hydrated = self._hydrated.copy()
             with conn:
-                conn.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT)")
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,payload TEXT NOT NULL,request TEXT)"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS results("
-                    "job_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,position INTEGER,payload TEXT NOT NULL,"
-                    "PRIMARY KEY(job_id,position))"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS job_inputs("
-                    "job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,"
-                    "input_key TEXT NOT NULL,root TEXT NOT NULL,paths TEXT NOT NULL)"
-                )
+                conn.execute("BEGIN IMMEDIATE")
                 # Also remove persisted rows after a clear/restart, when _saved can be empty.
                 persisted_ids = {row[0] for row in conn.execute("SELECT id FROM jobs")}
-                for key in persisted_ids:
-                    if key not in jobs:
-                        conn.execute("DELETE FROM jobs WHERE id=?", (key,))
-                for key, job in jobs.items():
-                    request = requests.get(key)
+                for key in persisted_ids - snapshot.keys():
+                    conn.execute("DELETE FROM jobs WHERE id=?", (key,))
+                for key, current in snapshot.items():
                     previous = self._saved.get(key) if key in persisted_ids else None
-                    if previous is not None and previous.job is job and previous.request is request:
-                        continue
-                    payload = job.model_dump(mode="json", exclude={"results", "active"})
-                    payload["active"] = False
-                    conn.execute(
-                        "INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                        "payload=excluded.payload,request=excluded.request",
-                        (key, json.dumps(payload, ensure_ascii=False),
-                         json.dumps(request.model_dump(mode="json"), ensure_ascii=False) if request else None),
-                    )
+                    if previous is None or previous.job is not current.job or previous.request is not current.request:
+                        payload = current.job.model_dump(mode="json", exclude={"results", "active"})
+                        payload["active"] = False
+                        request = current.request
+                        conn.execute(
+                            "INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                            "payload=excluded.payload,request=excluded.request",
+                            (key, json.dumps(payload, ensure_ascii=False),
+                             json.dumps(request.model_dump(mode="json"), ensure_ascii=False) if request else None),
+                        )
                     # A summary's empty results are a placeholder, never a
                     # request to delete the task's persisted result rows.
-                    if key in unloaded_job_ids:
+                    results = current.results
+                    if results is None:
                         continue
-                    results = job.results
-                    old_results = previous.results if previous and previous.results is not None else ()
-                    old_count = previous.result_count if previous else 0
+                    if previous is not None and previous.results is not None:
+                        old_results, old_count = previous.results, previous.result_count
+                    else:
+                        old_results, old_count = hydrated.get(key, ((), 0)) if key in persisted_ids else ((), 0)
                     start = old_count if old_results is results else 0
+                    if old_results is results and old_count == current.result_count:
+                        continue
                     # Corrections replace only their own positions. Finalization
                     # may replace every object, but must not delete/rebuild the
                     # task's result tree or rewrite byte-identical payloads.
@@ -170,17 +188,18 @@ class JobStateStore:
                         "ON CONFLICT(job_id,position) DO UPDATE SET payload=excluded.payload "
                         "WHERE results.payload<>excluded.payload",
                         ((key, index, results[index].model_dump_json())
-                         for index in range(start, len(results))
+                         for index in range(start, current.result_count)
                          if index >= old_count or old_results[index] is not results[index]),
                     )
-                    if previous is None or len(results) < old_count:
-                        conn.execute("DELETE FROM results WHERE job_id=? AND position>=?", (key, len(results)))
+                    if previous is None or current.result_count < old_count:
+                        conn.execute("DELETE FROM results WHERE job_id=? AND position>=?", (key, current.result_count))
                 conn.execute("INSERT OR REPLACE INTO metadata VALUES('initialized','1')")
             # Advance the in-memory baseline only after a successful commit.
-            self.remember(
-                jobs, requests, unloaded_job_ids=unloaded_job_ids,
-                append_only_result_lists=append_only_result_lists,
-            )
+            self._saved = snapshot
+            with self._hydrated_lock:
+                for key in hydrated:
+                    if key not in snapshot or snapshot[key].results is not None:
+                        self._hydrated.pop(key, None)
         finally:
             conn.close()
             logger.info("Job state checkpoint timing: elapsed=%.3fs", time.perf_counter() - started)

@@ -185,8 +185,9 @@ void main() {
                 .widget<PreviewScreen>(find.byType(PreviewScreen))
                 .items
                 .length ==
-            10000)
+            10000) {
           break;
+        }
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 10)),
         );
@@ -676,6 +677,19 @@ void main() {
           findsOneWidget,
         );
         expect(tester.widget<FilledButton>(selector).onPressed, isNull);
+        if (page == '预览') {
+          await tester.tap(find.text('关闭'));
+          await tester.pump();
+          expect(
+            tester.widget<SnackBar>(find.byType(SnackBar)).animation!.status,
+            AnimationStatus.reverse,
+          );
+          expect(
+            find.byKey(const ValueKey('directory-switch-progress')),
+            findsOneWidget,
+          );
+          expect(tester.widget<FilledButton>(selector).onPressed, isNull);
+        }
         if (page == '校验') {
           expect(
             tester
@@ -704,7 +718,10 @@ void main() {
         for (var frame = 0; frame < 100; frame++) {
           await tester.pump(const Duration(milliseconds: 20));
           if (tester.widget<FilledButton>(selector).onPressed != null) break;
-          expect(find.text('正在加载全部目录…'), findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('directory-switch-progress')),
+            findsOneWidget,
+          );
         }
         await startup.settleStartup(tester);
         await tester.pump(const Duration(milliseconds: 350));
@@ -1134,19 +1151,19 @@ void main() {
         expect(checkbox('簇10'), findsNothing);
         await tap(checkbox('簇1'));
         await tap(find.text('应用'));
-        expect(titles(), unorderedEquals(['簇1', '赤狐、簇1、簇2', '中亚兔、簇1、簇10']));
+        expect(titles(), unorderedEquals(['拒识（簇1）']));
         await pick();
         await tap(checkbox('赤狐'));
         await tap(find.text('应用'));
-        expect(titles(), ['赤狐、簇1、簇2']);
+        expect(titles(), unorderedEquals(['拒识（簇1）']));
         await pick();
         await tap(checkbox('簇10'));
         await tap(find.text('取消'));
-        expect(titles(), ['赤狐、簇1、簇2']);
+        expect(titles(), unorderedEquals(['拒识（簇1）']));
         await pick();
         await tap(checkbox('簇10'));
         await tap(find.text('应用'));
-        expect(titles(), unorderedEquals(['赤狐、簇1、簇2', '赤狐、簇10']));
+        expect(titles(), unorderedEquals(['拒识（簇1）', '拒识（簇10）']));
         await tap(filter);
         await tap(find.widgetWithText(MenuItemButton, '已校验'));
         expect(find.text('没有符合当前筛选条件的物种分组'), findsOneWidget);
@@ -1155,13 +1172,13 @@ void main() {
         await pick();
         await tap(checkbox('簇2'));
         await tap(find.text('应用'));
-        expect(titles(), unorderedEquals(['赤狐、簇1、簇2', '簇2']));
+        expect(titles(), unorderedEquals(['拒识（簇2）']));
         await pick();
         await tap(checkbox('簇1'));
         await tap(checkbox('赤狐'));
         await tap(checkbox('中亚兔'));
         await tap(find.text('应用'));
-        expect(titles(), unorderedEquals(['赤狐、簇1、簇2', '中亚兔、簇1、簇10']));
+        expect(titles(), unorderedEquals(['拒识（簇1）', '拒识（簇2）']));
       } finally {
         await startup.cleanup(tester, backend);
       }
@@ -1256,7 +1273,7 @@ void main() {
       await tap(find.text('应用'));
       final list = find.byKey(const ValueKey('validation-species-list'));
       expect(
-        find.descendant(of: list, matching: find.text('赤狐、簇1、簇10')),
+        find.descendant(of: list, matching: find.text('拒识（簇10）')),
         findsOneWidget,
       );
       expect(
@@ -1370,6 +1387,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
       await tester.tap(find.text('camera-b').last);
       await tester.pump();
+      // MenuItemButton invokes its action after the menu dismissal frame.
       await tester.pump(const Duration(milliseconds: 1));
       expect(
         find.descendant(
@@ -1402,21 +1420,12 @@ void main() {
         ),
         findsNothing,
       );
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(tester.getRect(find.text('关闭')).bottom, lessThan(1100));
-      await tester.tap(find.text('关闭'));
-      await tester.pump();
-      expect(
-        tester.widget<SnackBar>(find.byType(SnackBar)).animation!.status,
-        AnimationStatus.reverse,
-      );
-      expect(
-        find.byKey(const ValueKey('directory-switch-progress')),
-        findsOneWidget,
-      );
-      expect(tester.widget<FilledButton>(selector).onPressed, isNull);
-      await tester.pump(const Duration(milliseconds: 350));
       await startup.settleStartup(tester);
+      expect(
+        tester.widget<FilledButton>(selector).onPressed,
+        isNotNull,
+        reason: 'A small cached directory needs only frame preparation',
+      );
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('正在加载目录…'), findsNothing);
       final child = tester.widget<SpeciesValidationScreen>(
@@ -1474,8 +1483,6 @@ void main() {
         reason:
             'The loading hint must get its own frame before rebuilding the root',
       );
-      await tester.pump(const Duration(milliseconds: 250));
-      await tester.pump();
       await startup.settleStartup(tester);
       await tester.pump(const Duration(milliseconds: 350));
       final all = tester.widget<SpeciesValidationScreen>(
@@ -1489,6 +1496,14 @@ void main() {
         findsNothing,
       );
       expect(tester.widget<FilledButton>(selector).onPressed, isNotNull);
+      final previewRequests = backend.previewRequests;
+      await tester.tap(find.text('预览').first);
+      await startup.settleStartup(tester);
+      expect(backend.previewRequests, previewRequests);
+      expect(
+        tester.widget<PreviewScreen>(find.byType(PreviewScreen)).items,
+        hasLength(2),
+      );
       expect(tester.takeException(), isNull);
       await startup.cleanup(tester, backend);
     },

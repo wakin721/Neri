@@ -398,6 +398,10 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
     )?.signature;
   }
 
+  String? _trackedSelectionGroupSignature(String path) {
+    if (!_useCollapsedGroups) return null;
+    return _bucketCacheGroupByPath[path]?.signature;
+  }
 
   void _setSelectedGroupFromPath(
     String? path, {
@@ -434,6 +438,7 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
     final representative = _preferredGroupItem(groupContext.group);
 
     _setState(() {
+      _invalidateValidationRows();
       if (groupContext.expanded) {
         _expandedGroupSignatures.remove(groupContext.signature);
         if (_selectedPath != null && groupPaths.contains(_selectedPath)) {
@@ -531,17 +536,19 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
         bucket.clusterId == null) {
       return _selectedObservationId;
     }
-    final members = boxes
-        .where(
-          (box) =>
-              _isRejectedSpeciesName(box.species) &&
-              persistedRejectionCluster(item, box)?.id == bucket.clusterId,
-        )
-        .toList();
-    if (members.any((box) => box.observationId == _selectedObservationId)) {
-      return _selectedObservationId;
+    DetectionBox? firstMember;
+    for (final box in boxes) {
+      if (!_isRejectedSpeciesName(box.species)) continue;
+      final cluster = persistedRejectionCluster(item, box);
+      if (cluster == null || cluster.id != bucket.clusterId) {
+        continue;
+      }
+      if (box.observationId == _selectedObservationId) {
+        return _selectedObservationId;
+      }
+      firstMember ??= box;
     }
-    return members.firstOrNull?.observationId;
+    return firstMember?.observationId;
   }
 
   List<_ValidationMediaGroup> _buildValidationGroups(
@@ -576,60 +583,25 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
           }
         }
       }
-      // Without burst grouping, a Part-Zoom photo can still contain several targets.
-      final mixedPartZoomPhoto =
-          labels.length > 1 &&
-          group.items.any(
-            (item) => _confidenceFilteredBoxes(item).any(
-              (box) =>
-                  _isRejectedSpeciesName(box.species) &&
-                  (persistedRejectionCluster(item, box)?.reviewUnit.isNotEmpty ??
-                      false),
-            ),
-          );
-      if (widget.autoGroup || mixedPartZoomPhoto) {
-        if (labels.length > 1) {
-          labels.removeWhere(
-            (key, value) =>
-                value.$2 == '空' || value.$2.toLowerCase() == 'empty',
-          );
-        }
-        final ordered = labels.values.toList()
-          ..sort((a, b) {
-            final aKnown = !a.$1.startsWith('hdbscan::');
-            final bKnown = !b.$1.startsWith('hdbscan::');
-            if (aKnown != bKnown) return aKnown ? -1 : 1;
-            if (a.$3 != null && b.$3 != null) {
-              final number = a.$3!.compareTo(b.$3!);
-              return number != 0 ? number : a.$1.compareTo(b.$1);
-            }
-            if ((a.$3 != null) != (b.$3 != null)) return a.$3 != null ? -1 : 1;
-            return a.$2.compareTo(b.$2);
-          });
-        final ids = ordered.map((label) => label.$1).toList();
-        final names = ordered
-            .map((label) => label.$3 == null ? label.$2 : '簇${label.$3}')
-            .toSet();
-        final numbers = ordered
-            .map((label) => label.$3)
-            .whereType<int>()
-            .toSet();
-        return [
-          (
-            key: 'hdbscan::group::${jsonEncode(ids)}',
-            title: names.join('、'),
-            targets: ValidationTargets(
-              species: {
-                for (final label in ordered)
-                  if (label.$3 == null) ..._splitGroupSpeciesNames(label.$2),
-              },
-              clusters: numbers,
-            ),
-          ),
-        ];
+      if (labels.length > 1) {
+        labels.removeWhere(
+          (key, value) => value.$2 == '空' || value.$2.toLowerCase() == 'empty',
+        );
       }
+      final ordered = labels.values.toList()
+        ..sort((a, b) {
+          final aKnown = !a.$1.startsWith('hdbscan::');
+          final bKnown = !b.$1.startsWith('hdbscan::');
+          if (aKnown != bKnown) return aKnown ? -1 : 1;
+          if (a.$3 != null && b.$3 != null) {
+            final number = a.$3!.compareTo(b.$3!);
+            return number != 0 ? number : a.$1.compareTo(b.$1);
+          }
+          if ((a.$3 != null) != (b.$3 != null)) return a.$3 != null ? -1 : 1;
+          return a.$2.compareTo(b.$2);
+        });
       return [
-        for (final (key, title, number) in labels.values)
+        for (final (key, title, number) in ordered)
           (
             key: key,
             title: title,
@@ -695,7 +667,7 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
       if (noise)
         (
           key: '${known.join('、')}::noise',
-          title: '${prefix}噪声',
+          title: '$prefix噪声',
           targets: ValidationTargets(species: {...known, '噪声'}),
         ),
       if (unassigned || (clusters.isEmpty && !noise))

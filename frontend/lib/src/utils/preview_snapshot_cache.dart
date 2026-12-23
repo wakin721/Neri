@@ -50,16 +50,20 @@ class PreviewSnapshotCache {
   int get maxBytes => _maxBytes;
   Future<void> _pendingWrite = Future<void>.value();
 
-  String get _directoryPath =>
-      _directory?.path ??
-      p.join(CrashReporter.logsDirectory.parent.path, 'temp', 'preview_cache');
+  Future<String> _resolveDirectoryPath() async {
+    final directory = _directory;
+    if (directory != null) return directory.path;
+    final logsDirectory = await CrashReporter.logsDirectoryAsync;
+    return p.join(logsDirectory.parent.path, 'temp', 'preview_cache');
+  }
 
   Future<PreviewSnapshot?> read(String scope) async {
     // Atomic replacement lets readers use the last completed snapshot while a
     // large background scan is being saved for another directory.
     if (_maxBytes == 0) return null;
+    final directory = await _resolveDirectoryPath();
     final snapshot = await compute(_readSnapshot, (
-      _directoryPath,
+      directory,
       _scopeKey(scope),
       _maxBytes,
     ));
@@ -72,12 +76,12 @@ class PreviewSnapshotCache {
     List<String> directories = const [],
   }) {
     if (_maxBytes == 0) return _pendingWrite;
-    final directory = _directoryPath;
     final key = _scopeKey(scope);
     // Keep writes ordered so an older scan cannot replace a newer snapshot.
     return _pendingWrite = _pendingWrite.then((_) async {
       // A newly selected limit also applies to scans already waiting to save.
       if (_maxBytes == 0) return;
+      final directory = await _resolveDirectoryPath();
       await compute(_writeSnapshot, (
         directory: directory,
         scope: key,
@@ -90,13 +94,13 @@ class PreviewSnapshotCache {
 
   Future<void> patch(String scope, List<DetectionItem> updates) {
     if (updates.isEmpty || _maxBytes == 0) return _pendingWrite;
-    final directory = _directoryPath;
     final key = _scopeKey(scope);
     final copiedUpdates = List<DetectionItem>.of(updates);
     // Keep patches in the same queue as full writes so persisted operations
     // are applied in call order.
     return _pendingWrite = _pendingWrite.then((_) async {
       if (_maxBytes == 0) return;
+      final directory = await _resolveDirectoryPath();
       await compute(_patchSnapshot, (
         directory: directory,
         scope: key,
@@ -111,10 +115,10 @@ class PreviewSnapshotCache {
     if (_limitApplied && bytes == _maxBytes) return _pendingWrite;
     _limitApplied = true;
     _maxBytes = bytes;
-    final directory = _directoryPath;
-    return _pendingWrite = _pendingWrite.then(
-      (_) => compute(_trimSnapshots, (directory, _maxBytes)),
-    );
+    return _pendingWrite = _pendingWrite.then((_) async {
+      final directory = await _resolveDirectoryPath();
+      await compute(_trimSnapshots, (directory, _maxBytes));
+    });
   }
 
   Future<void> flush() => _pendingWrite;
