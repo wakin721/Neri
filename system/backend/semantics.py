@@ -1,5 +1,8 @@
 """Shared backend label semantics."""
 
+# Human batch decisions are eligible for explicit history import only.
+BATCH_REVIEW_SOURCES = ("cluster_review", "similar_review")
+
 UNKNOWN_SPECIES = frozenset({
     "",
     "空",

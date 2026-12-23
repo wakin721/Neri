@@ -20,6 +20,7 @@ import numpy as np
 from . import dinov3_learning as learning, tgef_adaptation, video_learning
 from .annotation_review import review_issue
 from .box_restore import whole_image_state
+from .semantics import BATCH_REVIEW_SOURCES
 from system.dinov3.context import camera_id_for_path
 from system.dinov3.observation_support import _box_bbox, make_dinov3_observation_id
 from system.dinov3.runtime import load_manifest_encoder, read_manifest
@@ -157,7 +158,7 @@ def _image_targets(path, data, validated):
         name = str(box.get('物种') or box.get('species') or '').strip()
         source = box.get('label_source')
         status = str(box.get('feedback_status') or '').casefold()
-        if status == 'confirmed' and source in ('box_annotation','cluster_review'):
+        if status == 'confirmed' and (source == 'box_annotation' or source in BATCH_REVIEW_SOURCES):
             if box.get('false_positive_protected') and box.get('learning_eligible') is False:
                 # Restoring a mistakenly emptied box can reinstate an AI guess.
                 continue

@@ -308,6 +308,51 @@ def _run_protected_job(folder, monkeypatch, *, cached=None):
     return manager.get_job(created.id)
 
 
+def test_keep_feedback_is_protected_without_confirming_the_species(tmp_path, monkeypatch):
+    from PIL import Image
+    from system.backend.main import app
+    from system.backend.manual_annotations import ManualAnnotationConflict, manual_records
+    from system.detection_db import get_detection
+    from system.dinov3.observation_support import make_dinov3_observation_id
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "feedback"))
+    monkeypatch.setenv("NERI_TRAINING_STATE_DIR", str(tmp_path / "training"))
+    camera = tmp_path / "camera"
+    camera.mkdir()
+    path = camera / "kept.jpg"
+    Image.new("RGB", (80, 80), "green").save(path)
+    bbox = [5, 5, 23, 23]
+    oid = make_dinov3_observation_id(path, 0, bbox)
+    auto = {"物种名称": "Unknown", "物种数量": "1", "最低置信度": "0.35",
+            "检测框": [{"边界框": bbox, "物种": "Unknown", "置信度": 0.35,
+                       "accepted": False, "observation_id": oid, "feedback_status": "unverified"}]}
+    db = get_db_path(str(camera))
+    upsert_media_batch(db, [(path.stem, path.name, auto)], [(path.name, False)])
+    assert not inspect_manual_annotations(str(camera))["has_manual_annotations"]
+    client = TestClient(app)
+    response = client.post("/api/dino/feedback/box", json={
+        "input_path": str(camera), "file_path": str(path),
+        "observation_id": oid, "action": "keep", "feedback_operation_id": "test-keep",
+    })
+    assert response.status_code == 200, response.text
+    kept = get_detection(db, path.stem)
+    assert kept["检测框"][0]["false_positive_protected"] is True
+    assert not is_whole_file_manual_record(kept, False)
+    summary = client.post("/api/jobs/preflight", json={"input_dir": str(camera)}).json()
+    assert summary["partial_box_manual_count"] == summary["manual_annotated_count"] == 1
+    assert summary["validated_count"] == 0
+    assert manual_records([path])[path] == (kept, False)
+    result = _run_protected_job(camera, monkeypatch)
+    assert result.state == svc.JobState.COMPLETED and result.processed == 1
+    assert not result.results[0].validated
+    with pytest.raises(ManualAnnotationConflict):
+        svc._save_detection_data_batch([(path, auto)], camera, protect_manual=True)
+    assert get_detection(db, path.stem) == kept
+    # Explicit overwrite still permits redetection.
+    svc._save_detection_data_batch([(path, auto)], camera, protect_manual=False)
+    assert get_detection(db, path.stem) == auto
+
+
 @pytest.mark.parametrize("with_canonical", [False, True])
 def test_preflight_and_job_protect_legacy_database_without_double_counting(
     tmp_path, monkeypatch, with_canonical,

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 from system.dinov3.observation_support import _box_bbox
+from .semantics import BATCH_REVIEW_SOURCES
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,7 @@ def select_video_boxes(path, data, *, include_clusters=False):
         if not isinstance(box, dict) or box.get('feedback_status') != 'confirmed':
             continue
         source = box.get('label_source')
-        if source == 'cluster_review':
+        if source in BATCH_REVIEW_SOURCES:
             if not include_clusters:
                 continue
         elif source != 'box_annotation' or box.get('learning_eligible') is False:
@@ -163,11 +164,11 @@ def stage_review(model_path, root, path, detection, target, action, operation):
                 "SELECT observation,data FROM samples WHERE model=? AND json_extract(data,'$.file_path')=?",
                 (key, str(path))).fetchall()
             existing = {row['observation']: json.loads(row['data']) for row in previous}
-            # A previously imported cluster can contribute, but an unrelated
-            # unimported cluster must not be enrolled by editing another box.
+            # An edit must not enroll unrelated bulk labels. Only a previous
+            # history import can make a batch-reviewed track eligible here.
             boxes = [box for box in detection.get('检测框', []) if isinstance(box, dict)
                      and _track(box) == track and box.get('observation_id')
-                     and (box.get('label_source') != 'cluster_review'
+                     and (box.get('label_source') not in BATCH_REVIEW_SOURCES
                           or box['observation_id'] in existing)]
             subset = dict(detection, 检测框=boxes)
             selected = {box['observation_id']: box for _, box in
@@ -178,7 +179,7 @@ def stage_review(model_path, root, path, detection, target, action, operation):
                         dict(observation_id=obs, 边界框=data['bbox'], 物种=data['species']),
                         'unverified', operation, connection=conn)
             for obs, box in selected.items():
-                if box.get('label_source') == 'cluster_review':
+                if box.get('label_source') in BATCH_REVIEW_SOURCES:
                     # Only previously imported observations are present here.
                     # Reinstate one if it becomes a representative again.
                     if existing[obs].get('species'):

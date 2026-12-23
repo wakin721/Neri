@@ -49,7 +49,8 @@ def is_manually_annotated_record(
     for box in boxes:
         if not isinstance(box, Mapping):
             continue
-        if box.get("label_source") == "image_annotation":
+        # "Keep" protects a detection without confirming the predicted species.
+        if box.get("false_positive_protected") is True or box.get("label_source") == "image_annotation":
             return True
         feedback = str(box.get("feedback_status") or "").strip().casefold()
         if feedback not in {"", "unverified"}:

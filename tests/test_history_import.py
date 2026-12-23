@@ -109,10 +109,11 @@ def run(api,preview,groups=None):
     return wait(api,api('import',job_id=preview['job_id'],groups=ids))
 
 
-def test_scope_dedup_repeated_import_and_adaptation(api,manifest,tmp_path,encoder):
+@pytest.mark.parametrize("batch_source", ["cluster_review", "similar_review"])
+def test_scope_dedup_repeated_import_and_adaptation(api,manifest,tmp_path,encoder,batch_source):
     root=tmp_path/'surveys'
     cam=root/'甲区'/'01'
-    put(cam,'one.png',22,{'检测框':[box('乙','cluster_review',learning_eligible=False),
+    put(cam,'one.png',22,{'检测框':[box('乙',batch_source,learning_eligible=False),
                                      box('未确认',feedback_status='automatic')]})
     put(cam,'duplicate.png',22,{'检测框':[box('乙')]})
     put(cam,'different.png',27,{'检测框':[box('丙')]})
@@ -267,8 +268,9 @@ def test_newer_label_is_protected_and_unreadable_image_skipped(api,manifest,tmp_
     assert learning.learning_status(manifest)['learned_species_counts']=={'丁':1,'丙':1}
 
 
+@pytest.mark.parametrize("batch_source", ["cluster_review", "similar_review"])
 def test_video_scan_metadata_clusters_exclusions_and_modes(
-        api,manifest,tmp_path,encoder,monkeypatch):
+        api,manifest,tmp_path,encoder,monkeypatch,batch_source):
     cam=tmp_path/'video_area'/'01'
     frames=[30,90,150,210,240]
     boxes=[
@@ -277,7 +279,7 @@ def test_video_scan_metadata_clusters_exclusions_and_modes(
         box('甲',track_id='track-a',frame_index=2,observation_id='v:a:2'),
         box('甲',track_id='track-a',frame_index=3,observation_id='v:a:3'),
         box('甲',track_id='track-a',frame_index=4,observation_id='v:a:4'),
-        box('乙','cluster_review',learning_eligible=False,track_id='track-b',
+        box('乙',batch_source,learning_eligible=False,track_id='track-b',
             frame_index=1,observation_id='v:b:1'),
         box('丙',feedback_status='automatic',track_id='track-auto',frame_index=1),
         box('空',track_id='track-empty',frame_index=1),
@@ -288,13 +290,15 @@ def test_video_scan_metadata_clusters_exclusions_and_modes(
             track_id='track-protected',frame_index=1),
         box('丙','image_annotation',feedback_status='image_label',learning_eligible=False,
             track_id='track-projected',frame_index=1),
-        box('空','cluster_review',learning_eligible=False,
+        box('空',batch_source,learning_eligible=False,
             track_id='track-cluster-empty',frame_index=1),
         box('甲',track_id='track-invalid',frame_index=1,边界框=[8,8,4,4]),
     ]
     tracked=put_video(cam,'tracked.avi',frames,{
         'video_mode':'all','classification_scope':'video_track',
         '物种名称':'丙','物种数量':'1','最低置信度':'人工校验','检测框':boxes})
+    auto = video_learning.select_video_boxes(tracked, {'video_mode': 'all', '检测框': boxes})
+    assert {b['track_id'] for _,b in auto} == {'track-a'}
     put_video(cam,'summary.avi',[70,70],{
         'video_mode':'fast','最低置信度':'人工校验','物种名称':'丁','物种数量':'1',
         '检测框':[{'物种':'丁','边界框':[4,3,40,35],'track_id':'summary',

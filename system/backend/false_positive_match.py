@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 import numpy as np
 from PIL import Image
-from .semantics import FALSE_POSITIVE_UNKNOWN as _UNKNOWN_SPECIES
+from .semantics import BATCH_REVIEW_SOURCES, FALSE_POSITIVE_UNKNOWN as _UNKNOWN_SPECIES
 
 
 _BOX_LIST_KEYS = ("检测框", "detections", "boxes", "objects")
@@ -103,7 +103,7 @@ _HUMAN_FEEDBACK = {"confirmed", "image_label"}
 _HUMAN_SOURCES = {
     "box_annotation",
     "image_annotation",
-    "cluster_review",
+    *BATCH_REVIEW_SOURCES,
     "manual",
     "human",
 }
@@ -340,7 +340,7 @@ def _manual_positive_box(record: Mapping[str, Any], box: Mapping[str, Any]) -> b
     if source == "box_annotation":
         return status == "confirmed"
     if source in _HUMAN_SOURCES:
-        return status in _HUMAN_FEEDBACK or source in {"cluster_review", "manual", "human"}
+        return status in _HUMAN_FEEDBACK or source in BATCH_REVIEW_SOURCES or source in {"manual", "human"}
     return status in _HUMAN_FEEDBACK and source not in {"auto", "automatic", "model"}
 
 
