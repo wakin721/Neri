@@ -258,8 +258,9 @@ class _DetectionOverlayState extends State<_DetectionOverlay> {
       // real pointer release should persist a new rectangle.
       child: Listener(
         onPointerDown: (event) {
-          if (event.buttons == kPrimaryButton)
+          if (event.buttons == kPrimaryButton) {
             _primaryPointer ??= event.pointer;
+          }
         },
         onPointerUp: (event) {
           if (_primaryPointer != event.pointer) return;

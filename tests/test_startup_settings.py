@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 
 
 def test_startup_settings_skip_gpu_probe_but_full_settings_remain_compatible(monkeypatch, tmp_path):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
 
     monkeypatch.setattr(core.settings_manager, "load_settings", lambda: {})
     monkeypatch.setattr(core.settings_manager, "load_quick_mark_species", lambda: {})

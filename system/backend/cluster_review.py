@@ -168,12 +168,12 @@ def _model_fingerprints(payload: Mapping[str, Any]) -> set[str]:
 
 
 def _load_model(model_path: Any) -> _ModelInfo:
-    from . import services
+    from . import job_manager
 
     raw_path = Path(str(model_path or "")).expanduser()
     resolved = raw_path.resolve() if raw_path.is_file() else None
     if resolved is None:
-        resolved = services._resolve_classification_model_path(str(model_path or ""))
+        resolved = job_manager._resolve_classification_model_path(str(model_path or ""))
     if resolved is None or not Path(resolved).is_file():
         raise FileNotFoundError(f"分类模型文件不存在: {model_path}")
     resolved = Path(resolved).expanduser().resolve()
@@ -456,14 +456,14 @@ def _commit_standalone(
 def _saved_items(
     notifications: list[tuple[Path, Mapping[str, Any], int | None]],
 ):
-    from . import services
+    from . import job_manager
 
     items = []
     for path, data, validated in notifications:
-        item = services._build_fast_metadata_item(path)
+        item = job_manager._build_fast_metadata_item(path)
         if validated is not None:
             item = item.model_copy(update={"validated": bool(validated)})
-        items.append(services._apply_detection_data(item, dict(data)))
+        items.append(job_manager._apply_detection_data(item, dict(data)))
     return items
 
 
@@ -491,8 +491,6 @@ def _duplicate_operation(conn: sqlite3.Connection, operation_id: str) -> bool:
 
 def apply_cluster_review(request: Any) -> dict[str, Any]:
     """Label selected rejected boxes in one cluster and journal the whole batch."""
-    from . import services
-
     operation_id = _operation_id(getattr(request, "feedback_operation_id", None))
     label = _normalize_label(getattr(request, "species_name", None))
     cluster_id = str(getattr(request, "cluster_id", "") or "").strip()
@@ -724,7 +722,7 @@ def apply_cluster_review(request: Any) -> dict[str, Any]:
 
 
 def _model_matches_request(model_request: Any, stored_identity: str) -> bool:
-    from . import services
+    from . import job_manager
 
     text = str(model_request or "").strip()
     if not text:
@@ -734,7 +732,7 @@ def _model_matches_request(model_request: Any, stored_identity: str) -> bool:
     if raw_path.is_file():
         candidates.add(_path_identity(raw_path))
     else:
-        resolved = services._resolve_classification_model_path(text)
+        resolved = job_manager._resolve_classification_model_path(text)
         if resolved is not None:
             candidates.add(_path_identity(resolved))
     return stored_identity in candidates

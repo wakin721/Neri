@@ -20,6 +20,7 @@ from system.dinov3.observation_support import (
     is_dinov3_observation_id,
     parse_dinov3_observation_id,
 )
+from .semantics import UNKNOWN_SPECIES as _UNKNOWN_SPECIES
 
 
 EMPTY_ORIGINAL_KEY = "empty_feedback_original"
@@ -27,19 +28,6 @@ EMPTY_REVIEW_VERSION_KEY = "empty_review_version"
 EMPTY_REVIEW_VERSION = 2
 SNAPSHOT_VERSION = 1
 
-_UNKNOWN_SPECIES = {
-    "",
-    "空",
-    "empty",
-    "unknown",
-    "unknow",
-    "未知",
-    "未知物种",
-    "待确认",
-    "待核实",
-    "无",
-    "拒识/unknown",
-}
 _EXPLICIT_EMPTY_SPECIES = {"空", "empty", "无"}
 _SIGNATURE_IGNORED = {
     "物种",

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .vectors import normalize_rows as _normalize
+
 
 _ERF_IMPL = None
 
@@ -61,12 +63,6 @@ def _linear(values, weight, bias):
     flat = x.reshape(-1, shape[-1])
     projected = (flat @ weight.T + bias).astype(np.float32, copy=False)
     return projected.reshape(shape[:-1] + (weight.shape[0],))
-
-
-def _normalize(values, eps=1e-12):
-    x = np.asarray(values, dtype=np.float32)
-    norm = np.linalg.norm(x, axis=-1, keepdims=True)
-    return (x / np.maximum(norm, np.float32(eps))).astype(np.float32, copy=False)
 
 
 def _load_arrays(source, label, required):

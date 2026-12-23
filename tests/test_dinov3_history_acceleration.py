@@ -270,7 +270,7 @@ def test_cuda_preserves_classification_tracks_and_both_gates(cuda_torch, recipe)
 
 def test_batch_log_captures_sequence_backend_and_timing(tmp_path):
     import logging
-    from system.backend.services_legacy import _start_batch_log_session
+    from system.backend.job_manager import _start_batch_log_session
 
     session = _start_batch_log_session("sequence-test", log_dir=tmp_path)
     assert session is not None

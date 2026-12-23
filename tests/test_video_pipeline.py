@@ -1,3 +1,4 @@
+from system.backend import job_manager
 from contextlib import closing
 from pathlib import Path
 import sys
@@ -57,7 +58,7 @@ def test_decoded_frames_keep_indices_colors_and_skip_jpeg_round_trip(video, monk
 
 
 def test_single_video_uses_multiple_frames_per_inference_and_preserves_results(video, monkeypatch):
-    legacy = services._legacy
+    legacy = job_manager
     batches = []
     saved = []
 
@@ -90,7 +91,7 @@ def test_single_video_uses_multiple_frames_per_inference_and_preserves_results(v
 
 
 def test_interleaved_videos_keep_their_own_frame_results(tmp_path, monkeypatch):
-    legacy = services._legacy
+    legacy = job_manager
     first_emitted = threading.Event()
     second_emitted = threading.Event()
     paths = [tmp_path / "first.avi", tmp_path / "second.avi"]
@@ -129,7 +130,7 @@ def test_interleaved_videos_keep_their_own_frame_results(tmp_path, monkeypatch):
 
 
 def test_classification_only_full_video_streams_frames_with_stride(video, monkeypatch):
-    legacy = services._legacy
+    legacy = job_manager
     batches = []
 
     def detect(paths, **kwargs):
@@ -151,7 +152,7 @@ def test_classification_only_full_video_streams_frames_with_stride(video, monkey
 
 
 def test_frame_preprocessing_uses_original_pixels_and_rgb_order():
-    from system.image_processor_legacy import ImageProcessor
+    from system.dino.image_processor import ImageProcessor
 
     processor = ImageProcessor.__new__(ImageProcessor)
     bgr = np.full((8, 8, 3), [12, 90, 200], np.uint8)
@@ -308,7 +309,7 @@ def test_preprocessing_failure_reaches_consumer_and_stops_decoder(monkeypatch):
 
 
 def test_one_broken_video_does_not_hide_other_results(video, tmp_path, monkeypatch):
-    legacy = services._legacy
+    legacy = job_manager
     broken = tmp_path / "broken.avi"
     broken.write_bytes(b"not a video")
     detector = SimpleNamespace(
@@ -328,19 +329,19 @@ def test_one_broken_video_does_not_hide_other_results(video, tmp_path, monkeypat
 
 @pytest.mark.parametrize("cores,count,expected", [(1, 20, 1), (4, 20, 2), (16, 20, 8), (16, 2, 2)])
 def test_automatic_decoding_concurrency(cores, count, expected, monkeypatch):
-    monkeypatch.setattr(services._legacy.os, "cpu_count", lambda: cores)
-    assert services._legacy._fast_video_sample_worker_count(count) == expected
+    monkeypatch.setattr(job_manager.os, "cpu_count", lambda: cores)
+    assert job_manager._fast_video_sample_worker_count(count) == expected
 
 
 def test_legacy_thread_choice_is_accepted_but_not_persisted_or_used(monkeypatch):
-    monkeypatch.setattr(services._legacy, "detect_gpu_available", lambda: False)
+    monkeypatch.setattr(job_manager, "detect_gpu_available", lambda: False)
     request = CreateJobRequest(input_dir="media", options=ProcessingOptions(
         thread_count=8, batch_size=16, use_fp16=True, enable_detection=True, model_path="model.pt",
     ))
-    effective = services._legacy._effective_processing_request(request)
+    effective = job_manager._effective_processing_request(request)
     assert effective.options.batch_size == 1 and not effective.options.use_fp16
     assert "thread_count" not in effective.model_dump()["options"]
-    assert services._legacy._tracked_video_worker_count(10) == 1
+    assert job_manager._tracked_video_worker_count(10) == 1
 
 
 def test_fast_frame_budget_keeps_anchors_and_unique_indices():
@@ -354,7 +355,7 @@ def test_fast_frame_budget_keeps_anchors_and_unique_indices():
 
 @pytest.mark.parametrize("modern", [True, False])
 def test_full_video_tracker_uses_supported_profile_and_resets_per_clip(video, tmp_path, monkeypatch, modern):
-    from system import image_processor_legacy
+    from system.dino import image_processor as image_processor_module
     from system.detection_db import get_db_path, get_detection
 
     monkeypatch.chdir(tmp_path)
@@ -375,8 +376,8 @@ def test_full_video_tracker_uses_supported_profile_and_resets_per_clip(video, tm
         DEFAULT_CFG_DICT={"quantize": None} if modern else {"half": False},
     ))
     monkeypatch.setitem(sys.modules, "ultralytics.trackers.track", SimpleNamespace(TRACKER_MAP=trackers))
-    monkeypatch.setattr(image_processor_legacy, "_runtime_logs_dir", lambda *_: str(tmp_path))
-    processor = image_processor_legacy.ImageProcessor.__new__(image_processor_legacy.ImageProcessor)
+    monkeypatch.setattr(image_processor_module, "_runtime_logs_dir", lambda *_: str(tmp_path))
+    processor = image_processor_module.ImageProcessor.__new__(image_processor_module.ImageProcessor)
     processor._determine_device = lambda _fp16: ("cuda", True)
     calls = []
 

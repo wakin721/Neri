@@ -1,5 +1,6 @@
 """Neri1.1 box explanations, crop examples, and local feedback persistence."""
 from __future__ import annotations
+from system.backend import job_manager
 
 from copy import deepcopy
 from dataclasses import dataclass
@@ -12,8 +13,8 @@ import numpy as np
 import pytest
 from threadpoolctl import threadpool_limits
 
-from system.backend import services
-from system.backend.models_legacy import DetectionItem
+from system.backend import services, validation_service
+from system.backend.models import DetectionItem
 from system.detection_db import get_detection, init_db, upsert_detections_bulk
 from system.dinov3.observation_support import (
     apply_dinov3_box_feedback,
@@ -206,7 +207,7 @@ def test_detection_normalization_synthesizes_ids_only_for_dinov3_boxes(tmp_path)
         "sequence_completed": True,
     }
     item = DetectionItem(filename=image.name, path=str(image), file_type="image")
-    applied = services._apply_detection_data(item, data)
+    applied = job_manager._apply_detection_data(item, data)
     box = applied.detection_boxes[0]
     assert is_dinov3_observation_id(box["observation_id"])
     assert box["predicted_species"] == "A"
@@ -218,7 +219,7 @@ def test_detection_normalization_synthesizes_ids_only_for_dinov3_boxes(tmp_path)
     plain_data = {
         "检测框": [{"物种": "A", "边界框": [1, 1, 10, 10], "候选项": []}],
     }
-    plain_item = services._apply_detection_data(
+    plain_item = job_manager._apply_detection_data(
         DetectionItem(filename=image.name, path=str(image), file_type="image"),
         plain_data,
     )
@@ -294,7 +295,7 @@ def test_finalize_photo_job_attaches_deterministic_observation_ids(tmp_path):
     ref = context.ref(image, data, 0)
     vector, _ = context.explicit_features(ref)
     np.testing.assert_allclose(vector, np.ones(768) / np.sqrt(768), atol=1e-5)
-    assert "fp_features" not in services._apply_detection_data(item, data).detection_data
+    assert "fp_features" not in job_manager._apply_detection_data(item, data).detection_data
     moved = {**data, "检测框": [dict(box, 边界框=[11, 22, 66, 77])]}
     context = _MatchContext({image: moved})
     assert context.explicit_features(context.ref(image, moved, 0))[0] is None
@@ -1357,7 +1358,7 @@ def test_failed_empty_feedback_save_does_not_enqueue(
     def fail_save(*args, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(services, "_persist_validation_update", fail_save)
+    monkeypatch.setattr(validation_service, "_persist_validation_update", fail_save)
     with pytest.raises(OSError, match="disk full"):
         apply_dinov3_box_feedback(_feedback_request(deployed, source, ids[0], "empty"))
     assert contribution_queue.status()["stats"]["pending"] == 0

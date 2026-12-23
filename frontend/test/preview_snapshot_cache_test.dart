@@ -453,10 +453,11 @@ void main() {
             jsonDecode(await file.readAsString()) as Map<String, dynamic>;
         if (invalid == 'version') data['version'] = 999;
         if (invalid == 'scope') data['scope'] = '/another-camera';
-        if (invalid == 'item')
+        if (invalid == 'item') {
           data['items'] = [
             {'width': 'bad'},
           ];
+        }
         await file.writeAsString(
           invalid == 'malformed' ? '{invalid' : jsonEncode(data),
         );

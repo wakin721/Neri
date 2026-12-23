@@ -65,7 +65,7 @@ def test_numerical_adapter_matches_real_photo_finalization(tmp_path):
     """Verify the adapter against the application's actual caller, not a copy."""
     import hashlib
     from types import SimpleNamespace
-    from system.backend.models_legacy import DetectionItem
+    from system.backend.models import DetectionItem
     from system.dinov3.classifier import DinoV3Prediction
     from system.dinov3.context import camera_id_for_path
     from system.dinov3.processor import DinoV3CropCollector, DinoV3CropRecord, finalize_photo_job

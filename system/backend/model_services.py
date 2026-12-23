@@ -1,7 +1,7 @@
 """Backend model discovery and class lists for YOLO and DINO manifests."""
 from __future__ import annotations
 
-import json
+from functools import lru_cache
 from pathlib import Path
 
 from system.model_sync.layout import get_model_layout
@@ -49,24 +49,32 @@ def list_available_classification_models() -> list[ModelInfo]:
 
 
 def _read_classification_manifest(path: Path) -> dict[str, object] | None:
-    if not path.name.endswith(".neri.json"):
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"模型 manifest 无法读取: {exc}") from exc
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("backend") != "dinov3":
-        return None
-    try:
-        from system.dinov3.runtime import read_manifest
+    from .model_manifests import read_classification_manifest
 
-        return read_manifest(path)
-    except ValueError as exc:
-        raise ValueError(f"DINOv3联合模型无效: {exc}") from exc
-    except (FileNotFoundError, OSError) as exc:
-        raise ValueError(f"DINOv3联合模型无效: {exc}") from exc
+    return read_classification_manifest(path, strict_read=True)
+
+
+@lru_cache(maxsize=8)
+def _cached_model_classes(resolved_model_path: str) -> tuple[ModelClassInfo, ...]:
+    from .job_manager import _detector_model_names, _load_detector
+
+    detector = _load_detector(resolved_model_path)
+    names = _detector_model_names(detector)
+    translation_dict = getattr(detector, "translation_dict", {}) or {}
+    class_infos: list[ModelClassInfo] = []
+    for class_id, raw_name in sorted(names.items()):
+        translated_name = str(translation_dict.get(raw_name, raw_name))
+        display_name = (
+            translated_name
+            if translated_name == raw_name
+            else f"{translated_name} ({raw_name})"
+        )
+        class_infos.append(ModelClassInfo(
+            id=class_id,
+            name=raw_name,
+            display_name=display_name,
+        ))
+    return tuple(class_infos)
 
 
 def _load_dinov3_model_classes(
@@ -91,9 +99,9 @@ def _load_dinov3_model_classes(
 
 def list_model_classes(model_path: str | None) -> list[ModelClassInfo]:
     """Expose classes for versioned DINO manifests or YOLO model files."""
-    from . import services
+    from . import job_manager
 
-    resolved_model_path = services._resolve_model_path(model_path)
+    resolved_model_path = job_manager._resolve_model_path(model_path)
     if not resolved_model_path.exists() or not resolved_model_path.is_file():
         raise FileNotFoundError(f"模型文件不存在: {resolved_model_path}")
 
@@ -116,7 +124,7 @@ def list_model_classes(model_path: str | None) -> list[ModelClassInfo]:
             )
         ]
 
-    missing = services.missing_yolo_dependencies()
+    missing = job_manager.missing_yolo_dependencies()
     if missing:
         raise RuntimeError(f"缺少 YOLO 处理依赖: {', '.join(missing)}")
-    return list(services._cached_model_classes(str(resolved_model_path)))
+    return list(_cached_model_classes(str(resolved_model_path)))

@@ -1,4 +1,6 @@
 from __future__ import annotations
+from system.backend import job_manager
+from system.backend import validation_service
 
 import hashlib
 import json
@@ -85,11 +87,11 @@ def test_tgef_catalog_and_full_video_validation_allow_existing_and_new_models(tm
     manifest.write_text(json.dumps(payload), encoding="utf-8")
     model, = discover_models(layout, "cls")
     assert model.supports_video_all and model.supports_video_fast
-    services._validate_dino_job_options("larch.pt", str(manifest), "all")
+    job_manager._validate_dino_job_options("larch.pt", str(manifest), "all")
     with pytest.raises(ValueError, match="LiteRT"):
-        services._validate_dino_job_options("larch.tflite", str(manifest), "all")
+        job_manager._validate_dino_job_options("larch.tflite", str(manifest), "all")
     with pytest.raises(ValueError, match="探测模型"):
-        services._validate_dino_job_options(None, str(manifest), "all")
+        job_manager._validate_dino_job_options(None, str(manifest), "all")
     assert json.loads(manifest.read_text(encoding="utf-8")) == payload
 
 
@@ -101,7 +103,7 @@ def test_other_frozen_heads_do_not_inherit_tgef_video_support(tmp_path):
     model, = discover_models(layout, "cls")
     assert not model.supports_video_all
     with pytest.raises(ValueError, match="快速识别"):
-        services._validate_dino_job_options("larch.pt", str(manifest), "all")
+        job_manager._validate_dino_job_options("larch.pt", str(manifest), "all")
 
 
 def test_old_dinov3_manifest_is_hidden_from_catalog(tmp_path):
@@ -125,7 +127,7 @@ def test_old_dinov3_manifest_is_hidden_from_catalog(tmp_path):
 
 def test_catalog_propagates_local_learning_mode_for_candidate_tgef_and_partzoom(tmp_path):
     from system.backend import models as active_models
-    from system.backend import models_legacy
+    from system.backend import models
 
     layout = get_model_layout(tmp_path)
     tgef_manifest, _, _, tgef_payload = _make_fake_dinov3_assets(layout.cls_user)
@@ -167,7 +169,7 @@ def test_catalog_propagates_local_learning_mode_for_candidate_tgef_and_partzoom(
         assert info.local_learning_mode == "candidate_memory_v1"
         assert info.model_dump()["local_learning_mode"] == "candidate_memory_v1"
 
-    assert models_legacy.ModelInfo(
+    assert models.ModelInfo(
         name="legacy",
         path="legacy.neri.json",
         local_learning_mode="candidate_memory_v1",
@@ -365,15 +367,15 @@ def test_services_validate_dinov3_job_options(tmp_path):
 
     # Requires detector
     with pytest.raises(ValueError, match="Neri1.1 分类模型必须同时选择探测模型。"):
-        services._validate_dino_job_options(None, str(manifest), "fast")
+        job_manager._validate_dino_job_options(None, str(manifest), "fast")
 
     # Rejects video_mode == 'all' with message recommending fast or skip
     with pytest.raises(ValueError, match="Neri1.1 暂不支持完整视频追踪，请使用快速识别或跳过视频。"):
-        services._validate_dino_job_options("detector.pt", str(manifest), "all")
+        job_manager._validate_dino_job_options("detector.pt", str(manifest), "all")
 
     # Allows 'fast' and 'skip' during job options validation
-    services._validate_dino_job_options("detector.pt", str(manifest), "fast")
-    services._validate_dino_job_options("detector.pt", str(manifest), "skip")
+    job_manager._validate_dino_job_options("detector.pt", str(manifest), "fast")
+    job_manager._validate_dino_job_options("detector.pt", str(manifest), "skip")
 
 
 def test_services_load_detector_attaches_dinov3_runtime(tmp_path, monkeypatch):
@@ -414,7 +416,7 @@ def test_services_load_detector_attaches_dinov3_runtime(tmp_path, monkeypatch):
 
     monkeypatch.setattr(img_proc_mod, "ImageProcessor", MockImageProcessor)
 
-    detector = services._load_detector(str(detect_file), str(manifest))
+    detector = job_manager._load_detector(str(detect_file), str(manifest))
     assert detector.dino_classifier is fake_classifier
     assert detector.dino_registry is None
     assert detector.dino_feedback is None
@@ -432,12 +434,16 @@ def test_neri_marking_saves_annotations_without_opening_v2_feedback(tmp_path, mo
     manifest, _, _, _ = _make_fake_dinov3_assets(tmp_path)
     photo = tmp_path / "animal.jpg"
     Image.new("RGB", (32, 24), "green").save(photo)
-    services._persist_validation_updates([(photo, {"物种名称": "A", "物种数量": "1", "检测框": []}, False)], tmp_path)
+    validation_service._persist_validation_updates([(photo, {"物种名称": "A", "物种数量": "1", "检测框": []}, False)], tmp_path)
     enqueued = []
     monkeypatch.setattr(system.training, "get_queue", lambda: SimpleNamespace(
         enqueue=lambda path, data, **kw: enqueued.append((path, data, kw))))
     if legacy_fallback:
-        monkeypatch.setattr(services, "_learnable_observations_for_file", services._legacy._learnable_observations_for_file)
+        monkeypatch.setattr(
+            validation_service,
+            "_learnable_observations_for_file",
+            validation_service._learnable_observations_for_file,
+        )
     request = ValidationBatchMarkRequest(input_path=str(tmp_path), file_paths=[str(photo)],
         action=action, species_name="B" if action == "update" else None,
         classification_model_path=str(manifest))
@@ -447,10 +453,10 @@ def test_neri_marking_saves_annotations_without_opening_v2_feedback(tmp_path, mo
     # Only an explicit species update supplies a new human image label.
     expected = "B" if action == "update" else "空"
     assert updated[0].species == ([expected] if action == "update" else [])
-    assert services._load_detection_data_for_path(photo, [tmp_path])["物种名称"] == expected
+    assert job_manager._load_detection_data_for_path(photo, [tmp_path])["物种名称"] == expected
     assert len(enqueued) == 1 and enqueued[0][2]["validated"] is True
 
 
 def test_neri_direct_feedback_helpers_do_not_open_v2_state(tmp_path, monkeypatch):
     manifest, _, _, _ = _make_fake_dinov3_assets(tmp_path)
-    assert services._learnable_observations_for_file(str(manifest), tmp_path / "a.jpg") == []
+    assert validation_service._learnable_observations_for_file(str(manifest), tmp_path / "a.jpg") == []

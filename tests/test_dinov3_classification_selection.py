@@ -159,7 +159,7 @@ def _stub_settings_dependencies(monkeypatch, core, models, settings):
 
 
 def test_settings_response_migrates_both_selection_fields(tmp_path, monkeypatch):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
 
     component_root, legacy, _user, _partzoom, tgef, models = _classification_models(
         tmp_path
@@ -185,7 +185,7 @@ def test_settings_response_migrates_both_selection_fields(tmp_path, monkeypatch)
 def test_settings_response_preserves_manual_choice_and_explicit_disable(
     tmp_path, monkeypatch
 ):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
 
     component_root, _legacy, user, _partzoom, _tgef, models = _classification_models(
         tmp_path
@@ -220,7 +220,7 @@ def test_settings_response_preserves_manual_choice_and_explicit_disable(
 def test_settings_response_uses_installed_component_when_no_choice_saved(
     tmp_path, monkeypatch
 ):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
 
     component_root, _legacy, _user, _partzoom, tgef, models = _classification_models(
         tmp_path
@@ -238,7 +238,7 @@ def test_settings_response_uses_installed_component_when_no_choice_saved(
 
 
 def test_explicit_preview_selection_survives_refresh_after_default_migrates(tmp_path, monkeypatch):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
     from system.backend.models import SettingsUpdateRequest
 
     component, preview, _, _, tgef, models = _classification_models(tmp_path)

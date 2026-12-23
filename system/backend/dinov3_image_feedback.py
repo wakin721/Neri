@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 
 from system.dinov3.observation_support import is_dinov3_box_mapping, make_dinov3_observation_id
+from .semantics import IMAGE_FEEDBACK_UNKNOWN as _UNKNOWN
 
-_UNKNOWN = {"", "unknown", "unknow", "拒识/unknown", "未知", "未知物种", "待确认", "待核实", "无", "empty"}
 _REASONS = {
     "eligible": "已按人工单物种标注更新检测框，符合数量条件的裁图将自动学习。",
     "count_exceeded": "已更新框上的物种；检测框数超过人工数量，本图不自动学习，请逐框核对。",

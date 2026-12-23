@@ -24,7 +24,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from system.backend.models_legacy import DetectionItem
+from system.backend.models import DetectionItem
 from system.dinov3.context import (
     FastCausalHistoryIndex,
     HistoryConfig,

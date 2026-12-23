@@ -1,3 +1,4 @@
+from system.backend import job_manager
 from types import SimpleNamespace
 
 import pytest
@@ -10,14 +11,14 @@ from system.dinov3.processor import DinoV3CropCollector, finalize_photo_job
 
 @pytest.mark.parametrize("name", ["Neri1.1", "Neri1.2preview", "自定义物种模型"])
 def test_validation_messages_identify_the_selected_model(monkeypatch, name):
-    monkeypatch.setattr(services, "_dino_manifest_payload", lambda _: {
+    monkeypatch.setattr(job_manager, "_dino_manifest_payload", lambda _: {
         "backend": "dinov3", "display_name": name,
     })
     with pytest.raises(ValueError) as error:
-        services._validate_dino_job_options(None, "model.neri.json", "skip")
+        job_manager._validate_dino_job_options(None, "model.neri.json", "skip")
     assert str(error.value) == f"{name} 分类模型必须同时选择探测模型。"
     with pytest.raises(ValueError) as error:
-        services._validate_dino_job_options("detector.pt", "model.neri.json", "all")
+        job_manager._validate_dino_job_options("detector.pt", "model.neri.json", "all")
     assert str(error.value) == f"{name} 暂不支持完整视频追踪，请使用快速识别或跳过视频。"
 
 

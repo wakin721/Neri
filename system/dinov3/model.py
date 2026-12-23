@@ -26,6 +26,8 @@ import zipfile
 
 import numpy as np
 
+from .vectors import unit_float32 as unit
+
 from .balanced_unknown_calibration import fit_unknown_threshold
 from .hierarchical_ridge_head import _metadata_vector, _portable_classes, _sorted_classes, hierarchical_weights
 from .species_feature_cache_ridge_head import SpeciesFeatureCacheRidgeHead
@@ -36,13 +38,6 @@ from .evidence import (
     weighted_top75,
 )
 from .experiment import PRODUCTION_RECIPE, EXPERIMENT_RECIPE, INFERENCE_RECIPES, head_type
-
-
-def unit(x: np.ndarray) -> np.ndarray:
-    """Use the experiment's float32 unit projection, including event means."""
-    x = np.asarray(x, dtype=np.float32)
-    norm = np.linalg.norm(x, axis=-1, keepdims=True)
-    return x / np.maximum(norm, 1e-12)
 
 
 class WithinReferenceUpdater:

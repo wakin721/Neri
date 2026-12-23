@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import json
 import posixpath
 import re
 import urllib.request
 from dataclasses import dataclass
 from typing import Iterator
 
+from server.shared import OpenListError, openlist_call
 from .config import DistributionConfig
 
 
@@ -34,31 +34,10 @@ class OpenListModelStore:
         self.base_root = config.root_path.rstrip("/")
 
     def _call(self, endpoint: str, body: dict):
-        request = urllib.request.Request(
-            self.config.openlist_url.rstrip("/") + "/api/fs/" + endpoint,
-            data=json.dumps(body).encode("utf-8"),
-            headers={
-                "Authorization": self.config.openlist_token,
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                raw = response.read(1024 * 1024 + 1)
-        except OSError as exc:
-            raise StorageError("drive_unavailable") from exc
-        if len(raw) > 1024 * 1024:
-            raise StorageError("drive_response_too_large")
-        try:
-            payload = json.loads(raw)
-        except ValueError as exc:
-            raise StorageError("invalid_drive_response") from exc
-        if not isinstance(payload, dict):
-            raise StorageError("invalid_drive_response")
-        if payload.get("code") != 200:
-            raise StorageError("drive_operation_failed")
-        return payload.get("data")
+            return openlist_call(self.config, endpoint, body)
+        except OpenListError as exc:
+            raise StorageError(str(exc)) from exc
 
     def _safe_path(self, path: str) -> str:
         if not isinstance(path, str) or "\\" in path or "\x00" in path:

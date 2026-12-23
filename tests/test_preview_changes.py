@@ -1,4 +1,6 @@
 """Local refresh must agree with a fresh scan, including old rule removals."""
+from system.backend import export_service
+from system.backend import preview_service
 from contextlib import closing
 import csv
 from pathlib import Path
@@ -8,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from system.backend import preview_changes as delta, services, services_legacy
+from system.backend import preview_changes as delta, services, export_service
 from system.backend.models import ValidationExportRequest
 from system.backend.preview_fast import make_preview_media_items
 from tests.test_false_positive_workflow import BASE, FP, camera, post, seed, select, snapshot
@@ -38,7 +40,7 @@ def mark_empty(camera, index):
 
 
 def test_preview_publishes_saved_detections_before_camera_matching(camera, monkeypatch):
-    from system.backend.main_core_legacy import app
+    from system.backend.main_core import app
     from system.backend import false_positive_match
 
     _, folder, _, rows, db = camera
@@ -139,13 +141,13 @@ def test_delta_is_camera_local_and_clears_previous_matches(camera, preview_clien
     cleared = changes(preview_client, folder, [edited], diff)
     assert set(cleared) == set(diff)
     assert all("false_positive" not in box for row in cleared.values() for box in row["detection_boxes"])
-    complete = make_preview_media_items(services)(str(folder))
+    complete = make_preview_media_items(preview_service)(str(folder))
     assert {Path(x.path): x.model_dump(mode="json") for x in complete if Path(x.path) in diff} == cleared
     post(client, BASE + "revert", dict(classification_model_path=model, feedback_operation_id="restore"))
     # Recreated rules may be assigned a new display number on undo.
     reinstated = changes(preview_client, folder, [edited])
     assert reinstated.keys() == diff.keys()
-    complete = make_preview_media_items(services)(str(folder))
+    complete = make_preview_media_items(preview_service)(str(folder))
     assert {Path(x.path): x.model_dump(mode="json") for x in complete if Path(x.path) in diff} == reinstated
 
 
@@ -178,7 +180,7 @@ def test_export_rechecks_disk_when_delta_is_still_pending(camera, tmp_path):
     client, folder, model, rows, _ = camera
     for i in range(3):
         mark_empty(camera, i)
-    prior = make_preview_media_items(services)(str(folder))
+    prior = make_preview_media_items(preview_service)(str(folder))
     assert any(b.get("false_positive") for x in prior for b in x.detection_boxes)
     post(client, BASE + "revert", dict(classification_model_path=model, feedback_operation_id="empty-2"))
     path = rows[3][0]
@@ -194,7 +196,7 @@ def test_export_rechecks_disk_when_delta_is_still_pending(camera, tmp_path):
 
 def test_export_rejects_concurrent_annotation_write(camera, monkeypatch, tmp_path):
     _, folder, _, _, db = camera
-    original = services_legacy.load_media_indexes
+    original = export_service.load_media_indexes
 
     def interleave(*args, **kwargs):
         result = original(*args, **kwargs)
@@ -202,7 +204,7 @@ def test_export_rejects_concurrent_annotation_write(camera, monkeypatch, tmp_pat
             conn.execute("INSERT OR REPLACE INTO validation VALUES('img0.jpg', 1)")
         return result
 
-    monkeypatch.setattr(services_legacy, "load_media_indexes", interleave)
+    monkeypatch.setattr(export_service, "load_media_indexes", interleave)
     target = tmp_path / "review.csv"
     with pytest.raises(RuntimeError, match="标注发生变化"):
         services.export_validation_data(ValidationExportRequest(

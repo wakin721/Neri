@@ -26,7 +26,7 @@ from fastapi import HTTPException
 def test_create_job_checks_only_selected_model_dependencies(
     tmp_path, monkeypatch, detector, classification, installed, expected
 ):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
     from system.backend.models import CreateJobRequest, ProcessingOptions
 
     detector_path = tmp_path / f"detector{detector}" if detector else None
@@ -82,7 +82,7 @@ def test_create_job_checks_only_selected_model_dependencies(
 
 
 def test_indexing_does_not_require_inference_dependencies(tmp_path, monkeypatch):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
     from system.backend.models import CreateJobRequest
 
     monkeypatch.setattr(core, "missing_yolo_dependencies", lambda: pytest.fail(
@@ -94,7 +94,7 @@ def test_indexing_does_not_require_inference_dependencies(tmp_path, monkeypatch)
 
 
 def test_invalid_joint_manifest_is_not_reported_as_missing_yolo(tmp_path, monkeypatch):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
     from system.backend.models import CreateJobRequest, ProcessingOptions
 
     detector = tmp_path / "detector.tflite"

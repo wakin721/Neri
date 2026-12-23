@@ -1,4 +1,5 @@
 """Bundled species classification remains usable in a torch-free installation."""
+from system.backend import job_manager
 import hashlib
 import importlib.util
 import json
@@ -70,13 +71,13 @@ def test_litert_detector_and_classifier_collect_real_crop_contract_without_torch
     monkeypatch.setattr('system.dinov3.runtime.load_dinov3_model',lambda *args,**kwargs:SimpleNamespace(classifier=classifier))
     original=importlib.util.find_spec
     monkeypatch.setattr(importlib.util,'find_spec',lambda name:None if name=='torch' else original(name))
-    detector=services._load_detector(str(detector_path),str(manifest))
+    detector=job_manager._load_detector(str(detector_path),str(manifest))
     output=detector.detect_batch_species([str(photo)],use_fp16=True)
     assert output[0]['物种名称']=='岩羊'
     records=detector._dinov3_collector.get_all_crops()
     assert len(records)==1 and records[0].image_path==str(photo)
     np.testing.assert_array_equal(records[0].raw_embedding,raw)
-    serialized=services._legacy._serialize_detector_output(detector,output[0])
+    serialized=job_manager._serialize_detector_output(detector,output[0])
     assert serialized['detection_completed']
     assert serialized['检测框'][0]['sequence_pending']
 
@@ -84,7 +85,7 @@ def test_litert_detector_and_classifier_collect_real_crop_contract_without_torch
 @pytest.mark.parametrize('saved', [{},{'selected_classification_model':'builtin'},
     {'selected_classification_model':''},{'selected_classification_model':None}])
 def test_torch_free_settings_default_preserve_selection_and_explicit_disable(monkeypatch,saved):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
     from system.backend.models import ModelInfo
     detect=ModelInfo(name='detector',path='detector',source='bundled',backend='litert')
     classifier=ModelInfo(name='builtin',path='builtin',kind='cls',source='bundled',backend='dinov3',encoder_backend='litert')
@@ -103,7 +104,7 @@ def test_torch_free_settings_default_preserve_selection_and_explicit_disable(mon
 
 
 def test_gpu_classifier_selection_survives_missing_ultralytics_with_litert_detector(monkeypatch):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
     from system.backend.models import ModelInfo
     detect=ModelInfo(name='detector',path='detector',source='bundled',backend='litert')
     cpu=ModelInfo(name='cpu',path='cpu',kind='cls',backend='dinov3',encoder_backend='litert')
@@ -121,7 +122,7 @@ def test_gpu_classifier_selection_survives_missing_ultralytics_with_litert_detec
 
 
 def test_settings_resolve_old_builtin_names_after_display_rename(monkeypatch):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
     from system.backend.models import ModelInfo
     detector=ModelInfo(name='MDV6-yolov10-c·LiteRT',path='/models/detect/bundled/MDV6-yolov10-c.tflite',
         source='bundled',backend='litert')

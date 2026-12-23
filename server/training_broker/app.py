@@ -8,7 +8,6 @@ import os
 import posixpath
 import re
 import secrets
-import sqlite3
 import threading
 import time
 import urllib.error
@@ -22,6 +21,9 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from server.shared import BudgetCounter, OpenListError, openlist_call, write_transaction
+from system.transfer_policy import valid_upload_url
 
 
 class BrokerError(Exception):
@@ -79,17 +81,6 @@ class BrokerConfig:
                    daily_total_bytes=int(os.environ.get('NERI_DAILY_TOTAL_BYTES', 2 * 1024 ** 3)))
 
 
-def valid_upload_url(url):
-    try:
-        p = urllib.parse.urlsplit(url)
-        host = (p.hostname or '').lower()
-        return (p.scheme == 'https' and not p.username and not p.password and p.port in (None, 443)
-                and (host == 'my.microsoftpersonalcontent.com' or host.endswith('.1drv.com')
-                     or host.endswith('.sharepoint.com')))
-    except (TypeError, ValueError):
-        return False
-
-
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -101,23 +92,12 @@ class OpenListDrive:
         self.opener = urllib.request.build_opener(NoRedirect)
 
     def _call(self, endpoint, body, headers=None, missing_ok=False):
-        request = urllib.request.Request(self.config.openlist_url + '/api/fs/' + endpoint,
-            data=json.dumps(body).encode(), headers={'Authorization': self.config.openlist_token,
-            'Content-Type': 'application/json', **(headers or {})}, method='POST')
         try:
-            with self.opener.open(request, timeout=30) as response:
-                raw = response.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
-                raise ValueError()
-            value = json.loads(raw)
-        except (OSError, ValueError):
-            raise BrokerError(502, 'drive_unavailable') from None
-        if value.get('code') != 200:
-            message = str(value.get('message', '')).lower()
-            if missing_ok and ('not found' in message or '不存在' in message):
-                return None
-            raise BrokerError(502, 'drive_operation_failed')
-        return value.get('data')
+            return openlist_call(self.config, endpoint, body, headers=headers,
+                                 missing_ok=missing_ok, opener=self.opener)
+        except OpenListError as exc:
+            reason = 'drive_operation_failed' if str(exc) == 'drive_operation_failed' else 'drive_unavailable'
+            raise BrokerError(502, reason) from None
 
     def mkdir(self, path):
         if self.stat(path) is None:
@@ -154,6 +134,9 @@ class OpenListDrive:
             raise BrokerError(502, 'cancel_failed') from None
 
 
+_BUDGETS = BudgetCounter('budgets', ('key',), 'amount')
+
+
 class Broker:
     def __init__(self, config, drive, clock=time.time):
         self.config, self.drive, self.clock = config, drive, clock
@@ -182,16 +165,8 @@ class Broker:
             config.state_dir.chmod(0o700)
             self.db_path.chmod(0o600)
 
-    @contextmanager
     def db(self):
-        db = sqlite3.connect(self.db_path, timeout=60)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                db.execute('BEGIN IMMEDIATE')
-                yield db
-        finally:
-            db.close()
+        return write_transaction(self.db_path, timeout=60)
 
     @contextmanager
     def operation_lock(self):
@@ -236,11 +211,7 @@ class Broker:
                        (f'd:{day}:total', size, self.config.daily_total_bytes)]
         with self.db() as db:
             for key, amount, limit in limits:
-                row = db.execute('SELECT amount FROM budgets WHERE key=?', (key,)).fetchone()
-                if (row['amount'] if row else 0) + amount > limit:
-                    raise BrokerError(429, 'training_upload_limit')
-            for key, amount, _ in limits:
-                db.execute('INSERT INTO budgets VALUES (?,?) ON CONFLICT(key) DO UPDATE SET amount=amount+excluded.amount', (key, amount))
+                _BUDGETS.reserve(db, (key,), amount, limit, BrokerError(429, 'training_upload_limit'))
             if minute != self._last_budget_prune_minute:
                 db.execute("DELETE FROM budgets WHERE (key LIKE 'm:%' AND CAST(substr(key,3,instr(substr(key,3),':')-1) AS INTEGER)<?) OR (key LIKE 'd:%' AND CAST(substr(key,3,instr(substr(key,3),':')-1) AS INTEGER)<?)", (minute - 2, day - 1))
                 self._last_budget_prune_minute = minute

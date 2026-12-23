@@ -1,5 +1,6 @@
 """Read-only review status reconciliation across preview, feedback, and export."""
 from __future__ import annotations
+from system.backend import preview_service
 
 from contextlib import closing
 from copy import deepcopy
@@ -304,7 +305,7 @@ def test_preview_full_single_and_reload_agree_without_writing_source(tmp_path):
         assert full[path].review_status == status
         single = services.preview_media_item(str(path), str(camera))
         assert single.review_status == status
-        reloaded = services._reload_validation_item(path, camera)
+        reloaded = preview_service._reload_validation_item(path, camera)
         assert reloaded.review_status == status
     assert full[legacy_path].validated is True
 
@@ -375,7 +376,7 @@ def test_feedback_restore_and_undo_keep_review_status_consistent(tmp_path):
     assert "image_annotation" not in restored_item.detection_data
     assert restored_item.detection_data.get("最低置信度") == data.get("最低置信度")
 
-    restored_preview = services._reload_validation_item(source, camera)
+    restored_preview = preview_service._reload_validation_item(source, camera)
     assert restored_preview.review_status == REVIEW_COMPLETE
     # Undo the restore via the feedback journal and confirm the empty state returns.
     from system.dinov3.observation_support import revert_dinov3_feedback_operation
@@ -392,7 +393,7 @@ def test_validation_mark_and_export_share_review_status_and_keep_empty_rules(
     tmp_path, monkeypatch,
 ):
     from system import data_processor
-    from system.backend import services_legacy as legacy
+    from system.backend import export_service as legacy
 
     root = tmp_path / "media"
     camera = root / "camera"

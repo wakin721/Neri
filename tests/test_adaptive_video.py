@@ -1,3 +1,5 @@
+from system.backend import export_service
+from system.backend import job_manager
 from contextlib import closing
 from pathlib import Path
 import threading
@@ -240,7 +242,7 @@ def test_next_video_starts_during_current_inference_with_bounded_scheduling(monk
 
 @pytest.mark.parametrize("ending", ["success", "cancel", "storage_failure"])
 def test_fast_videos_checkpoint_before_slow_video_finishes(ending, tmp_path, monkeypatch):
-    legacy = services._legacy
+    legacy = job_manager
     first_saved, cancelled = threading.Event(), threading.Event()
     paths = [tmp_path / "fast.avi", tmp_path / "slow.avi"]
     saved, callbacks = [], []
@@ -287,7 +289,7 @@ def test_fast_videos_checkpoint_before_slow_video_finishes(ending, tmp_path, mon
 
 
 def test_job_streams_all_videos_with_lazy_metadata_and_ordered_final_results(tmp_path, monkeypatch):
-    legacy = services._legacy
+    legacy = job_manager
     paths = [tmp_path / f"{index}.avi" for index in range(3)]
     for path in paths:
         path.touch()
@@ -300,7 +302,7 @@ def test_job_streams_all_videos_with_lazy_metadata_and_ordered_final_results(tmp
     monkeypatch.setattr(legacy, "_resolve_job_inputs", lambda *args, **kwargs: (tmp_path, paths))
     monkeypatch.setattr(legacy, "load_media_indexes", lambda *args, **kwargs: ({}, {}))
     monkeypatch.setattr(legacy, "_save_detection_data_batch", lambda *args: None)
-    monkeypatch.setattr(legacy, "_export_results", lambda *args: None)
+    monkeypatch.setattr(export_service, "_export_results", lambda *args: None)
     monkeypatch.setattr(legacy, "_fast_video_sample_worker_count", lambda _: 2)
 
     def build(path):

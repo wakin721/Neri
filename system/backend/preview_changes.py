@@ -71,13 +71,13 @@ def _local_paths(root, names):
 
 
 def _camera_changes(directory, changes, previously_marked):
-    from . import services
+    from . import job_manager
     from .false_positive_review import refresh_camera_index
 
     stamps = storage.media_stamps(directory, lambda: None)
     if not changes.issubset(stamps):
         raise ValueError("已修改的媒体文件发生变化，请手动刷新目录")
-    dbs = services._candidate_detection_dbs_for_roots([directory], recursive=False)
+    dbs = job_manager._candidate_detection_dbs_for_roots([directory], recursive=False)
     if not dbs or any(db.parent != directory for db in dbs):
         raise ValueError("找不到本机位标注库，请手动刷新目录")
 
@@ -113,7 +113,7 @@ def _camera_changes(directory, changes, previously_marked):
                 flags[str(path)] = bool(flag)
     else:
         # Preserve the preview reader's precedence for legacy multi-DB folders.
-        data, flags = load_media_indexes(stamps, services._candidate_detection_dbs_for_roots)
+        data, flags = load_media_indexes(stamps, job_manager._candidate_detection_dbs_for_roots)
         records = {path: data[str(path)] for path in stamps if str(path) in data}
     if not changes.issubset(records):
         raise ValueError("未能读取已保存的标注，请手动刷新目录")
@@ -145,24 +145,24 @@ def _camera_changes(directory, changes, previously_marked):
                 if any(isinstance(box, dict) and box.get("false_positive")
                        for box in record.get("检测框") or []))
     for path in sorted(send):
-        item = services._build_fast_metadata_item(path)
-        item = services._apply_validation_state(item, str(path), flags)
+        item = job_manager._build_fast_metadata_item(path)
+        item = job_manager._apply_validation_state(item, str(path), flags)
         record = projected.get(path)
-        yield services._apply_detection_data(item, deepcopy(record)) if record else item
+        yield job_manager._apply_detection_data(item, deepcopy(record)) if record else item
 
 
 def _saved_items(paths):
     """Echo the actual edits immediately, without matching an entire camera."""
-    from . import services
+    from . import job_manager
     from .false_positive import strip_false_positive_markers
 
-    data, flags = load_media_indexes(paths, services._candidate_detection_dbs_for_roots)
+    data, flags = load_media_indexes(paths, job_manager._candidate_detection_dbs_for_roots)
     for path in paths:
         if not path.is_file() or str(path) not in data:
             raise ValueError("未能读取已保存的标注，请手动刷新目录")
-        item = services._build_fast_metadata_item(path)
-        item = services._apply_validation_state(item, str(path), flags)
-        yield services._apply_detection_data(item, strip_false_positive_markers(data[str(path)]))
+        item = job_manager._build_fast_metadata_item(path)
+        item = job_manager._apply_validation_state(item, str(path), flags)
+        yield job_manager._apply_detection_data(item, strip_false_positive_markers(data[str(path)]))
 
 
 def preview_changes(input_path: str, paths: list[str], marked_paths: list[str], *,

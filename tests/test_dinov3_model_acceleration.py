@@ -75,7 +75,7 @@ def test_no_inventory_work_for_index_or_classification_only(catalog):
 
 
 def test_settings_probe_and_persistence_use_same_resolution(catalog, monkeypatch, tmp_path):
-    from system.backend import main_core_legacy as api
+    from system.backend import main_core as api
     from system.settings_manager import SettingsManager
 
     settings = SettingsManager(str(tmp_path))
@@ -128,12 +128,14 @@ def test_image_engine_batches_cover_each_original_and_fallback_as_a_unit():
     assert batches == [8, 8, 2]
     engine.yolo.predict = lambda **kw: []
     calls = []
-    original = SimpleNamespace(_neri_video_engine=engine, _neri_backend="tensorrt")
-    detector = SimpleNamespace(_legacy=original, model=lambda xs, **kw: calls.append(xs) or xs)
+    detector = SimpleNamespace(
+        _neri_video_engine=engine, _neri_backend="tensorrt",
+        model=lambda xs, **kw: calls.append(xs) or xs,
+    )
     assert trt.predict_images(detector, images) == images
     assert calls == [images]
     assert trt.backend_metadata(detector)["detector_backend"] == "pytorch"
-    assert original._neri_video_engine is None
+    assert detector._neri_video_engine is None
 
 
 def test_manual_pytorch_never_initializes_trt(catalog, monkeypatch):

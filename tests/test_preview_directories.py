@@ -66,7 +66,7 @@ def test_preview_requests_cancel_only_their_own_lane(
     from threading import Event
 
     from fastapi.testclient import TestClient
-    from system.backend import main_core_legacy as backend
+    from system.backend import main_core as backend
 
     started = Event()
     release = Event()
@@ -106,7 +106,7 @@ def test_same_directory_joins_and_switch_cancels_without_waiting_for_another_get
     from threading import Event
     from time import monotonic, sleep
     from fastapi.testclient import TestClient
-    from system.backend import main_core_legacy as backend
+    from system.backend import main_core as backend
 
     started, stopped = Event(), Event()
     calls = []

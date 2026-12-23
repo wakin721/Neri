@@ -2,8 +2,8 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from system.backend import main_core_legacy as backend
-from system.backend.models_legacy import JobState, JobSummary
+from system.backend import main_core as backend
+from system.backend.models import JobState, JobSummary
 
 
 def _job_summary(**changes):

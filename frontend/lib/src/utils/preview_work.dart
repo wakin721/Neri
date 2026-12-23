@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import '../api_client_core.dart';
+import '../api_client.dart';
 import '../models/job.dart';
 import 'preview_change_refresh.dart';
 

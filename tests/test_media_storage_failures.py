@@ -1,3 +1,5 @@
+from system.backend import export_service
+from system.backend import job_manager
 from pathlib import Path
 import sqlite3
 
@@ -13,24 +15,24 @@ def test_device_stat_error_is_not_treated_as_a_deleted_photo(monkeypatch, tmp_pa
     error.winerror = 1117
     monkeypatch.setattr(Path, "stat", lambda *args, **kwargs: (_ for _ in ()).throw(error))
     with pytest.raises(services.MediaStorageError, match="1117|device I/O error"):
-        services._checked_media_file(path)
+        job_manager._checked_media_file(path)
 
 
 def test_actually_deleted_photo_can_still_be_skipped(tmp_path):
-    assert not services._checked_media_file(tmp_path / "deleted.jpg")
+    assert not job_manager._checked_media_file(tmp_path / "deleted.jpg")
 
 
 def test_scan_failure_is_not_returned_as_a_partial_success(monkeypatch, tmp_path):
     def failed_walk(path, *, onerror):
         yield str(path), [], ["first.jpg"]
         onerror(OSError(5, "device I/O error", str(path / "camera")))
-    monkeypatch.setattr(services._legacy.os, "walk", failed_walk)
+    monkeypatch.setattr(job_manager.os, "walk", failed_walk)
     with pytest.raises(services.MediaStorageError):
-        list(services._iter_supported_files(tmp_path))
+        list(job_manager._iter_supported_files(tmp_path))
 
 
 def test_database_write_failure_stops_batch_and_resumes_unsaved_photo(monkeypatch, tmp_path):
-    legacy = services._legacy
+    legacy = job_manager
     state_path = tmp_path / "state.json"
     for module in (services, legacy):
         monkeypatch.setattr(module, "job_state_path", lambda: state_path)
@@ -45,9 +47,8 @@ def test_database_write_failure_stops_batch_and_resumes_unsaved_photo(monkeypatc
     monkeypatch.setattr(legacy, "_build_metadata_item", lambda path: DetectionItem(
         filename=path.name, path=str(path), file_type="jpg"))
     monkeypatch.setattr(legacy, "_serialize_detector_output", lambda *args: {})
-    monkeypatch.setattr(legacy, "_persist_dino_observations", lambda *args, **kwargs: None)
     monkeypatch.setattr(legacy, "_selected_inference_class_ids", lambda *args: None)
-    monkeypatch.setattr(legacy, "_export_results", lambda *args: None)
+    monkeypatch.setattr(export_service, "_export_results", lambda *args: None)
     detected = []
     indexed = []
     def load_indexes(paths, *args, **kwargs):
@@ -104,7 +105,7 @@ def test_database_write_failure_stops_batch_and_resumes_unsaved_photo(monkeypatc
 
 
 def test_input_resolution_device_failure_reports_storage_error(monkeypatch, tmp_path):
-    legacy = services._legacy
+    legacy = job_manager
     for module in (services, legacy):
         monkeypatch.setattr(module, "job_state_path", lambda: tmp_path / "state.json")
     monkeypatch.setattr(legacy, "_start_batch_log_session", lambda *args, **kwargs: None)

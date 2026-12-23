@@ -183,7 +183,7 @@ class _FakeServices:
         self.built_paths.append(path)
         return _FakeItem(path)
 
-    def _apply_detection_data(self, item, data):
+    def _apply_detection_data(self, item, data, *, review_history=None):
         self.detection_calls += 1
         return _FakeItem(item.path, data=data, validated=item.validated)
 
@@ -336,7 +336,7 @@ def test_default_preview_still_annotates_records(tmp_path, monkeypatch):
 
     annotation_calls = []
 
-    def annotate_records(records, validated):
+    def annotate_records(records, validated, *, review_history=None):
         annotation_calls.append((records, validated))
         return {
             path: {**data, 'automatic': True}

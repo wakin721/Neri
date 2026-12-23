@@ -49,6 +49,11 @@ def supports_tracked_video(payload):
 def read_manifest(path):
     path = Path(path)
     payload = json.loads(path.read_text(encoding="utf-8"))
+    return validate_manifest(path, payload)
+
+
+def validate_manifest(path: Path, payload):
+    """Validate the parsed snapshot used to select the DINOv3 backend."""
     expected = dict(schema_version=1, backend="dinov3", architecture=ARCHITECTURE,
                     feature_dim=FEATURE_DIM, preprocessing=PREPROCESSING,
                     event_aggregation="complete_sequence", requires_detector=True)

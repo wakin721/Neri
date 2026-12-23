@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import urllib.error
-import urllib.parse
 import urllib.request
+
+from system.transfer_policy import valid_upload_url
 
 DEFAULT_CHUNK_BYTES = 5 * 1024 * 1024
 
@@ -15,25 +16,6 @@ class UploadCancelled(Exception):
 
 class UploadError(Exception):
     pass
-
-
-def valid_upload_url(url: str) -> bool:
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        host = (parsed.hostname or "").lower()
-        return (
-            parsed.scheme == "https"
-            and not parsed.username
-            and not parsed.password
-            and parsed.port in (None, 443)
-            and (
-                host == "my.microsoftpersonalcontent.com"
-                or host.endswith(".1drv.com")
-                or host.endswith(".sharepoint.com")
-            )
-        )
-    except (TypeError, ValueError):
-        return False
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

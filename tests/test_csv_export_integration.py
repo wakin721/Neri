@@ -12,7 +12,7 @@ import pytest
 
 from system import data_processor
 from system.backend import services
-from system.backend import services_legacy as legacy
+from system.backend import validation_service as legacy
 from system.backend.models import (
     ValidationBatchMarkRequest, ValidationExportRequest, ValidationMarkRequest,
 )

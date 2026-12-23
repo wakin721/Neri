@@ -1,4 +1,5 @@
 import '../models/job.dart';
+import '../models/rejection_cluster.dart';
 
 const _scoreKeys = [
   'box_known_score',
@@ -191,6 +192,32 @@ Map<dynamic, dynamic>? findRawDinoBox(
     return rawBoxes[index] as Map;
   }
   return null;
+}
+
+
+
+RejectionCluster? persistedRejectionCluster(
+  DetectionItem item,
+  DetectionBox box,
+) {
+  var data = box.rejectionCluster;
+  if (data.isEmpty) {
+    var boxIndex = item.detectionBoxes.indexWhere(
+      (candidate) => identical(candidate, box),
+    );
+    if (boxIndex < 0) {
+      final observationId = box.observationId?.trim() ?? '';
+      if (observationId.isNotEmpty) {
+        boxIndex = item.detectionBoxes.indexWhere(
+          (candidate) => candidate.observationId?.trim() == observationId,
+        );
+      }
+    }
+    final raw = findRawDinoBox(box, boxIndex, item.detectionData['检测框']);
+    final saved = raw?['rejection_cluster'];
+    if (saved is Map) data = Map<String, dynamic>.from(saved);
+  }
+  return data.isEmpty ? null : RejectionCluster.fromJson(data);
 }
 
 bool isDinoDecision(DetectionBox box) =>

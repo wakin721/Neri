@@ -7,14 +7,17 @@ and validated manual rollback from ``repair-backups/mixed-media-*``.
 from __future__ import annotations
 
 import argparse
+import ast
+from collections import deque
 from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import shutil
 import sys
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 import uuid
 
 try:
@@ -23,9 +26,21 @@ except ImportError:  # pragma: no cover - optional runtime dependency
     psutil = None
 
 EXPLICIT_FILES: tuple[str, ...] = (
+    "system/backend/main.py",
+    "system/backend/main_core.py",
     "system/metadata_extractor.py",
     "system/backend/services.py",
-    "system/backend/services_legacy.py",
+    "system/backend/job_manager.py",
+    "system/backend/preview_service.py",
+    "system/backend/validation_service.py",
+    "system/backend/export_service.py",
+    "system/backend/model_manifests.py",
+    "system/backend/semantics.py",
+    "system/backend/preview_fast.py",
+    "system/backend/validation_fast.py",
+    "system/backend/dinov3_learning.py",
+    "system/dinov3/encoder.py",
+    "system/dinov3/vectors.py",
     "system/backend/video_frames.py",
     "system/backend/media_time.py",
     "system/dinov3/classifier.py",
@@ -43,6 +58,10 @@ EXPLICIT_FILES: tuple[str, ...] = (
 
 SETTINGS_REL_PATH = "temp/settings.json"
 _ACTIVE_EXE_NAMES = frozenset({"neri.exe", "neri_flutter.exe", "python.exe", "pythonw.exe"})
+DEPENDENCY_DISCOVERY = "static-import-closure-v1"
+_RELATIVE_MODULE_LITERAL = re.compile(
+    r"^\.{1,6}[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -94,6 +113,131 @@ def resolve_safe_path(root: Path, relative: str | Path) -> Path:
     if not final_path.resolve(strict=False).is_relative_to(root_resolved):
         raise ValueError(f"Unsafe path escape: {relative!r}")
     return final_path
+
+
+def _local_module_path(source_root: Path, parts: Sequence[str]) -> str | None:
+    if not parts or any(not part.isidentifier() for part in parts):
+        return None
+    candidates = (
+        PurePosixPath(*parts).with_suffix(".py"),
+        PurePosixPath(*parts, "__init__.py"),
+    )
+    for relative in candidates:
+        candidate = source_root.joinpath(*relative.parts)
+        if candidate.is_file():
+            resolve_safe_path(source_root, relative.as_posix())
+            return relative.as_posix()
+    return None
+
+
+def _add_package_initializers(
+    source_root: Path,
+    relative: str,
+    pending: deque[str],
+) -> None:
+    parent_parts = PurePosixPath(relative).parent.parts
+    for depth in range(1, len(parent_parts) + 1):
+        init_rel = PurePosixPath(*parent_parts[:depth], "__init__.py")
+        candidate = source_root.joinpath(*init_rel.parts)
+        if candidate.is_file():
+            resolve_safe_path(source_root, init_rel.as_posix())
+            pending.append(init_rel.as_posix())
+
+
+def _relative_module_parts(
+    relative: str,
+    level: int,
+    module: str | None,
+) -> tuple[str, ...]:
+    if level < 1:
+        return ()
+    package_parts = PurePosixPath(relative).parent.parts
+    keep = len(package_parts) - (level - 1)
+    if keep < 0:
+        return ()
+    parts = list(package_parts[:keep])
+    if module:
+        parts.extend(part for part in module.split(".") if part)
+    return tuple(parts)
+
+
+def _module_import_candidates(
+    relative: str,
+    tree: ast.AST,
+) -> Iterable[tuple[str, ...]]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = tuple(alias.name.split("."))
+                if parts:
+                    yield parts
+            continue
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                base_parts = _relative_module_parts(relative, node.level, node.module)
+            elif node.module:
+                base_parts = tuple(node.module.split("."))
+            else:
+                continue
+            if not base_parts:
+                continue
+            yield base_parts
+            for alias in node.names:
+                if alias.name != "*":
+                    yield (*base_parts, alias.name)
+            continue
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _RELATIVE_MODULE_LITERAL.match(node.value)
+        ):
+            level = len(node.value) - len(node.value.lstrip("."))
+            module = node.value[level:]
+            parts = _relative_module_parts(relative, level, module)
+            if parts:
+                yield parts
+
+
+def collect_deployment_files(
+    source_root: Path,
+    seed_files: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Return declared deployment files plus their local transitive import closure."""
+    source = Path(source_root).resolve(strict=True)
+    if not source.is_dir():
+        raise NotADirectoryError(source)
+    declared: list[str] = []
+    for raw in (EXPLICIT_FILES if seed_files is None else seed_files):
+        relative = PurePosixPath(*_validate_relative_parts(raw)).as_posix()
+        if relative not in declared:
+            declared.append(relative)
+    for relative in declared:
+        candidate = resolve_safe_path(source, relative)
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Required source file missing: {candidate}")
+
+    pending: deque[str] = deque(declared)
+    visited: set[str] = set()
+    while pending:
+        relative = pending.popleft()
+        if relative in visited:
+            continue
+        visited.add(relative)
+        _add_package_initializers(source, relative, pending)
+        if not relative.endswith(".py"):
+            continue
+        source_file = resolve_safe_path(source, relative)
+        try:
+            tree = ast.parse(source_file.read_bytes(), filename=relative)
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError(f"Unable to parse deployment dependency {relative}: {exc}") from exc
+        for module_parts in _module_import_candidates(relative, tree):
+            dependency = _local_module_path(source, module_parts)
+            if dependency is not None and dependency not in visited:
+                pending.append(dependency)
+
+    declared_set = set(declared)
+    return tuple([*declared, *sorted(visited - declared_set)])
 
 
 def active_processes(installation_root: Path) -> list[dict[str, Any]]:
@@ -224,7 +368,16 @@ def _collect_plan(
     installation_root: Path,
     *,
     enable_fast_video: bool,
-) -> tuple[Path, Path, list[dict[str, Any]], list[str], bytes | None, dict[str, Any] | None, dict[str, str]]:
+) -> tuple[
+    Path,
+    Path,
+    list[dict[str, Any]],
+    list[str],
+    bytes | None,
+    dict[str, Any] | None,
+    dict[str, str],
+    tuple[str, ...],
+]:
     source = Path(source_root).resolve(strict=True)
     install = Path(installation_root).resolve(strict=True)
     if not source.is_dir():
@@ -234,12 +387,11 @@ def _collect_plan(
     if source == install:
         raise ValueError("source_root and installation_root must be distinct directories")
 
+    deployment_files = collect_deployment_files(source)
     changes: list[dict[str, Any]] = []
     unchanged: list[str] = []
-    for rel in EXPLICIT_FILES:
+    for rel in deployment_files:
         src = resolve_safe_path(source, rel)
-        if not src.is_file():
-            raise FileNotFoundError(f"Required source file missing: {src}")
         dst = resolve_safe_path(install, rel)
         if dst.exists() and not dst.is_file():
             raise ValueError(f"Installation target is not a regular file: {dst}")
@@ -266,7 +418,16 @@ def _collect_plan(
     elif enable_fast_video:
         unchanged.append(SETTINGS_REL_PATH)
 
-    return source, install, changes, unchanged, settings_bytes, orig_settings, protected
+    return (
+        source,
+        install,
+        changes,
+        unchanged,
+        settings_bytes,
+        orig_settings,
+        protected,
+        deployment_files,
+    )
 
 
 def plan_deployment(
@@ -277,7 +438,7 @@ def plan_deployment(
     report_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute hashes and planned updates without modifying ``installation_root``."""
-    source, install, changes, unchanged, settings_bytes, _orig, protected = _collect_plan(
+    source, install, changes, unchanged, settings_bytes, _orig, protected, deployment_files = _collect_plan(
         source_root, installation_root, enable_fast_video=enable_fast_video,
     )
     staged_settings_path: str | None = None
@@ -293,7 +454,10 @@ def plan_deployment(
         "source_root": str(source),
         "installation_root": str(install),
         "enable_fast_video": enable_fast_video,
-        "files_total": len(EXPLICIT_FILES),
+        "files_total": len(deployment_files),
+        "seed_files_total": len(EXPLICIT_FILES),
+        "dependency_files_total": len(deployment_files) - len(set(EXPLICIT_FILES)),
+        "dependency_discovery": DEPENDENCY_DISCOVERY,
         "files_to_update": len(changes),
         "unchanged_files": unchanged,
         "changes": changes,
@@ -350,7 +514,7 @@ def apply_deployment(
     report_path: Path | None = None,
 ) -> dict[str, Any]:
     """Stage, back up, verify, and atomically deploy the explicit mixed-media files."""
-    source, install, changes, unchanged, settings_bytes, orig_settings, protected = _collect_plan(
+    source, install, changes, unchanged, settings_bytes, orig_settings, protected, deployment_files = _collect_plan(
         source_root, installation_root, enable_fast_video=enable_fast_video,
     )
     if running := active_processes(install):
@@ -363,6 +527,9 @@ def apply_deployment(
             "source_root": str(source),
             "installation_root": str(install),
             "enable_fast_video": enable_fast_video,
+            "files_total": len(deployment_files),
+            "dependency_files_total": len(deployment_files) - len(set(EXPLICIT_FILES)),
+            "dependency_discovery": DEPENDENCY_DISCOVERY,
             "files_updated": 0,
             "unchanged_files": unchanged,
             "backup_dir": None,
@@ -465,6 +632,9 @@ def apply_deployment(
         "source_root": str(source),
         "installation_root": str(install),
         "enable_fast_video": enable_fast_video,
+        "files_total": len(deployment_files),
+        "dependency_files_total": len(deployment_files) - len(set(EXPLICIT_FILES)),
+        "dependency_discovery": DEPENDENCY_DISCOVERY,
         "files_updated": len(inventory_changes),
         "unchanged_files": unchanged,
         "backup_dir": str(backup_dir),

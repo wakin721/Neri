@@ -11,46 +11,18 @@ from pathlib import Path
 import numpy as np
 
 from .hierarchical_ridge_head import (
-    HierarchicalRidgeHead, _metadata_vector, _portable_classes,
+    _MomentRidgeHead, _metadata_vector, _portable_classes,
     _sorted_classes, hierarchical_weights,
 )
 
 
-class IncrementalHierarchicalRidgeHead(HierarchicalRidgeHead):
+class IncrementalHierarchicalRidgeHead(_MomentRidgeHead):
     """Accumulate balanced moments, then solve a D-by-D ridge system.
 
     No optimizer or old-sample replay is used. This still solves the normal
     equations on each update; it does not promise a rank-one inverse update.
     ``sample_weights_`` is None because historical per-image state is not kept.
     """
-
-    def __init__(self, ridge=0.01, weighting="hierarchical"):
-        super().__init__(ridge=ridge, weighting=weighting)
-        self.class_means_ = None
-        self.class_counts_ = None
-        self.gram_sum_ = None
-
-    def fit(self, features, labels, cameras, sequences):
-        staged = type(self)(self.ridge, self.weighting)
-        staged.insert(features, labels, cameras, sequences)
-        self.__dict__.update(staged.__dict__)
-        return self
-
-    @staticmethod
-    def _solve(means, gram_sum, ridge):
-        count, dimension = means.shape
-        feature_mean = means.mean(axis=0)
-        # Class mass is 1/C, including after adding new classes. Recompute the
-        # intercept centering and keep the regularizer at its original scale.
-        gram = gram_sum / count - np.outer(feature_mean, feature_mean)
-        gram = (gram + gram.T) * 0.5
-        gram.flat[::dimension + 1] += ridge
-        cross = (means - feature_mean).T / count
-        coef = np.linalg.solve(gram, cross).T
-        intercept = np.full(count, 1.0 / count) - coef @ feature_mean
-        if not np.isfinite(coef).all() or not np.isfinite(intercept).all():
-            raise ValueError("ridge solve produced non-finite parameters")
-        return coef, intercept
 
     def insert(self, features, labels, cameras, sequences):
         """Read new-class supports once; commit only after a successful solve."""
@@ -104,10 +76,6 @@ class IncrementalHierarchicalRidgeHead(HierarchicalRidgeHead):
         self.coef_, self.intercept_ = coef, intercept
         self.sample_weights_ = None
         return self
-
-    def partial_fit(self, features, labels, cameras, sequences):
-        """Alias for new-class-only ``insert``; existing-class updates fail."""
-        return self.insert(features, labels, cameras, sequences)
 
     def numeric_bytes(self):
         self._require_fitted()

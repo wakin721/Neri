@@ -3,6 +3,8 @@ import math
 from pathlib import Path
 
 import numpy as np
+
+from .vectors import normalize_rows as _l2_normalize_rows, unit_evidence as unit
 from PIL import Image, ImageOps
 
 from .experiment import row_zscore
@@ -12,22 +14,12 @@ from .partzoom_numpy import NumpyPartZoom5ChimeraNet, NumpySpatialPartLocalizer
 SIDE = 224
 
 
-def unit(x):
-    return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
-
-
 def __getattr__(name):
     if name in {"SpatialPartLocalizer", "PartZoom5ChimeraNet"}:
         from . import partzoom_torch
 
         return getattr(partzoom_torch, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def _l2_normalize_rows(values, eps=1e-12):
-    x = np.asarray(values, dtype=np.float32)
-    norm = np.linalg.norm(x, axis=-1, keepdims=True)
-    return (x / np.maximum(norm, np.float32(eps))).astype(np.float32, copy=False)
 
 
 def _as_part_image(crop):

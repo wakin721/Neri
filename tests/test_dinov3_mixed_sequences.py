@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from system.backend import services
+from system.backend import job_manager, services
 from system.backend.models import DetectionItem
 from system.dinov3.classifier import DinoV3Prediction
 from system.dinov3.observation_support import parse_dinov3_observation_id
@@ -70,8 +70,8 @@ def finalize(detector, items, videos, root, **kwargs):
     output = mixed_media.finalize_mixed_media_job(
         detector, items, root, video_sequences=videos,
         save_batch_fn=lambda pairs, root: saved.extend(pairs),
-        apply_data_fn=services._legacy._apply_detection_data,
-        build_video_data_fn=lambda path, info, frames: services._legacy._build_fast_video_detection_data(
+        apply_data_fn=job_manager._apply_detection_data,
+        build_video_data_fn=lambda path, info, frames: job_manager._build_fast_video_detection_data(
             detector, path, info, frames),
         **kwargs,
     )

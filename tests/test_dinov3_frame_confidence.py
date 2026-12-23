@@ -49,7 +49,7 @@ def test_frame_support_uses_final_candidate_and_keeps_shared_gate():
 
 
 def test_finalizer_persists_per_frame_display_and_event_decision(tmp_path):
-    from system.backend.models_legacy import DetectionItem
+    from system.backend.models import DetectionItem
     from system.dinov3.processor import DinoV3CropCollector,DinoV3CropRecord,finalize_photo_job
     photo = tmp_path/"two-objects.jpg"
     photo.write_bytes(b"provided embeddings avoid image decoding")

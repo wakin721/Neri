@@ -59,6 +59,9 @@ ENV/
 !/tests/test_model_display_names.py
 !/tests/test_model_ssh.py
 !/tests/test_verified_hotspots_and_p0.py
+!/tests/test_p2_shared.py
+!/tests/test_p2_backend.py
+!/tests/test_p2_vision.py
 
 # Reproducible local DINOv3 deployment artifacts (export from the verified cache).
 /res/model/cls/user/dinov3-ridge-within.neri.json
@@ -204,6 +207,7 @@ frontend/windows/runner/*
 
 # Batch review, species search and validation status
 !frontend/test/cluster_batch_review_test.dart
+!frontend/test/p2_refactor_regression_test.dart
 !frontend/test/species_search_inputs_test.dart
 !frontend/test/species_search_test.dart
 !/tests/test_cluster_images.py

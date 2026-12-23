@@ -13,6 +13,7 @@ import '../widgets/rounded_scroll_viewport.dart';
 import '../widgets/selectable_list_card.dart';
 import '../widgets/workspace_panels.dart';
 import '../widgets/workspace_split_metrics.dart';
+import '../utils/media_file_types.dart';
 
 const previewAllSpeciesLabel = '全局设置';
 
@@ -307,8 +308,9 @@ class _PreviewScreenState extends State<PreviewScreen> {
     bool dino,
   ) {
     final key = (selectedSpecies, widget.confidenceThreshold);
-    if (identical(_filteredItem, item) && _filterKey == key)
+    if (identical(_filteredItem, item) && _filterKey == key) {
       return _filteredBoxes;
+    }
     final boxes = <DetectionBox>[];
     for (final box in item.detectionBoxes) {
       if (box.hasHumanLabel && box.species == '空') continue;
@@ -465,8 +467,10 @@ class _PreviewScreenState extends State<PreviewScreen> {
   }
 
   bool _isVideo(DetectionItem item) {
-    const videoTypes = {'mp4', 'avi', 'mov', 'mkv', 'flv', 'wmv', 'webm'};
-    return videoTypes.contains(item.fileType.toLowerCase());
+    return isVideoFileType(
+      item.fileType,
+      extensions: previewVideoMediaExtensions,
+    );
   }
 
   Map<String, int> _boxCountsBySpecies(List<DetectionBox> boxes) {

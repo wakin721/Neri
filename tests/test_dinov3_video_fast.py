@@ -1,10 +1,10 @@
+from system.backend import job_manager
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
 
-from system.backend import services
 from system.backend.models import CreateJobRequest, ProcessingOptions
 from system.dino.image_processor import ImageProcessor
 from system.dinov3.classifier import DinoV3Prediction
@@ -52,10 +52,10 @@ def make_detector(classifier, *, boxes=1):
     detector.load_dino_classifier(classifier)
     def preload(frames):
         return list(range(len(frames))), frames, [cv2.cvtColor(frame, cv2.COLOR_BGR2RGB) for frame in frames]
-    detector._legacy = SimpleNamespace(
-        preload_frame_data=preload, translation_dict={},
-        _determine_device=lambda half: ("cpu", False), _sync_device=lambda device: None,
-    )
+    detector.preload_frame_data = preload
+    detector.translation_dict = {}
+    detector._determine_device = lambda half: ("cpu", False)
+    detector._sync_device = lambda device: None
     def detect(frames, **kwargs):
         return [SimpleNamespace(names={0: "animal"}, boxes=[SimpleNamespace(
             xyxy=np.asarray([[4. + i * 30, 4., 24. + i * 30, 24.]]),
@@ -81,12 +81,12 @@ def video(tmp_path):
 def run_video(detector, paths, monkeypatch, *, batch_size=2, cancelled=None):
     saved = []
     published = []
-    monkeypatch.setattr(services._legacy, "_save_detection_data_batch", lambda pairs, root: saved.extend(pairs))
+    monkeypatch.setattr(job_manager, "_save_detection_data_batch", lambda pairs, root: saved.extend(pairs))
     request = CreateJobRequest(input_dir=str(paths[0].parent), options=ProcessingOptions(
         batch_size=batch_size, vid_stride=3, video_mode="fast", use_augment=False,
     ))
-    results = services._legacy._detect_video_fast_batch(
-        detector, paths, [services._build_fast_metadata_item(p) for p in paths],
+    results = job_manager._detect_video_fast_batch(
+        detector, paths, [job_manager._build_fast_metadata_item(p) for p in paths],
         request, paths[0].parent, cancelled=cancelled,
         on_item_ready=lambda index, result: published.append(result),
     )
@@ -151,11 +151,11 @@ def test_cancelled_video_discards_unsaved_features(video, monkeypatch):
     classifier = Classifier()
     detector = make_detector(classifier)
     saved = []
-    monkeypatch.setattr(services._legacy, "_save_detection_data_batch", lambda pairs, root: saved.extend(pairs))
+    monkeypatch.setattr(job_manager, "_save_detection_data_batch", lambda pairs, root: saved.extend(pairs))
     request = CreateJobRequest(input_dir=str(video.parent), options=ProcessingOptions(batch_size=1, vid_stride=3))
     with pytest.raises(RuntimeError, match="用户取消"):
-        services._legacy._detect_video_fast_batch(
-            detector, [video], [services._build_fast_metadata_item(video)], request, video.parent,
+        job_manager._detect_video_fast_batch(
+            detector, [video], [job_manager._build_fast_metadata_item(video)], request, video.parent,
             cancelled=lambda: bool(classifier.encoder.batch_sizes),
         )
     assert saved == [] and classifier.calls == []
@@ -206,10 +206,10 @@ def test_automatic_oom_retry_keeps_each_frame_once(video, monkeypatch):
     photo = DinoV3CropRecord("photo.jpg", 0, (1, 2, 3, 4), 0.9, np.ones(768, np.float32))
     detector._dinov3_collector.record_crop(photo)
     saved = []
-    monkeypatch.setattr(services._legacy, "_save_detection_data_batch", lambda pairs, root: saved.extend(pairs))
+    monkeypatch.setattr(job_manager, "_save_detection_data_batch", lambda pairs, root: saved.extend(pairs))
     request = CreateJobRequest(input_dir=str(video.parent), options=ProcessingOptions(batch_size=0, vid_stride=3))
-    results = services._legacy._detect_video_fast_batch(
-        detector, [video], [services._build_fast_metadata_item(video)], request, video.parent,
+    results = job_manager._detect_video_fast_batch(
+        detector, [video], [job_manager._build_fast_metadata_item(video)], request, video.parent,
         inference_batcher=InferenceBatcher(request.options),
     )
     assert results[0].error is None, results[0].error
@@ -232,7 +232,7 @@ def test_missing_crop_fails_instead_of_publishing_partial_sequence(video, monkey
 def test_video_observation_preview_reads_the_correct_sampled_frame(video, monkeypatch):
     from system.dinov3.observation_support import make_dinov3_observation_id, render_dinov3_observation_example
     observation = make_dinov3_observation_id(video, 1, (4, 4, 24, 24))
-    monkeypatch.setattr(services, "_load_detection_data_for_path", lambda *args: {
+    monkeypatch.setattr(job_manager, "_load_detection_data_for_path", lambda *args: {
         "检测框": [{"frame_index": 25}, {"frame_index": 75, "边界框": [4, 4, 24, 24]}],
     })
     encoded = render_dinov3_observation_example(observation)
@@ -270,13 +270,13 @@ def test_joint_feature_callback_defers_video_head_and_retains_frame_digests(vide
     classifier = Classifier()
     detector = make_detector(classifier)
     captured, saved = [], []
-    monkeypatch.setattr(services._legacy, "_save_detection_data_batch", lambda pairs, root: saved.extend(pairs))
+    monkeypatch.setattr(job_manager, "_save_detection_data_batch", lambda pairs, root: saved.extend(pairs))
     request = CreateJobRequest(input_dir=str(video.parent), options=ProcessingOptions(batch_size=2, vid_stride=3))
     def collect(index, item, frames, info):
         captured.append((frames, info))
         return item.model_copy(update={"detection_data": {"sequence_pending": True, "sequence_completed": False}})
-    output = services._legacy._detect_video_fast_batch(
-        detector, [video], [services._build_fast_metadata_item(video)], request, video.parent,
+    output = job_manager._detect_video_fast_batch(
+        detector, [video], [job_manager._build_fast_metadata_item(video)], request, video.parent,
         on_video_features=collect,
     )
     assert output[0].error is None
@@ -308,10 +308,10 @@ def test_video_modified_during_decoding_is_not_reported_as_complete(video):
 def test_standalone_video_records_resume_signature_and_source_identity(video, monkeypatch):
     from system.dinov3.mixed_media import completed_video_is_current
     detector = make_detector(Classifier())
-    monkeypatch.setattr(services._legacy, "_save_detection_data_batch", lambda *args: None)
+    monkeypatch.setattr(job_manager, "_save_detection_data_batch", lambda *args: None)
     request = CreateJobRequest(input_dir=str(video.parent), options=ProcessingOptions(batch_size=2, vid_stride=3))
-    item = services._legacy._detect_video_fast_batch(
-        detector, [video], [services._build_fast_metadata_item(video)], request, video.parent,
+    item = job_manager._detect_video_fast_batch(
+        detector, [video], [job_manager._build_fast_metadata_item(video)], request, video.parent,
         result_signature="tested-settings-and-model",
     )[0]
     assert item.error is None

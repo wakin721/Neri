@@ -1,3 +1,5 @@
+from system.backend import job_manager
+from system.backend import validation_service
 import asyncio
 import json
 import unittest
@@ -127,7 +129,7 @@ class PrivacyApiTests(unittest.TestCase):
                     '检测框': [{'species': species, 'confidence': 0.9,
                                 'bbox': [1, 2, 20, 25]}]}
             originals.append((photo, data, False))
-        services._persist_validation_updates(originals, root)
+        validation_service._persist_validation_updates(originals, root)
         request = ValidationBatchMarkRequest(
             input_path=str(root), file_paths=[str(p) for p, _, _ in originals],
             action='correct')
@@ -135,7 +137,7 @@ class PrivacyApiTests(unittest.TestCase):
             results = services.mark_validation_items(request)
         self.assertTrue(all(item.validated for item in results))
         for photo, original, _ in originals:
-            saved = services._load_detection_data_for_path(photo, [root])
+            saved = job_manager._load_detection_data_for_path(photo, [root])
             self.assertEqual(saved['物种名称'], original['物种名称'])
             self.assertEqual(saved['检测框'], original['检测框'])
         self.assertEqual(self.queue.status()['stats']['pending'], 2)
@@ -150,7 +152,7 @@ class PrivacyApiTests(unittest.TestCase):
         self.assertTrue(results[0].validated)
         self.assertEqual(self.queue.status()['stats']['pending'], 1)
         self.queue.clear_pending()
-        with patch('system.training.get_queue', return_value=self.queue), patch.object(services, '_persist_validation_updates', side_effect=OSError('disk full')):
+        with patch('system.training.get_queue', return_value=self.queue), patch.object(validation_service, '_persist_validation_updates', side_effect=OSError('disk full')):
             with self.assertRaises(OSError):
                 services.mark_validation_items(request)
         self.assertEqual(self.queue.status()['stats']['pending'], 0)

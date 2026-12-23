@@ -1,4 +1,5 @@
 """End-to-end prebuild on temporary media, without real model weights."""
+from system.backend import job_manager
 from contextlib import closing
 from io import BytesIO
 from threading import Event
@@ -22,8 +23,8 @@ from tests.test_false_positive_workflow import camera, snapshot
 
 def _job(monkeypatch, root, paths):
     monkeypatch.setenv("NERI_DINO_STATE_DIR", str(root / "state"))
-    save = services._legacy._save_detection_data_batch
-    metadata = services._legacy._build_metadata_item
+    save = job_manager._save_detection_data_batch
+    metadata = job_manager._build_metadata_item
     legacy, _, model, manifest, _ = _setup_dinov3_job_env(monkeypatch, root, paths)
     monkeypatch.setattr(legacy, "_save_detection_data_batch", save)
     monkeypatch.setattr(legacy, "_build_metadata_item", metadata)
@@ -32,8 +33,8 @@ def _job(monkeypatch, root, paths):
         classifier.encoder.encode(crops, **kw)
     )
     detector = make_detector(classifier)
-    detector._legacy.release_batch_images = lambda: None
-    detector._legacy.preload_batch_data = lambda files: detector.preload_frame_data(
+    detector.release_batch_images = lambda: None
+    detector.preload_batch_data = lambda files: detector.preload_frame_data(
         [detector._read_image(p) for p in files]
     )
     monkeypatch.setattr(legacy, "_load_detector", lambda *args: detector)

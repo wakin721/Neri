@@ -1,3 +1,5 @@
+from system.backend import job_manager
+from system.backend import validation_service
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -32,7 +34,7 @@ def test_legacy_screenshot_result_preserves_detector_person_without_mutating_sou
     data = legacy_data(two_boxes)
     before = deepcopy(data)
     item = DetectionItem(filename="photo.jpg", path="photo.jpg", file_type="jpg")
-    updated = services._legacy._apply_detection_data(item, data)
+    updated = job_manager._apply_detection_data(item, data)
     person = updated.detection_boxes[-1]
     assert person["species"] == "人员"
     assert person["confidence"] == pytest.approx(0.70166 if two_boxes else 0.83984)
@@ -50,14 +52,14 @@ def test_category_compatibility_never_overwrites_human_labels(protection):
     elif protection == "image":
         data["最低置信度"] = "人工校验"
     item = DetectionItem(filename="photo.jpg", path="photo.jpg", file_type="jpg", validated=protection == "validated")
-    result = services._legacy._apply_detection_data(item, data)
+    result = job_manager._apply_detection_data(item, data)
     assert result.detection_boxes[-1]["species"] == "家羊"
 
 
 def test_species_detector_numeric_class_one_is_not_assumed_person():
     data = legacy_data()
     data["names_map"] = {"0": "fox", "1": "sheep"}
-    result = services._legacy._apply_detection_data(
+    result = job_manager._apply_detection_data(
         DetectionItem(filename="photo.jpg", path="photo.jpg", file_type="jpg"), data)
     assert result.detection_boxes[-1]["species"] == "家羊"
 
@@ -65,7 +67,7 @@ def test_species_detector_numeric_class_one_is_not_assumed_person():
 def test_human_image_annotation_is_not_reinterpreted_as_detector_output():
     data = legacy_data(False)
     data["image_annotation"] = {"source": "human", "species_name": "工作人员"}
-    result = services._legacy._apply_detection_data(
+    result = job_manager._apply_detection_data(
         DetectionItem(filename="photo.jpg", path="photo.jpg", file_type="jpg"), data)
     assert result.detection_boxes[0]["species"] == "家羊"
 
@@ -73,7 +75,7 @@ def test_human_image_annotation_is_not_reinterpreted_as_detector_output():
 def test_legacy_vehicle_category_and_confidence_are_retained():
     data = legacy_data(False)
     data["all_classes"] = [2.0]
-    result = services._legacy._apply_detection_data(
+    result = job_manager._apply_detection_data(
         DetectionItem(filename="photo.jpg", path="photo.jpg", file_type="jpg"), data)
     assert result.species == ["车辆"]
     assert result.detection_boxes[0]["confidence"] == pytest.approx(.83984)
@@ -112,7 +114,7 @@ def test_experiment_photo_targets_and_detector_categories_cannot_borrow_sheep_vo
     classifier = SimpleNamespace(backend="dinov3", encoder=SimpleNamespace(device="cpu"),
         model=SimpleNamespace(inference_recipe="experiment_full"), classify_features=classify)
     detector = SimpleNamespace(dinov3_classifier=classifier, _dinov3_collector=collector)
-    output = finalize_photo_job(detector, items, tmp_path, apply_data_fn=services._legacy._apply_detection_data)
+    output = finalize_photo_job(detector, items, tmp_path, apply_data_fn=job_manager._apply_detection_data)
     assert calls[0]["sequence_ids"][0] != calls[0]["sequence_ids"][1]
     assert [item.species for item in output] == [["家羊"], ["人员"]]
     assert output[1].detection_boxes[0]["confidence"] == pytest.approx(.84)
@@ -142,13 +144,13 @@ def test_source_local_loader_repairs_only_automatic_records(tmp_path, monkeypatc
         connection.execute("CREATE TABLE validation(image_filename TEXT,is_validated INTEGER)")
         connection.execute("INSERT INTO detections VALUES(?,?,?)", ("photo", "photo.jpg", original))
         connection.execute("INSERT INTO validation VALUES(?,?)", ("photo.jpg", int(human_validated)))
-    monkeypatch.setattr(services._legacy, "_candidate_detection_dbs_for_roots", lambda *a, **kw: [database])
-    loaded = services._legacy._load_detection_data_for_path(path, [tmp_path])
+    monkeypatch.setattr(job_manager, "_candidate_detection_dbs_for_roots", lambda *a, **kw: [database])
+    loaded = job_manager._load_detection_data_for_path(path, [tmp_path])
     assert loaded["检测框"][0]["物种"] == ("家羊" if human_validated else "人员")
     from system.backend.models import ValidationMarkRequest
     for action in ("correct", "unverified"):
         request = ValidationMarkRequest(input_path=str(tmp_path), file_path=str(path), action=action)
-        update, _ = services._legacy._build_validation_update(request, path, legacy_data(False))
+        update, _ = validation_service._build_validation_update(request, path, legacy_data(False))
         assert update["检测框"][0]["物种"] == ("家羊" if human_validated else "人员")
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT detection_json FROM detections").fetchone()[0] == original

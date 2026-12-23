@@ -5,12 +5,13 @@ import hmac
 import secrets
 import sqlite3
 import time
-import urllib.parse
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from server.shared import BudgetCounter, write_transaction
+from system.transfer_policy import valid_download_url as valid_direct_download_url
 from .manifest import ManifestEntry
 
 SAFE_DIRECT_HEADER_NAMES = frozenset({"accept", "referer", "user-agent"})
@@ -22,25 +23,6 @@ class CapabilityError(RuntimeError):
 
 class BudgetError(RuntimeError):
     pass
-
-
-def valid_direct_download_url(url: str) -> bool:
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        host = (parsed.hostname or "").lower()
-        return (
-            parsed.scheme == "https"
-            and not parsed.username
-            and not parsed.password
-            and parsed.port in (None, 443)
-            and (
-                host.endswith(".1drv.com")
-                or host.endswith(".sharepoint.com")
-                or host.endswith(".microsoftpersonalcontent.com")
-            )
-        )
-    except (TypeError, ValueError):
-        return False
 
 
 def safe_direct_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -124,6 +106,11 @@ class CapabilityStore:
         return BoundCapability(row[0], row[1], int(row[2]), float(row[3]))
 
 
+_REQUESTS = BudgetCounter("request_budgets", ("ip_hash", "minute_bucket"), "request_count")
+_PROXY_IP = BudgetCounter("proxy_ip_budgets", ("ip_hash", "day_bucket"), "byte_count")
+_PROXY_TOTAL = BudgetCounter("proxy_total_budgets", ("day_bucket",), "byte_count")
+
+
 class BudgetStore:
     def __init__(
         self,
@@ -174,87 +161,21 @@ class BudgetStore:
         return hmac.new(self.secret, normalized, hashlib.sha256).hexdigest()
 
     def check_request(self, client_ip: str) -> None:
-        now = float(self.clock())
-        minute_bucket = int(now // 60)
-        ip_hash = self._ip_hash(client_ip)
-        with closing(sqlite3.connect(self.db_path)) as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                row = db.execute(
-                    "SELECT request_count FROM request_budgets WHERE ip_hash=? AND minute_bucket=?",
-                    (ip_hash, minute_bucket),
-                ).fetchone()
-                current = int(row[0]) if row else 0
-                if current >= self.requests_per_minute:
-                    raise BudgetError("request_rate_limited")
-                db.execute(
-                    """
-                    INSERT INTO request_budgets(ip_hash,minute_bucket,request_count)
-                    VALUES(?,?,1)
-                    ON CONFLICT(ip_hash,minute_bucket)
-                    DO UPDATE SET request_count=request_count+1
-                    """,
-                    (ip_hash, minute_bucket),
-                )
-                db.execute(
-                    "DELETE FROM request_budgets WHERE minute_bucket < ?",
-                    (minute_bucket - 2,),
-                )
-                db.commit()
-            except Exception:
-                db.rollback()
-                raise
+        minute = int(self.clock() // 60)
+        with write_transaction(self.db_path) as db:
+            _REQUESTS.reserve(db, (self._ip_hash(client_ip), minute), 1,
+                              self.requests_per_minute, BudgetError("request_rate_limited"))
+            db.execute("DELETE FROM request_budgets WHERE minute_bucket < ?", (minute - 2,))
 
     def reserve_proxy_bytes(self, client_ip: str, byte_count: int) -> None:
         size = int(byte_count)
         if size < 0:
             raise BudgetError("invalid_proxy_size")
-        day_bucket = int(float(self.clock()) // 86400)
-        ip_hash = self._ip_hash(client_ip)
-        with closing(sqlite3.connect(self.db_path)) as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                ip_row = db.execute(
-                    "SELECT byte_count FROM proxy_ip_budgets WHERE ip_hash=? AND day_bucket=?",
-                    (ip_hash, day_bucket),
-                ).fetchone()
-                total_row = db.execute(
-                    "SELECT byte_count FROM proxy_total_budgets WHERE day_bucket=?",
-                    (day_bucket,),
-                ).fetchone()
-                current_ip = int(ip_row[0]) if ip_row else 0
-                current_total = int(total_row[0]) if total_row else 0
-                if current_ip + size > self.daily_ip_bytes:
-                    raise BudgetError("proxy_ip_budget_exceeded")
-                if current_total + size > self.daily_total_bytes:
-                    raise BudgetError("proxy_total_budget_exceeded")
-                db.execute(
-                    """
-                    INSERT INTO proxy_ip_budgets(ip_hash,day_bucket,byte_count)
-                    VALUES(?,?,?)
-                    ON CONFLICT(ip_hash,day_bucket)
-                    DO UPDATE SET byte_count=byte_count+excluded.byte_count
-                    """,
-                    (ip_hash, day_bucket, size),
-                )
-                db.execute(
-                    """
-                    INSERT INTO proxy_total_budgets(day_bucket,byte_count)
-                    VALUES(?,?)
-                    ON CONFLICT(day_bucket)
-                    DO UPDATE SET byte_count=byte_count+excluded.byte_count
-                    """,
-                    (day_bucket, size),
-                )
-                db.execute(
-                    "DELETE FROM proxy_ip_budgets WHERE day_bucket < ?",
-                    (day_bucket - 2,),
-                )
-                db.execute(
-                    "DELETE FROM proxy_total_budgets WHERE day_bucket < ?",
-                    (day_bucket - 2,),
-                )
-                db.commit()
-            except Exception:
-                db.rollback()
-                raise
+        day = int(self.clock() // 86400)
+        with write_transaction(self.db_path) as db:
+            _PROXY_IP.reserve(db, (self._ip_hash(client_ip), day), size,
+                              self.daily_ip_bytes, BudgetError("proxy_ip_budget_exceeded"))
+            _PROXY_TOTAL.reserve(db, (day,), size, self.daily_total_bytes,
+                                 BudgetError("proxy_total_budget_exceeded"))
+            db.execute("DELETE FROM proxy_ip_budgets WHERE day_bucket < ?", (day - 2,))
+            db.execute("DELETE FROM proxy_total_budgets WHERE day_bucket < ?", (day - 2,))

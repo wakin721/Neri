@@ -1,5 +1,7 @@
 """Unit and integration tests for task-wide DINOv3 rejection clustering."""
 from __future__ import annotations
+from system.backend import export_service
+from system.backend import job_manager
 
 from datetime import datetime, timedelta
 from importlib.metadata import version as pkg_version
@@ -491,7 +493,7 @@ def _build_finalizer_fixture(tmp_path: Path, *, include_accepted: bool = True):
 
 
 def test_finalize_photo_job_clusters_only_rejected_rows_normalizes_and_reloads_json(monkeypatch, tmp_path):
-    """Finalizer passes only rejected rows to real HDBSCAN, copies rejection_cluster via services._apply_detection_data, and survives JSON reload."""
+    """Finalizer passes only rejected rows to real HDBSCAN, copies rejection_cluster via job_manager._apply_detection_data, and survives JSON reload."""
     detector, items, rejected_obs_ids, accepted_obs_ids = _build_finalizer_fixture(tmp_path)
     captured_calls = []
     real_cluster = rc.cluster_rejections
@@ -515,7 +517,7 @@ def test_finalize_photo_job_clusters_only_rejected_rows_normalizes_and_reloads_j
         items,
         tmp_path,
         save_batch_fn=lambda batch, root: saved_batches.append(batch),
-        apply_data_fn=services._apply_detection_data,
+        apply_data_fn=job_manager._apply_detection_data,
         job_id="job-scope-1",
         complete_sequence=True,
     )
@@ -609,7 +611,7 @@ def test_finalize_photo_job_handles_clustering_failure_gracefully(monkeypatch, t
         items,
         tmp_path,
         save_batch_fn=lambda batch, root: saved_batches.append(batch),
-        apply_data_fn=services._apply_detection_data,
+        apply_data_fn=job_manager._apply_detection_data,
         job_id="job-fail-1",
         complete_sequence=True,
     )
@@ -654,7 +656,7 @@ def test_finalize_photo_job_cancellation_during_clustering_skips_save(monkeypatc
         is_cancelled=lambda: cancelled["flag"],
         mutate_job=lambda **kw: mutated.append(kw),
         save_batch_fn=lambda batch, root: saved_batches.append(batch),
-        apply_data_fn=services._apply_detection_data,
+        apply_data_fn=job_manager._apply_detection_data,
         job_id="job-cancel-1",
         complete_sequence=True,
     )
@@ -696,7 +698,7 @@ def test_finalize_photo_job_mixed_valid_and_error_cancellation_skips_failed_save
         is_cancelled=lambda: cancelled["flag"],
         mutate_job=lambda **kw: mutated.append(kw),
         save_batch_fn=lambda batch, root: saved_batches.append(batch),
-        apply_data_fn=services._apply_detection_data,
+        apply_data_fn=job_manager._apply_detection_data,
         job_id="job-mixed-cancel",
         complete_sequence=True,
     )
@@ -777,7 +779,7 @@ def test_finalize_photo_job_clustering_invariant_to_root_and_experiment_full_tra
             detector,
             items,
             root_dir,
-            apply_data_fn=services._apply_detection_data,
+            apply_data_fn=job_manager._apply_detection_data,
             job_id="job-root-invariance",
             complete_sequence=True,
         )
@@ -846,7 +848,7 @@ def test_incomplete_and_failed_sequence_state_clears_stale_rejection_cluster(tmp
     kept_item, kept_data = _annotate_sequence_state(
         item,
         status=SEQUENCE_STATUS_COMPLETE,
-        apply_data_fn=services._apply_detection_data,
+        apply_data_fn=job_manager._apply_detection_data,
     )
     assert "rejection_cluster" in kept_data["检测框"][0]
     assert "rejection_cluster" in kept_item.detection_boxes[0]
@@ -856,7 +858,7 @@ def test_incomplete_and_failed_sequence_state_clears_stale_rejection_cluster(tmp
         [item],
         reason="cancelled" if status == "partial" else "pending_resume",
         status=status,
-        apply_data_fn=services._apply_detection_data,
+        apply_data_fn=job_manager._apply_detection_data,
     )
     cleared = cleared_items[0]
     assert cleared.detection_data["sequence_completed"] is False
@@ -880,7 +882,7 @@ def test_incomplete_and_failed_sequence_state_clears_stale_rejection_cluster(tmp
         detector,
         [item],
         tmp_path,
-        apply_data_fn=services._apply_detection_data,
+        apply_data_fn=job_manager._apply_detection_data,
         complete_sequence=False,
         incomplete_reason="cancelled",
     )
@@ -888,9 +890,9 @@ def test_incomplete_and_failed_sequence_state_clears_stale_rejection_cluster(tmp
     assert "rejection_cluster" not in partial_items[0].detection_boxes[0]
 
 
-def test_services_legacy_full_completion_passes_job_id_to_finalize(monkeypatch, tmp_path):
-    """services_legacy._run_job passes job_id and services._apply_detection_data on full DINOv3 completion."""
-    legacy = services._legacy
+def test_job_manager_full_completion_passes_job_id_to_finalize(monkeypatch, tmp_path):
+    """job_manager._run_job passes job_id and job_manager._apply_detection_data on full DINOv3 completion."""
+    legacy = job_manager
     state_path = tmp_path / "state.json"
     for module in (services, legacy):
         monkeypatch.setattr(module, "job_state_path", lambda: state_path)
@@ -906,10 +908,9 @@ def test_services_legacy_full_completion_passes_job_id_to_finalize(monkeypatch, 
     monkeypatch.setattr(legacy, "load_media_indexes", lambda *a, **kw: ({}, {}))
     monkeypatch.setattr(legacy, "_build_metadata_item", lambda p: DetectionItem(filename=p.name, path=str(p), file_type="jpg"))
     monkeypatch.setattr(legacy, "_serialize_detector_output", lambda *a: {})
-    monkeypatch.setattr(legacy, "_persist_dino_observations", lambda *a, **kw: None)
     monkeypatch.setattr(legacy, "_selected_inference_class_ids", lambda *a: None)
     monkeypatch.setattr(legacy, "_save_detection_data_batch", lambda *a, **kw: None)
-    monkeypatch.setattr(legacy, "_export_results", lambda *a, **kw: None)
+    monkeypatch.setattr(export_service, "_export_results", lambda *a, **kw: None)
     monkeypatch.setattr(legacy, "_load_detector", lambda *a: type("Detector", (), {})())
     monkeypatch.setattr(legacy, "_detect_image_batch", lambda detector, batch, batch_items, *a, **kw: batch_items)
 

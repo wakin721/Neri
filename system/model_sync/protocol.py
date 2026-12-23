@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
-import urllib.parse
 from dataclasses import dataclass
+
+from system.transfer_policy import valid_download_url as valid_direct_url
 
 _HEX64 = re.compile(r'^[a-f0-9]{64}$')
 _TOKEN = re.compile(r'^[A-Za-z0-9_-]{20,128}$')
@@ -58,25 +59,6 @@ def valid_logical_path(path: str) -> bool:
     if folder == 'cls':
         return lower.endswith(('.pt', '.onnx', '.engine'))
     return False
-
-
-def valid_direct_url(url: str) -> bool:
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        host = (parsed.hostname or '').lower()
-        return (
-            parsed.scheme == 'https'
-            and not parsed.username
-            and not parsed.password
-            and parsed.port in (None, 443)
-            and (
-                host.endswith('.1drv.com')
-                or host.endswith('.sharepoint.com')
-                or host.endswith('.microsoftpersonalcontent.com')
-            )
-        )
-    except (TypeError, ValueError):
-        return False
 
 
 def _parse_entry(value) -> ModelManifestEntry:

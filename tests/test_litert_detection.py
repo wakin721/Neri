@@ -1,5 +1,6 @@
 """LiteRT detection fallback used when PyTorch is not installed."""
 from __future__ import annotations
+from system.backend import job_manager
 
 import importlib.util
 from pathlib import Path
@@ -163,7 +164,7 @@ def test_backend_loads_litert_model_and_rejects_pt_without_torch(
         "system.dino.litert_image_processor.LiteRtImageProcessor",
         FakeProcessor,
     )
-    detector = services._load_detector(str(tflite))
+    detector = job_manager._load_detector(str(tflite))
     assert isinstance(detector, FakeProcessor)
     assert created == [str(tflite)]
 
@@ -176,11 +177,11 @@ def test_backend_loads_litert_model_and_rejects_pt_without_torch(
         lambda name: None if name == "torch" else original(name),
     )
     with pytest.raises(RuntimeError, match="PyTorch"):
-        services._load_detector(str(pt))
+        job_manager._load_detector(str(pt))
 
 
 def test_settings_marks_litert_detection_ready_without_torch(monkeypatch):
-    from system.backend import main_core_legacy as core
+    from system.backend import main_core as core
     from system.backend.models import ModelInfo
 
     model = ModelInfo(

@@ -19,7 +19,7 @@ class ModelServicesBridgeTests(unittest.TestCase):
         self.assertTrue(coordinator.is_current(second))
 
     def test_preview_enumeration_stops_when_cancelled(self):
-        from system.backend.services_legacy import _resolve_supported_inputs
+        from system.backend.job_manager import _resolve_supported_inputs
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

@@ -1,3 +1,5 @@
+from system.backend import export_service
+from system.backend import job_manager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -6,7 +8,7 @@ from system.backend.models import CreateJobRequest, DetectionItem, JobState, Job
 
 
 def test_dino_serializer_distinguishes_empty_detection_from_missing_output():
-    legacy = services._legacy
+    legacy = job_manager
     detector = SimpleNamespace(dinov3_classifier=object(), translation_dict={})
 
     empty = legacy._serialize_detector_output(
@@ -25,7 +27,7 @@ def test_dino_serializer_distinguishes_empty_detection_from_missing_output():
 
 
 def test_resumed_joint_job_reencodes_complete_sequences_before_finalizing(monkeypatch, tmp_path):
-    legacy = services._legacy
+    legacy = job_manager
     state_path = tmp_path / "state.json"
     for module in (services, legacy):
         monkeypatch.setattr(module, "job_state_path", lambda: state_path)
@@ -40,10 +42,9 @@ def test_resumed_joint_job_reencodes_complete_sequences_before_finalizing(monkey
     monkeypatch.setattr(legacy, "load_media_indexes", lambda *a, **kw: ({}, {}))
     monkeypatch.setattr(legacy, "_build_metadata_item", lambda p: DetectionItem(filename=p.name, path=str(p), file_type="jpg"))
     monkeypatch.setattr(legacy, "_serialize_detector_output", lambda *a: {})
-    monkeypatch.setattr(legacy, "_persist_dino_observations", lambda *a, **kw: None)
     monkeypatch.setattr(legacy, "_selected_inference_class_ids", lambda *a: None)
     monkeypatch.setattr(legacy, "_save_detection_data_batch", lambda *a, **kw: None)
-    monkeypatch.setattr(legacy, "_export_results", lambda *a, **kw: None)
+    monkeypatch.setattr(export_service, "_export_results", lambda *a, **kw: None)
     detected = []
     class Detector:
         def detect_batch_species(self, paths, **kwargs):
@@ -95,7 +96,7 @@ def test_cancelled_joint_job_checkpoints_all_processed_photos_as_partial(
     monkeypatch,
     tmp_path,
 ):
-    legacy = services._legacy
+    legacy = job_manager
     state_path = tmp_path / "state.json"
     for module in (services, legacy):
         monkeypatch.setattr(module, "job_state_path", lambda: state_path)
@@ -114,10 +115,9 @@ def test_cancelled_joint_job_checkpoints_all_processed_photos_as_partial(
         lambda p: DetectionItem(filename=p.name, path=str(p), file_type="jpg"),
     )
     monkeypatch.setattr(legacy, "_serialize_detector_output", lambda *a: {})
-    monkeypatch.setattr(legacy, "_persist_dino_observations", lambda *a, **kw: None)
     monkeypatch.setattr(legacy, "_selected_inference_class_ids", lambda *a: None)
     monkeypatch.setattr(legacy, "_save_detection_data_batch", lambda *a, **kw: None)
-    monkeypatch.setattr(legacy, "_export_results", lambda *a, **kw: None)
+    monkeypatch.setattr(export_service, "_export_results", lambda *a, **kw: None)
 
     class Detector:
         pass

@@ -11,7 +11,7 @@ from .dino_feedback_service import _recompute_detection_summary
 
 
 def label_selection(request):
-    from . import services
+    from . import job_manager, preview_service
     root = Path(request.input_path).expanduser().resolve()
     name = request.species_name.strip()
     if not name or name in _UNKNOWN_SPECIES or name in {"空","empty"}:
@@ -73,4 +73,4 @@ def label_selection(request):
             raise ValueError("请核对代表连拍，或将异类移出本次赋标")
         for conn in databases.values(): conn.commit()
     return {"operation_id":request.feedback_operation_id,"feature_events":0,"learning":{},
-            "items":[services._reload_validation_item(path,root) for path in by_path]}
+            "items":[preview_service._reload_validation_item(path,root) for path in by_path]}

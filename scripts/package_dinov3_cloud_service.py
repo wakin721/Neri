@@ -16,6 +16,8 @@ def package(output):
         repo/'system/dinov3/download_diagnostics.py',
         repo/'system/dinov3/runtime_selection.py',
         repo/'system/model_sync/protocol.py',
+        repo/'system/transfer_policy.py',
+        repo/'server/shared.py',
     ]
     files = {path.relative_to(repo).as_posix(): path.read_bytes() for path in sources}
     for name in ('server/__init__.py', 'system/__init__.py', 'system/dinov3/__init__.py',

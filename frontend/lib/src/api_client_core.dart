@@ -1,28 +1,8 @@
-import 'dart:convert';
-import 'dart:typed_data';
+part of 'api_client.dart';
 
-import 'package:http/http.dart' as http;
-
-import 'models/dino_explanation.dart';
-import 'models/dino_feedback.dart';
-import 'models/export_result.dart';
-import 'models/job.dart';
-import 'models/model_acceleration.dart';
-import 'models/rejection_cluster.dart';
-import 'models/settings.dart';
-import 'models/video_processing_mode.dart';
-import 'privacy/privacy_status.dart';
-import 'privacy/training_upload_diagnostics.dart';
-import 'utils/result_json_decoder.dart';
-
-class NeriApiClient {
-  NeriApiClient({
-    http.Client? httpClient,
-    this.baseUrl = 'http://127.0.0.1:721',
-  }) : _httpClient = httpClient ?? http.Client();
-
-  final http.Client _httpClient;
-  final String baseUrl;
+mixin _CoreApiRequests {
+  http.Client get _httpClient;
+  String get baseUrl;
 
   Uri _uri(String path) => Uri.parse('$baseUrl$path');
 

@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from system.backend import services
+from system.backend import job_manager, services
 from system.backend.models import CreateJobRequest, ProcessingOptions
 from system.data_processor import select_track_detections
 from system.dino.image_processor import ImageProcessor
@@ -148,7 +148,7 @@ def test_empty_frames_and_generic_categories_never_use_tgef(clip):
 
 
 def test_cancel_or_duplicate_id_does_not_write_partial_detection(clip, monkeypatch):
-    legacy = services._legacy
+    legacy = job_manager
     monkeypatch.setattr(legacy, "_save_detection_data_for_path", lambda *a: pytest.fail("partial write"))
     request = CreateJobRequest(input_dir=str(clip.parent), options=ProcessingOptions(video_mode="all", vid_stride=2))
     for rows, cancel, message in [([[point(1), point(1)]], False, "重复"), ([[], []], True, "取消")]:

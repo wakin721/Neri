@@ -1,4 +1,6 @@
 """Bad source files must not block sequence aggregation for healthy photos."""
+from system.backend import export_service
+from system.backend import job_manager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -97,7 +99,7 @@ def test_failed_photo_is_excluded_from_features_without_losing_its_error(tmp_pat
     ]
     saved = []
     completed = finalize_photo_job(
-        detector, items, tmp_path, apply_data_fn=services._legacy._apply_detection_data,
+        detector, items, tmp_path, apply_data_fn=job_manager._apply_detection_data,
         save_batch_fn=lambda batch, root: saved.extend(batch),
     )
     assert len(classified) == 1 and classified[0].shape == (1, 768)
@@ -148,7 +150,7 @@ def test_retry_failed_job_selects_only_errors_and_preserves_parent_and_export(mo
 
 
 def _job_fixture(monkeypatch, tmp_path, photos):
-    legacy = services._legacy
+    legacy = job_manager
     for module in (services, legacy):
         monkeypatch.setattr(module, "job_state_path", lambda: tmp_path / "state.json")
     monkeypatch.setattr(legacy, "_validate_dino_job_options", lambda *a: None)
@@ -160,14 +162,13 @@ def _job_fixture(monkeypatch, tmp_path, photos):
     monkeypatch.setattr(legacy, "_build_metadata_item", lambda path: DetectionItem(
         filename=path.name, path=str(path), file_type="jpg", size_bytes=path.stat().st_size,
     ))
-    monkeypatch.setattr(legacy, "_persist_dino_observations", lambda *a, **kw: None)
     monkeypatch.setattr(legacy, "_selected_inference_class_ids", lambda *a: None)
     monkeypatch.setattr(legacy, "_save_detection_data_batch", lambda *a: None)
     exported = []
-    monkeypatch.setattr(legacy, "_export_results", lambda out, items: exported.extend(items))
+    monkeypatch.setattr(export_service, "_export_results", lambda out, items: exported.extend(items))
     detector = ImageProcessor(None)
     # Real disk reading and decoding, frozen lightweight detector output.
-    underlying = detector._ensure_legacy()
+    underlying = detector
     detector.model = lambda images, **kw: [SimpleNamespace(boxes=[], names={}) for _ in images]
     detector.load_dino_classifier(SimpleNamespace(backend="dinov3"))
     monkeypatch.setattr(underlying, "_determine_device", lambda *a: ("cpu", False))

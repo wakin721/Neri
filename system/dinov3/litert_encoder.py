@@ -8,6 +8,8 @@ from typing import Iterable, Literal
 
 import numpy as np
 
+from .vectors import cls_norms
+
 from system.dino.preprocess import IMAGE_SIZE, ImageInput, preprocess_batch_nhwc
 
 from .encoder import FEATURE_DIM, sha256
@@ -170,14 +172,9 @@ class LiteRtDinoV3Encoder:
                 if (
                     values.dtype != np.float32
                     or values.shape != (len(chunk), FEATURE_DIM)
-                    or not bool(np.isfinite(values).all())
                 ):
                     raise ValueError("DINOv3 LiteRT returned invalid CLS features")
-                norms = np.linalg.norm(values, axis=1)
-                if not bool(np.isfinite(norms).all()):
-                    raise ValueError("DINOv3 LiteRT returned invalid CLS features")
-                if bool((norms <= 1e-12).any()):
-                    raise ValueError("DINOv3 LiteRT returned zero CLS features")
+                norms = cls_norms(values, "DINOv3 LiteRT")
                 if not bool(np.allclose(norms, 1.0, atol=1e-5)):
                     raise ValueError("DINOv3 LiteRT returned non-unit-norm CLS features")
                 # TFLite graph already includes L2_NORMALIZATION; preserve exact FP32 outputs.

@@ -12,6 +12,7 @@ import sqlite3
 from typing import Any, Mapping
 
 from system.dino.state import default_state_root
+from .semantics import UNKNOWN_SPECIES as _UNKNOWN_SPECIES
 
 log = logging.getLogger(__name__)
 
@@ -23,21 +24,6 @@ REVIEW_PENDING = "pending"
 
 _HUMAN_BOX_STATUSES = {"confirmed", "image_label"}
 _EXPLICIT_EMPTY_SPECIES = {"空", "empty", "无"}
-_UNKNOWN_SPECIES = {
-    "",
-    "空",
-    "empty",
-    "unknown",
-    "unknow",
-    "未知",
-    "未知物种",
-    "待确认",
-    "待核实",
-    "无",
-    "拒识/unknown",
-}
-
-
 def _rect(box):
     values = box.get("边界框") or box.get("bbox")
     if not isinstance(values, (list, tuple)) or len(values) != 4:

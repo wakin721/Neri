@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from system.dino.state import default_state_root
+from .semantics import UNKNOWN_SPECIES as _UNKNOWN_FOLDED
 
 _LOCK = threading.RLock()
 _UPDATE_LOCK = threading.Lock()
@@ -28,8 +29,6 @@ _WORKERS_LOCK = threading.Lock()
 _WORKERS = {}
 _CONTEXT = threading.local()
 _CALIBRATION_CHECKS = set()
-_UNKNOWN = {"", "空", "Unknown", "unknown", "拒识/Unknown", "无"}
-_UNKNOWN_FOLDED = {name.casefold() for name in _UNKNOWN} | {"unknow", "empty", "未知", "未知物种", "待确认", "待核实"}
 _UNSPECIFIED = _UNKNOWN_FOLDED | {
     '未定', '未识别', '未确定', '无法识别', '不确定', '待定', '空片', '未知动物',
     'animal', 'vehicle', 'unidentified', 'none', 'null', '动物', '其他动物',

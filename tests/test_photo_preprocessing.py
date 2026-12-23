@@ -235,9 +235,8 @@ def _assert_video_preload_contract(processor):
 
 def test_legacy_video_preload_keeps_bgr_frames_and_eager_rgb_copies():
     pytest.importorskip("torch")
-    from system.image_processor_legacy import ImageProcessor as LegacyImageProcessor
 
-    _assert_video_preload_contract(LegacyImageProcessor(None))
+    _assert_video_preload_contract(ImageProcessor(None))
 
 
 def test_litert_video_preload_keeps_bgr_frames_and_eager_rgb_copies():
@@ -295,10 +294,7 @@ def test_dino_detection_uses_direct_rgb_without_handle_conversion():
     detector.load_dino_classifier(classifier)
     detector.model = _ModelHandle({0: "animal"}, "detector.tflite", recording_detector)
     detector._image_reader_color = "rgb"
-    legacy = LiteRtImageProcessor.__new__(LiteRtImageProcessor)
-    legacy._image_reader = lambda _path: rgb
-    legacy._image_reader_color = "rgb"
-    detector._legacy = legacy
+    detector._image_reader = lambda _path: rgb
 
     output = detector.detect_batch_species(["photo.jpg"], conf=0.25, iou=0.3)
 

@@ -1,5 +1,9 @@
+from system.backend import export_service
+from system.backend import job_manager
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
+from threading import Event
 
 import pytest
 
@@ -40,7 +44,7 @@ def _job(job_id: str, input_dir: Path) -> JobSummary:
 def _patch_state_path(monkeypatch, state_path: Path) -> None:
     resolver = lambda: state_path
     monkeypatch.setattr(services, "job_state_path", resolver)
-    monkeypatch.setattr(services._legacy, "job_state_path", resolver)
+    monkeypatch.setattr(job_manager, "job_state_path", resolver)
 
 
 def test_restart_and_summary_poll_never_read_historical_results(monkeypatch, tmp_path):
@@ -153,7 +157,7 @@ def test_resume_reuses_first_scan_after_restart_and_skips_deleted_pending_files(
     manager = services.ProcessingJobManager()
     manager._jobs["cached"] = _job("cached", root)
     manager._job_requests["cached"] = request
-    legacy = services._legacy
+    legacy = job_manager
     monkeypatch.setattr(legacy, "_start_batch_log_session", lambda *args: None)
     metadata = legacy._build_fast_metadata_item
 
@@ -234,7 +238,7 @@ def test_failed_or_missing_snapshot_falls_back_to_one_complete_scan(monkeypatch,
         if len(calls) == 1:
             raise services.MediaStorageError(tmp_path, "扫描", OSError("disconnected"))
         return tmp_path, [tmp_path / "photo.jpg"]
-    monkeypatch.setattr(services._legacy, "_resolve_job_inputs", scan)
+    monkeypatch.setattr(job_manager, "_resolve_job_inputs", scan)
     try:
         with pytest.raises(services.MediaStorageError):
             manager._resolve_inputs("old", request)
@@ -295,7 +299,7 @@ def test_completed_image_batch_is_checkpointed_while_job_is_running(
     class FakeDetector:
         pass
 
-    legacy = services._legacy
+    legacy = job_manager
     monkeypatch.setattr(legacy, "_validate_dino_job_options", lambda *args: None)
     monkeypatch.setattr(legacy, "_start_batch_log_session", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -312,15 +316,15 @@ def test_completed_image_batch_is_checkpointed_while_job_is_running(
         "_detect_image_batch",
         lambda detector, batch, batch_items, request, input_path, preloaded_data=None, inference_batcher=None: [item],
     )
-    monkeypatch.setattr(legacy, "_export_results", lambda *args, **kwargs: None)
+    monkeypatch.setattr(export_service, "_export_results", lambda *args, **kwargs: None)
 
     snapshots: list[tuple[JobState, int]] = []
     original_save = manager._save_state_unlocked
 
-    def capture_save() -> None:
+    def capture_save(**kwargs) -> None:
         current = manager._jobs[job_id]
         snapshots.append((current.state, current.processed))
-        original_save()
+        original_save(**kwargs)
 
     monkeypatch.setattr(manager, "_save_state_unlocked", capture_save)
 
@@ -503,7 +507,7 @@ def test_parallel_video_progress_appends_or_inserts_in_input_order(monkeypatch, 
         by_index = {index: future for future, index in futures.items()}
         return (by_index[index] for index in completion_order)
 
-    legacy = services._legacy
+    legacy = job_manager
     monkeypatch.setattr(legacy, "as_completed", ordered_futures)
     monkeypatch.setattr(legacy, "_tracked_video_worker_count", lambda _: 2)
     monkeypatch.setattr(legacy, "_start_batch_log_session", lambda _: None)
@@ -515,7 +519,7 @@ def test_parallel_video_progress_appends_or_inserts_in_input_order(monkeypatch, 
     ))
     monkeypatch.setattr(legacy, "_detect_video", detect)
     monkeypatch.setattr(legacy, "_clear_torch_runtime_cache", lambda: None)
-    monkeypatch.setattr(legacy, "_export_results", lambda *_: None)
+    monkeypatch.setattr(export_service, "_export_results", lambda *_: None)
 
     manager = services.ProcessingJobManager()
     original_mutate = manager._mutate_job
@@ -584,7 +588,7 @@ def test_startup_failure_releases_job_and_checkpoints_error(monkeypatch, tmp_pat
     def fail(*args, **kwargs):
         raise ValueError("startup fixture failure")
 
-    monkeypatch.setattr(services._legacy, stage, fail)
+    monkeypatch.setattr(job_manager, stage, fail)
     try:
         manager._run_job("startup", request, [])
         job = manager.get_job("startup")
@@ -599,7 +603,7 @@ def test_startup_failure_releases_job_and_checkpoints_error(monkeypatch, tmp_pat
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_fast_video_interruption_keeps_unpublished_completed_results(monkeypatch, tmp_path, cancelled):
     _patch_state_path(monkeypatch, tmp_path / "job_state.json")
-    legacy = services._legacy
+    legacy = job_manager
     paths = [tmp_path / f"video-{index}.mp4" for index in range(3)]
     for path in paths:
         path.write_bytes(b"video fixture")

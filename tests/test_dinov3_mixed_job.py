@@ -1,3 +1,4 @@
+from system.backend import job_manager
 from pathlib import Path
 from dataclasses import replace
 
@@ -115,7 +116,7 @@ def test_cancel_at_normal_video_return_always_marks_partial_even_if_db_write_fai
     def save(pairs, root):
         if storage_failure and any(data.get("sequence_status") == "partial" for _, data in pairs):
             raise OSError("disconnected input drive")
-    monkeypatch.setattr(services._legacy, "_save_detection_data_batch", save)
+    monkeypatch.setattr(job_manager, "_save_detection_data_batch", save)
     try:
         manager._run_job("job", request, [])
         job = manager.get_job("job")
@@ -133,13 +134,13 @@ def test_cancel_after_joint_db_save_clears_complete_status_before_export(monkeyp
         nonlocal saved_complete
         if any(data.get("sequence_completed") for _, data in pairs):
             saved_complete = True
-    checked = services._legacy._checked_media_file
+    checked = job_manager._checked_media_file
     def check(path):
         if saved_complete:
             manager._cancelled_jobs.add("job")
         return checked(path)
-    monkeypatch.setattr(services._legacy, "_save_detection_data_batch", save)
-    monkeypatch.setattr(services._legacy, "_checked_media_file", check)
+    monkeypatch.setattr(job_manager, "_save_detection_data_batch", save)
+    monkeypatch.setattr(job_manager, "_checked_media_file", check)
     try:
         manager._run_job("job", request, [])
         job = manager.get_job("job")

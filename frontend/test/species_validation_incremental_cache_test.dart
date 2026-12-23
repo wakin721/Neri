@@ -348,8 +348,9 @@ void main() {
                 widget.absorbing,
           )
           .evaluate()
-          .isEmpty)
+          .isEmpty) {
         break;
+      }
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 10)),
       );

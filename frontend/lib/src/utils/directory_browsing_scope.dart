@@ -120,8 +120,9 @@ class DirectoryBrowsingScope {
     _selected = path;
     _items = next;
     if (target.isNotEmpty) _filteredCache[target] = next;
-    if (_filteredCache.length > 8)
+    if (_filteredCache.length > 8) {
       _filteredCache.remove(_filteredCache.keys.first);
+    }
     return true;
   }
 

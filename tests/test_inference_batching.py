@@ -1,3 +1,4 @@
+from system.backend import job_manager
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
@@ -33,19 +34,19 @@ def test_legacy_helpers_work_without_optional_yolo_runtime():
                         )
 
             sys.meta_path.insert(0, MissingUltralytics())
-            from system.image_processor_legacy import ImageProcessor
-            from system.image_processor import ImageProcessor as ActiveImageProcessor
+            from system.image_processor import ImageProcessor
+            from system.dino.image_processor import ImageProcessor as DinoImageProcessor
             import numpy as np
 
-            for processor_type in (ImageProcessor, ActiveImageProcessor):
-                processor = processor_type(None)
-                assert processor.model is None
-                frame = np.full((8, 8, 3), [12, 90, 200], np.uint8)
-                indices, bgr, rgb = processor.preload_frame_data([frame])
-                assert indices == [0]
-                assert np.array_equal(bgr[0], frame)
-                assert np.array_equal(rgb[0], frame[:, :, ::-1])
-                processor.cleanup_runtime_cache(force_gc=False)
+            assert ImageProcessor is DinoImageProcessor
+            processor = ImageProcessor(None)
+            assert processor.model is None
+            frame = np.full((8, 8, 3), [12, 90, 200], np.uint8)
+            indices, bgr, rgb = processor.preload_frame_data([frame])
+            assert indices == [0]
+            assert np.array_equal(bgr[0], frame)
+            assert np.array_equal(rgb[0], frame[:, :, ::-1])
+            processor.cleanup_runtime_cache(force_gc=False)
             assert attempts == []
 
             processor = ImageProcessor(None)
@@ -73,7 +74,7 @@ def test_legacy_helpers_work_without_optional_yolo_runtime():
 
 @pytest.mark.parametrize("loader", ["initial", "replacement", "classifier"])
 def test_legacy_model_loading_still_uses_yolo(loader, monkeypatch):
-    from system.image_processor_legacy import ImageProcessor
+    from system.dino.image_processor import ImageProcessor
 
     loaded = []
 
@@ -107,10 +108,10 @@ def test_auto_is_the_default_and_survives_cpu_request_normalization(monkeypatch)
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(inference_batching, "XPU_ENABLED", False)
-    monkeypatch.setattr(services._legacy, "detect_gpu_available", lambda: False)
+    monkeypatch.setattr(job_manager, "detect_gpu_available", lambda: False)
     options = ProcessingOptions(enable_detection=True, model_path="model.pt", use_fp16=True)
     request = CreateJobRequest(input_dir="media", options=options)
-    effective = services._legacy._effective_processing_request(request)
+    effective = job_manager._effective_processing_request(request)
     assert effective.options.batch_size == 0
     assert not effective.options.use_fp16
     assert InferenceBatcher(effective.options).batch_size == 1
@@ -196,16 +197,16 @@ def test_terminal_errors_propagate_without_retries(batch_size, count, message, m
 
 
 def test_legacy_detector_reports_oom_instead_of_returning_empty_results(monkeypatch, tmp_path):
-    from system import image_processor_legacy
+    from system.dino import image_processor as image_processor_module
 
     def fail(*args, **kwargs):
         raise RuntimeError("CUDA out of memory")
 
-    processor = image_processor_legacy.ImageProcessor.__new__(image_processor_legacy.ImageProcessor)
+    processor = image_processor_module.ImageProcessor.__new__(image_processor_module.ImageProcessor)
     processor.model = fail
     processor._determine_device = lambda enabled: ("cpu", False)
     processor._sync_device = lambda device: None
-    monkeypatch.setattr(image_processor_legacy, "_runtime_logs_dir", lambda *args: str(tmp_path))
+    monkeypatch.setattr(image_processor_module, "_runtime_logs_dir", lambda *args: str(tmp_path))
     frame = np.zeros((8, 8, 3), dtype=np.uint8)
     with pytest.raises(RuntimeError, match="CUDA out of memory"):
         processor.detect_batch_species(["a.jpg", "b.jpg"], preloaded_data=(

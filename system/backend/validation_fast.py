@@ -4,14 +4,12 @@ from __future__ import annotations
 import logging
 import json
 from pathlib import Path
-import threading
 import time
 from typing import Any, Sequence
 import uuid
 from contextlib import nullcontext
 
 logger = logging.getLogger(__name__)
-_LEGACY_FALLBACK_LOCK = threading.RLock()
 
 
 def _is_joint_model(classification_model_path) -> bool:
@@ -49,51 +47,13 @@ def _has_joint_detection_boxes(data: dict[str, Any]) -> bool:
 
 
 def make_mark_validation_items(services_module: Any):
-    """Replace DINO-backed marking while preserving legacy operation ordering."""
-    original = services_module.mark_validation_items
-
-    # The facade re-exports functions originally defined in services_legacy.
-    # Such functions keep their defining module's globals, so monkeypatching a
-    # facade seam would otherwise be ignored whenever we deliberately fall back
-    # to the legacy implementation. Mirror only the explicit validation seams
-    # for the duration of that call and restore them afterwards.
-    legacy_hook_names = (
-        "_preview_detection_db_roots",
-        "_unique_existing_dirs",
-        "_load_detection_index",
-        "_build_validation_update",
-        "_build_fast_metadata_item",
-        "_apply_detection_data",
-        "_persist_validation_updates",
-        "_update_species_database",
-    )
-    missing = object()
-
-    def call_original(request):
-        with _LEGACY_FALLBACK_LOCK:
-            target_globals = original.__globals__
-            previous: dict[str, object] = {}
-            for name in legacy_hook_names:
-                if not hasattr(services_module, name):
-                    continue
-                previous[name] = target_globals.get(name, missing)
-                target_globals[name] = getattr(services_module, name)
-            try:
-                return original(request)
-            finally:
-                for name, value in previous.items():
-                    if value is missing:
-                        target_globals.pop(name, None)
-                    else:
-                        target_globals[name] = value
+    """Build the common batched annotation path, with learning for supported models."""
 
     def mark_validation_items(request):
         model_path = str(getattr(request, "classification_model_path", None) or "").strip()
         from .dinov3_learning import _is_fixed_dual_evidence
         frozen_model = model_path.endswith(".neri.json") and _is_fixed_dual_evidence(model_path)
         joint_model = bool(model_path) and not frozen_model and _is_joint_model(model_path)
-        if model_path and request.action == "unverified" and not (joint_model or frozen_model):
-            return call_original(request)
 
         started = time.perf_counter()
         input_path = Path(request.input_path).expanduser().resolve()
@@ -104,10 +64,10 @@ def make_mark_validation_items(services_module: Any):
         seen_paths: set[Path] = set()
         for raw_path in request.file_paths:
             path = Path(raw_path).expanduser().resolve()
-            if not path.exists() or not path.is_file():
-                raise ValueError(f"文件不存在: {path}")
             if path in seen_paths:
                 continue
+            if not path.is_file():
+                raise ValueError(f"文件不存在: {path}")
             seen_paths.add(path)
             paths.append(path)
         if not paths:
@@ -116,23 +76,16 @@ def make_mark_validation_items(services_module: Any):
         detection_indexes: dict[Path, dict[str, dict[str, Any]]] = {}
         filenames_by_dir: dict[Path, set[str]] = {}
         for path in paths:
-            for root in services_module._unique_existing_dirs([path.parent]):
-                filenames_by_dir.setdefault(root, set()).add(path.name)
+            filenames_by_dir.setdefault(path.parent, set()).add(path.name)
 
         def detection_data_for(path: Path) -> dict[str, Any]:
-            for root in services_module._unique_existing_dirs([path.parent]):
-                index = detection_indexes.get(root)
-                if index is None:
-                    index = services_module._load_detection_index(
-                        [root],
-                        recursive=False,
-                        filenames=filenames_by_dir.get(root, {path.name}),
-                    )
-                    detection_indexes[root] = index
-                data = index.get(path.stem)
-                if isinstance(data, dict):
-                    return dict(data)
-            return {}
+            directory = path.parent
+            if directory not in detection_indexes:
+                detection_indexes[directory] = services_module._load_detection_index(
+                    [directory], recursive=False, filenames=filenames_by_dir[directory],
+                )
+            data = detection_indexes[directory].get(path.stem)
+            return dict(data) if isinstance(data, dict) else {}
 
         operation_id = request.feedback_operation_id or uuid.uuid4().hex
         staged_boxes = []

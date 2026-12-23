@@ -13,9 +13,21 @@ import scripts.deploy_mixed_media as deploy_mod
 
 
 EXPLICIT_FILES = (
+    "system/backend/main.py",
+    "system/backend/main_core.py",
     "system/metadata_extractor.py",
     "system/backend/services.py",
-    "system/backend/services_legacy.py",
+    "system/backend/job_manager.py",
+    "system/backend/preview_service.py",
+    "system/backend/validation_service.py",
+    "system/backend/export_service.py",
+    "system/backend/model_manifests.py",
+    "system/backend/semantics.py",
+    "system/backend/preview_fast.py",
+    "system/backend/validation_fast.py",
+    "system/backend/dinov3_learning.py",
+    "system/dinov3/encoder.py",
+    "system/dinov3/vectors.py",
     "system/backend/video_frames.py",
     "system/backend/media_time.py",
     "system/dinov3/classifier.py",
@@ -119,7 +131,7 @@ def test_plan_is_read_only_computes_changed_only_and_stages_settings_in_runs(tmp
     plan = json.loads(report_default.read_text(encoding="utf-8"))
     assert deploy_mod.EXPLICIT_FILES == EXPLICIT_FILES
     assert plan["mode"] == "plan"
-    assert plan["files_to_update"] == 14
+    assert plan["files_to_update"] == len(EXPLICIT_FILES) - 2
     assert len(plan["unchanged_files"]) == 2
     changed_paths = [entry["path"] for entry in plan["changes"]]
     assert set(changed_paths) == set(EXPLICIT_FILES[2:])
@@ -172,7 +184,7 @@ def test_apply_updates_changed_explicit_files_and_preserves_unmanaged_and_settin
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["mode"] == "apply"
     assert report["applied"] is True
-    assert report["files_updated"] == 14
+    assert report["files_updated"] == len(EXPLICIT_FILES) - 2
 
     for rel in EXPLICIT_FILES:
         assert _sha256(install / rel) == _sha256(source / rel)
@@ -212,7 +224,7 @@ def test_apply_enable_fast_video_changes_only_video_mode_and_backs_up(tmp_path):
     ])
     assert rc == 0
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["files_updated"] == 15
+    assert report["files_updated"] == len(EXPLICIT_FILES) - 2 + 1  # includes settings
     assert report["settings_updated"] is True
 
     new_settings = json.loads((install / "temp/settings.json").read_text(encoding="utf-8"))
@@ -406,6 +418,86 @@ def test_active_process_guard_blocks_install_exe_and_ignores_irrelevant_parent(t
     monkeypatch.setattr(deploy_mod, "psutil", SimpleNamespace(process_iter=fake_iter_active, Error=Exception))
     with pytest.raises(RuntimeError, match="active|Close Neri"):
         deploy_mod.apply_deployment(source, install)
+
+
+def test_dependency_closure_includes_transitive_and_lazy_local_modules(tmp_path):
+    source = tmp_path / "source"
+    files = {
+        "system/__init__.py": "",
+        "system/backend/__init__.py": "",
+        "system/backend/main.py": (
+            "from .job_manager import run_job\n"
+            "from system.dinov3 import model\n"
+        ),
+        "system/backend/job_manager.py": (
+            "from . import models\n"
+            "from system.detection_db import upsert_media_batch\n"
+            "try:\n"
+            "    from system.optional_accel import fast\n"
+            "except ImportError:\n"
+            "    fast = None\n"
+        ),
+        "system/backend/models.py": "from .job_state_store import JobStateStore\n",
+        "system/backend/job_state_store.py": "class JobStateStore: pass\n",
+        "system/detection_db.py": "def upsert_media_batch(): pass\n",
+        "system/optional_accel.py": "def fast(): pass\n",
+        "system/dinov3/__init__.py": (
+            "_EXPORTS = {'Model': '.model', 'Head': '.incremental'}\n"
+        ),
+        "system/dinov3/model.py": "from .runtime import validate_manifest\n",
+        "system/dinov3/runtime.py": "def validate_manifest(): pass\n",
+        "system/dinov3/incremental.py": "class Head: pass\n",
+        "system/unrelated.py": "SHOULD_NOT_DEPLOY = True\n",
+        "docs/deploy.md": "# deploy\n",
+    }
+    for rel, content in files.items():
+        _write_file(source / rel, content)
+
+    seeds = ("system/backend/main.py", "docs/deploy.md")
+    discovered = deploy_mod.collect_deployment_files(source, seeds)
+
+    assert discovered[:2] == seeds
+    assert set(discovered) == set(files) - {"system/unrelated.py"}
+    assert len(discovered) == len(set(discovered))
+
+
+def test_workspace_closure_includes_new_shared_vector_module():
+    repo_root = Path(__file__).resolve().parents[1]
+    discovered = deploy_mod.collect_deployment_files(repo_root)
+
+    assert "system/dinov3/vectors.py" in discovered
+    assert "system/backend/models.py" in discovered
+    assert "system/backend/job_manager.py" in discovered
+    assert "system/dinov3/processor.py" in discovered
+
+
+def test_discovered_dependency_is_deployed_and_rolled_back(tmp_path):
+    source, install = _build_fake_roots(tmp_path)
+    dependency = "system/dinov3/new_helper.py"
+    _write_file(source / "system/dinov3/model.py", "from .new_helper import HELPER\n")
+    _write_file(source / dependency, "HELPER = 'new'\n")
+    report_path = tmp_path / "apply_discovered.json"
+
+    assert deploy_mod.main([
+        "--source-root", str(source),
+        "--installation-root", str(install),
+        "--report", str(report_path),
+        "--apply",
+    ]) == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert dependency in {entry["path"] for entry in report["changes"]}
+    assert report["files_total"] == len(EXPLICIT_FILES) + 1
+    assert report["dependency_files_total"] == 1
+    assert _sha256(install / dependency) == _sha256(source / dependency)
+
+    rollback_report = tmp_path / "rollback_discovered.json"
+    assert deploy_mod.main([
+        "--source-root", str(source),
+        "--installation-root", str(install),
+        "--report", str(rollback_report),
+        "--rollback-from", report["backup_dir"],
+    ]) == 0
+    assert not (install / dependency).exists()
 
 
 def test_verifier_cli_defaults_and_scenario_choices():

@@ -1,3 +1,4 @@
+from system.backend import job_manager
 from pathlib import Path
 import struct
 
@@ -60,15 +61,15 @@ def test_real_avi_metadata_and_photo_exif_use_track_time_priority(monkeypatch, t
         renamed_video = video.with_name("IMG_0004.avi")
         video.rename(renamed_video)
         video = renamed_video
-    build_metadata = services._legacy._build_metadata_item
+    build_metadata = job_manager._build_metadata_item
     legacy, _, model, manifest, _ = _setup_dinov3_job_env(monkeypatch, tmp_path, [*photos, video])
     if previous_failure:
         monkeypatch.setattr(legacy, "load_media_indexes", lambda *a, **kw: ({str(video): {"error": "previous failure"}}, {}))
     monkeypatch.setattr(legacy, "_build_metadata_item", build_metadata)
     classifier = Classifier()
     detector = make_detector(classifier)
-    detector._legacy.release_batch_images = lambda: None
-    detector._legacy.preload_batch_data = lambda paths: detector.preload_frame_data([cv2.imread(p) for p in paths])
+    detector.release_batch_images = lambda: None
+    detector.preload_batch_data = lambda paths: detector.preload_frame_data([cv2.imread(p) for p in paths])
     monkeypatch.setattr(legacy, "_load_detector", lambda *args: detector)
     request = CreateJobRequest(input_dir=str(tmp_path), options=ProcessingOptions(
         enable_detection=True, model_path=str(model), classification_model_path=str(manifest),

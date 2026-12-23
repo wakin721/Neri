@@ -223,7 +223,7 @@ def main():
     yolo_config.mkdir(exist_ok=True)
     os.environ["YOLO_CONFIG_DIR"] = str(yolo_config)
     sys.path.insert(0, str(root))
-    from system.backend import services
+    from system.backend import job_manager as services
     from system.backend.models import CreateJobRequest, JobState, JobSummary, ProcessingOptions
     from system.dino.image_processor import ImageProcessor
     from system.dinov3.runtime import load_dinov3_model
@@ -243,7 +243,7 @@ def main():
         raise RuntimeError("Detector failed to load")
     detector.load_dino_classifier(runtime.classifier)
     if args.runtime != "litert":
-        detector._legacy._determine_device = lambda half: (device, False)
+        detector._determine_device = lambda half: (device, False)
     calls = []
     classify = runtime.classifier.classify_features
     def measured(features, **kwargs):
@@ -252,8 +252,8 @@ def main():
         calls.append(dict(crops=len(features), sequence_ids=list(kwargs["sequence_ids"])))
         return classify(features, **kwargs)
     runtime.classifier.classify_features = measured
-    services._legacy._load_detector = lambda *a: detector
-    services.job_state_path = services._legacy.job_state_path = lambda: output / "job-state.json"
+    services._load_detector = lambda *a, **kw: detector
+    services.job_state_path = lambda: output / "job-state.json"
     manager = services.ProcessingJobManager()
     try:
         request = CreateJobRequest(input_dir=str(camera), output_dir=str(output / "export"),

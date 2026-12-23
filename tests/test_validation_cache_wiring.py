@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 
 SCREEN = Path("frontend/lib/src/screens/species_validation_screen.dart")
@@ -6,6 +7,12 @@ SCREEN = Path("frontend/lib/src/screens/species_validation_screen.dart")
 
 def test_incremental_validation_cache_is_wired_before_global_signatures():
     source = SCREEN.read_text(encoding="utf-8")
+    parts = re.findall(r"^part '([^']+)';", source, re.MULTILINE)
+    assert "species_validation_grouping_part.dart" in parts
+    assert "species_validation_actions_part.dart" in parts
+    source = "\n".join([source, *(
+        (SCREEN.parent / part).read_text(encoding="utf-8") for part in parts
+    )])
 
     assert "../utils/validation_cache_delta.dart" in source
     assert "_pendingValidationEchoPaths" in source

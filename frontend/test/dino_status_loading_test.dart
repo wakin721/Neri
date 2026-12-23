@@ -30,8 +30,9 @@ class StatusHarness {
   }) {
     api = NeriApiClient(
       httpClient: MockClient((request) async {
-        if (request.url.path == '/api/models/classes' && classes != null)
+        if (request.url.path == '/api/models/classes' && classes != null) {
           return classes;
+        }
         if (request.url.path == '/api/environment/dinov3-status') {
           return response(++requests);
         }
@@ -165,9 +166,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('无 Larch 引擎时独立显示 PyTorch 探测与 TensorRT 分类特征', (
-    tester,
-  ) async {
+  testWidgets('无 Larch 引擎时独立显示 PyTorch 探测与 TensorRT 分类特征', (tester) async {
     final harness = StatusHarness(
       (_) async => http.Response.bytes(
         utf8.encode(

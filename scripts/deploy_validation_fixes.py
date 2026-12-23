@@ -18,7 +18,7 @@ import sys
 from typing import Any, Iterator, Sequence
 
 if __package__ in (None, ""):
-    _repo_root = str(Path(__file__).resolve().parent.parent)
+    _repo_root = str(Path(__file__).resolve().parents[1])
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
@@ -52,6 +52,9 @@ BACKEND_EXPLICIT_FILES: tuple[str, ...] = tuple(dict.fromkeys((
     "system/dinov3/context.py",
     "system/dinov3/job_cache.py",
     "system/dino/image_processor.py",
+    "system/dino/image_backends.py",
+    "system/dino/image_processing.py",
+    "system/dino/litert_image_processor.py",
     "docs/validation-correctness-20261117.md",
 )))
 EXPLICIT_FILES: tuple[str, ...] = BACKEND_EXPLICIT_FILES
@@ -158,7 +161,16 @@ def _collect_plan(
     installation_root: Path,
 ) -> tuple[Path, Path, list[dict[str, Any]], list[str], dict[str, str], int, int, str]:
     with _synced_base_state():
-        source, install, changes, unchanged, settings_bytes, orig_settings, protected = (
+        (
+            source,
+            install,
+            changes,
+            unchanged,
+            settings_bytes,
+            orig_settings,
+            protected,
+            backend_files,
+        ) = (
             deploy_mixed_media._collect_plan(
                 source_root,
                 installation_root,
@@ -166,9 +178,9 @@ def _collect_plan(
             )
         )
     assert settings_bytes is None and orig_settings is None
-    backend_count = len(EXPLICIT_FILES)
+    backend_count = len(backend_files)
 
-    ui_files = collect_release_ui_files(source)
+    ui_files = collect_release_ui_files(source, explicit_files=backend_files)
     engine_path = resolve_safe_path(source, f"{RELEASE_UI_REL_DIR}/{ENGINE_REL_PATH}")
     engine_sha256 = verify_release_engine_hotfix(engine_path)
 
@@ -210,6 +222,9 @@ def plan_deployment(
         "installation_root": str(install),
         "files_total": backend_count + ui_count,
         "backend_files_total": backend_count,
+        "backend_seed_files_total": len(EXPLICIT_FILES),
+        "dependency_files_total": backend_count - len(set(EXPLICIT_FILES)),
+        "dependency_discovery": deploy_mixed_media.DEPENDENCY_DISCOVERY,
         "ui_files_total": ui_count,
         "files_to_update": len(changes),
         "unchanged_files": unchanged,
@@ -272,6 +287,9 @@ def apply_deployment(
             "installation_root": str(install),
             "files_total": backend_count + ui_count,
             "backend_files_total": backend_count,
+            "backend_seed_files_total": len(EXPLICIT_FILES),
+            "dependency_files_total": backend_count - len(set(EXPLICIT_FILES)),
+            "dependency_discovery": deploy_mixed_media.DEPENDENCY_DISCOVERY,
             "ui_files_total": ui_count,
             "files_updated": 0,
             "unchanged_files": unchanged,
@@ -349,6 +367,9 @@ def apply_deployment(
         "installation_root": str(install),
         "files_total": backend_count + ui_count,
         "backend_files_total": backend_count,
+        "backend_seed_files_total": len(EXPLICIT_FILES),
+        "dependency_files_total": backend_count - len(set(EXPLICIT_FILES)),
+        "dependency_discovery": deploy_mixed_media.DEPENDENCY_DISCOVERY,
         "ui_files_total": ui_count,
         "files_updated": len(inventory_changes),
         "unchanged_files": unchanged,

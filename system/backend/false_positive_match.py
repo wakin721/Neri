@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 import numpy as np
 from PIL import Image
+from .semantics import FALSE_POSITIVE_UNKNOWN as _UNKNOWN_SPECIES
 
 
 _BOX_LIST_KEYS = ("检测框", "detections", "boxes", "objects")
@@ -105,20 +106,6 @@ _HUMAN_SOURCES = {
     "cluster_review",
     "manual",
     "human",
-}
-_UNKNOWN_SPECIES = {
-    "",
-    "空",
-    "无",
-    "unknown",
-    "unknow",
-    "未知",
-    "未知物种",
-    "待确认",
-    "待核实",
-    "empty",
-    "none",
-    "拒识/unknown",
 }
 _EVENT_GAP_SECONDS = 1800
 _GRID_CELL = 0.10

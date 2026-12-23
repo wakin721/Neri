@@ -21,6 +21,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from .vectors import unit
+
 
 @dataclass(frozen=True)
 class HistoryConfig:
@@ -352,13 +354,6 @@ class FastCausalHistoryIndex:
             if values:
                 indices[row, : len(values)] = values
         return HistoryBatch(indices)
-
-
-def unit(x: np.ndarray, eps: float = 1e-12) -> np.ndarray:
-    """Project vectors to the unit sphere using float32/float64 precision."""
-    x = np.asarray(x)
-    norm = np.linalg.norm(x, axis=-1, keepdims=True)
-    return x / np.maximum(norm, eps)
 
 
 def adapt_with_history(

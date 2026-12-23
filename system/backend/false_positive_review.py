@@ -595,14 +595,14 @@ def _replace(conn, path, raw):
 
 def _saved_items(notifications):
     """Return the exact committed rows without waiting for a camera rescan."""
-    from . import services
+    from . import job_manager
 
     items = []
     for path, data, _, flag in notifications:
-        item = services._build_fast_metadata_item(path)
+        item = job_manager._build_fast_metadata_item(path)
         if flag is not None:
             item = item.model_copy(update={"validated": bool(flag)})
-        items.append(services._apply_detection_data(item, data))
+        items.append(job_manager._apply_detection_data(item, data))
     return items
 
 

@@ -143,7 +143,7 @@ def test_automatic_feedback_recalibrates_and_republishes_experiment(ready,tmp_pa
 
 def test_photo_finalization_passes_target_tracks_and_saves_experimental_gate(experiment,tmp_path):
     from unittest.mock import MagicMock
-    from system.backend.models_legacy import DetectionItem
+    from system.backend.models import DetectionItem
     from system.dinov3.processor import DinoV3CropCollector,DinoV3CropRecord,finalize_photo_job
     _,model,raw,_=experiment
     photo=tmp_path/"same-photo.jpg"

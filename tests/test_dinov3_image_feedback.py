@@ -1,4 +1,5 @@
 """Whole-image human counts and crop learning must remain distinct."""
+from system.backend import preview_service
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -354,7 +355,7 @@ def test_frozen_image_label_excludes_empty_and_keeps_prediction(tmp_path, monkey
     monkeypatch.setattr(learning, "stage_feedback", reject_learning)
     monkeypatch.setattr(learning, "reconcile_image_samples", reject_learning)
     marked = _mark(manifest, source, "中亚兔", "1")
-    for item in (marked, services._reload_validation_item(source, tmp_path)):
+    for item in (marked, preview_service._reload_validation_item(source, tmp_path)):
         first, excluded = item.detection_data["检测框"]
         assert (first["物种"], first["feedback_status"], first["learning_eligible"]) == ("中亚兔", "image_label", False)
         assert first["候选项"][0]["name"] == "赤狐"
@@ -409,7 +410,7 @@ def test_tgef_mark_then_exclude_exports_only_reviewed_rabbit(tmp_path, monkeypat
 
 def test_legacy_tgef_image_label_is_visible_on_reload(tmp_path):
     source = _frozen_photo(tmp_path, "tgef", legacy=True)
-    item = services._reload_validation_item(source, tmp_path)
+    item = preview_service._reload_validation_item(source, tmp_path)
     assert [(b["species"], b.get("feedback_status")) for b in item.detection_boxes] == [
         ("中亚兔", "image_label"), ("空", "confirmed"),
     ]

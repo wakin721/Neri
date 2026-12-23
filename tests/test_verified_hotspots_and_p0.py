@@ -1,5 +1,6 @@
 """Regression tests for verified hotspots and P0 bug fixes."""
 from __future__ import annotations
+from system.backend import job_manager
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -30,7 +31,7 @@ from system.dinov3.encoder import FEATURE_DIM, DinoV3Encoder, sha256
 from system.dinov3.litert_encoder import LiteRtDinoV3Encoder
 from system.dinov3 import tracked_video
 from system.host_memory import PhotoMemoryGuard
-from system.image_processor_legacy import ImageProcessor
+from system.dino.image_processor import ImageProcessor
 from system import version
 from tests.test_dinov3_box_explanation_and_feedback import _box, _write_detection_db, _write_image
 from tests.test_dinov3_litert_runtime import FakeEncoderInterpreter
@@ -262,7 +263,7 @@ def test_sync_device_gated_by_debug_or_env(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: sync_calls.append(True))
     monkeypatch.delenv("NERI_CUDA_TIMING_SYNC", raising=False)
 
-    legacy_logger = logging.getLogger("system.image_processor_legacy")
+    legacy_logger = logging.getLogger("system.dino.image_processor")
     monkeypatch.setattr(legacy_logger, "isEnabledFor", lambda _level: False)
     ImageProcessor._sync_device("cuda")
     assert sync_calls == []
@@ -645,29 +646,29 @@ def test_photo_memory_guard_observe_decode_thread_safe_and_bounded(tmp_path):
 
 
 def test_load_species_types_cached_by_stamp(tmp_path, monkeypatch):
-    from system.backend import services_legacy
+    from system.backend import job_manager
 
     db_path = tmp_path / "species.db"
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute("CREATE TABLE species(中文名 TEXT, 物种类型 TEXT)")
         conn.execute("INSERT INTO species VALUES('赤狐', '兽类')")
         conn.commit()
-    monkeypatch.setattr(services_legacy, "resource_path", lambda _p: str(db_path))
-    services_legacy.load_species_types.cache_clear()
-    first = services_legacy.load_species_types()
-    second = services_legacy.load_species_types()
+    monkeypatch.setattr(job_manager, "resource_path", lambda _p: str(db_path))
+    job_manager.load_species_types.cache_clear()
+    first = job_manager.load_species_types()
+    second = job_manager.load_species_types()
     assert first == {"赤狐": "兽类"}
     assert second == {"赤狐": "兽类"}
     assert first is not second
     # Ensure caller mutation does not corrupt the cache.
     first["伪造"] = "鸟类"
-    assert "伪造" not in services_legacy.load_species_types()
+    assert "伪造" not in job_manager.load_species_types()
 
 
 def test_update_settings_reuses_gpu_probe_for_quick_mark_only(monkeypatch):
-    from system.backend import main_core_legacy
+    from system.backend import main_core
 
-    main_core_legacy.clear_gpu_probe_cache()
+    main_core.clear_gpu_probe_cache()
     probe_calls = 0
 
     def fake_detect_gpu():
@@ -676,25 +677,25 @@ def test_update_settings_reuses_gpu_probe_for_quick_mark_only(monkeypatch):
         return True
 
     stored = {"model_acceleration": "auto"}
-    monkeypatch.setattr(main_core_legacy, "detect_gpu_available", fake_detect_gpu)
-    monkeypatch.setattr(main_core_legacy.acceleration.trt, "nvidia_available", lambda: False)
-    monkeypatch.setattr(main_core_legacy.settings_manager, "load_settings", lambda: dict(stored))
-    monkeypatch.setattr(main_core_legacy.settings_manager, "save_settings", lambda s: stored.update(s) or True)
-    monkeypatch.setattr(main_core_legacy.settings_manager, "load_quick_mark_species", lambda: {})
-    monkeypatch.setattr(main_core_legacy.settings_manager, "save_quick_mark_species", lambda _s: True)
-    monkeypatch.setattr(main_core_legacy, "list_available_models", lambda: [])
-    monkeypatch.setattr(main_core_legacy, "list_available_classification_models", lambda: [])
-    monkeypatch.setattr(main_core_legacy, "load_species_types", lambda: {})
+    monkeypatch.setattr(main_core, "detect_gpu_available", fake_detect_gpu)
+    monkeypatch.setattr(main_core.acceleration.trt, "nvidia_available", lambda: False)
+    monkeypatch.setattr(main_core.settings_manager, "load_settings", lambda: dict(stored))
+    monkeypatch.setattr(main_core.settings_manager, "save_settings", lambda s: stored.update(s) or True)
+    monkeypatch.setattr(main_core.settings_manager, "load_quick_mark_species", lambda: {})
+    monkeypatch.setattr(main_core.settings_manager, "save_quick_mark_species", lambda _s: True)
+    monkeypatch.setattr(main_core, "list_available_models", lambda: [])
+    monkeypatch.setattr(main_core, "list_available_classification_models", lambda: [])
+    monkeypatch.setattr(main_core, "load_species_types", lambda: {})
 
-    main_core_legacy.settings(probe_gpu=True)
+    main_core.settings(probe_gpu=True)
     assert probe_calls == 1
 
     # Preference-only update reuses cached GPU probe.
-    main_core_legacy.update_settings(SimpleNamespace(settings={"quick_mark_usage_counts": {"赤狐": 2}}))
+    main_core.update_settings(SimpleNamespace(settings={"quick_mark_usage_counts": {"赤狐": 2}}))
     assert probe_calls == 1
 
     # Non-preference update clears cache and re-probes.
-    main_core_legacy.update_settings(SimpleNamespace(settings={"model_acceleration": "pytorch"}))
+    main_core.update_settings(SimpleNamespace(settings={"model_acceleration": "pytorch"}))
     assert probe_calls == 2
 
 
@@ -1273,9 +1274,9 @@ def test_cluster_images_invalidates_on_uncheckpointed_wal_update(tmp_path, monke
 def test_update_settings_full_dict_preference_diff_reuses_gpu_probe_and_serializes(monkeypatch):
     import threading
     import time
-    from system.backend import main_core_legacy
+    from system.backend import main_core
 
-    main_core_legacy.clear_gpu_probe_cache()
+    main_core.clear_gpu_probe_cache()
     probe_calls = 0
 
     def fake_detect_gpu():
@@ -1302,31 +1303,31 @@ def test_update_settings_full_dict_preference_diff_reuses_gpu_probe_and_serializ
             stored.update(data)
         return True
 
-    monkeypatch.setattr(main_core_legacy, "detect_gpu_available", fake_detect_gpu)
-    monkeypatch.setattr(main_core_legacy.acceleration.trt, "nvidia_available", lambda: False)
-    monkeypatch.setattr(main_core_legacy.settings_manager, "load_settings", slow_load)
-    monkeypatch.setattr(main_core_legacy.settings_manager, "save_settings", slow_save)
-    monkeypatch.setattr(main_core_legacy.settings_manager, "load_quick_mark_species", lambda: {})
-    monkeypatch.setattr(main_core_legacy.settings_manager, "save_quick_mark_species", lambda _s: True)
-    monkeypatch.setattr(main_core_legacy, "list_available_models", lambda: [])
-    monkeypatch.setattr(main_core_legacy, "list_available_classification_models", lambda: [])
-    monkeypatch.setattr(main_core_legacy, "load_species_types", lambda: {})
+    monkeypatch.setattr(main_core, "detect_gpu_available", fake_detect_gpu)
+    monkeypatch.setattr(main_core.acceleration.trt, "nvidia_available", lambda: False)
+    monkeypatch.setattr(main_core.settings_manager, "load_settings", slow_load)
+    monkeypatch.setattr(main_core.settings_manager, "save_settings", slow_save)
+    monkeypatch.setattr(main_core.settings_manager, "load_quick_mark_species", lambda: {})
+    monkeypatch.setattr(main_core.settings_manager, "save_quick_mark_species", lambda _s: True)
+    monkeypatch.setattr(main_core, "list_available_models", lambda: [])
+    monkeypatch.setattr(main_core, "list_available_classification_models", lambda: [])
+    monkeypatch.setattr(main_core, "load_species_types", lambda: {})
 
-    main_core_legacy.settings(probe_gpu=True)
+    main_core.settings(probe_gpu=True)
     assert probe_calls == 1
 
     # Sending a full settings dict where only preference keys changed still hits GPU probe cache.
     full_dict = dict(stored)
     full_dict["quick_mark_usage_counts"] = {"赤狐": 2}
-    main_core_legacy.update_settings(SimpleNamespace(settings=full_dict))
+    main_core.update_settings(SimpleNamespace(settings=full_dict))
     assert probe_calls == 1
 
     # Concurrent partial updates modifying disjoint keys must both be preserved.
     def write_a():
-        main_core_legacy.update_settings(SimpleNamespace(settings={"quick_mark_recent_history": ["赤狐"]}))
+        main_core.update_settings(SimpleNamespace(settings={"quick_mark_recent_history": ["赤狐"]}))
 
     def write_b():
-        main_core_legacy.update_settings(SimpleNamespace(settings={"favorite_photo_paths": ["a.jpg"]}))
+        main_core.update_settings(SimpleNamespace(settings={"favorite_photo_paths": ["a.jpg"]}))
 
     t1 = threading.Thread(target=write_a)
     t2 = threading.Thread(target=write_b)
@@ -1341,11 +1342,11 @@ def test_update_settings_full_dict_preference_diff_reuses_gpu_probe_and_serializ
 
 def test_list_jobs_normalizes_outside_manager_lock(tmp_path, monkeypatch):
     import threading
-    from system.backend import services_legacy
+    from system.backend import job_manager
     from system.backend.models import DetectionItem, JobState, JobSummary
 
-    monkeypatch.setattr(services_legacy, "job_state_path", lambda: tmp_path / "jobs.json")
-    manager = services_legacy.ProcessingJobManager(max_workers=1)
+    monkeypatch.setattr(job_manager, "job_state_path", lambda: tmp_path / "jobs.json")
+    manager = job_manager.ProcessingJobManager(max_workers=1)
     now = datetime.now(timezone.utc).isoformat()
     item = DetectionItem(
         path=str(tmp_path / "a.jpg"),

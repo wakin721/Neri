@@ -1,5 +1,7 @@
 """Automatic false-positive exclusions in validation exports."""
 from __future__ import annotations
+from system.backend import validation_service
+from system.backend import export_service
 
 from ast import literal_eval
 from contextlib import closing
@@ -15,7 +17,7 @@ import pandas as pd
 import pytest
 
 from system import data_processor
-from system.backend import services_legacy as legacy
+from system.backend import job_manager as legacy
 from system.backend.models import (
     DinoV3BoxFeedbackRequest,
     ValidationExportRequest,
@@ -57,7 +59,7 @@ def export_context(tmp_path, monkeypatch):
         data_processor, "_resolve_confidence_settings", lambda values: dict(values or {}),
     )
     monkeypatch.setattr(
-        legacy,
+        export_service,
         "_build_export_metadata",
         lambda path: {
             "文件名": path.name,
@@ -73,7 +75,7 @@ def export_context(tmp_path, monkeypatch):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"fixture")
         if payload is not None:
-            legacy._persist_validation_updates([(path, payload, validated)], root)
+            validation_service._persist_validation_updates([(path, payload, validated)], root)
         return path.resolve()
 
     return root, create
@@ -110,7 +112,7 @@ def install_annotator(monkeypatch, markers: dict[Path, dict[int, dict]] | None =
 
 
 def export(root: Path, *, file_format: str = "csv", **kwargs):
-    return legacy.export_validation_data(ValidationExportRequest(
+    return export_service.export_validation_data(ValidationExportRequest(
         input_path=str(root), file_format=file_format, **kwargs,
     ))
 

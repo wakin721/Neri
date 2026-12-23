@@ -298,9 +298,9 @@ def _media_dimensions(
 
     if file_path.suffix.lower() not in SUPPORTED_VIDEO_EXTENSIONS:
         try:
-            from system.backend import services
+            from system.backend import job_manager
 
-            item = services._build_metadata_item(file_path)
+            item = job_manager._build_metadata_item(file_path)
             width = _positive_dimension(item.width)
             height = _positive_dimension(item.height)
             if width is not None and height is not None:
@@ -756,7 +756,7 @@ def explain_dinov3_observation(
     observation_id: str,
 ) -> dict[str, Any]:
     """Explain a joint-model box without loading the DINOv3 ViT encoder."""
-    from system.backend import services
+    from system.backend import job_manager
     from .dual_evidence import FROZEN_RECIPES, TGEF_RECIPE
     from .runtime import read_manifest, resolve_manifest_asset
 
@@ -764,7 +764,7 @@ def explain_dinov3_observation(
     payload = read_manifest(manifest_path)
 
     source_path, box_index, bbox = parse_dinov3_observation_id(observation_id)
-    detection_data = services._load_detection_data_for_path(source_path, [source_path.parent])
+    detection_data = job_manager._load_detection_data_for_path(source_path, [source_path.parent])
     if not detection_data:
         raise KeyError(observation_id)
     boxes = detection_data.get("检测框")
@@ -882,14 +882,14 @@ def explain_dinov3_observation(
 
 
 def render_dinov3_observation_example(observation_id: str) -> bytes:
-    from system.backend import services
+    from system.backend import job_manager
     from system.backend.media_examples import render_media_example
     from system.config import SUPPORTED_VIDEO_EXTENSIONS
 
     source_path, box_index, bbox = parse_dinov3_observation_id(observation_id)
     raw_box = {}
     if not bbox or len(bbox) < 4 or source_path.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS:
-        detection_data = services._load_detection_data_for_path(source_path, [source_path.parent])
+        detection_data = job_manager._load_detection_data_for_path(source_path, [source_path.parent])
         boxes = detection_data.get("检测框") if isinstance(detection_data, dict) else None
         if isinstance(boxes, list) and 0 <= box_index < len(boxes) and isinstance(boxes[box_index], Mapping):
             raw_box = boxes[box_index]
@@ -993,7 +993,7 @@ def _sync_empty_training_contribution(
 
 def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
     """Persist a joint-model box label locally and journal it for undo."""
-    from system.backend import services
+    from system.backend import job_manager, preview_service, validation_service
     from system.backend.dino_feedback_service import (
         _path_identity,
         _recompute_detection_summary,
@@ -1014,7 +1014,7 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
     from system.backend.preview_fast import load_validation_index_for_filenames
 
     roots = [file_path.parent]
-    detection_data = services._load_detection_data_for_path(
+    detection_data = job_manager._load_detection_data_for_path(
         file_path,
         roots,
         recursive=False,
@@ -1031,7 +1031,7 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
     if request.observation_id.startswith(_LOCAL_BOX_PREFIX):
         model_path = ""
     was_empty = _confirmed_empty_feedback(detection_data)
-    db_paths = services._candidate_detection_dbs_for_roots(roots, recursive=False)
+    db_paths = job_manager._candidate_detection_dbs_for_roots(roots, recursive=False)
     validation_index = load_validation_index_for_filenames(db_paths, {file_path.name})
     current_validated = validation_index.get(file_path.name)
     action = str(request.action)
@@ -1162,7 +1162,7 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
     if video:
         # The correction belongs to the user even when the encoder is not
         # installed, the frame cannot be decoded or the learning store is busy.
-        services._persist_validation_update(file_path, input_path, detection_data, current_validated)
+        validation_service._persist_validation_update(file_path, input_path, detection_data, current_validated)
         video_message = stage_review(model_path, input_path, file_path, detection_data, target_box,
                                      action, request.feedback_operation_id)
     else:
@@ -1171,13 +1171,13 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
             if model_path and action not in {"keep", "restore"}:
                 stage_feedback(model_path, input_path, file_path,
                                target_box, action, request.feedback_operation_id, connection=conn)
-            services._persist_validation_update(file_path, input_path, detection_data, current_validated)
+            validation_service._persist_validation_update(file_path, input_path, detection_data, current_validated)
     if geometry_update is None:
         _sync_empty_training_contribution(file_path, detection_data, was_empty=was_empty)
     if not video and model_path and action not in {"keep", "restore"}:
         from system.backend.dinov3_learning import schedule_learning
         schedule_learning(model_path)
-    item = services._reload_validation_item(file_path, input_path)
+    item = preview_service._reload_validation_item(file_path, input_path)
     return {
         "item": item,
         "operation_id": request.feedback_operation_id,
@@ -1189,7 +1189,7 @@ def apply_dinov3_box_feedback(request: Any) -> dict[str, Any]:
 
 def revert_dinov3_feedback_operation(request: Any) -> dict[str, Any]:
     """Restore every journaled detection payload for one operation."""
-    from system.backend import services
+    from system.backend import job_manager, preview_service, validation_service
 
     if request.feedback_operation_id.startswith("fp:"):
         from system.backend.false_positive_review import revert_review
@@ -1211,13 +1211,13 @@ def revert_dinov3_feedback_operation(request: Any) -> dict[str, Any]:
             input_path = Path(str(row["input_path"]))
             if not file_path.is_file():
                 continue
-            current_data = services._load_detection_data_for_path(
+            current_data = job_manager._load_detection_data_for_path(
                 file_path, [file_path.parent], recursive=False,
             )
             was_empty = _confirmed_empty_feedback(current_data or {})
             detection_data = json.loads(row["detection_json"])
             validated = row["validated"]
-            services._persist_validation_update(
+            validation_service._persist_validation_update(
                 file_path,
                 input_path,
                 detection_data,
@@ -1238,5 +1238,5 @@ def revert_dinov3_feedback_operation(request: Any) -> dict[str, Any]:
         "affected_species": [],
     }
     if len(rows) == 1 and len(restored) == 1:
-        result["item"] = services._reload_validation_item(*restored[0])
+        result["item"] = preview_service._reload_validation_item(*restored[0])
     return result

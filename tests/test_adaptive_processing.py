@@ -86,13 +86,13 @@ def test_photo_prefetch_adopts_new_size_with_bounded_lookahead():
 
 
 def test_runtime_gc_is_periodic_and_oom_or_final_cleanup_is_immediate(monkeypatch):
-    from system import image_processor_legacy as legacy
+    from system.dino import image_processor as processor_module
 
     now, collected = [100.0], []
-    monkeypatch.setattr(legacy.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(legacy.gc, "collect", lambda: collected.append(now[0]))
-    monkeypatch.setattr(legacy.torch.cuda, "is_available", lambda: False)
-    processor = legacy.ImageProcessor.__new__(legacy.ImageProcessor)
+    monkeypatch.setattr(processor_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(processor_module.gc, "collect", lambda: collected.append(now[0]))
+    monkeypatch.setattr(processor_module, "_torch_module", lambda: None)
+    processor = processor_module.ImageProcessor.__new__(processor_module.ImageProcessor)
     for _ in range(100):
         processor.cleanup_runtime_cache(force_gc=False)
     assert not collected

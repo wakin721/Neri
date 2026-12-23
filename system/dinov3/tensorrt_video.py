@@ -1,8 +1,6 @@
 """Optional local Larch FP16 detector for photos, sampled frames and video tracks."""
 from __future__ import annotations
 
-import hashlib
-from functools import lru_cache
 import json
 import logging
 from pathlib import Path
@@ -21,15 +19,9 @@ class EngineError(RuntimeError):
     """The clip must be discarded and restarted with the original detector."""
 
 
-@lru_cache(maxsize=12)
-def _digest(path, size, modified_ns):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def _sha256(path):
-    stat = path.stat()
-    return _digest(path, stat.st_size, stat.st_mtime_ns)
+    from .encoder import sha256
+    return sha256(path)
 
 
 def has_profile():
@@ -101,11 +93,6 @@ def _load(detector, profile):
     return _Engine(_BUNDLE / _ENGINE, detector.model, profile["trt"])
 
 
-def _owner(detector):
-    # The DINO adapter and its legacy processor share one detector for the whole job.
-    return vars(detector).get("_legacy") or detector
-
-
 def _try_engine(detector):
     try:
         if has_profile():
@@ -120,22 +107,20 @@ def _try_engine(detector):
 def configure_detector(detector, options):
     if not options.model_path or not hasattr(detector, "__dict__"):
         return
-    owner = _owner(detector)
-    owner._neri_video_engine = None
+    detector._neri_video_engine = None
     if (options.model_acceleration in ("auto", "tensorrt_fp16") and options.use_fp16
             and options.imgsz == 640 and str(options.model_path).lower().endswith(".pt")):
-        owner._neri_video_engine = _try_engine(owner)
-    owner._neri_backend = (
-        "tensorrt" if owner._neri_video_engine is not None else
+        detector._neri_video_engine = _try_engine(detector)
+    detector._neri_backend = (
+        "tensorrt" if detector._neri_video_engine is not None else
         "litert" if str(options.model_path).lower().endswith((".tflite", ".litert")) else "pytorch"
     )
-    logger.info("探测后端：%s，模型：%s", owner._neri_backend, options.model_path)
+    logger.info("探测后端：%s，模型：%s", detector._neri_backend, options.model_path)
 
 
 def disable_engine(detector):
-    owner = _owner(detector)
-    owner._neri_video_engine = None
-    owner._neri_backend = "pytorch"
+    detector._neri_video_engine = None
+    detector._neri_backend = "pytorch"
 
 
 def encoder_metadata(detector):
@@ -156,17 +141,16 @@ def encoder_metadata(detector):
 def backend_metadata(detector):
     if not hasattr(detector, "__dict__"):
         return {}
-    owner = _owner(detector)
-    backend = vars(owner).get("_neri_backend")
+    backend = vars(detector).get("_neri_backend")
     if not backend:
         return {}
-    return {"detector_backend": backend, "tensorrt_version": getattr(owner._neri_video_engine, "version", None),
+    return {"detector_backend": backend, "tensorrt_version": getattr(detector._neri_video_engine, "version", None),
             **encoder_metadata(detector)}
 
 
 def predict_images(detector, images, **kwargs):
     """Run an ordinary detection batch, keeping the original PyTorch model for fallback."""
-    engine = vars(_owner(detector)).get("_neri_video_engine")
+    engine = vars(detector).get("_neri_video_engine")
     if engine is not None:
         try:
             return engine.predict(images, **kwargs)
@@ -180,16 +164,15 @@ def video_engine(detector, options, batch):
     """Use the job's selected backend, including when its batch contains one frame."""
     if getattr(options, "model_acceleration", "auto") in ("pytorch", "litert"):
         return None
-    owner = _owner(detector)
-    if "_neri_backend" in vars(owner):
-        return owner._neri_video_engine
+    if "_neri_backend" in vars(detector):
+        return detector._neri_video_engine
     if batch <= 1 or not options.use_fp16 or options.imgsz != 640:
         return None
     if not str(getattr(detector, "model_path", "")).lower().endswith(".pt"):
         return None
-    if "_neri_video_engine" not in vars(owner):
-        owner._neri_video_engine = _try_engine(owner)
-    return owner._neri_video_engine
+    if "_neri_video_engine" not in vars(detector):
+        detector._neri_video_engine = _try_engine(detector)
+    return detector._neri_video_engine
 
 
 class _Engine:

@@ -1,3 +1,5 @@
+from system.backend import export_service
+from system.backend import job_manager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,7 +44,7 @@ def _completed_photo_item(item: DetectionItem) -> DetectionItem:
         "sequence_pending": False,
         "sequence_status": "complete",
     }
-    return services._legacy._apply_detection_data(item, data)
+    return job_manager._apply_detection_data(item, data)
 
 
 def _completed_video_item(path: Path, species: str = "fox") -> DetectionItem:
@@ -76,7 +78,7 @@ def _crop_record(path: Path) -> DinoV3CropRecord:
 
 
 def _setup_dinov3_job_env(monkeypatch, tmp_path, files):
-    legacy = services._legacy
+    legacy = job_manager
     state_path = tmp_path / "state.json"
     for module in (services, legacy):
         monkeypatch.setattr(module, "job_state_path", lambda: state_path)
@@ -94,11 +96,6 @@ def _setup_dinov3_job_env(monkeypatch, tmp_path, files):
         "_dino_manifest_payload",
         lambda p: {"backend": "dinov3", "display_name": "Neri1.2preview"},
     )
-    monkeypatch.setattr(
-        services,
-        "_dino_manifest_payload",
-        lambda p: {"backend": "dinov3", "display_name": "Neri1.2preview"},
-    )
     monkeypatch.setattr(legacy, "load_media_indexes", lambda *a, **kw: ({}, {}))
     monkeypatch.setattr(
         legacy,
@@ -107,7 +104,7 @@ def _setup_dinov3_job_env(monkeypatch, tmp_path, files):
     )
     monkeypatch.setattr(legacy, "_save_detection_data_batch", lambda *a, **kw: None)
     exported = []
-    monkeypatch.setattr(legacy, "_export_results", lambda out, items: exported.extend(items))
+    monkeypatch.setattr(export_service, "_export_results", lambda out, items: exported.extend(items))
     return legacy, state_path, model_path, manifest_path, exported
 
 
@@ -115,7 +112,7 @@ def _signed_video_item(item, request):
     """A completed standalone result produced under this fixture's current model/settings."""
     from system.dinov3.job_cache import file_stamp
     from system.dinov3.mixed_media import MEDIA_SEQUENCE_VERSION, video_result_signature
-    legacy = services._legacy
+    legacy = job_manager
     model = legacy._resolve_model_path(request.options.model_path)
     signature = dict(options=request.options.model_dump(mode="json"),
         manifest=legacy._dino_manifest_payload(Path(request.options.classification_model_path)),
@@ -134,10 +131,10 @@ def test_dinov3_job_allows_fast_video_and_still_guards_all_mode(monkeypatch, tmp
         monkeypatch, tmp_path, [video],
     )
 
-    services._validate_dino_job_options(str(model_path), str(manifest_path), "fast")
-    services._validate_dino_job_options(str(model_path), str(manifest_path), "skip")
+    job_manager._validate_dino_job_options(str(model_path), str(manifest_path), "fast")
+    job_manager._validate_dino_job_options(str(model_path), str(manifest_path), "skip")
     with pytest.raises(ValueError, match="快速识别.*跳过视频"):
-        services._validate_dino_job_options(str(model_path), str(manifest_path), "all")
+        job_manager._validate_dino_job_options(str(model_path), str(manifest_path), "all")
 
     # Even when _validate_dino_job_options is bypassed, the runner still guards 'all' with videos.
     monkeypatch.setattr(legacy, "_validate_dino_job_options", lambda *a: None)

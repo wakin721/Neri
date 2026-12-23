@@ -41,7 +41,7 @@ class PreviewMemoryRequest(BaseModel):
 
 def _project_camera(directory: Path, cancelled, report) -> list[DetectionItem]:
     """Return only marked files. A successful empty list revokes previous marks."""
-    from . import services
+    from . import job_manager
     from system.detection_db import get_db_path
 
     def check():
@@ -51,7 +51,7 @@ def _project_camera(directory: Path, cancelled, report) -> list[DetectionItem]:
     check()
     if not directory.is_dir():
         raise ValueError("机位目录不存在")
-    dbs = services._candidate_detection_dbs_for_roots([directory], recursive=False)
+    dbs = job_manager._candidate_detection_dbs_for_roots([directory], recursive=False)
     if not dbs:
         return []
 
@@ -95,9 +95,9 @@ def _project_camera(directory: Path, cancelled, report) -> list[DetectionItem]:
         check()
         if not any(isinstance(b, dict) and b.get("false_positive") for b in data.get("检测框") or []):
             continue
-        item = services._build_fast_metadata_item(path)
-        item = services._apply_validation_state(item, str(path), flags)
-        item = services._apply_detection_data(item, data)
+        item = job_manager._build_fast_metadata_item(path)
+        item = job_manager._apply_validation_state(item, str(path), flags)
+        item = job_manager._apply_detection_data(item, data)
         # The desktop already has the photo and raw detection payload. Only
         # normalized box identities and markers are needed to apply a delta.
         items.append(item.model_copy(update={"detection_data": {}}))

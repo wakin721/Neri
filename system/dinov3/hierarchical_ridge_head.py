@@ -103,9 +103,7 @@ def _portable_classes(classes):
     return portable
 
 
-class HierarchicalRidgeHead:
-    """Weighted multiclass ridge classifier fitted by the normal equations."""
-
+class _RidgeScorer:
     def __init__(self, ridge=0.01, weighting="hierarchical"):
         if isinstance(ridge, (bool, np.bool_)) or not np.isscalar(ridge):
             raise ValueError("ridge must be a positive finite scalar")
@@ -125,6 +123,74 @@ class HierarchicalRidgeHead:
         self.intercept_ = None
         self.feature_dim_ = None
         self.sample_weights_ = None
+
+    def _require_fitted(self):
+        if self.coef_ is None or self.intercept_ is None:
+            raise RuntimeError("head has not been fitted")
+
+    @property
+    def classes(self):
+        self._require_fitted()
+        return self.classes_.copy()
+
+    def scores(self, features):
+        self._require_fitted()
+        try:
+            features = np.asarray(features, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("features must be a finite 2D numeric array") from error
+        if features.ndim != 2 or features.shape[1] != self.feature_dim_:
+            raise ValueError(
+                f"features must have shape [N, {self.feature_dim_}]"
+            )
+        if not np.isfinite(features).all():
+            raise ValueError("features must contain only finite values")
+        scores = features @ self.coef_.T + self.intercept_
+        if not np.isfinite(scores).all():
+            raise ValueError("scores must contain only finite values")
+        return scores
+
+
+class _MomentRidgeHead(_RidgeScorer):
+    """Share the update protocol without inheriting another head's storage format."""
+
+    def __init__(self, ridge=0.01, weighting="hierarchical"):
+        super().__init__(ridge=ridge, weighting=weighting)
+        self.class_means_ = None
+        self.class_counts_ = None
+        self.gram_sum_ = None
+
+    def fit(self, features, labels, cameras, sequences):
+        """Reset state and fit from scratch."""
+        staged = type(self)(ridge=self.ridge, weighting=self.weighting)
+        staged.insert(features, labels, cameras, sequences)
+        self.__dict__.clear()
+        self.__dict__.update(staged.__dict__)
+        return self
+
+    def partial_fit(self, features, labels, cameras, sequences):
+        """Stage the insertion using the concrete head's update policy."""
+        return self.insert(features, labels, cameras, sequences)
+
+    @staticmethod
+    def _solve(means, gram_sum, ridge):
+        count, dimension = means.shape
+        feature_mean = means.mean(axis=0)
+        # Class mass is 1/C, including after adding new classes. Recompute the
+        # intercept centering and keep the regularizer at its original scale.
+        gram = gram_sum / count - np.outer(feature_mean, feature_mean)
+        gram = (gram + gram.T) * 0.5
+        gram.flat[::dimension + 1] += ridge
+        cross = (means - feature_mean).T / count
+        coef = np.linalg.solve(gram, cross).T
+        intercept = np.full(count, 1.0 / count) - coef @ feature_mean
+        if not np.isfinite(coef).all() or not np.isfinite(intercept).all():
+            raise ValueError("ridge solve produced non-finite parameters")
+        return coef, intercept
+
+
+class HierarchicalRidgeHead(_RidgeScorer):
+    """Weighted multiclass ridge classifier fitted by the normal equations."""
 
     def fit(self, features, labels, cameras, sequences):
         try:
@@ -185,32 +251,6 @@ class HierarchicalRidgeHead:
         self.feature_dim_ = feature_dim
         self.sample_weights_ = weights.astype(np.float64, copy=False)
         return self
-
-    def _require_fitted(self):
-        if self.coef_ is None or self.intercept_ is None:
-            raise RuntimeError("head has not been fitted")
-
-    @property
-    def classes(self):
-        self._require_fitted()
-        return self.classes_.copy()
-
-    def scores(self, features):
-        self._require_fitted()
-        try:
-            features = np.asarray(features, dtype=np.float64)
-        except (TypeError, ValueError, OverflowError) as error:
-            raise ValueError("features must be a finite 2D numeric array") from error
-        if features.ndim != 2 or features.shape[1] != self.feature_dim_:
-            raise ValueError(
-                f"features must have shape [N, {self.feature_dim_}]"
-            )
-        if not np.isfinite(features).all():
-            raise ValueError("features must contain only finite values")
-        scores = features @ self.coef_.T + self.intercept_
-        if not np.isfinite(scores).all():
-            raise ValueError("scores must contain only finite values")
-        return scores
 
     def save(self, path):
         self._require_fitted()

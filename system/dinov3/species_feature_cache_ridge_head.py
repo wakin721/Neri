@@ -14,29 +14,21 @@ from pathlib import Path
 import numpy as np
 
 from .hierarchical_ridge_head import (
+    _MomentRidgeHead,
     _metadata_vector,
     _portable_classes,
     _sorted_classes,
     hierarchical_weights,
 )
-from .incremental_hierarchical_ridge_head import IncrementalHierarchicalRidgeHead
 
 
-class SpeciesFeatureCacheRidgeHead(IncrementalHierarchicalRidgeHead):
+class SpeciesFeatureCacheRidgeHead(_MomentRidgeHead):
     """Multiclass ridge head with per-species feature cache for exact updates."""
 
     def __init__(self, ridge=0.01, weighting="hierarchical"):
         super().__init__(ridge=ridge, weighting=weighting)
         self.feature_cache_ = {}
         self.last_update_ = None
-
-    def fit(self, features, labels, cameras, sequences):
-        """Reset state and fit from scratch."""
-        staged = type(self)(ridge=self.ridge, weighting=self.weighting)
-        staged.insert(features, labels, cameras, sequences)
-        self.__dict__.clear()
-        self.__dict__.update(staged.__dict__)
-        return self
 
     @staticmethod
     def _compute_class_moments(values, cameras, sequences, label, weighting):
@@ -192,10 +184,6 @@ class SpeciesFeatureCacheRidgeHead(IncrementalHierarchicalRidgeHead):
             "affected_classes": incoming_classes.tolist(),
         }
         return self
-
-    def partial_fit(self, features, labels, cameras, sequences):
-        """Alias for insert supporting new and existing classes."""
-        return self.insert(features, labels, cameras, sequences)
 
     def numeric_bytes(self):
         """Return memory footprint of all numeric and metadata ndarrays."""

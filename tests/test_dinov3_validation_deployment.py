@@ -456,3 +456,43 @@ def test_active_process_guard_and_base_explicit_files_unchanged(tmp_path, _guard
     with pytest.raises(RuntimeError, match="active|Close Neri"):
         deploy_mod.apply_deployment(source, install)
     assert base_deploy_mod.EXPLICIT_FILES == original_base_files
+
+
+def test_validation_backend_closure_inherits_runtime_dependencies():
+    repo_root = Path(__file__).resolve().parents[1]
+    base_files = base_deploy_mod.collect_deployment_files(repo_root)
+    with deploy_mod._synced_base_state():
+        validation_files = base_deploy_mod.collect_deployment_files(repo_root)
+
+    assert set(base_files) <= set(validation_files)
+    assert "system/dinov3/vectors.py" in validation_files
+    assert "system/detection_db.py" in validation_files
+    assert "system/backend/job_state_store.py" in validation_files
+    assert "system/dinov3/runtime.py" in validation_files
+
+
+def test_validation_backend_deploys_and_reserves_discovered_dependency(
+    tmp_path,
+    _guarded_engine,
+):
+    source, install, backend_files = _build_fake_roots(tmp_path)
+    dependency = "deploy_probe_dependency.py"
+    _write_file(source / dependency, "VALUE = 1\n")
+    _write_file(source / "system/backend/services.py", "import deploy_probe_dependency\n")
+
+    report_path = tmp_path / "discovered_backend.json"
+    assert deploy_mod.main([
+        "--source-root", str(source),
+        "--installation-root", str(install),
+        "--report", str(report_path),
+        "--apply",
+    ]) == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["backend_files_total"] == len(backend_files) + 1
+    assert report["dependency_files_total"] == 1
+    assert _sha256(install / dependency) == _sha256(source / dependency)
+
+    # A compiled UI file must not overwrite a dynamically discovered backend module.
+    _write_file(source / RELEASE_UI_REL / dependency, b"ui collision")
+    with pytest.raises(ValueError, match="reserved"):
+        deploy_mod.plan_deployment(source, install)

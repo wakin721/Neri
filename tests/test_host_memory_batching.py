@@ -1,3 +1,4 @@
+from system.backend import job_manager
 from contextlib import closing
 from types import SimpleNamespace
 import struct
@@ -160,7 +161,8 @@ def test_cpu_allocation_error_during_inference_reduces_auto_batch(monkeypatch):
 
 
 def test_image_predictor_releases_arrays_without_unloading_models():
-    from system.image_processor_legacy import ImageProcessor
+    from system.dino.image_processor import ImageProcessor
+
     processor=ImageProcessor(None)
     model=SimpleNamespace(predictor=SimpleNamespace(results=[object()],batch=object(),dataset=object()),weights=object())
     processor.model=model
@@ -170,12 +172,13 @@ def test_image_predictor_releases_arrays_without_unloading_models():
 
 
 def test_decoder_and_crop_do_not_silently_swallow_allocation_errors(monkeypatch):
-    from system import image_processor_legacy as legacy
-    processor=legacy.ImageProcessor(None)
-    monkeypatch.setattr(legacy.cv2,'imread',lambda path: (_ for _ in ()).throw(MemoryError('decode')))
+    from system.dino import image_processor as processor_module
+
+    processor=processor_module.ImageProcessor(None)
+    monkeypatch.setattr(processor_module.cv2,'imread',lambda path: (_ for _ in ()).throw(MemoryError('decode')))
     with pytest.raises(MemoryError):
         processor.preload_batch_data(['fixture.jpg'])
-    monkeypatch.setattr(legacy.cv2,'copyMakeBorder',lambda *a,**kw: (_ for _ in ()).throw(MemoryError('crop')))
+    monkeypatch.setattr(processor_module.cv2,'copyMakeBorder',lambda *a,**kw: (_ for _ in ()).throw(MemoryError('crop')))
     box=SimpleNamespace(xyxy=np.asarray([[1,1,7,3]],dtype=float))
     with pytest.raises(MemoryError):
         processor._crop_single_box((0,0,box,np.zeros((8,8,3),np.uint8)))
@@ -184,7 +187,7 @@ def test_decoder_and_crop_do_not_silently_swallow_allocation_errors(monkeypatch)
 def test_low_memory_job_preserves_progress_and_resumes_without_reprocessing(monkeypatch, tmp_path):
     from system.backend import services, inference_batching
     from system.backend.models import CreateJobRequest, DetectionItem, JobSummary, JobState
-    legacy=services._legacy
+    legacy=job_manager
     for module in (services,legacy):
         monkeypatch.setattr(module,'job_state_path',lambda:tmp_path/'state.json')
     photos=[tmp_path/'a.jpg',tmp_path/'b.jpg']

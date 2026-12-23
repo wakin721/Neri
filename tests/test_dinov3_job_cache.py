@@ -1,3 +1,5 @@
+from system.backend import export_service
+from system.backend import job_manager
 from pathlib import Path
 from contextlib import closing
 import sqlite3
@@ -82,7 +84,7 @@ def test_invalid_features_are_not_treated_as_completed(tmp_path, invalidate):
 def test_resume_after_restart_reuses_features_and_reports_sequence_progress(
     monkeypatch, tmp_path, cancel_phase, invalidate,
 ):
-    legacy = services._legacy
+    legacy = job_manager
     state_path = tmp_path / "state.json"
     for module in (services, legacy):
         monkeypatch.setattr(module, "job_state_path", lambda: state_path)
@@ -98,7 +100,7 @@ def test_resume_after_restart_reuses_features_and_reports_sequence_progress(
     })
     monkeypatch.setattr(legacy, "load_media_indexes", lambda *a, **kw: ({}, {}))
     monkeypatch.setattr(legacy, "_save_detection_data_batch", lambda *a, **kw: None)
-    monkeypatch.setattr(legacy, "_export_results", lambda *a, **kw: None)
+    monkeypatch.setattr(export_service, "_export_results", lambda *a, **kw: None)
     detected, classifications, updates = [], [], []
     manager = services.ProcessingJobManager()
     should_cancel = True
@@ -216,7 +218,7 @@ def test_resume_after_restart_reuses_features_and_reports_sequence_progress(
 @pytest.mark.parametrize("clear_all", [False, True])
 def test_deleting_paused_jobs_removes_their_feature_cache(monkeypatch, tmp_path, clear_all):
     state_path = tmp_path / "state.json"
-    for module in (services, services._legacy):
+    for module in (services, job_manager):
         monkeypatch.setattr(module, "job_state_path", lambda: state_path)
     cache = DinoV3JobCache(state_path, "job", {})
     manager = services.ProcessingJobManager()

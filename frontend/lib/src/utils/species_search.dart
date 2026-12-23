@@ -28,8 +28,9 @@ final _pronunciations = <String, _Pronunciation>{};
 // Permit one mistyped, missing, extra or transposed letter in a longer
 // spelling. Short initials require an exact or partial match.
 bool _oneEdit(String a, String b) {
-  if (a.length < 5 || b.length < 5 || (a.length - b.length).abs() > 1)
+  if (a.length < 5 || b.length < 5 || (a.length - b.length).abs() > 1) {
     return false;
+  }
   var i = 0;
   while (i < a.length && i < b.length && a.codeUnitAt(i) == b.codeUnitAt(i)) {
     i++;
@@ -65,8 +66,9 @@ class _Pronunciation {
   bool matchesParts(String query) {
     if (query.length < 2 ||
         query.length > full.length ||
-        !initials.contains(query[0]))
+        !initials.contains(query[0])) {
       return false;
+    }
     var positions = <int>{0};
     for (final syllable in syllables) {
       final next = <int>{0};

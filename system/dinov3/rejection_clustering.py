@@ -12,6 +12,8 @@ from collections import defaultdict
 
 import numpy as np
 
+from .vectors import unit as _unit
+
 MIN_CLUSTER_SIZE = 5
 MIN_SAMPLES = 3
 PCA_DIMENSIONS = 32
@@ -25,11 +27,6 @@ class ClusteringCancelled(RuntimeError):
 def _check_cancelled(callback):
     if callback is not None and callback():
         raise ClusteringCancelled("rejection clustering cancelled")
-
-
-def _unit(values):
-    norms = np.linalg.norm(values, axis=-1, keepdims=True)
-    return values / np.maximum(norms, 1e-12)
 
 
 def cluster_rejections(features, observation_ids, cameras, tracks, contents, *,

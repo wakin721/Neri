@@ -36,7 +36,7 @@ def main():
     sys.path.insert(0, str(root))
     import numpy as np
     import sklearn
-    from system.backend import services
+    from system.backend import job_manager as services
     from system.backend.models import DetectionItem, JobState, JobSummary
     from system.backend.job_state_store import JobStateStore
     from system.dinov3 import processor, rejection_clustering, runtime

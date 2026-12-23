@@ -6,17 +6,25 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart' show IOClient;
 
-import 'api_client_core.dart' as core;
 import 'models/dino_explanation.dart';
 import 'models/dino_feedback.dart';
+import 'models/export_result.dart';
 import 'models/job.dart';
+import 'models/model_acceleration.dart';
 import 'models/model_sync_status.dart';
+import 'models/rejection_cluster.dart';
+import 'models/settings.dart';
+import 'models/video_processing_mode.dart';
+import 'privacy/privacy_status.dart';
+import 'privacy/training_upload_diagnostics.dart';
+import 'utils/result_json_decoder.dart';
 
-export 'api_client_core.dart' hide NeriApiClient;
 export 'models/dino_explanation.dart';
 export 'models/dino_feedback.dart';
 
-class NeriApiClient extends core.NeriApiClient {
+part 'api_client_core.dart';
+
+class NeriApiClient with _CoreApiRequests {
   factory NeriApiClient({
     http.Client? httpClient,
     String baseUrl = 'http://127.0.0.1:721',
@@ -32,15 +40,17 @@ class NeriApiClient extends core.NeriApiClient {
     return NeriApiClient._(client, baseUrl);
   }
 
-  NeriApiClient._(this._http, String baseUrl)
-    : super(httpClient: _http, baseUrl: baseUrl);
+  NeriApiClient._(this._httpClient, this.baseUrl);
 
-  final http.Client _http;
+  @override
+  final http.Client _httpClient;
+  @override
+  final String baseUrl;
   Future<Map<String, dynamic>>? _tgefAdaptationRequest;
   String? _tgefAdaptationRequestKey;
 
   Future<void> discardFalsePositiveReview(String id) async {
-    await _http.delete(
+    await _httpClient.delete(
       _dinoUri(
         '/api/dino/feedback/false-positives/review/${Uri.encodeComponent(id)}',
       ),
@@ -51,7 +61,7 @@ class NeriApiClient extends core.NeriApiClient {
     String action,
     Map<String, dynamic> body,
   ) async {
-    final response = await _http.post(
+    final response = await _httpClient.post(
       _dinoUri('/api/dino/feedback/false-positives/$action'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode(body),
@@ -60,7 +70,7 @@ class NeriApiClient extends core.NeriApiClient {
       try {
         final error = jsonDecode(utf8.decode(response.bodyBytes));
         if (error is Map && error['detail'] is String) {
-          throw core.ApiException(
+          throw ApiException(
             error['detail'] as String,
             statusCode: response.statusCode,
           );
@@ -69,7 +79,7 @@ class NeriApiClient extends core.NeriApiClient {
         // Preserve the standard HTTP error for non-JSON responses.
       }
     }
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
   }
 
@@ -81,12 +91,12 @@ class NeriApiClient extends core.NeriApiClient {
   }
 
   Future<FalsePositiveSearchJob> fetchFalsePositiveSearch(String jobId) async {
-    final response = await _http.get(
+    final response = await _httpClient.get(
       _dinoUri(
         '/api/dino/feedback/false-positives/search/${Uri.encodeComponent(jobId)}',
       ),
     );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     return FalsePositiveSearchJob.fromJson(
       jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
       fallbackJobId: jobId,
@@ -96,12 +106,12 @@ class NeriApiClient extends core.NeriApiClient {
   Future<FalsePositiveSearchJob> prioritizeFalsePositiveSearchPhotos(
     String jobId,
   ) async {
-    final response = await _http.post(
+    final response = await _httpClient.post(
       _dinoUri(
         '/api/dino/feedback/false-positives/search/${Uri.encodeComponent(jobId)}/photos',
       ),
     );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     return FalsePositiveSearchJob.fromJson(
       jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
       fallbackJobId: jobId,
@@ -109,12 +119,12 @@ class NeriApiClient extends core.NeriApiClient {
   }
 
   Future<void> cancelFalsePositiveSearch(String jobId) async {
-    final response = await _http.delete(
+    final response = await _httpClient.delete(
       _dinoUri(
         '/api/dino/feedback/false-positives/search/${Uri.encodeComponent(jobId)}',
       ),
     );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
   }
 
   Future<Map<String, dynamic>> dinoLearning(
@@ -123,7 +133,7 @@ class NeriApiClient extends core.NeriApiClient {
     String? calibrationPath,
     bool includeSpecies = false,
   }) async {
-    final response = await _http.post(
+    final response = await _httpClient.post(
       _dinoUri('/api/dino/learning/$action'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
@@ -184,7 +194,7 @@ class NeriApiClient extends core.NeriApiClient {
   Future<Map<String, dynamic>> _sendDinoTgefAdaptation(
     Map<String, dynamic> body,
   ) async {
-    final response = await _http
+    final response = await _httpClient
         .post(
           _dinoUri('/api/dino/learning/tgef-adaptation'),
           headers: const {'content-type': 'application/json'},
@@ -194,7 +204,7 @@ class NeriApiClient extends core.NeriApiClient {
           const Duration(minutes: 5),
           onTimeout: () => throw TimeoutException('TGEF 本地增量应用超时，请稍后重试'),
         );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     final decoded = jsonDecode(utf8.decode(response.bodyBytes));
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('TGEF 本地增量响应格式异常');
@@ -242,7 +252,7 @@ class NeriApiClient extends core.NeriApiClient {
     String action,
     Map<String, dynamic> body,
   ) async {
-    final response = await _http.post(
+    final response = await _httpClient.post(
       _dinoUri('/api/dino/learning/history/$action'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode(body),
@@ -284,7 +294,7 @@ class NeriApiClient extends core.NeriApiClient {
     );
     // A stalled status read must not hold up later polls or close the shared
     // client, which may also be saving annotations.
-    final response = await _http
+    final response = await _httpClient
         .send(request)
         .then(http.Response.fromStream)
         .timeout(
@@ -294,7 +304,7 @@ class NeriApiClient extends core.NeriApiClient {
             throw TimeoutException('读取模型同步状态超时');
           },
         );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     try {
       return ModelSyncStatus.fromJson(
         jsonDecode(response.body) as Map<String, dynamic>,
@@ -305,18 +315,18 @@ class NeriApiClient extends core.NeriApiClient {
   }
 
   Future<ModelSyncStatus> runModelSync() async {
-    final response = await _http.post(_dinoUri('/api/model-sync/run'));
-    _ensureSuccess(response);
+    final response = await _httpClient.post(_dinoUri('/api/model-sync/run'));
+    _ensureDinoSuccess(response);
     return ModelSyncStatus.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
   }
 
   Future<DinoComponentStatus> fetchDinoComponentStatus() async {
-    final response = await _http.get(
+    final response = await _httpClient.get(
       _dinoUri('/api/environment/dinov3-status'),
     );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     return DinoComponentStatus.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
@@ -325,14 +335,14 @@ class NeriApiClient extends core.NeriApiClient {
   Future<({bool available, int downloadBytes, String runtime})> checkDinoUpdate(
     String runtimeChoice,
   ) async {
-    final response = await _http
+    final response = await _httpClient
         .get(
           _dinoUri('/api/environment/dinov3-update', {
             'runtime_choice': runtimeChoice,
           }),
         )
         .timeout(const Duration(seconds: 45));
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     final data = jsonDecode(response.body) as Map<String, dynamic>;
     return (
       available: data['available'] as bool,
@@ -341,7 +351,7 @@ class NeriApiClient extends core.NeriApiClient {
     );
   }
 
-  Future<core.MaintenanceStartResponse> installDinoV3({
+  Future<MaintenanceStartResponse> installDinoV3({
     required String envChoice,
     String packageSource = 'auto',
     String runtimeChoice = 'auto',
@@ -355,7 +365,7 @@ class NeriApiClient extends core.NeriApiClient {
       'gpu' => 'gpu',
       _ => 'auto',
     };
-    final response = await _http.post(
+    final response = await _httpClient.post(
       _dinoUri('/api/environment/install-dinov3'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
@@ -366,18 +376,18 @@ class NeriApiClient extends core.NeriApiClient {
         if (repairOnly) 'repair_only': true,
       }),
     );
-    _ensureSuccess(response);
-    return core.MaintenanceStartResponse.fromJson(
+    _ensureDinoSuccess(response);
+    return MaintenanceStartResponse.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
   }
 
-  Future<core.MaintenanceStartResponse> removeDinoV3() async {
-    final response = await _http.post(
+  Future<MaintenanceStartResponse> removeDinoV3() async {
+    final response = await _httpClient.post(
       _dinoUri('/api/environment/remove-dinov3'),
     );
-    _ensureSuccess(response);
-    return core.MaintenanceStartResponse.fromJson(
+    _ensureDinoSuccess(response);
+    return MaintenanceStartResponse.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
   }
@@ -394,7 +404,7 @@ class NeriApiClient extends core.NeriApiClient {
     List<double>? previousBbox,
     required String feedbackOperationId,
   }) async {
-    final response = await _http.post(
+    final response = await _httpClient.post(
       _dinoUri('/api/dino/feedback/box'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
@@ -415,10 +425,10 @@ class NeriApiClient extends core.NeriApiClient {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       final detail = _feedbackErrorDetail(response);
       if (detail != null) {
-        throw core.ApiException(detail, statusCode: response.statusCode);
+        throw ApiException(detail, statusCode: response.statusCode);
       }
     }
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     return DinoBoxFeedbackResult.fromJson(
       jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
     );
@@ -448,13 +458,13 @@ class NeriApiClient extends core.NeriApiClient {
     String classificationModelPath,
     String observationId,
   ) async {
-    final response = await _http.get(
+    final response = await _httpClient.get(
       _dinoUri(
         '/api/dino/feedback/observations/${Uri.encodeComponent(observationId)}/explain',
         {'classification_model_path': classificationModelPath},
       ),
     );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     return DinoFeatureExplanation.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
@@ -465,13 +475,13 @@ class NeriApiClient extends core.NeriApiClient {
     String classificationModelPath,
     String observationId,
   ) async {
-    final response = await _http.get(
+    final response = await _httpClient.get(
       _dinoUri(
         '/api/dino/feedback/observations/${Uri.encodeComponent(observationId)}/example',
         {'classification_model_path': classificationModelPath},
       ),
     );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     return response.bodyBytes;
   }
 
@@ -480,7 +490,7 @@ class NeriApiClient extends core.NeriApiClient {
     String? classificationModelPath,
     required String feedbackOperationId,
   }) async {
-    final response = await _http.post(
+    final response = await _httpClient.post(
       _dinoUri('/api/dino/feedback/revert'),
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
@@ -490,7 +500,7 @@ class NeriApiClient extends core.NeriApiClient {
         'feedback_operation_id': feedbackOperationId,
       }),
     );
-    _ensureSuccess(response);
+    _ensureDinoSuccess(response);
     return DinoFeedbackRevertResult.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
@@ -526,7 +536,7 @@ class NeriApiClient extends core.NeriApiClient {
     return updated;
   }
 
-  void _ensureSuccess(http.Response response) {
+  void _ensureDinoSuccess(http.Response response) {
     if (response.statusCode >= 200 && response.statusCode < 300) return;
     var message = 'Neri API 请求失败 (${response.statusCode})';
     try {
@@ -598,7 +608,7 @@ class FalsePositiveSearchJob {
         ? Map<String, dynamic>.from(rawResult)
         : null;
     final rawError = json['error'];
-    final error = rawError == null ? null : rawError.toString();
+    final error = rawError?.toString();
     return FalsePositiveSearchJob(
       jobId: json['job_id']?.toString() ?? fallbackJobId,
       state: state,

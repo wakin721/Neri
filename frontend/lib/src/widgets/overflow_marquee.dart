@@ -59,8 +59,9 @@ class _OverflowMarqueeState extends State<OverflowMarquee> {
 
   void _reset() {
     _cancel();
-    if (!_controller.hasClients || !_controller.position.hasContentDimensions)
+    if (!_controller.hasClients || !_controller.position.hasContentDimensions) {
       return;
+    }
     final overflow = _controller.position.maxScrollExtent > 0.5;
     if (_overflow != overflow) setState(() => _overflow = overflow);
     _forward = true;

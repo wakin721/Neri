@@ -16,7 +16,7 @@ def verify(root, photos, output):
         raise RuntimeError('Use the actual pruned portable Python runtime for this check')
     os.chdir(root)
     sys.path.insert(0,str(root))
-    from system.backend import services
+    from system.backend import job_manager as services
     from system.backend.models import DetectionItem
     from system.dinov3.processor import finalize_photo_job,ensure_dinov3_sequences_completed
     from system.model_sync.catalog import discover_models
@@ -32,7 +32,7 @@ def verify(root, photos, output):
         if not count:
             raise AssertionError('No animal boxes found; supply at least one clear animal photograph')
         items=[DetectionItem(filename=p.name,path=str(p),file_type=p.suffix.lstrip('.'),
-            date_taken='2026-11-15T08:00:00',detection_data=services._legacy._serialize_detector_output(detector,d))
+            date_taken='2026-11-15T08:00:00',detection_data=services._serialize_detector_output(detector,d))
             for p,d in zip(photos,raw)]
         input_root=Path(os.path.commonpath([str(p.parent) for p in photos]))
         finalized=finalize_photo_job(detector,items,input_root)

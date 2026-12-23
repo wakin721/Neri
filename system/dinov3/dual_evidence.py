@@ -5,6 +5,8 @@ from collections import defaultdict
 
 import numpy as np
 
+from .vectors import unit_evidence as _unit
+
 from .context import FastCausalHistoryIndex, adapt_with_history, parse_capture_time
 from .encoder import FEATURE_DIM
 
@@ -22,10 +24,6 @@ def crop_sharpness(crop, *, array_color="rgb"):
                       dtype=np.float32)
     return max(float(np.abs(np.diff(gray, axis=0)).mean() +
                      np.abs(np.diff(gray, axis=1)).mean()), 1e-4)
-
-
-def _unit(features):
-    return features / np.maximum(np.linalg.norm(features, axis=-1, keepdims=True), 1e-8)
 
 
 def _standard(x, scale):
@@ -82,6 +80,15 @@ def _selected_frames(raw, cameras, sequences, contents, capture_times, event_ids
     return members, take, history_records, candidates
 
 
+def frozen_classes(arrays):
+    """Validate the label inventory identically for status and inference."""
+    classes = np.asarray(arrays["classes"])
+    if (classes.ndim != 1 or classes.dtype.kind != "U" or len(classes) < 2
+            or len(set(classes)) != len(classes) or any(not name.strip() for name in classes)):
+        raise ValueError("Invalid class inventory")
+    return classes
+
+
 class FrozenEventModel:
     """Common reference bank, sequence pooling and decision for frozen heads."""
 
@@ -96,11 +103,8 @@ class FrozenEventModel:
             return cls(archive)
 
     def __init__(self, arrays):
-        self.classes = np.asarray(arrays["classes"])
+        self.classes = frozen_classes(arrays)
         count = len(self.classes)
-        if (self.classes.ndim != 1 or self.classes.dtype.kind != "U" or count < 2
-                or len(set(self.classes)) != count or any(not name.strip() for name in self.classes)):
-            raise ValueError("Invalid class inventory")
         self.bank_x = np.ascontiguousarray(arrays["bank_x"], dtype=self.bank_dtype)
         if (self.bank_x.ndim != 2 or self.bank_x.shape[1] != self.dimension
                 or not np.isfinite(self.bank_x).all() or not len(self.bank_x)):
