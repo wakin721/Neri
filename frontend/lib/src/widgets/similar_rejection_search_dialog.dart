@@ -487,6 +487,15 @@ class _SimilarRejectionSearchDialogState
     final featureScopeSummary = featureScopeNotes.isEmpty
         ? ''
         : ' · ${featureScopeNotes.join(' · ')}';
+    final skippedReasons = <String>[
+      if (_result.skippedDatabaseCount > 0)
+        '有 ${_result.skippedDatabaseCount} 个数据库无法读取',
+      if (_result.skippedDirectoryCount > 0)
+        '有 ${_result.skippedDirectoryCount} 个子目录因占用或权限被跳过',
+    ];
+    final skippedWarning = skippedReasons.isEmpty
+        ? ''
+        : '${skippedReasons.join('，另')}，结果可能不完整';
     final subtitle =
         '已检索 ${_result.indexedCount} 个兼容拒识框 · $timingSummary$featureScopeSummary'
         '${_result.missingFeatureCount > 0 ? ' · 缺少特征 ${_result.missingFeatureCount} 框' : ''}'
@@ -591,6 +600,38 @@ class _SimilarRejectionSearchDialogState
               ),
             ],
           ),
+          if (skippedReasons.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Material(
+              key: const ValueKey('similar-skipped-warning'),
+              color: colors.errorContainer.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.warning_amber_rounded,
+                      size: 18,
+                      color: colors.error,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        skippedWarning,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onErrorContainer,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           if (_limitMessage != null) ...[
             const SizedBox(height: 6),
             Material(

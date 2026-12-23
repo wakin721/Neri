@@ -184,6 +184,8 @@ class SimilarRejectionSearchResult {
     this.featureSpace,
     this.featureSpaceVersion = 0,
     this.incompatibleFeatureCount = 0,
+    this.skippedDatabaseCount = 0,
+    this.skippedDirectoryCount = 0,
   });
 
   factory SimilarRejectionSearchResult.fromJson(Map<String, dynamic> json) {
@@ -208,6 +210,10 @@ class SimilarRejectionSearchResult {
           (json['feature_space_version'] as num?)?.toInt() ?? 0,
       incompatibleFeatureCount:
           (json['incompatible_feature_count'] as num?)?.toInt() ?? 0,
+      skippedDatabaseCount:
+          (json['skipped_database_count'] as num?)?.toInt() ?? 0,
+      skippedDirectoryCount:
+          (json['skipped_directory_count'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -221,4 +227,6 @@ class SimilarRejectionSearchResult {
   final String? featureSpace;
   final int featureSpaceVersion;
   final int incompatibleFeatureCount;
+  final int skippedDatabaseCount;
+  final int skippedDirectoryCount;
 }

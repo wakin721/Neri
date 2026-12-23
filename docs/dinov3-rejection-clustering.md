@@ -32,6 +32,14 @@
 
 取消任务时不提交聚类结果；不完整序列会清除已有簇元数据。HDBSCAN/PCA 在一次底层调用期间不能立即中断，调用返回后再次检查取消状态。聚类异常记录日志并保存失败状态，成功的物种判定仍可使用。
 
+## 批量复核与恢复
+
+按簇确认和相似拒识检索都只修改选中的框。相似检索会读取机位子目录及旧版数据库。遇到无法读取的库或子目录时，界面会分别显示跳过的数量。结果可能不完整，恢复访问后可再次检索。预览和检索不改写旧库。明确提交复核时，旧版记录的原始内容会先复制到同目录的 `detections.db`，已有同名记录不会被覆盖。撤销恢复的是标注内容，原旧库保持不变。
+
+请求超时后可以用同一个操作号重试同一请求。更换簇、框或标签需要新操作号。已撤销的操作不会因重试而重新生效。跨机位写入中断后，恢复过程会检查原始内容和文件状态，保留冲突记录并提示复核。机位离线时，与该机位有关的批次暂缓恢复，其他机位可以继续工作。
+
+批量复核不会触发自动学习。需要纳入训练时，可以通过[历史导入](history-import.md)选择。开启「跳过人工标注」也会保留已手动恢复为有效目标的框。仅恢复目标不会为它指定物种。
+
 ## 验证
 
 覆盖真实 HDBSCAN 的合成特征分组、输入乱序、跨文件夹重复与轨迹去重、接受样本排除、完整序列保存、规范化后重载、取消与失败处理，以及界面分簇与逐框反馈。
@@ -42,6 +50,6 @@
 
 性能检查：本机 10,000 条 768 维合成特征、20 个预设密集群，共识别 20 个簇、未成簇 0，约 2.15 秒。该数据只用于检查运行规模，不代表真实动物照片的准确率或实际耗时。
 
-主要代码：`system/dinov3/rejection_clustering.py`、`system/dinov3/processor.py`、`system/dinov3/runtime.py`、`system/backend/services_legacy.py` 与前端物种校验界面。
+主要代码：`system/dinov3/rejection_clustering.py`、`system/dinov3/processor.py`、`system/dinov3/runtime.py`、`system/backend/cluster_review.py`、`system/backend/rejection_search.py` 与前端物种校验界面。
 
 部署使用 `scripts/deploy_dinov3_rejection_clusters.ps1`，逐文件备份并校验 SHA-256，失败时自动回滚。安装结果与原文件保存在安装目录 `repair-backups/rejection-clustering-*/inventory.json` 及同目录 `files/` 中。旧任务仍需重新执行识别才能生成聚类记录。

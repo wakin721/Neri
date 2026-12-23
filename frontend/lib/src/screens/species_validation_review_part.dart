@@ -1254,7 +1254,13 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         widget.inputPath == initialDirectory &&
         widget.rootInputPath == initialRoot &&
         widget.classificationModelPath?.trim() == model;
-    bool canContinue() => !_marking && !_interactionBlocked && contextMatches();
+    final pageEpoch = _pageActivationEpoch;
+    bool pageActive() =>
+        mounted &&
+        TickerMode.getValuesNotifier(context).value.enabled &&
+        _pageActivationEpoch == pageEpoch;
+    bool canContinue() =>
+        pageActive() && !_marking && !_interactionBlocked && contextMatches();
     SimilarRejectionSearchResult initialResult;
     _openingSimilarSearch = true;
     try {
@@ -1275,6 +1281,11 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       _openingSimilarSearch = false;
     }
     if (!mounted || !canContinue()) return;
+    // A tab switch updates TickerMode and the activation epoch on its next
+    // frame. Let that frame apply so a response racing the switch cannot open
+    // the dialog on a page the user already left.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || !canContinue()) return;
     final selection = await showDialog<SimilarRejectionReviewSelection>(
       context: context,
       barrierDismissible: false,
@@ -1285,7 +1296,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         rootInputPath: initialInput,
         currentInputPath: initialDirectory,
         onSearch: (positiveIds, negativeIds, includeNoise) {
-          if (!contextMatches()) {
+          if (!pageActive() || !contextMatches()) {
             return Future<SimilarRejectionSearchResult>.error(
               StateError('目录上下文已变更，请关闭后重新检索'),
             );

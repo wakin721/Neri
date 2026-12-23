@@ -99,6 +99,8 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   // 临时状态（标记中、导出中不需要跨界面保存）
   bool _marking = false;
   bool _openingSimilarSearch = false;
+  bool? _pageActive;
+  int _pageActivationEpoch = 0;
   bool _pauseVideoForDialog = false;
   bool _boxRefreshRunning = false;
   bool _boxRefreshPending = false;
@@ -236,7 +238,12 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!TickerMode.valuesOf(context).enabled && _reviewSearchActive) {
+    final pageActive = TickerMode.valuesOf(context).enabled;
+    if (_pageActive == true && !pageActive) {
+      _pageActivationEpoch++;
+    }
+    _pageActive = pageActive;
+    if (!pageActive && _reviewSearchActive) {
       _abortReviewSearch(updateUi: false);
     }
   }

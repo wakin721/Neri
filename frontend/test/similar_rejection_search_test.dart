@@ -57,6 +57,8 @@ SimilarRejectionSearchResult _result(
   Iterable<SimilarRejectionHit> items, {
   int? indexedCount,
   int missingFeatureCount = 0,
+  int skippedDatabaseCount = 0,
+  int skippedDirectoryCount = 0,
   double queryMs = 0.3,
   double buildMs = 0.0,
   String? featureSpace,
@@ -75,6 +77,8 @@ SimilarRejectionSearchResult _result(
     featureSpace: featureSpace,
     featureSpaceVersion: featureSpaceVersion,
     incompatibleFeatureCount: incompatibleFeatureCount,
+    skippedDatabaseCount: skippedDatabaseCount,
+    skippedDirectoryCount: skippedDirectoryCount,
   );
 }
 
@@ -954,6 +958,88 @@ void main() {
     expect(result.featureSpace, 'encoder-v1:pytorch:enc:enc');
     expect(result.incompatibleFeatureCount, 4);
     expect(result.buildMs, 0.0);
+  });
+
+  test(
+    'decodes optional skipped database and directory counts with zero default',
+    () {
+      final withSkipped = SimilarRejectionSearchResult.fromJson(const {
+        'items': <Object>[],
+        'skipped_database_count': 2,
+        'skipped_directory_count': 3,
+      });
+      expect(withSkipped.skippedDatabaseCount, 2);
+      expect(withSkipped.skippedDirectoryCount, 3);
+
+      final withoutSkipped = SimilarRejectionSearchResult.fromJson(const {
+        'items': <Object>[],
+      });
+      expect(withoutSkipped.skippedDatabaseCount, 0);
+      expect(withoutSkipped.skippedDirectoryCount, 0);
+    },
+  );
+
+  testWidgets(
+    'shows skipped database and directory warnings in one banner only when nonzero',
+    (tester) async {
+      final hits = _summaryHits();
+      var searches = 0;
+      await _openDialog(
+        tester,
+        initial: _result(hits, skippedDatabaseCount: 2),
+        onSearch: (_, _, _) async {
+          searches++;
+          return searches == 1
+              ? _result(hits, skippedDirectoryCount: 3)
+              : _result(hits);
+        },
+      );
+
+      expect(find.text('有 2 个数据库无法读取，结果可能不完整'), findsOneWidget);
+      final warning = find.byKey(const ValueKey('similar-skipped-warning'));
+      expect(warning, findsOneWidget);
+      expect(
+        find.descendant(
+          of: warning,
+          matching: find.byIcon(Icons.warning_amber_rounded),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey('similar-include-noise-chip')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('有 3 个子目录因占用或权限被跳过，结果可能不完整'), findsOneWidget);
+      expect(warning, findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey('similar-include-noise-chip')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('结果可能不完整'), findsNothing);
+      expect(warning, findsNothing);
+    },
+  );
+
+  testWidgets('shows both skipped counts together without duplicate banners', (
+    tester,
+  ) async {
+    final hits = _summaryHits();
+    await _openDialog(
+      tester,
+      initial: _result(hits, skippedDatabaseCount: 2, skippedDirectoryCount: 3),
+      onSearch: (_, _, _) async => _result(hits),
+    );
+
+    expect(
+      find.text('有 2 个数据库无法读取，另有 3 个子目录因占用或权限被跳过，结果可能不完整'),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('similar-skipped-warning')),
+      findsOneWidget,
+    );
   });
 
   test(

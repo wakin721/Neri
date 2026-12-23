@@ -218,6 +218,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   bool _backendStarting = false;
   bool _backendReady = false;
   bool _submitting = false;
+  bool _creatingJob = false;
   bool _previewLoading = false;
   bool _previewReadFailed = false;
   bool _directorySwitching = false;
@@ -494,6 +495,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       _privacyStatus?.isConsentComplete == true &&
       _backendReady &&
       _settings != null &&
+      !_creatingJob &&
       !_submitting &&
       _inputController.text.trim().isNotEmpty;
 
@@ -1324,20 +1326,24 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   Future<void> _refreshVisibleResultsPage({
-    bool refreshDirectory = true,
+    bool cameFromResultsPage = false,
   }) async {
     await _refresh(silent: true);
-    if (!refreshDirectory ||
-        !mounted ||
-        (_selectedIndex != 1 && _selectedIndex != 2)) {
+    if (!mounted || (_selectedIndex != 1 && _selectedIndex != 2)) {
       return;
     }
-    if (_previewWork.comparing || _directorySwitching) return;
+    if (_directorySwitching) return;
     final inputPath = _inputController.text.trim();
     final watchesSubdirectories =
         (Platform.isWindows || Platform.isMacOS) &&
         _watchedInputDirectory == inputPath;
-    // Reconcile external changes if recursive watching is unavailable.
+    // Reuse the directory snapshot between result pages only while a recursive
+    // watcher is healthy. Otherwise reconcile external changes on every switch.
+    if (cameFromResultsPage && watchesSubdirectories && !_previewReadFailed) {
+      return;
+    }
+    // A directory rescan supersedes an in-memory comparison from the previous
+    // snapshot so switching during comparison still reconciles unobserved files.
     await _refreshPreviewItems(
       force: !watchesSubdirectories || _previewReadFailed,
     );

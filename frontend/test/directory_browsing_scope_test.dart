@@ -1499,7 +1499,12 @@ void main() {
       final previewRequests = backend.previewRequests;
       await tester.tap(find.text('预览').first);
       await startup.settleStartup(tester);
-      expect(backend.previewRequests, previewRequests);
+      expect(
+        backend.previewRequests,
+        previewRequests + 1,
+        reason:
+            'Without a recursive watcher, switching result pages must rescan for external changes',
+      );
       expect(
         tester.widget<PreviewScreen>(find.byType(PreviewScreen)).items,
         hasLength(2),

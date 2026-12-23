@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:neri_flutter/src/api_client.dart';
+import 'package:neri_flutter/src/local_maintenance_status.dart';
 import 'package:neri_flutter/src/main_window.dart';
 import 'package:neri_flutter/src/models/job.dart';
 import 'package:neri_flutter/src/models/settings.dart';
@@ -14,10 +16,11 @@ import 'package:neri_flutter/src/models/theme_settings.dart';
 import 'package:neri_flutter/src/privacy/privacy_status.dart';
 import 'package:neri_flutter/src/screens/settings_screen.dart';
 import 'package:neri_flutter/src/screens/species_validation_screen.dart';
+import 'package:neri_flutter/src/screens/start_screen.dart';
 import 'package:neri_flutter/src/utils/preview_snapshot_cache.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'startup_loading_test.dart' show settleStartup, flushPreviewCache;
+import 'startup_loading_test.dart' show flushPreviewCache;
 
 http.Response response(Object value) => http.Response(
   jsonEncode(value),
@@ -37,6 +40,24 @@ Map<String, dynamic> settingsData(bool gpu, {int? batchSize = 16}) => {
     'preview_cache_max_mb': 0,
   },
 };
+
+Future<void> _pumpUntil(
+  WidgetTester tester,
+  bool Function() condition, {
+  required String description,
+  Duration timeout = const Duration(seconds: 10),
+}) async {
+  final stopwatch = Stopwatch()..start();
+  while (!condition()) {
+    if (stopwatch.elapsed > timeout) {
+      fail('等待超时：$description');
+    }
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 5)),
+    );
+    await tester.pump(const Duration(milliseconds: 5));
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -244,12 +265,26 @@ void main() {
                 apiClient: api,
                 themeNotifier: theme,
                 previewCache: cache,
+                maintenanceStatusStore: LocalMaintenanceStatusStore(
+                  logsDirectory: Directory('${root.path}/logs'),
+                ),
               ),
             ),
           );
-          await settleStartup(tester);
+          await _pumpUntil(tester, () {
+            final startScreens = find.byType(StartScreen);
+            return find.text('程序启动中').evaluate().isEmpty &&
+                find.text('无法读取隐私设置').evaluate().isEmpty &&
+                startScreens.evaluate().isNotEmpty &&
+                tester.widget<StartScreen>(startScreens).settings != null;
+          }, description: '主窗口完成启动并应用设置');
           await tester.tap(find.text('校验').first);
-          await settleStartup(tester);
+          await tester.pump();
+          await _pumpUntil(
+            tester,
+            () => find.byType(SpeciesValidationScreen).evaluate().isNotEmpty,
+            description: '校验页就绪',
+          );
           final screen = tester.widget<SpeciesValidationScreen>(
             find.byType(SpeciesValidationScreen),
           );
@@ -260,8 +295,24 @@ void main() {
               fileType: 'mp4',
             ),
           ], confidence: 0.3);
-          await settleStartup(tester);
-          await pending;
+          var pendingDone = false;
+          Object? pendingError;
+          unawaited(
+            pending.then<void>(
+              (_) => pendingDone = true,
+              onError: (Object error) {
+                pendingError = error;
+              },
+            ),
+          );
+          await _pumpUntil(
+            tester,
+            () => pendingDone,
+            description: '重新检测任务提交完成',
+          );
+          if (pendingError != null) {
+            throw pendingError!;
+          }
           final options = submitted?['options'] as Map<String, dynamic>?;
           expect(options?['batch_size'], gpu ? scenario.batchSize ?? 0 : 0);
           expect(options?.containsKey('thread_count'), isFalse);

@@ -11,6 +11,7 @@ import 'package:neri_flutter/src/main_window.dart';
 import 'package:neri_flutter/src/models/job.dart';
 import 'package:neri_flutter/src/models/theme_settings.dart';
 import 'package:neri_flutter/src/privacy/privacy_status.dart';
+import 'package:neri_flutter/src/screens/start_screen.dart';
 import 'package:neri_flutter/src/utils/preview_snapshot_cache.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -29,10 +30,24 @@ class _PreflightBackend {
   _PreflightBackend({
     required this.preflightPayload,
     List<_PreflightReply>? preflightReplies,
+    this.settings = const {
+      'selected_model': 'detector.tflite',
+      'confidence': 0.25,
+      'iou': 0.45,
+    },
+    this.availableModels = const [
+      {
+        'name': 'detector.tflite',
+        'path': 'detector.tflite',
+        'backend': 'litert',
+      },
+    ],
   }) : preflightReplies = preflightReplies ?? <_PreflightReply>[];
 
   final Map<String, dynamic> preflightPayload;
   final List<_PreflightReply> preflightReplies;
+  final Map<String, dynamic> settings;
+  final List<Map<String, dynamic>> availableModels;
   final List<Map<String, dynamic>> submittedJobs = <Map<String, dynamic>>[];
   Completer<void>? preflightGate;
   int preflightCalls = 0;
@@ -58,21 +73,11 @@ class _PreflightBackend {
       if (path == '/api/settings') {
         return http.Response(
           jsonEncode({
-            'settings': {
-              'selected_model': 'detector.tflite',
-              'confidence': 0.25,
-              'iou': 0.45,
-            },
+            'settings': settings,
             'gpu_available': false,
             'litert_available': true,
             'pytorch_available': false,
-            'available_models': [
-              {
-                'name': 'detector.tflite',
-                'path': 'detector.tflite',
-                'backend': 'litert',
-              },
-            ],
+            'available_models': availableModels,
             'available_classification_models': const <dynamic>[],
           }),
           200,
@@ -150,11 +155,18 @@ Future<void> _mountMainWindow(
       ),
     ),
   );
-  for (var i = 0; i < 12; i++) {
+  for (var i = 0; i < 120; i++) {
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 10)),
     );
     await tester.pump(const Duration(milliseconds: 10));
+    final startScreens = find.byType(StartScreen);
+    if (find.text('程序启动中').evaluate().isEmpty &&
+        find.text('无法读取隐私设置').evaluate().isEmpty &&
+        startScreens.evaluate().isNotEmpty &&
+        tester.widget<StartScreen>(startScreens).settings != null) {
+      break;
+    }
   }
 }
 
@@ -207,6 +219,7 @@ void main() {
       expect(find.textContaining('3 个已有人工标注的文件'), findsOneWidget);
       expect(find.textContaining('整图已校验 2 个'), findsOneWidget);
       expect(find.textContaining('部分框人工标注 1 个'), findsOneWidget);
+      expect(find.textContaining('“恢复为有效目标”'), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('preflight-cancel')));
       await tester.pumpAndSettle();
@@ -235,6 +248,118 @@ void main() {
       await teardownWindow(tester);
     },
   );
+
+  testWidgets(
+    'pending confirmation blocks a second tray start and duplicate submission',
+    (tester) async {
+      final backend = _PreflightBackend(
+        preflightPayload: const {
+          'has_manual_annotations': true,
+          'manual_annotated_count': 3,
+          'validated_count': 2,
+          'partial_box_manual_count': 1,
+          'total_media_files': 10,
+          'camera_count': 1,
+        },
+      );
+      await _mountMainWindow(tester, backend);
+
+      await tester.tap(find.text('开始处理'));
+      await tester.pumpAndSettle();
+      expect(backend.preflightCalls, 1);
+      expect(
+        find.byKey(
+          const ValueKey('skip-manual-annotations-dialog'),
+          skipOffstage: false,
+        ),
+        findsOneWidget,
+      );
+
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final trayAction = messenger.handlePlatformMessage(
+        'neri/windows_shell',
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('trayAction', 'toggleProcessing'),
+        ),
+        null,
+      );
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      var dialogCount = 0;
+      while (true) {
+        final skipButton = find.byKey(
+          const ValueKey('preflight-skip'),
+          skipOffstage: false,
+        );
+        if (skipButton.evaluate().isEmpty) break;
+        dialogCount++;
+        await tester.tap(skipButton.last);
+        await tester.pumpAndSettle();
+      }
+      await trayAction;
+      await tester.pumpAndSettle();
+
+      expect(dialogCount, 1);
+      expect(backend.preflightCalls, 1);
+      expect(backend.submittedJobs, hasLength(1));
+      expect(find.text('开始处理'), findsOneWidget);
+
+      await teardownWindow(tester);
+    },
+  );
+
+  testWidgets('pending model selection blocks a duplicate tray start', (
+    tester,
+  ) async {
+    final backend = _PreflightBackend(
+      preflightPayload: const {
+        'has_manual_annotations': false,
+        'manual_annotated_count': 0,
+        'validated_count': 0,
+        'partial_box_manual_count': 0,
+        'total_media_files': 10,
+        'camera_count': 1,
+      },
+      settings: const {'confidence': 0.25, 'iou': 0.45},
+      availableModels: const <Map<String, dynamic>>[],
+    );
+    await _mountMainWindow(tester, backend);
+
+    await tester.tap(find.text('开始处理'));
+    await tester.pumpAndSettle();
+    expect(find.text('请选择检测模型', skipOffstage: false), findsOneWidget);
+    expect(backend.preflightCalls, 0);
+
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final trayAction = messenger.handlePlatformMessage(
+      'neri/windows_shell',
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('trayAction', 'toggleProcessing'),
+      ),
+      null,
+    );
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    var dialogCount = 0;
+    while (true) {
+      final dismiss = find.text('知道了', skipOffstage: false);
+      if (dismiss.evaluate().isEmpty) break;
+      dialogCount++;
+      await tester.tap(dismiss.last);
+      await tester.pumpAndSettle();
+    }
+    await trayAction;
+    await tester.pumpAndSettle();
+
+    expect(dialogCount, 1);
+    expect(backend.preflightCalls, 0);
+    expect(backend.submittedJobs, isEmpty);
+    await teardownWindow(tester);
+  });
 
   testWidgets(
     'clean preflight submits immediately and protects annotations added in queue',

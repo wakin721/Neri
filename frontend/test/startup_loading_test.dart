@@ -1721,4 +1721,128 @@ void main() {
     expect(backend.previewPaths, contains('startup-test-input'));
     await cleanup(tester, backend);
   });
+
+  testWidgets(
+    'switching result pages rescans when recursive watching is unavailable',
+    (tester) async {
+      final backend = StartupBackend()..hasJobs = false;
+      backend.preview.complete(http.Response('[]', 200));
+      await mount(tester, backend);
+
+      await tester.tap(find.text('预览').first);
+      await tester.pump();
+      await settleStartup(tester);
+      final requestsBeforeSwitch = backend.previewRequests;
+      backend.refreshedPreview = Completer<http.Response>()
+        ..complete(
+          http.Response(
+            jsonEncode([
+              {
+                'filename': 'new-after-open.jpg',
+                'file_type': 'jpg',
+                'path':
+                    '${Directory('startup-test-input').absolute.path}/new-after-open.jpg',
+              },
+            ]),
+            200,
+            headers: const {'content-type': 'application/json;charset=utf-8'},
+          ),
+        );
+
+      await tester.tap(find.text('校验').first);
+      await tester.pump();
+      await settleStartup(tester);
+
+      expect(backend.previewRequests, requestsBeforeSwitch + 1);
+      final page = tester.widget<SpeciesValidationScreen>(
+        find.byType(SpeciesValidationScreen),
+      );
+      expect(
+        page.items.map((item) => item.filename),
+        contains('new-after-open.jpg'),
+      );
+      await cleanup(tester, backend);
+    },
+  );
+
+  testWidgets(
+    'switching result pages rescans while preview memory comparison is in flight',
+    (tester) async {
+      final backend = StartupBackend()..hasJobs = false;
+      final memoryGates = <Completer<http.Response>>[];
+      backend.memoryHandler = (_) {
+        final gate = Completer<http.Response>();
+        memoryGates.add(gate);
+        return gate.future;
+      };
+      final inputPath = Directory('startup-test-input').absolute.path;
+      backend.preview.complete(
+        http.Response(
+          jsonEncode([
+            {
+              'filename': 'initial.png',
+              'path': '$inputPath/initial.png',
+              'file_type': 'png',
+              'detection_boxes': [
+                {
+                  'species': '豹猫',
+                  'confidence': 0.9,
+                  'bbox': const [0.1, 0.2, 0.6, 0.7],
+                  'observation_id': 'obs-initial',
+                },
+              ],
+            },
+          ]),
+          200,
+          headers: const {
+            'content-type': 'application/json;charset=utf-8',
+            'x-neri-deferred-memory': '1',
+          },
+        ),
+      );
+      await mount(tester, backend);
+
+      await tester.tap(find.text('预览').first);
+      await tester.pump();
+      await settleStartup(tester);
+      // Let the delayed in-memory comparison start and wait on the backend.
+      await tester.pump(const Duration(milliseconds: 200));
+      await settleStartup(tester);
+      expect(backend.memoryRequests, hasLength(1));
+
+      final requestsBeforeSwitch = backend.previewRequests;
+      backend.refreshedPreview = Completer<http.Response>()
+        ..complete(
+          http.Response(
+            jsonEncode([
+              {
+                'filename': 'new-after-open.jpg',
+                'file_type': 'jpg',
+                'path': '$inputPath/new-after-open.jpg',
+              },
+            ]),
+            200,
+            headers: const {'content-type': 'application/json;charset=utf-8'},
+          ),
+        );
+
+      await tester.tap(find.text('校验').first);
+      await tester.pump();
+      await settleStartup(tester);
+
+      expect(backend.previewRequests, requestsBeforeSwitch + 1);
+      final page = tester.widget<SpeciesValidationScreen>(
+        find.byType(SpeciesValidationScreen),
+      );
+      expect(
+        page.items.map((item) => item.filename),
+        contains('new-after-open.jpg'),
+      );
+      for (final gate in memoryGates) {
+        if (!gate.isCompleted) gate.complete(http.Response('[]', 200));
+      }
+      await settleStartup(tester);
+      await cleanup(tester, backend);
+    },
+  );
 }

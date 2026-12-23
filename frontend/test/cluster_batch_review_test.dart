@@ -13,6 +13,7 @@ import 'package:neri_flutter/src/models/job.dart';
 import 'package:neri_flutter/src/screens/species_validation_screen.dart';
 import 'package:neri_flutter/src/widgets/cluster_batch_review_dialog.dart';
 import 'package:neri_flutter/src/widgets/detection_media_viewer.dart';
+import 'package:neri_flutter/src/widgets/retained_tab.dart';
 import 'package:neri_flutter/src/widgets/validation_group_menu.dart';
 
 const _pngBase64 =
@@ -1531,6 +1532,270 @@ void main() {
         everyElement(fileB.path),
       );
       expect(find.text('shared.png'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'delayed similar search response is discarded after page switch',
+    (tester) async {
+      _setScreen(tester, const Size(1500, 1050));
+      final root = Directory('${_tempDirectory.path}/library')
+        ..createSync(recursive: true);
+      final currentDirectory = Directory('${root.path}/camA')
+        ..createSync(recursive: true);
+      final siblingDirectory = Directory('${root.path}/camB')
+        ..createSync(recursive: true);
+      final fileA = File('${currentDirectory.path}/shared.png')
+        ..writeAsBytesSync(base64Decode(_pngBase64));
+      final fileB = File('${siblingDirectory.path}/shared.png')
+        ..writeAsBytesSync(base64Decode(_pngBase64));
+
+      final current = DetectionItem(
+        filename: 'shared.png',
+        path: fileA.path,
+        fileType: 'png',
+        width: 10,
+        height: 10,
+        dateTaken: '2026-11-14T12:00:00Z',
+        species: const ['Unknown'],
+        validated: false,
+        detectionBoxes: [_box('dinov3:seed', cluster: 1)],
+        detectionData: const {'物种名称': 'Unknown', 'sequence_completed': true},
+      );
+      final sibling = DetectionItem(
+        filename: 'shared.png',
+        path: fileB.path,
+        fileType: 'png',
+        width: 10,
+        height: 10,
+        dateTaken: '2026-11-14T12:01:00Z',
+        species: const ['Unknown'],
+        validated: false,
+        detectionBoxes: [_box('dinov3:sibling', cluster: 1)],
+        detectionData: const {'物种名称': 'Unknown', 'sequence_completed': true},
+      );
+
+      var completeSearch = Completer<void>();
+      final selectedTab = ValueNotifier<int>(0);
+      final requests = <http.Request>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          requests.add(request);
+          if (request.url.path.endsWith('/review-image')) {
+            return http.Response.bytes(base64Decode(_pngBase64), 200);
+          }
+          if (request.url.path.endsWith('/similar-search')) {
+            await completeSearch.future;
+            return http.Response(
+              jsonEncode({
+                'indexed_count': 2,
+                'positive_count': 1,
+                'negative_count': 0,
+                'missing_feature_count': 0,
+                'query_ms': 1.2,
+                'items': [
+                  {
+                    'observation_id': 'dinov3:seed',
+                    'file_path': fileA.path,
+                    'filename': 'shared.png',
+                    'camera': 'camA',
+                    'bbox': const [0.2, 0.2, 0.8, 0.8],
+                    'role': 'positive',
+                    'similarity': 1.0,
+                    'raw_similarity': 1.0,
+                    'cluster_number': 1,
+                    'is_noise': false,
+                  },
+                  {
+                    'observation_id': 'dinov3:sibling',
+                    'file_path': fileB.path,
+                    'filename': 'shared.png',
+                    'camera': 'camB',
+                    'bbox': const [0.2, 0.2, 0.8, 0.8],
+                    'role': 'candidate',
+                    'similarity': 0.95,
+                    'raw_similarity': 0.95,
+                    'cluster_number': 1,
+                    'is_noise': false,
+                  },
+                ],
+              }),
+              200,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(api.close);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder<int>(
+              valueListenable: selectedTab,
+              builder: (context, index, child) => IndexedStack(
+                index: index,
+                children: [
+                  RetainedTab(
+                    active: index == 0,
+                    builder: (_) => SpeciesValidationScreen(
+                      groupView: (
+                        status: GroupValidationStatus.all,
+                        order: SpeciesGroupOrder.standard,
+                        targets: const ValidationTargets(),
+                      ),
+                      apiClient: api,
+                      classificationModelPath: 'model.neri.json',
+                      videoMode: 'fast',
+                      inputPath: currentDirectory.path,
+                      rootInputPath: root.path,
+                      rootItems: [current, sibling],
+                      exportFormatMode: 'ask',
+                      items: [current],
+                      loading: false,
+                      refreshVersion: 0,
+                      speciesTypes: const {},
+                      useCombinedConfidence: false,
+                      minFrameRatio: 0,
+                      autoGroup: true,
+                      collapseGroups: false,
+                      autoGroupDetectBurst: false,
+                      autoGroupBurstSize: 4,
+                      autoGroupGapSeconds: 30,
+                      autoSortQuickMarks: false,
+                      undoSteps: 20,
+                      quickMarkSpecies: const [],
+                      quickMarkRecentHistory: const [],
+                      quickMarkUsageCounts: const {},
+                      quantityButtons: const ['1'],
+                      exportColumns: const [],
+                      favoritePhotoPaths: const [],
+                      favoritePhotoExportMode: favoritePhotoExportAsk,
+                      emptyPhotoDeleteMode: emptyPhotoDeleteAsk,
+                      onRefresh: () async {},
+                      onLoadMetadata: (_) async {},
+                      onOpenExternal: (_) {},
+                      onMarkItem:
+                          (
+                            item,
+                            action, {
+                            speciesName,
+                            speciesCount,
+                            speciesType,
+                            remark,
+                          }) async => item,
+                      onMarkItems:
+                          (
+                            items,
+                            action, {
+                            speciesName,
+                            speciesCount,
+                            speciesType,
+                            remark,
+                          }) async => items,
+                      onQuickMarkUsed: (_) async {},
+                      onQuickMarkReverted: (_) async {},
+                      onRedetectItems: (_, {required confidence}) async {},
+                      onFavoritePhotoPathsChanged: (_) async {},
+                      onFavoritePhotoExportModeChanged: (_) async {},
+                      onExportFormatModeChanged: (_) async {},
+                      onEmptyPhotoDeleteModeChanged: (_) async {},
+                      onAutoGroupInferredBurstSizeChanged: (_) {},
+                    ),
+                  ),
+                  const Center(child: Text('Dashboard for audit')),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+
+      final clusterTile = find.text('拒识（簇1）').first;
+      await tester.tap(clusterTile);
+      await tester.pump();
+      for (var i = 0; i < 8; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.tapAt(
+        tester.getCenter(find.byType(DetectionMediaViewer)),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('similar-rejection-search-box-menu')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('similar-rejection-search-box-menu')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        requests.any((r) => r.url.path.endsWith('/similar-search')),
+        isTrue,
+      );
+
+      // Completing the response before the frame that applies the tab switch
+      // used to open the dialog on the page the user had already left.
+      selectedTab.value = 1;
+      completeSearch.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Dashboard for audit'), findsOneWidget);
+      expect(
+        find.byKey(
+          const ValueKey('similar-rejection-search-dialog'),
+          skipOffstage: false,
+        ),
+        findsNothing,
+      );
+
+      // A response that arrives after switching away and back belongs to the
+      // previous activation epoch and must also be discarded.
+      completeSearch = Completer<void>();
+      selectedTab.value = 0;
+      await tester.pumpAndSettle();
+      await tester.tapAt(
+        tester.getCenter(find.byType(DetectionMediaViewer)),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('similar-rejection-search-box-menu')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        requests.where((r) => r.url.path.endsWith('/similar-search')).length,
+        2,
+      );
+      selectedTab.value = 1;
+      await tester.pumpAndSettle();
+      selectedTab.value = 0;
+      await tester.pumpAndSettle();
+      completeSearch.complete();
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(
+          const ValueKey('similar-rejection-search-dialog'),
+          skipOffstage: false,
+        ),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('similar-hit-dinov3:seed')),
+        findsNothing,
+      );
     },
   );
 }

@@ -453,7 +453,7 @@ extension _MainWindowActions on _MainWindowState {
             ],
             const SizedBox(height: 12),
             Text(
-              '是否跳过这些文件并保留现有人工标注结果？选择“覆盖重新识别”将对全部文件重新识别。',
+              '是否跳过这些文件并保留现有人工标注结果（含手动“恢复为有效目标”的保护）？选择“覆盖重新识别”将对全部文件重新识别。',
               style: Theme.of(context).textTheme.bodyMedium,
             ),
           ],
@@ -534,7 +534,7 @@ extension _MainWindowActions on _MainWindowState {
               const SizedBox(height: 8),
               Text(
                 canContinueLegacy
-                    ? '当前后端可能是旧版本。继续操作可能覆盖已有人工标注，请仅在确认数据安全后选择“确认兼容旧版并继续”。'
+                    ? '当前后端可能是旧版本。继续操作可能覆盖已有人工标注及“恢复为有效目标”的保护，请仅在确认数据安全后选择“确认兼容旧版并继续”。'
                     : '请重试预检；如仍失败，请取消并检查后端服务。',
                 style: Theme.of(dialogContext).textTheme.bodySmall?.copyWith(
                   color: canContinueLegacy
@@ -594,7 +594,7 @@ extension _MainWindowActions on _MainWindowState {
           action: SnackBarAction(
             label: '重试预检',
             onPressed: () {
-              if (mounted && !_submitting) {
+              if (mounted && !_creatingJob && !_submitting) {
                 unawaited(_createJob());
               }
             },
@@ -669,17 +669,19 @@ extension _MainWindowActions on _MainWindowState {
   }
 
   Future<void> _createJob() async {
-    if (_submitting) return;
+    if (_creatingJob || _submitting) return;
     final inputPath = _inputController.text.trim();
     if (inputPath.isEmpty) {
       _showSnackBar('请输入红外相机媒体文件夹路径');
       return;
     }
-    if (!await _ensureDetectionModelSelected()) return;
-
-    _setState(() => _submitting = true);
+    _creatingJob = true;
     unawaited(_updateWindowsShellStatus());
     try {
+      if (!await _ensureDetectionModelSelected()) return;
+      if (!mounted) return;
+      _setState(() => _submitting = true);
+      unawaited(_updateWindowsShellStatus());
       final preflightOutcome = await _runPreflightBeforeCreateJob(inputPath);
       if (!mounted || preflightOutcome == null) return;
       final skipManualAnnotations = preflightOutcome.skipManualAnnotations;
@@ -722,9 +724,12 @@ extension _MainWindowActions on _MainWindowState {
       if (await _handleYoloDependencyError(error)) return;
       _showSnackBar('创建任务失败：$error');
     } finally {
+      _creatingJob = false;
       if (mounted) {
         _setState(() => _submitting = false);
         unawaited(_updateWindowsShellStatus());
+      } else {
+        _submitting = false;
       }
     }
   }
@@ -1301,7 +1306,7 @@ extension _MainWindowActions on _MainWindowState {
     });
     if (index == 1 || index == 2) {
       unawaited(
-        _refreshVisibleResultsPage(refreshDirectory: !wasShowingResults),
+        _refreshVisibleResultsPage(cameFromResultsPage: wasShowingResults),
       );
     }
   }
