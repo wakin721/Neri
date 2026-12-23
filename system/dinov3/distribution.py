@@ -39,6 +39,9 @@ CHECKPOINT_INTERVAL_SECONDS = 5.0
 PROXY_SEGMENT_ATTEMPTS = 5
 DIRECT_DOWNLOAD_ATTEMPTS = 3
 JSON_REQUEST_ATTEMPTS = 5
+MANIFEST_RECOVERY_ATTEMPTS = 2
+JSON_REQUEST_TIMEOUT_SECONDS = 30
+MANIFEST_REQUEST_TIMEOUT_SECONDS = 900
 _JSON_LIMIT = 16 * 1024 * 1024
 _DIRECT_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
@@ -87,6 +90,28 @@ def _retry_after_seconds(headers: Any) -> float | None:
         return max(0.0, wait)
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def _response_server_detail(raw: bytes) -> str | None:
+    try:
+        body = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return detail if isinstance(detail, str) and detail in SERVER_DETAILS else None
+
+
+def _http_error_server_detail(exc: urllib.error.HTTPError) -> str | None:
+    try:
+        raw = exc.read(4096)
+    except Exception:
+        raw = b""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    return _response_server_detail(raw)
 
 
 def _wait_curl_exit(proc: subprocess.Popen, timeout: float) -> int:
@@ -265,11 +290,16 @@ class DinoV3DistributionClient:
         executable = shutil.which('curl.exe')
         if executable is None:
             raise OSError('Windows curl is unavailable')
+        timeout = (
+            MANIFEST_REQUEST_TIMEOUT_SECONDS
+            if urllib.parse.urlsplit(request.full_url).path.endswith('/manifest')
+            else JSON_REQUEST_TIMEOUT_SECONDS
+        )
         with tempfile.TemporaryDirectory(prefix='neri-api-') as scratch:
             root = Path(scratch)
             response_file, header_file = root/'response', root/'headers'
             command = [executable, '--disable', '--silent', '--show-error',
-                       '--connect-timeout', '15', '--max-time', '30',
+                       '--connect-timeout', '15', '--max-time', str(timeout),
                        '--max-filesize', str(_JSON_LIMIT + 1),
                        '--request', request.get_method(),
                        '--header', 'Accept: application/json',
@@ -283,7 +313,7 @@ class DinoV3DistributionClient:
             command.append(request.full_url)
             try:
                 result = subprocess.run(command, stdin=subprocess.DEVNULL,
-                    capture_output=True, timeout=40,
+                    capture_output=True, timeout=timeout + 10,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             except subprocess.TimeoutExpired as exc:
                 raise TimeoutError('Windows metadata request timed out') from exc
@@ -323,6 +353,11 @@ class DinoV3DistributionClient:
             method=method,
         )
         phase = 'capability' if endpoint.endswith('/direct') else 'manifest'
+        request_timeout = (
+            JSON_REQUEST_TIMEOUT_SECONDS
+            if phase == 'capability'
+            else MANIFEST_REQUEST_TIMEOUT_SECONDS
+        )
         file = payload.get('path') if payload else None
         for attempt in range(JSON_REQUEST_ATTEMPTS):
             started = time.monotonic()
@@ -333,7 +368,7 @@ class DinoV3DistributionClient:
                 if self._json_native:
                     raw = self._native_json_response(request)
                 else:
-                    with self.opener(request, timeout=30) as response:
+                    with self.opener(request, timeout=request_timeout) as response:
                         raw = response.read(_JSON_LIMIT + 1)
                 break
             except Exception as exc:
@@ -343,13 +378,9 @@ class DinoV3DistributionClient:
                 delay = min(8, 2 ** attempt)
                 if isinstance(exc, urllib.error.HTTPError):
                     retryable = exc.code in {408, 425, 429, 500, 502, 503, 504}
-                    try:
-                        body = json.loads(exc.read(4096))
-                        code = body.get('detail') if isinstance(body, dict) else None
-                        if isinstance(code, str) and code in SERVER_DETAILS:
-                            detail['server_detail'] = code
-                    except Exception:
-                        pass
+                    code = _http_error_server_detail(exc)
+                    if code is not None:
+                        detail['server_detail'] = code
                     wait = _retry_after_seconds(exc.headers)
                     if wait is not None:
                         detail['retry_after_seconds'] = wait
@@ -357,10 +388,6 @@ class DinoV3DistributionClient:
                             retryable = False
                         else:
                             delay = max(delay, wait)
-                    try:
-                        exc.close()
-                    except Exception:
-                        pass
                 elif retryable and self._native_fallback and shutil.which('curl.exe'):
                     self._json_native = True
                 detail.update(phase=phase, endpoint=endpoint, file=file,
@@ -430,6 +457,13 @@ class DinoV3DistributionClient:
             seen.add(key)
             files.append(DinoV3DistributionEntry(path, relative, size, sha256))
         return DinoV3DistributionManifest(manifest_id, tuple(files))
+
+    def _fetch_selected_manifest(
+        self, runtime: str | None,
+    ) -> DinoV3DistributionManifest:
+        if runtime is None:
+            return self.fetch_manifest()
+        return self.fetch_manifest(runtime=runtime)
 
     def installed_file(self, entry: DinoV3DistributionEntry) -> Path | None:
         """Only reuse bytes covered by the new server manifest."""
@@ -523,6 +557,23 @@ class DinoV3DistributionClient:
                     else self.opener(request, timeout=90)
                 )
                 with stream_ctx as response, temp.open("wb") as output:
+                    status = getattr(response, "status", None)
+                    if status == 409:
+                        raw = response.read(4096)
+                        if _response_server_detail(raw) == "stale_manifest":
+                            raise DinoV3DistributionError(
+                                "stale_manifest",
+                                details={
+                                    "phase": "download",
+                                    "file": target.name,
+                                    "http_status": 409,
+                                    "server_detail": "stale_manifest",
+                                },
+                            )
+                        raise DinoV3DistributionError(
+                            "dinov3_download_status_mismatch",
+                            details={"phase": "download", "http_status": 409},
+                        )
                     while True:
                         chunk = response.read(1024 * 1024)
                         if not chunk:
@@ -540,8 +591,20 @@ class DinoV3DistributionClient:
                     raise DinoV3DistributionError("dinov3_download_sha256_mismatch")
                 temp.replace(target)
                 return
-            except (OSError, http.client.HTTPException):
+            except (OSError, http.client.HTTPException) as exc:
                 temp.unlink(missing_ok=True)
+                if isinstance(exc, urllib.error.HTTPError) and exc.code == 409:
+                    server_detail = _http_error_server_detail(exc)
+                    if server_detail == "stale_manifest":
+                        details = exception_details(exc)
+                        details.update(
+                            phase="download",
+                            file=target.name,
+                            server_detail=server_detail,
+                        )
+                        raise DinoV3DistributionError(
+                            "stale_manifest", details=details
+                        ) from exc
                 if (
                     attempt == 0
                     and not use_native
@@ -799,6 +862,19 @@ class DinoV3DistributionClient:
                                         request.full_url, start, end, entry.size, target.parent)
                                 else:
                                     with self.opener(request, timeout=90) as response:
+                                        if response.status == 409:
+                                            raw = response.read(4096)
+                                            if _response_server_detail(raw) == "stale_manifest":
+                                                raise DinoV3DistributionError(
+                                                    "stale_manifest",
+                                                    details={
+                                                        "phase": "segment",
+                                                        "file": entry.relative_path,
+                                                        "offset": start,
+                                                        "http_status": 409,
+                                                        "server_detail": "stale_manifest",
+                                                    },
+                                                )
                                         if (response.status != 206 or response.headers.get("Content-Range")
                                                 != f"bytes {start}-{end}/{entry.size}"):
                                             raise DinoV3DistributionError("dinov3_download_range_mismatch")
@@ -807,6 +883,19 @@ class DinoV3DistributionClient:
                                             raise DinoV3DistributionError("dinov3_download_size_mismatch")
                                 break
                             except (OSError, http.client.HTTPException) as exc:
+                                if isinstance(exc, urllib.error.HTTPError) and exc.code == 409:
+                                    server_detail = _http_error_server_detail(exc)
+                                    if server_detail == "stale_manifest":
+                                        details = exception_details(exc)
+                                        details.update(
+                                            phase="segment",
+                                            file=entry.relative_path,
+                                            offset=start,
+                                            server_detail=server_detail,
+                                        )
+                                        raise DinoV3DistributionError(
+                                            "stale_manifest", details=details
+                                        ) from exc
                                 self._event(**exception_details(exc), phase='segment',
                                     file=entry.relative_path, offset=start,
                                     attempt=attempt + 1, state='retrying')
@@ -818,7 +907,10 @@ class DinoV3DistributionClient:
                             except DinoV3DistributionError as exc:
                                 # JSON requests already exhausted their own retry
                                 # budget, or received a permanent HTTP error.
-                                if exc.details.get('phase') == 'capability':
+                                if (
+                                    exc.details.get('phase') == 'capability'
+                                    or exc.details.get('server_detail') == 'stale_manifest'
+                                ):
                                     raise
                                 self._event(**exception_details(exc), phase='segment',
                                     file=entry.relative_path, offset=start,
@@ -1130,75 +1222,114 @@ class DinoV3DistributionClient:
         selected_runtime = (
             self.runtime if runtime is None else validate_resolved_runtime(runtime)
         )
-        manifest = (
-            self.fetch_manifest()
-            if selected_runtime is None
-            else self.fetch_manifest(runtime=selected_runtime)
-        )
-        selected = [
-            entry
-            for entry in manifest.files
-            if not prefix
-            or entry.relative_path == raw
-            or entry.relative_path.startswith(prefix)
-        ]
-        if not selected:
-            raise DinoV3DistributionError("DINOv3 分发清单中没有目标文件。")
         target = Path(target)
         target.mkdir(parents=True, exist_ok=True)
         base_parts = len(PurePosixPath(raw).parts) if raw else 0
-        total_bytes = sum(entry.size for entry in selected)
-        completed_bytes = 0
         reported_percent = 0
-        for entry in selected:
-            parts = PurePosixPath(entry.relative_path).parts
-            local_parts = parts[base_parts:] if raw else parts
-            if local_parts:
-                def report_bytes(received, _file_size):
-                    nonlocal reported_percent
-                    if on_progress is None:
-                        return
-                    percent = (
-                        min(99, (completed_bytes + received) * 100 // total_bytes)
-                        if total_bytes
-                        else 0
-                    )
-                    reported_percent = max(reported_percent, percent)
-                    on_progress(
-                        reported_percent,
-                        f"正在下载联合模型组件: {entry.relative_path}",
-                    )
+        superseded_paths: set[Path] = set()
+        manifest = self._fetch_selected_manifest(selected_runtime)
+        for recovery in range(MANIFEST_RECOVERY_ATTEMPTS + 1):
+            selected = [
+                entry
+                for entry in manifest.files
+                if not prefix
+                or entry.relative_path == raw
+                or entry.relative_path.startswith(prefix)
+            ]
+            if not selected:
+                raise DinoV3DistributionError("DINOv3 分发清单中没有目标文件。")
+            total_bytes = sum(entry.size for entry in selected)
+            completed_bytes = 0
+            attempt_paths: set[Path] = set()
+            try:
+                for entry in selected:
+                    parts = PurePosixPath(entry.relative_path).parts
+                    local_parts = parts[base_parts:] if raw else parts
+                    if local_parts:
+                        def report_bytes(received, _file_size):
+                            nonlocal reported_percent
+                            if on_progress is None:
+                                return
+                            percent = (
+                                min(99, (completed_bytes + received) * 100 // total_bytes)
+                                if total_bytes
+                                else 0
+                            )
+                            reported_percent = max(reported_percent, percent)
+                            on_progress(
+                                reported_percent,
+                                f"正在下载联合模型组件: {entry.relative_path}",
+                            )
 
-                destination = target.joinpath(*local_parts)
-                installed = self.installed_file(entry)
-                if installed is not None:
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(installed, destination)
-                    with destination.open("rb") as stream:
-                        if hashlib.file_digest(stream, "sha256").hexdigest() != entry.sha256:
-                            raise DinoV3DistributionError("dinov3_download_sha256_mismatch")
-                    self._event(phase='cache', file=entry.relative_path, state='verified')
-                    report_bytes(entry.size, entry.size)
-                elif self.cache_dir is None:
-                    self._download_entry(manifest, entry, destination, on_progress=report_bytes)
-                else:
-                    cache_root = self.cache_dir / manifest.manifest_id
-                    cached = cache_root.joinpath(*PurePosixPath(entry.relative_path).parts)
-                    cached.resolve().relative_to(cache_root.resolve())
-                    valid = cached.is_file() and cached.stat().st_size == entry.size
-                    if valid:
-                        with cached.open('rb') as stream:
-                            valid = hashlib.file_digest(stream, 'sha256').hexdigest() == entry.sha256
-                    if valid:
-                        self._event(phase='cache', file=entry.relative_path, state='verified')
-                        report_bytes(entry.size, entry.size)
-                    else:
-                        if cached.exists():
-                            self._event(phase='cache', file=entry.relative_path, state='invalid')
-                        cached.unlink(missing_ok=True)
-                        self._download_entry(manifest, entry, cached, on_progress=report_bytes)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(cached, destination)
-                completed_bytes += entry.size
-        if on_progress is not None:
-            on_progress(100, "联合模型组件下载完成，正在校验组件。")
+                        destination = target.joinpath(*local_parts)
+                        installed = self.installed_file(entry)
+                        if installed is not None:
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(installed, destination)
+                            with destination.open("rb") as stream:
+                                if hashlib.file_digest(stream, "sha256").hexdigest() != entry.sha256:
+                                    raise DinoV3DistributionError("dinov3_download_sha256_mismatch")
+                            self._event(phase='cache', file=entry.relative_path, state='verified')
+                            report_bytes(entry.size, entry.size)
+                            attempt_paths.add(destination)
+                        elif self.cache_dir is None:
+                            self._download_entry(
+                                manifest, entry, destination, on_progress=report_bytes
+                            )
+                            attempt_paths.add(destination)
+                        else:
+                            cache_root = self.cache_dir / manifest.manifest_id
+                            cached = cache_root.joinpath(
+                                *PurePosixPath(entry.relative_path).parts
+                            )
+                            cached.resolve().relative_to(cache_root.resolve())
+                            valid = cached.is_file() and cached.stat().st_size == entry.size
+                            if valid:
+                                with cached.open('rb') as stream:
+                                    valid = (
+                                        hashlib.file_digest(stream, 'sha256').hexdigest()
+                                        == entry.sha256
+                                    )
+                            if valid:
+                                self._event(
+                                    phase='cache', file=entry.relative_path, state='verified'
+                                )
+                                report_bytes(entry.size, entry.size)
+                            else:
+                                if cached.exists():
+                                    self._event(
+                                        phase='cache',
+                                        file=entry.relative_path,
+                                        state='invalid',
+                                    )
+                                cached.unlink(missing_ok=True)
+                                self._download_entry(
+                                    manifest, entry, cached, on_progress=report_bytes
+                                )
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(cached, destination)
+                            attempt_paths.add(destination)
+                        completed_bytes += entry.size
+                for stale_destination in superseded_paths - attempt_paths:
+                    stale_destination.unlink(missing_ok=True)
+                if on_progress is not None:
+                    on_progress(100, "联合模型组件下载完成，正在校验组件。")
+                return
+            except DinoV3DistributionError as exc:
+                recoverable = (
+                    exc.details.get("server_detail") == "stale_manifest"
+                    or str(exc) in {
+                        "dinov3_download_sha256_mismatch",
+                        "dinov3_download_size_mismatch",
+                    }
+                )
+                if (
+                    not recoverable
+                    or recovery >= MANIFEST_RECOVERY_ATTEMPTS
+                ):
+                    raise
+                refreshed = self._fetch_selected_manifest(selected_runtime)
+                if refreshed.manifest_id == manifest.manifest_id:
+                    raise
+                superseded_paths.update(attempt_paths)
+                manifest = refreshed

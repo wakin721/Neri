@@ -26,6 +26,10 @@ class ModelDistributionError(RuntimeError):
     pass
 
 
+class StaleManifestError(ModelDistributionError):
+    pass
+
+
 @dataclass(frozen=True)
 class DownloadedFile:
     size: int
@@ -54,12 +58,26 @@ class ModelDistributionClient:
             else urllib.request.build_opener(SafeDirectRedirectHandler()).open
         )
 
-    def _read_json(self, request: urllib.request.Request, *, timeout: int = 20):
-        try:
-            with self.opener(request, timeout=timeout) as response:
-                raw = response.read(1024 * 1024 + 1)
-        except Exception as exc:
-            raise ModelDistributionError('model_service_unavailable') from exc
+    @staticmethod
+    def _raise_service_error(raw: bytes, cause: Exception | None = None):
+        detail = None
+        if len(raw) <= 1024 * 1024:
+            try:
+                value = json.loads(raw)
+            except (TypeError, ValueError):
+                value = None
+            if isinstance(value, dict):
+                detail = value.get('detail')
+        if detail == 'stale_manifest':
+            error = StaleManifestError('stale_manifest')
+        else:
+            error = ModelDistributionError('model_service_unavailable')
+        if cause is not None:
+            raise error from cause
+        raise error
+
+    @staticmethod
+    def _decode_json(raw: bytes):
         if len(raw) > 1024 * 1024:
             raise ModelDistributionError('model_service_response_too_large')
         try:
@@ -70,6 +88,30 @@ class ModelDistributionClient:
                     '模型同步服务尚未正确配置，服务器返回了网页，请联系维护者。'
                 ) from exc
             raise ModelDistributionError('invalid_model_service_response') from exc
+
+    def _read_json(self, request: urllib.request.Request, *, timeout: int = 20):
+        try:
+            with self.opener(request, timeout=timeout) as response:
+                status = getattr(response, 'status', None)
+                if not isinstance(status, int):
+                    status = getattr(response, 'status_code', None)
+                raw = response.read(1024 * 1024 + 1)
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read(1024 * 1024 + 1)
+            except Exception:
+                raw = b''
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            self._raise_service_error(raw, exc)
+        except Exception as exc:
+            raise ModelDistributionError('model_service_unavailable') from exc
+        if isinstance(status, int) and status >= 400:
+            self._raise_service_error(raw)
+        return self._decode_json(raw)
 
     def fetch_manifest(self) -> ModelManifest:
         request = urllib.request.Request(self.base_url + '/manifest', method='GET')
@@ -106,22 +148,41 @@ class ModelDistributionClient:
         opener = self.direct_opener if valid_direct_url(url) else self.opener
         digest = hashlib.sha256()
         try:
-            with opener(request, timeout=20) as response, open(target, 'wb') as handle:
-                total = response.headers.get('Content-Length') if hasattr(response, 'headers') else None
-                total_bytes = int(total) if total and str(total).isdigit() else None
-                received = 0
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    if handle.write(chunk) != len(chunk):
-                        raise OSError('incomplete_download_write')
-                    digest.update(chunk)
-                    received += len(chunk)
-                    if on_progress:
-                        on_progress(received, total_bytes)
-                handle.flush()
-                stat = os.fstat(handle.fileno())
+            with opener(request, timeout=20) as response:
+                status = getattr(response, 'status', None)
+                if not isinstance(status, int):
+                    status = getattr(response, 'status_code', None)
+                if isinstance(status, int) and status >= 400:
+                    self._raise_service_error(response.read(1024 * 1024 + 1))
+                with open(target, 'wb') as handle:
+                    total = response.headers.get('Content-Length') if hasattr(response, 'headers') else None
+                    total_bytes = int(total) if total and str(total).isdigit() else None
+                    received = 0
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        if handle.write(chunk) != len(chunk):
+                            raise OSError('incomplete_download_write')
+                        digest.update(chunk)
+                        received += len(chunk)
+                        if on_progress:
+                            on_progress(received, total_bytes)
+                    handle.flush()
+                    stat = os.fstat(handle.fileno())
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read(1024 * 1024 + 1)
+            except Exception:
+                raw = b''
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            self._raise_service_error(raw, exc)
+        except ModelDistributionError:
+            raise
         except Exception as exc:
             raise ModelDistributionError('model_download_failed') from exc
         return DownloadedFile(received, digest.hexdigest(), stat)

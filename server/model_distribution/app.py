@@ -6,6 +6,7 @@ import ipaddress
 import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from threading import Lock
 from typing import Literal
 from urllib.parse import parse_qs, quote
 
@@ -99,6 +100,30 @@ class _ProxyStreamingResponse(StreamingResponse):
                         await close()
                     except Exception:
                         pass
+
+
+class _ProxyExecutorPool:
+    """Recreate the streaming executor after each application lifespan."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._executor: ThreadPoolExecutor | None = None
+
+    def get(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=8,
+                    thread_name_prefix="neri-model-proxy",
+                )
+            return self._executor
+
+    def shutdown(self) -> None:
+        with self._lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 def valid_range_header(value: str | None) -> bool:
@@ -212,17 +237,15 @@ def create_app(
         daily_ip_bytes=config.daily_proxy_ip_bytes,
         daily_total_bytes=config.daily_proxy_total_bytes,
     )
-    proxy_executor = ThreadPoolExecutor(
-        max_workers=8,
-        thread_name_prefix="neri-model-proxy",
-    )
+    proxy_executors = _ProxyExecutorPool()
 
     @asynccontextmanager
     async def lifespan(_app):
+        proxy_executors.get()
         try:
             yield
         finally:
-            proxy_executor.shutdown(wait=False, cancel_futures=True)
+            proxy_executors.shutdown()
 
     app = FastAPI(title="Neri Model Distribution", version="1", lifespan=lifespan)
 
@@ -352,7 +375,7 @@ def create_app(
             _bounded_proxy_stream_async(
                 service.store.iter_bytes(link, range_header=range_header),
                 reserved_bytes,
-                proxy_executor,
+                proxy_executors.get(),
             ),
             media_type="application/octet-stream",
             status_code=206 if range_header else 200,

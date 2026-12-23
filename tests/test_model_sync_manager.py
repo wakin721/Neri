@@ -1,7 +1,10 @@
 import hashlib
+import io
 import os
 import tempfile
 import unittest
+import urllib.error
+from urllib.parse import urlsplit
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -326,6 +329,535 @@ class ManagerTests(unittest.TestCase):
             self.assertTrue(all(placeholder.is_file() for placeholder in placeholders))
             self.assertEqual(layout.tracker.read_text(), 'old tracker')
             self.assertEqual(status.state, 'completed')
+
+    def test_stale_manifest_refreshes_and_reconciles_before_pruning(self):
+        from system.model_sync.client import StaleManifestError
+        from system.model_sync.manager import ModelSyncManager
+        from system.model_sync.state import load_state
+
+        old = b'old1'
+        new = b'new1'
+        added = b'plus'
+        first = ModelManifest('1' * 64, (
+            entry('detect/a.pt', old),
+            entry('detect/b.pt', b'gone'),
+        ))
+        second = ModelManifest('2' * 64, (
+            entry('detect/a.pt', new),
+            entry('detect/c.pt', added),
+        ))
+        payloads = {
+            (first.manifest_id, 'detect/a.pt'): old,
+            (second.manifest_id, 'detect/a.pt'): new,
+            (second.manifest_id, 'detect/c.pt'): added,
+        }
+
+        class RecoveringClient:
+            def __init__(self):
+                self.fetch_calls = 0
+                self.downloads = []
+
+            def fetch_manifest(self):
+                self.fetch_calls += 1
+                return first if self.fetch_calls == 1 else second
+
+            def request_download(self, manifest_id, model):
+                if manifest_id == first.manifest_id and model.path == 'detect/b.pt':
+                    raise StaleManifestError('stale_manifest')
+                return DownloadCapability(
+                    model.path,
+                    model.size,
+                    model.sha256,
+                    f'https://foo.1drv.com/{manifest_id}/{model.path}',
+                    {},
+                    'A' * 43,
+                    9999999999.0,
+                )
+
+            def proxy_url(self, token):
+                raise AssertionError('proxy should not be used')
+
+            def download_to(self, url, headers, target, on_progress=None):
+                manifest_id, logical = urlsplit(url).path.lstrip('/').split('/', 1)
+                self.downloads.append((manifest_id, logical))
+                data = payloads[(manifest_id, logical)]
+                Path(target).write_bytes(data)
+                if on_progress:
+                    on_progress(len(data), len(data))
+
+        with tempfile.TemporaryDirectory() as td:
+            layout = get_model_layout(Path(td) / 'res')
+            removed = layout.detect_sync / 'removed.pt'
+            removed.write_bytes(b'remove after successful refresh')
+            client = RecoveringClient()
+            status = ModelSyncManager(layout, client).sync_once_for_test()
+
+            self.assertEqual(status.state, 'completed')
+            self.assertEqual(client.fetch_calls, 2)
+            self.assertEqual(status.manifest_id, second.manifest_id)
+            self.assertEqual((layout.detect_sync / 'a.pt').read_bytes(), new)
+            self.assertEqual((layout.detect_sync / 'c.pt').read_bytes(), added)
+            self.assertFalse(removed.exists())
+            self.assertEqual(client.downloads, [
+                (first.manifest_id, 'detect/a.pt'),
+                (second.manifest_id, 'detect/a.pt'),
+                (second.manifest_id, 'detect/c.pt'),
+            ])
+            saved = load_state(layout.state_file)
+            self.assertEqual(saved.manifest_id, second.manifest_id)
+            self.assertEqual(set(saved.files), {'detect/a.pt', 'detect/c.pt'})
+
+    def test_stale_manifest_refresh_is_bounded_and_preserves_local_files(self):
+        from system.model_sync.client import StaleManifestError
+        from system.model_sync.manager import ModelSyncManager
+
+        class AlwaysStaleClient:
+            def __init__(self):
+                self.fetch_calls = 0
+
+            def fetch_manifest(self):
+                self.fetch_calls += 1
+                model = entry('detect/a.pt', b'wanted')
+                return ModelManifest(f'{self.fetch_calls:064x}', (model,))
+
+            def request_download(self, manifest_id, model):
+                raise StaleManifestError('stale_manifest')
+
+            def proxy_url(self, token):
+                raise AssertionError('proxy should not be used')
+
+            def download_to(self, url, headers, target, on_progress=None):
+                raise AssertionError('download should not be used')
+
+        with tempfile.TemporaryDirectory() as td:
+            layout = get_model_layout(Path(td) / 'res')
+            existing = layout.detect_sync / 'a.pt'
+            existing.write_bytes(b'keep')
+            stale = layout.detect_sync / 'stale.pt'
+            stale.write_bytes(b'do not prune')
+            client = AlwaysStaleClient()
+            status = ModelSyncManager(layout, client).sync_once_for_test()
+
+            self.assertEqual(status.state, 'failed')
+            self.assertIn('stale_manifest', status.error)
+            self.assertLessEqual(client.fetch_calls, 4)
+            self.assertGreaterEqual(client.fetch_calls, 2)
+            self.assertEqual(existing.read_bytes(), b'keep')
+            self.assertEqual(stale.read_bytes(), b'do not prune')
+
+    def test_non_stale_download_error_does_not_refresh_manifest(self):
+        from system.model_sync.client import ModelDistributionError
+        from system.model_sync.manager import ModelSyncManager
+
+        class MismatchClient:
+            def __init__(self):
+                self.fetch_calls = 0
+
+            def fetch_manifest(self):
+                self.fetch_calls += 1
+                return ModelManifest(f'{self.fetch_calls:064x}', (
+                    entry('detect/a.pt', b'keep'),
+                ))
+
+            def request_download(self, manifest_id, model):
+                raise ModelDistributionError('checksum_mismatch')
+
+            def proxy_url(self, token):
+                raise AssertionError('proxy should not be used')
+
+            def download_to(self, url, headers, target, on_progress=None):
+                raise AssertionError('download should not be used')
+
+        with tempfile.TemporaryDirectory() as td:
+            layout = get_model_layout(Path(td) / 'res')
+            stale = layout.detect_sync / 'stale.pt'
+            stale.write_bytes(b'do not prune')
+            client = MismatchClient()
+            status = ModelSyncManager(layout, client).sync_once_for_test()
+
+            self.assertEqual(status.state, 'failed')
+            self.assertEqual(client.fetch_calls, 1)
+            self.assertEqual(stale.read_bytes(), b'do not prune')
+            self.assertIn('detect/a.pt', status.error)
+
+    def test_proxy_refresh_race_reloads_changed_manifest(self):
+        from system.model_sync.client import ModelDistributionClient
+        from system.model_sync.manager import ModelSyncManager
+        from tests.test_model_sync_client import _FakeResponse
+
+        old = b'old'
+        cases = (
+            ('same-size-content-race', b'new', False),
+            ('different-size-content-race', b'newer', False),
+            ('proxy-409-stale', b'new', True),
+        )
+        for label, new, stale_proxy in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                first = ModelManifest('1' * 64, (entry('detect/a.pt', old),))
+                second = ModelManifest('2' * 64, (entry('detect/a.pt', new),))
+
+                class RacingClient:
+                    def __init__(self):
+                        self.fetch_calls = 0
+                        self.proxy_tokens = []
+                        self.downloader = ModelDistributionClient(
+                            'https://example.invalid/api/models/v1',
+                            opener=self._opener,
+                        )
+
+                    def fetch_manifest(self):
+                        self.fetch_calls += 1
+                        return first if self.fetch_calls == 1 else second
+
+                    def request_download(self, manifest_id, model):
+                        token = 'A' * 43 if manifest_id == first.manifest_id else 'B' * 43
+                        return DownloadCapability(
+                            model.path,
+                            model.size,
+                            model.sha256,
+                            'https://foo.1drv.com/' + model.path.replace('/', '_'),
+                            {},
+                            token,
+                            9999999999.0,
+                        )
+
+                    def proxy_url(self, token):
+                        return 'https://example.invalid/api/models/v1/proxy/' + token
+
+                    def _opener(self, request, timeout):
+                        path = urlsplit(request.full_url).path
+                        if path.startswith('/api/models/v1/proxy/'):
+                            token = path.rsplit('/', 1)[-1]
+                            self.proxy_tokens.append(token)
+                            if stale_proxy and token == 'A' * 43:
+                                raise urllib.error.HTTPError(
+                                    request.full_url,
+                                    409,
+                                    'Conflict',
+                                    {'Content-Type': 'application/json'},
+                                    io.BytesIO(b'{"detail":"stale_manifest"}'),
+                                )
+                            return _FakeResponse(new)
+                        raise OSError('simulated direct transfer failure')
+
+                    def download_to(self, url, headers, target, on_progress=None):
+                        return self.downloader.download_to(
+                            url, headers, target, on_progress
+                        )
+
+                layout = get_model_layout(Path(td) / 'res')
+                target = layout.detect_sync / 'a.pt'
+                target.write_bytes(b'keep')
+                client = RacingClient()
+                status = ModelSyncManager(layout, client).sync_once_for_test()
+
+                self.assertEqual(status.state, 'completed', status.error)
+                self.assertEqual(client.fetch_calls, 2)
+                self.assertEqual(client.proxy_tokens, ['A' * 43, 'B' * 43])
+                self.assertEqual(target.read_bytes(), new)
+                self.assertFalse(Path(str(target) + '.part').exists())
+
+    def test_unchanged_manifest_integrity_failure_is_not_retried(self):
+        from system.model_sync.client import ModelDistributionClient
+        from system.model_sync.manager import ModelSyncManager
+        from tests.test_model_sync_client import _FakeResponse
+
+        wanted = b'good'
+        corrupt = b'evil'
+        manifest = ModelManifest('a' * 64, (entry('detect/a.pt', wanted),))
+
+        class CorruptClient:
+            def __init__(self):
+                self.fetch_calls = 0
+                self.proxy_attempts = 0
+                self.downloader = ModelDistributionClient(
+                    'https://example.invalid/api/models/v1',
+                    opener=self._opener,
+                )
+
+            def fetch_manifest(self):
+                self.fetch_calls += 1
+                return manifest
+
+            def request_download(self, manifest_id, model):
+                return DownloadCapability(
+                    model.path,
+                    model.size,
+                    model.sha256,
+                    'https://foo.1drv.com/' + model.path.replace('/', '_'),
+                    {},
+                    'A' * 43,
+                    9999999999.0,
+                )
+
+            def proxy_url(self, token):
+                return 'https://example.invalid/api/models/v1/proxy/' + token
+
+            def _opener(self, request, timeout):
+                path = urlsplit(request.full_url).path
+                if path.startswith('/api/models/v1/proxy/'):
+                    self.proxy_attempts += 1
+                    return _FakeResponse(corrupt)
+                raise OSError('simulated direct transfer failure')
+
+            def download_to(self, url, headers, target, on_progress=None):
+                return self.downloader.download_to(
+                    url, headers, target, on_progress
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            layout = get_model_layout(Path(td) / 'res')
+            target = layout.detect_sync / 'a.pt'
+            target.write_bytes(b'keep')
+            client = CorruptClient()
+            status = ModelSyncManager(layout, client).sync_once_for_test()
+
+            self.assertEqual(status.state, 'failed')
+            self.assertIn('detect/a.pt', status.error)
+            self.assertEqual(client.fetch_calls, 2)
+            self.assertEqual(client.proxy_attempts, 1)
+            self.assertEqual(target.read_bytes(), b'keep')
+            self.assertFalse(Path(str(target) + '.part').exists())
+
+    def test_long_sync_past_manifest_ttl_reuses_published_snapshot(self):
+        from fastapi.testclient import TestClient
+        from server.model_distribution.app import create_app
+        from server.model_distribution.config import DistributionConfig
+        from server.model_distribution.service import DistributionService
+        from server.model_distribution.storage import RemoteEntry, StorageError, UpstreamLink
+        from system.model_sync.client import ModelDistributionClient
+        from system.model_sync.manager import ModelSyncManager
+
+        class LongSyncStore:
+            def __init__(self):
+                self.files = {
+                    '/Neri_Data/Model/detect/a.pt': {'data': b'a' * 4096, 'modified': None},
+                    '/Neri_Data/Model/detect/b.pt': {'data': b'b' * 4096, 'modified': None},
+                }
+                self.list_calls = 0
+                self.read_count = 0
+                self.unavailable = False
+
+            def list_dir(self, path):
+                self.list_calls += 1
+                if self.unavailable:
+                    raise StorageError('simulated listing unavailable')
+                if not path.endswith('/detect'):
+                    return []
+                return [
+                    RemoteEntry(Path(full).name, len(meta['data']), meta['modified'], False)
+                    for full, meta in sorted(self.files.items())
+                ]
+
+            def stat(self, path):
+                return None
+
+            def resolve_link(self, path):
+                return UpstreamLink('https://files.invalid/' + path, {})
+
+            def iter_bytes(self, link, range_header=None):
+                self.read_count += 1
+                name = Path(link.url).name
+                for full, meta in self.files.items():
+                    if Path(full).name == name:
+                        yield meta['data']
+                        return
+                raise KeyError(name)
+
+        for failure_mode in ('unrelated-file', 'directory-outage'):
+            with self.subTest(failure_mode=failure_mode), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                state_dir = root / 'distribution'
+                state_dir.mkdir()
+                store = LongSyncStore()
+                now = [1000.0]
+                service = DistributionService(
+                    state_dir,
+                    store,
+                    manifest_ttl_seconds=60,
+                    clock=lambda: now[0],
+                )
+                config = DistributionConfig(
+                    state_dir=state_dir,
+                    openlist_token='fixture',
+                    requests_per_minute=100,
+                    daily_proxy_ip_bytes=999999,
+                    daily_proxy_total_bytes=999999,
+                )
+                app = create_app(config=config, service=service)
+                calls = []
+                proxied = 0
+                with TestClient(app, raise_server_exceptions=False) as api:
+                    def opener(request, timeout):
+                        nonlocal proxied
+                        path = urlsplit(request.full_url).path
+                        response = api.request(
+                            request.method,
+                            path,
+                            content=request.data,
+                            headers=dict(request.header_items()),
+                        )
+                        kind = 'proxy' if '/proxy/' in path else path.rsplit('/', 1)[-1]
+                        calls.append((kind, response.status_code, timeout))
+                        if response.status_code >= 400:
+                            raise urllib.error.HTTPError(
+                                request.full_url,
+                                response.status_code,
+                                response.text,
+                                response.headers,
+                                io.BytesIO(response.content),
+                            )
+                        if kind == 'proxy':
+                            proxied += 1
+                            now[0] += 61
+                            if failure_mode == 'unrelated-file':
+                                store.files['/Neri_Data/Model/detect/extra.pt'] = {
+                                    'data': b'extra',
+                                    'modified': None,
+                                }
+                            else:
+                                store.unavailable = True
+                        stream = io.BytesIO(response.content)
+                        stream.status = response.status_code
+                        stream.headers = response.headers
+                        return stream
+
+                    client = ModelDistributionClient(
+                        'http://testserver/v1',
+                        opener=opener,
+                    )
+                    layout = get_model_layout(root / 'res')
+                    status = ModelSyncManager(layout, client).sync_once_for_test()
+
+                self.assertEqual(status.state, 'completed')
+                self.assertEqual(
+                    sorted(path.name for path in layout.detect_sync.glob('*.pt')),
+                    ['a.pt', 'b.pt'],
+                )
+                self.assertEqual(store.list_calls, 2)
+                self.assertEqual(store.read_count - proxied, 2)
+                self.assertEqual(
+                    [status_code for kind, status_code, _ in calls if kind == 'direct'],
+                    [200, 200],
+                )
+                self.assertNotIn(409, [status_code for _, status_code, _ in calls])
+                self.assertNotIn(500, [status_code for _, status_code, _ in calls])
+
+    def test_long_sync_recovers_after_real_manifest_refresh(self):
+        from fastapi.testclient import TestClient
+        from server.model_distribution.app import create_app
+        from server.model_distribution.config import DistributionConfig
+        from server.model_distribution.service import DistributionService
+        from server.model_distribution.storage import RemoteEntry, UpstreamLink
+        from system.model_sync.client import ModelDistributionClient
+        from system.model_sync.manager import ModelSyncManager
+
+        class RefreshStore:
+            def __init__(self):
+                self.files = {
+                    '/Neri_Data/Model/detect/a.pt': {'data': b'a' * 4096, 'modified': 'v1'},
+                    '/Neri_Data/Model/detect/b.pt': {'data': b'b' * 4096, 'modified': 'v1'},
+                }
+                self.list_calls = 0
+                self.read_count = 0
+
+            def list_dir(self, path):
+                self.list_calls += 1
+                if not path.endswith('/detect'):
+                    return []
+                return [
+                    RemoteEntry(Path(full).name, len(meta['data']), meta['modified'], False)
+                    for full, meta in sorted(self.files.items())
+                ]
+
+            def stat(self, path):
+                return None
+
+            def resolve_link(self, path):
+                return UpstreamLink('https://files.invalid/' + path, {})
+
+            def iter_bytes(self, link, range_header=None):
+                self.read_count += 1
+                name = Path(link.url).name
+                for full, meta in self.files.items():
+                    if Path(full).name == name:
+                        yield meta['data']
+                        return
+                raise KeyError(name)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / 'distribution'
+            state_dir.mkdir()
+            store = RefreshStore()
+            now = [1000.0]
+            service = DistributionService(
+                state_dir,
+                store,
+                manifest_ttl_seconds=60,
+                clock=lambda: now[0],
+            )
+            config = DistributionConfig(
+                state_dir=state_dir,
+                openlist_token='fixture',
+                requests_per_minute=100,
+                daily_proxy_ip_bytes=999999,
+                daily_proxy_total_bytes=999999,
+            )
+            app = create_app(config=config, service=service)
+            calls = []
+            proxied = 0
+            with TestClient(app, raise_server_exceptions=False) as api:
+                def opener(request, timeout):
+                    nonlocal proxied
+                    path = urlsplit(request.full_url).path
+                    response = api.request(
+                        request.method,
+                        path,
+                        content=request.data,
+                        headers=dict(request.header_items()),
+                    )
+                    kind = 'proxy' if '/proxy/' in path else path.rsplit('/', 1)[-1]
+                    calls.append((kind, response.status_code, timeout))
+                    if response.status_code >= 400:
+                        raise urllib.error.HTTPError(
+                            request.full_url,
+                            response.status_code,
+                            response.text,
+                            response.headers,
+                            io.BytesIO(response.content),
+                        )
+                    if kind == 'proxy':
+                        proxied += 1
+                        if proxied == 1:
+                            now[0] += 61
+                            store.files['/Neri_Data/Model/detect/c.pt'] = {
+                                'data': b'c' * 4096,
+                                'modified': 'v1',
+                            }
+                            refreshed = api.get('/v1/manifest?refresh=1')
+                            self.assertEqual(refreshed.status_code, 200)
+                    stream = io.BytesIO(response.content)
+                    stream.status = response.status_code
+                    stream.headers = response.headers
+                    return stream
+
+                client = ModelDistributionClient('http://testserver/v1', opener=opener)
+                layout = get_model_layout(root / 'res')
+                status = ModelSyncManager(layout, client).sync_once_for_test()
+
+            self.assertEqual(status.state, 'completed')
+            self.assertEqual(
+                sorted(path.name for path in layout.detect_sync.glob('*.pt')),
+                ['a.pt', 'b.pt', 'c.pt'],
+            )
+            self.assertEqual(store.list_calls, 4)
+            self.assertEqual(store.read_count - proxied, 3)
+            self.assertEqual(
+                [status_code for kind, status_code, _ in calls if kind == 'direct'],
+                [200, 409, 200, 200],
+            )
+            self.assertIn(('manifest', 200, 900), calls)
 
 
 if __name__ == '__main__':

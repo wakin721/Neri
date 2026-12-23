@@ -594,6 +594,436 @@ class DistributionServiceTests(unittest.TestCase):
             self.assertTrue(result['proxy_token'])
             self.assertEqual(service.consume_proxy(result['proxy_token']).path, entry.path)
 
+    def test_all_direct_catalogs_reuse_expired_snapshot_and_refresh_strictly(self):
+        from server.model_distribution.service import DistributionError, DistributionService
+        from server.model_distribution.storage import StorageError
+
+        class ToggleStore(FakeStore):
+            def __init__(self, files):
+                super().__init__(files)
+                self.unavailable = False
+                self.list_calls = 0
+
+            def list_dir(self, path):
+                self.list_calls += 1
+                if self.unavailable:
+                    raise StorageError('simulated listing unavailable')
+                return super().list_dir(path)
+
+        cases = (
+            (
+                'models',
+                '/Neri_Data/Model/detect/a.pt',
+                'detect/a.pt',
+                lambda service, refresh=False: service.manifest(refresh=refresh),
+                lambda service, manifest_id, path, sha: service.direct(
+                    manifest_id, path, sha
+                ),
+            ),
+            (
+                'dinov3-gpu',
+                '/Neri_Data/Model/DINOv3/model.bin',
+                'DINOv3/model.bin',
+                lambda service, refresh=False: service.dinov3_manifest(
+                    'gpu', refresh=refresh
+                ),
+                lambda service, manifest_id, path, sha: service.dinov3_direct(
+                    manifest_id, path, sha
+                ),
+            ),
+            (
+                'dinov3-cpu',
+                '/Neri_Data/Model/DINOv3/cpu/model.bin',
+                'DINOv3/cpu/model.bin',
+                lambda service, refresh=False: service.dinov3_manifest(
+                    'cpu', refresh=refresh
+                ),
+                lambda service, manifest_id, path, sha: service.dinov3_direct(
+                    manifest_id, path, sha
+                ),
+            ),
+            (
+                'classifier-gpu',
+                '/Neri_Data/Model/DINOv3/current/gpu/model.bin',
+                'DINOv3/current/gpu/model.bin',
+                lambda service, refresh=False: service.classifier_manifest(
+                    'gpu', refresh=refresh
+                ),
+                lambda service, manifest_id, path, sha: service.dinov3_direct(
+                    manifest_id, path, sha
+                ),
+            ),
+            (
+                'classifier-cpu',
+                '/Neri_Data/Model/DINOv3/current/cpu/model.bin',
+                'DINOv3/current/cpu/model.bin',
+                lambda service, refresh=False: service.classifier_manifest(
+                    'cpu', refresh=refresh
+                ),
+                lambda service, manifest_id, path, sha: service.dinov3_direct(
+                    manifest_id, path, sha
+                ),
+            ),
+            (
+                'dinov2',
+                '/Neri_Data/Model/DINOv2/legacy.pt',
+                'DINOv2/legacy.pt',
+                lambda service, refresh=False: service.dinov2_manifest(
+                    refresh=refresh
+                ),
+                lambda service, manifest_id, path, sha: service.dinov2_direct(
+                    manifest_id, path, sha
+                ),
+            ),
+        )
+        for name, remote, logical, get_manifest, request_direct in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp_dir:
+                now = [100.0]
+                store = ToggleStore({remote: {'data': b'aaa', 'modified': '1'}})
+                service = DistributionService(
+                    Path(temp_dir),
+                    store,
+                    manifest_ttl_seconds=60,
+                    current_classifiers=True,
+                    clock=lambda: now[0],
+                )
+                original = get_manifest(service)
+                self.assertEqual([item.path for item in original.files], [logical])
+                entry = original.files[0]
+                lists_before, reads_before = store.list_calls, store.read_count
+
+                now[0] = 161.0
+                store.unavailable = True
+                issued = request_direct(
+                    service, original.manifest_id, entry.path, entry.sha256
+                )
+                self.assertEqual(issued['path'], logical)
+                self.assertTrue(issued['proxy_token'])
+                self.assertEqual(store.list_calls, lists_before)
+                self.assertEqual(store.read_count, reads_before)
+                with self.assertRaisesRegex(StorageError, 'simulated listing unavailable'):
+                    get_manifest(service)
+                self.assertEqual(store.list_calls, lists_before + 1)
+                self.assertEqual(
+                    request_direct(
+                        service, original.manifest_id, entry.path, entry.sha256
+                    )['path'],
+                    logical,
+                )
+
+                store.unavailable = False
+                store.files[remote] = {'data': b'bbb', 'modified': '2'}
+                refreshed = get_manifest(service, refresh=True)
+                self.assertNotEqual(refreshed.manifest_id, original.manifest_id)
+                self.assertEqual(
+                    refreshed.files[0].sha256,
+                    hashlib.sha256(b'bbb').hexdigest(),
+                )
+                with self.assertRaisesRegex(DistributionError, 'stale_manifest'):
+                    request_direct(
+                        service, original.manifest_id, entry.path, entry.sha256
+                    )
+                with self.assertRaisesRegex(DistributionError, 'checksum_mismatch'):
+                    request_direct(
+                        service,
+                        refreshed.manifest_id,
+                        refreshed.files[0].path,
+                        '0' * 64,
+                    )
+                self.assertEqual(
+                    request_direct(
+                        service,
+                        refreshed.manifest_id,
+                        refreshed.files[0].path,
+                        refreshed.files[0].sha256,
+                    )['path'],
+                    logical,
+                )
+
+    def test_all_direct_routes_respect_snapshot_and_refresh_contract(self):
+        from fastapi.testclient import TestClient
+        from server.model_distribution.app import create_app
+        from server.model_distribution.config import DistributionConfig
+        from server.model_distribution.service import DistributionService
+        from server.model_distribution.storage import StorageError
+
+        class ToggleStore(FakeStore):
+            def __init__(self, files):
+                super().__init__(files)
+                self.unavailable = False
+                self.list_calls = 0
+
+            def list_dir(self, path):
+                self.list_calls += 1
+                if self.unavailable:
+                    raise StorageError('simulated listing unavailable')
+                return super().list_dir(path)
+
+        cases = (
+            (
+                'models',
+                '/Neri_Data/Model/detect/a.pt',
+                '/v1/manifest',
+                '/v1/direct',
+                'detect/a.pt',
+            ),
+            (
+                'dinov3-gpu',
+                '/Neri_Data/Model/DINOv3/model.bin',
+                '/v1/dinov3/manifest?runtime=gpu',
+                '/v1/dinov3/direct',
+                'DINOv3/model.bin',
+            ),
+            (
+                'dinov3-cpu',
+                '/Neri_Data/Model/DINOv3/cpu/model.bin',
+                '/v1/dinov3/manifest?runtime=cpu',
+                '/v1/dinov3/direct',
+                'DINOv3/cpu/model.bin',
+            ),
+            (
+                'classifier-gpu',
+                '/Neri_Data/Model/DINOv3/current/gpu/model.bin',
+                '/v1/dinov3/current/manifest?runtime=gpu',
+                '/v1/dinov3/direct',
+                'DINOv3/current/gpu/model.bin',
+            ),
+            (
+                'classifier-cpu',
+                '/Neri_Data/Model/DINOv3/current/cpu/model.bin',
+                '/v1/dinov3/current/manifest?runtime=cpu',
+                '/v1/dinov3/direct',
+                'DINOv3/current/cpu/model.bin',
+            ),
+            (
+                'dinov2',
+                '/Neri_Data/Model/DINOv2/legacy.pt',
+                '/v1/dinov2/manifest',
+                '/v1/dinov2/direct',
+                'DINOv2/legacy.pt',
+            ),
+        )
+        for name, remote, manifest_route, direct_route, logical in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp_dir:
+                now = [100.0]
+                store = ToggleStore({remote: {'data': b'aaa', 'modified': '1'}})
+                service = DistributionService(
+                    Path(temp_dir) / 'state',
+                    store,
+                    manifest_ttl_seconds=60,
+                    current_classifiers=True,
+                    clock=lambda: now[0],
+                )
+                app = create_app(
+                    DistributionConfig(
+                        Path(temp_dir) / 'state',
+                        openlist_token='fixture',
+                        requests_per_minute=100,
+                    ),
+                    service=service,
+                )
+                with TestClient(app, raise_server_exceptions=False) as api:
+                    original = api.get(manifest_route).json()
+                    entry = original['files'][0]
+                    lists_before = store.list_calls
+                    now[0] = 161.0
+                    store.unavailable = True
+                    issued = api.post(direct_route, json={
+                        'manifest_id': original['manifest_id'],
+                        'path': entry['path'],
+                        'sha256': entry['sha256'],
+                    })
+                    self.assertEqual(issued.status_code, 200, issued.text)
+                    self.assertEqual(issued.json()['path'], logical)
+                    self.assertEqual(store.list_calls, lists_before)
+
+                    store.unavailable = False
+                    store.files[remote] = {'data': b'bbb', 'modified': '2'}
+                    separator = '&' if '?' in manifest_route else '?'
+                    refreshed = api.get(manifest_route + separator + 'refresh=1')
+                    self.assertEqual(refreshed.status_code, 200)
+                    refreshed_payload = refreshed.json()
+                    self.assertNotEqual(
+                        refreshed_payload['manifest_id'], original['manifest_id']
+                    )
+                    lists_after_refresh = store.list_calls
+                    stale_proxy = api.get('/v1/proxy/' + issued.json()['proxy_token'])
+                    self.assertEqual(stale_proxy.status_code, 409)
+                    self.assertEqual(stale_proxy.json(), {'detail': 'stale_manifest'})
+                    self.assertEqual(store.list_calls, lists_after_refresh)
+                    stale = api.post(direct_route, json={
+                        'manifest_id': original['manifest_id'],
+                        'path': entry['path'],
+                        'sha256': entry['sha256'],
+                    })
+                    self.assertEqual(stale.status_code, 409)
+                    mismatch = api.post(direct_route, json={
+                        'manifest_id': refreshed_payload['manifest_id'],
+                        'path': entry['path'],
+                        'sha256': '0' * 64,
+                    })
+                    self.assertEqual(mismatch.status_code, 422)
+
+
+class DinoV3ManifestRecoveryTests(unittest.TestCase):
+    def test_component_and_current_downloads_recover_after_stale_manifest(self):
+        import io
+        import json
+        import urllib.error
+        from urllib.parse import urlsplit
+        from system.dinov3.distribution import (
+            DinoV3DistributionClient,
+            DinoV3DistributionEntry,
+            DinoV3DistributionManifest,
+        )
+
+        old = b'old1'
+        new = b'new1'
+        added = b'plus'
+        obsolete = b'old extra'
+        cases = (
+            (False, 'gpu', 'DINOv3/a.bin', 'DINOv3/b.bin', 'DINOv3/c.bin'),
+            (False, 'cpu', 'DINOv3/cpu/a.bin', 'DINOv3/cpu/b.bin', 'DINOv3/cpu/c.bin'),
+            (True, 'gpu', 'DINOv3/current/gpu/a.bin',
+             'DINOv3/current/gpu/b.bin', 'DINOv3/current/gpu/c.bin'),
+            (True, 'cpu', 'DINOv3/current/cpu/a.bin',
+             'DINOv3/current/cpu/b.bin', 'DINOv3/current/cpu/c.bin'),
+        )
+        for current, runtime, a_path, b_path, c_path in cases:
+            with self.subTest(current=current, runtime=runtime), tempfile.TemporaryDirectory() as td:
+                obsolete_path = a_path.rsplit('/', 1)[0] + '/obsolete.json'
+                first = DinoV3DistributionManifest('1' * 64, (
+                    DinoV3DistributionEntry(
+                        obsolete_path,
+                        'obsolete.json',
+                        len(obsolete),
+                        hashlib.sha256(obsolete).hexdigest(),
+                    ),
+                    DinoV3DistributionEntry(a_path, 'a.bin', len(old), hashlib.sha256(old).hexdigest()),
+                    DinoV3DistributionEntry(b_path, 'b.bin', 4, 'b' * 64),
+                ))
+                second = DinoV3DistributionManifest('2' * 64, (
+                    DinoV3DistributionEntry(a_path, 'a.bin', len(new), hashlib.sha256(new).hexdigest()),
+                    DinoV3DistributionEntry(c_path, 'c.bin', len(added), hashlib.sha256(added).hexdigest()),
+                ))
+                first_payload = {
+                    'schema_version': 1,
+                    'manifest_id': first.manifest_id,
+                    'files': [
+                        {'path': item.path, 'size': item.size, 'sha256': item.sha256}
+                        for item in first.files
+                    ],
+                }
+                second_payload = {
+                    'schema_version': 1,
+                    'manifest_id': second.manifest_id,
+                    'files': [
+                        {'path': item.path, 'size': item.size, 'sha256': item.sha256}
+                        for item in second.files
+                    ],
+                }
+                manifest_calls = 0
+                tokens = {}
+                payloads = {
+                    (first.manifest_id, obsolete_path): obsolete,
+                    (first.manifest_id, a_path): old,
+                    (second.manifest_id, a_path): new,
+                    (second.manifest_id, c_path): added,
+                }
+
+                def opener(request, timeout):
+                    nonlocal manifest_calls
+                    parsed = urlsplit(request.full_url)
+                    if request.get_method() == 'GET' and parsed.path.endswith('/manifest'):
+                        manifest_calls += 1
+                        payload = first_payload if manifest_calls == 1 else second_payload
+                        return io.BytesIO(json.dumps(payload).encode())
+                    if request.get_method() == 'POST' and parsed.path.endswith('/dinov3/direct'):
+                        body = json.loads(request.data)
+                        if body['manifest_id'] == first.manifest_id and body['path'] == b_path:
+                            raise urllib.error.HTTPError(
+                                request.full_url,
+                                409,
+                                'Conflict',
+                                {'Content-Type': 'application/json'},
+                                io.BytesIO(b'{"detail":"stale_manifest"}'),
+                            )
+                        data = payloads[(body['manifest_id'], body['path'])]
+                        token = 'T' * 43
+                        tokens[token] = data
+                        return io.BytesIO(json.dumps({
+                            'path': body['path'],
+                            'size': len(data),
+                            'sha256': hashlib.sha256(data).hexdigest(),
+                            'direct_url': None,
+                            'direct_headers': {},
+                            'proxy_token': token,
+                            'expires_at': 9999999999.0,
+                        }).encode())
+                    if parsed.path.startswith('/v1/proxy/'):
+                        token = parsed.path.rsplit('/', 1)[-1]
+                        return io.BytesIO(tokens[token])
+                    raise AssertionError(request.full_url)
+
+                client = DinoV3DistributionClient(
+                    'http://127.0.0.1/v1',
+                    opener=opener,
+                    current=current,
+                    runtime=runtime,
+                )
+                target = Path(td) / 'out'
+                client.download_tree('', target)
+
+                self.assertEqual(manifest_calls, 2)
+                self.assertEqual((target / 'a.bin').read_bytes(), new)
+                self.assertEqual((target / 'c.bin').read_bytes(), added)
+                self.assertFalse((target / 'b.bin').exists())
+                self.assertFalse((target / 'obsolete.json').exists())
+
+    def test_stale_manifest_recovery_is_bounded(self):
+        import io
+        import json
+        import urllib.error
+        from urllib.parse import urlsplit
+        from system.dinov3.distribution import (
+            DinoV3DistributionClient,
+            DinoV3DistributionError,
+        )
+
+        manifest_calls = 0
+        path = 'DINOv3/model.bin'
+
+        def opener(request, timeout):
+            nonlocal manifest_calls
+            parsed = urlsplit(request.full_url)
+            if request.get_method() == 'GET' and parsed.path.endswith('/manifest'):
+                manifest_calls += 1
+                return io.BytesIO(json.dumps({
+                    'schema_version': 1,
+                    'manifest_id': f'{manifest_calls:064x}',
+                    'files': [{'path': path, 'size': 1, 'sha256': 'a' * 64}],
+                }).encode())
+            if request.get_method() == 'POST' and parsed.path.endswith('/dinov3/direct'):
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    409,
+                    'Conflict',
+                    {'Content-Type': 'application/json'},
+                    io.BytesIO(b'{"detail":"stale_manifest"}'),
+                )
+            raise AssertionError(request.full_url)
+
+        client = DinoV3DistributionClient(
+            'http://127.0.0.1/v1',
+            opener=opener,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(DinoV3DistributionError) as caught:
+                client.download_tree('', Path(td) / 'out')
+        self.assertEqual(caught.exception.details.get('server_detail'), 'stale_manifest')
+        self.assertGreaterEqual(manifest_calls, 2)
+        self.assertLessEqual(manifest_calls, 4)
+
 
 class RecordingBudget:
     def __init__(self):
@@ -683,6 +1113,57 @@ class DistributionRouteTests(unittest.TestCase):
                     'sha256': old_entry['sha256'],
                 })
                 self.assertEqual(stale.status_code, 409)
+
+    def test_proxy_rechecks_bound_entry_without_rebuilding_or_rehashing(self):
+        from fastapi.testclient import TestClient
+        from server.model_distribution.app import create_app
+        from server.model_distribution.config import DistributionConfig
+        from server.model_distribution.service import DistributionService
+
+        a_path = '/Neri_Data/Model/detect/a.pt'
+        b_path = '/Neri_Data/Model/detect/b.pt'
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_dir = Path(temp_dir) / 'state'
+            store = FakeStore({
+                a_path: {'data': b'old', 'modified': '1'},
+                b_path: {'data': b'keep', 'modified': '1'},
+            })
+            service = DistributionService(
+                state_dir,
+                store,
+                manifest_ttl_seconds=600,
+                clock=lambda: 100.0,
+            )
+            app = create_app(
+                DistributionConfig(state_dir, openlist_token='secret'),
+                service=service,
+            )
+            with TestClient(app) as api:
+                original = api.get('/v1/manifest').json()
+                a_entry = next(
+                    item for item in original['files']
+                    if item['path'] == 'detect/a.pt'
+                )
+                issued = api.post('/v1/direct', json={
+                    'manifest_id': original['manifest_id'],
+                    'path': a_entry['path'],
+                    'sha256': a_entry['sha256'],
+                })
+                token = issued.json()['proxy_token']
+
+                store.files[b_path] = {'data': b'next', 'modified': '2'}
+                api.get('/v1/manifest?refresh=1')
+                unchanged = api.get('/v1/proxy/' + token)
+                self.assertEqual(unchanged.status_code, 200)
+                self.assertEqual(unchanged.content, b'old')
+
+                store.files[a_path] = {'data': b'new', 'modified': '3'}
+                api.get('/v1/manifest?refresh=1')
+                reads_before = store.read_count
+                stale = api.get('/v1/proxy/' + token)
+                self.assertEqual(stale.status_code, 409)
+                self.assertEqual(stale.json(), {'detail': 'stale_manifest'})
+                self.assertEqual(store.read_count, reads_before)
 
     def test_public_routes_use_real_client_budget_and_proxy_byte_budget(self):
         from server.model_distribution.app import DirectRequest, create_app

@@ -64,6 +64,14 @@ class _ManifestSource:
             pending.set_result(snapshot)
         return snapshot
 
+    def published(self) -> ManifestSnapshot:
+        """Return the most recently published snapshot without rebuilding it."""
+        with self._lock:
+            snapshot = self._snapshot
+        if snapshot is None:
+            raise DistributionError("stale_manifest")
+        return snapshot
+
 
 class DistributionService:
     def __init__(
@@ -153,7 +161,7 @@ class DistributionService:
 
     def _current_entry(self, manifest_id: str, path: str, sha256: str) -> ManifestEntry:
         return self._entry_from_snapshot(
-            self._models.get(), manifest_id, path, sha256
+            self._models.published(), manifest_id, path, sha256
         )
 
     def _current_dinov3_entry(
@@ -168,7 +176,27 @@ class DistributionService:
         else:
             runtime = "cpu" if path.startswith("DINOv3/cpu/") else "gpu"
             source = self._dinov3[runtime]
-        return self._entry_from_snapshot(source.get(), manifest_id, path, sha256)
+        return self._entry_from_snapshot(
+            source.published(), manifest_id, path, sha256
+        )
+
+    def _published_entry(self, path: str) -> ManifestEntry:
+        if path.startswith("DINOv3/current/"):
+            runtime = path.split("/", 3)[2]
+            source = self._classifier_source(runtime)
+        elif path.startswith("DINOv3/cpu/"):
+            source = self._dinov3["cpu"]
+        elif path.startswith("DINOv3/"):
+            source = self._dinov3["gpu"]
+        elif path.startswith("DINOv2/"):
+            source = self._dinov2
+        else:
+            source = self._models
+        snapshot = source.published()
+        for entry in snapshot.files:
+            if entry.path == path:
+                return entry
+        raise DistributionError("stale_manifest")
 
     @staticmethod
     def _remote_path(logical: str) -> str:
@@ -208,9 +236,13 @@ class DistributionService:
         )
 
     def consume_proxy(self, token: str):
-        return self.capabilities.consume(token)
+        bound = self.capabilities.consume(token)
+        entry = self._published_entry(bound.path)
+        if entry.size != bound.size or entry.sha256 != bound.sha256:
+            raise DistributionError("stale_manifest")
+        return bound
 
     def dinov2_direct(self, manifest_id: str, path: str, sha256: str) -> dict:
         return self._direct_for_entry(self._entry_from_snapshot(
-            self._dinov2.get(), manifest_id, path, sha256,
+            self._dinov2.published(), manifest_id, path, sha256,
         ))

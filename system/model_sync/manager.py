@@ -9,12 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Mapping
 
-from .client import DownloadedFile
+from .client import DownloadedFile, StaleManifestError
 from .layout import ModelLayout
 from .protocol import ModelManifestEntry
 from .state import SyncState, VerifiedFileState, load_state, save_state
 
 SyncPhase = Literal['idle', 'checking', 'downloading', 'completed', 'failed']
+MAX_MANIFEST_REFRESHES = 2
 
 
 @dataclass(frozen=True)
@@ -223,69 +224,111 @@ class ModelSyncManager:
     def _sync_once(self):
         self._cleanup_parts()
         manifest = self.client.fetch_manifest()
-        detect_count = sum(1 for entry in manifest.files if entry.path.startswith('detect/'))
-        cls_count = sum(1 for entry in manifest.files if entry.path.startswith('cls/'))
-        previous = load_state(self.layout.state_file)
-        cached_files = previous.normalized_files()
-        required: list[tuple[ModelManifestEntry, Path]] = []
-        verified: dict[str, VerifiedFileState] = {}
-        for entry in manifest.files:
-            target = self._target(entry)
-            current = self._verified_target(target, entry, cached_files.get(entry.path))
-            if current is None:
-                required.append((entry, target))
-            else:
-                verified[entry.path] = current
+        refreshes = 0
+        while True:
+            detect_count = sum(1 for entry in manifest.files if entry.path.startswith('detect/'))
+            cls_count = sum(1 for entry in manifest.files if entry.path.startswith('cls/'))
+            previous = load_state(self.layout.state_file)
+            cached_files = previous.normalized_files()
+            required: list[tuple[ModelManifestEntry, Path]] = []
+            verified: dict[str, VerifiedFileState] = {}
+            for entry in manifest.files:
+                target = self._target(entry)
+                current = self._verified_target(
+                    target, entry, cached_files.get(entry.path)
+                )
+                if current is None:
+                    required.append((entry, target))
+                else:
+                    verified[entry.path] = current
 
-        with self._lock:
-            self._status = replace(
-                self._status,
-                state='checking' if not required else 'downloading',
-                total_files=len(required),
-                completed_files=0,
-                current_file=None,
-                received_bytes=0,
-                total_bytes=None,
-                cloud_detect_count=detect_count,
-                cloud_cls_count=cls_count,
-                manifest_id=manifest.manifest_id,
-            )
-
-        failures: list[str] = []
-        for entry, target in required:
-            try:
-                verified[entry.path] = self._download_entry(manifest.manifest_id, entry, target)
-                with self._lock:
-                    self._status = replace(self._status, completed_files=self._status.completed_files + 1)
-            except Exception:
-                failures.append(entry.path)
-
-        if failures:
             with self._lock:
                 self._status = replace(
                     self._status,
-                    state='failed',
-                    error='同步失败: ' + ', '.join(failures),
+                    state='checking' if not required else 'downloading',
+                    total_files=len(required),
+                    completed_files=0,
                     current_file=None,
+                    received_bytes=0,
+                    total_bytes=None,
+                    cloud_detect_count=detect_count,
+                    cloud_cls_count=cls_count,
+                    manifest_id=manifest.manifest_id,
+                )
+
+            failures: list[str] = []
+            stale_manifest = False
+            integrity_failure: str | None = None
+            for entry, target in required:
+                try:
+                    verified[entry.path] = self._download_entry(
+                        manifest.manifest_id, entry, target
+                    )
+                    with self._lock:
+                        self._status = replace(
+                            self._status,
+                            completed_files=self._status.completed_files + 1,
+                        )
+                except StaleManifestError:
+                    stale_manifest = True
+                    break
+                except ValueError as exc:
+                    if str(exc) != 'download_integrity_mismatch':
+                        failures.append(entry.path)
+                        continue
+                    if refreshes >= MAX_MANIFEST_REFRESHES:
+                        failures.append(entry.path)
+                        continue
+                    integrity_failure = entry.path
+                    break
+                except Exception:
+                    failures.append(entry.path)
+
+            if stale_manifest:
+                if refreshes >= MAX_MANIFEST_REFRESHES:
+                    raise StaleManifestError('stale_manifest')
+                refreshes += 1
+                manifest = self.client.fetch_manifest()
+                continue
+            if integrity_failure is not None:
+                refreshed = self.client.fetch_manifest()
+                if refreshed.manifest_id == manifest.manifest_id:
+                    failures.append(integrity_failure)
+                else:
+                    refreshes += 1
+                    manifest = refreshed
+                    continue
+
+            if failures:
+                with self._lock:
+                    self._status = replace(
+                        self._status,
+                        state='failed',
+                        error='同步失败: ' + ', '.join(failures),
+                        current_file=None,
+                    )
+                return
+
+            # Never bind an earlier digest to a later replacement or prune the
+            # previous installation if a file changed while other downloads ran.
+            for entry in manifest.files:
+                if self._snapshot(self._target(entry), entry) != verified[entry.path]:
+                    raise ValueError('model_changed_during_sync')
+            self._delete_stale(set(verified))
+            now = datetime.now(timezone.utc).isoformat()
+            save_state(
+                self.layout.state_file,
+                SyncState(now, manifest.manifest_id, verified),
+            )
+            with self._lock:
+                self._status = replace(
+                    self._status,
+                    state='completed',
+                    current_file=None,
+                    received_bytes=0,
+                    total_bytes=None,
+                    last_successful_sync=now,
+                    manifest_id=manifest.manifest_id,
+                    error=None,
                 )
             return
-
-        # Never bind an earlier digest to a later replacement or prune the
-        # previous installation if a file changed while other downloads ran.
-        for entry in manifest.files:
-            if self._snapshot(self._target(entry), entry) != verified[entry.path]:
-                raise ValueError('model_changed_during_sync')
-        self._delete_stale(set(verified))
-        now = datetime.now(timezone.utc).isoformat()
-        save_state(self.layout.state_file, SyncState(now, manifest.manifest_id, verified))
-        with self._lock:
-            self._status = replace(
-                self._status,
-                state='completed',
-                current_file=None,
-                received_bytes=0,
-                total_bytes=None,
-                last_successful_sync=now,
-                manifest_id=manifest.manifest_id,
-                error=None,
-            )

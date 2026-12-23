@@ -148,6 +148,30 @@ class ServicePerformanceTests(unittest.TestCase):
             self.assertEqual(store.detect_lists, 2)
             self.assertEqual(store.read_count, 1)
 
+    def test_same_app_instance_rebuilds_proxy_executor_after_lifespan_shutdown(self):
+        from fastapi.testclient import TestClient
+
+        class ReusableStore:
+            def resolve_link(self, path):
+                return UpstreamLink('https://example.invalid/model.bin', {})
+
+            def iter_bytes(self, link, range_header=None):
+                yield b'xx'
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            app = create_app(
+                DistributionConfig(Path(temp_dir), openlist_token='test'),
+                service=_ProxyService(ReusableStore()),
+                budget=_RecordingBudget(),
+            )
+            responses = []
+            for _ in range(2):
+                with TestClient(app) as client:
+                    response = client.get('/v1/proxy/token-value-for-test-123456')
+                    responses.append((response.status_code, response.content))
+
+            self.assertEqual(responses, [(200, b'xx'), (200, b'xx')])
+
     def _create_transactions(self, species_count):
         with tempfile.TemporaryDirectory() as temp_dir:
             config = training_app.BrokerConfig(

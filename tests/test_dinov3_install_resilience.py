@@ -4,6 +4,7 @@ import json
 import ssl
 import urllib.error
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -21,6 +22,30 @@ def no_wait(monkeypatch):
     waits = []
     monkeypatch.setattr(distribution.time, 'sleep', waits.append)
     return waits
+
+
+def _manifest_bytes(manifest_id, path, data):
+    return json.dumps({
+        'schema_version': 1,
+        'manifest_id': manifest_id,
+        'files': [{
+            'path': path,
+            'size': len(data),
+            'sha256': hashlib.sha256(data).hexdigest(),
+        }],
+    }).encode()
+
+
+def _capability_bytes(path, data, token):
+    return json.dumps({
+        'path': path,
+        'size': len(data),
+        'sha256': hashlib.sha256(data).hexdigest(),
+        'direct_url': None,
+        'direct_headers': {},
+        'proxy_token': token,
+        'expires_at': 9999999999.0,
+    }).encode()
 
 
 def test_metadata_retries_transient_failure_and_records_sanitized_reason(no_wait):
@@ -105,6 +130,185 @@ def test_transient_refresh_failure_retries_without_downloading_previous_segments
     client.download_tree('', target)
     assert failed and (target/'b.bin').read_bytes() == b'abcd'*4
     assert network.ranges == ['bytes=0-3','bytes=4-7','bytes=8-11','bytes=12-15']
+
+
+def test_manifest_requests_extend_timeout_without_changing_capability_timeout():
+    timeouts = []
+
+    def opener(request, timeout):
+        timeouts.append((request.get_method(), urlsplit(request.full_url).path, timeout))
+        if request.get_method() == 'GET':
+            return io.BytesIO(_manifest_bytes('1' * 64, 'DINOv3/a.bin', b'abc'))
+        return io.BytesIO(b'{}')
+
+    client = DinoV3DistributionClient('http://127.0.0.1/v1', opener=opener)
+    client.fetch_manifest()
+    client._json_request('POST', '/dinov3/direct', {'path': 'DINOv3/a.bin'})
+    assert timeouts == [
+        ('GET', '/v1/dinov3/manifest', 900),
+        ('POST', '/v1/dinov3/direct', 30),
+    ]
+
+
+def test_native_manifest_timeout_extends_curl_budget(monkeypatch):
+    from types import SimpleNamespace
+
+    commands = []
+
+    def run(command, **options):
+        commands.append((command, options))
+        Path(command[command.index('--output') + 1]).write_bytes(b'{}')
+        Path(command[command.index('--dump-header') + 1]).write_text(
+            'HTTP/1.1 200 OK\r\n\r\n'
+        )
+        return SimpleNamespace(returncode=0, stdout=b'200', stderr=b'')
+
+    monkeypatch.setattr(distribution.shutil, 'which', lambda _: 'curl.exe')
+    monkeypatch.setattr(distribution.subprocess, 'run', run)
+    client = DinoV3DistributionClient()
+    client._native_json_response(
+        distribution.urllib.request.Request(
+            'https://example.test/v1/dinov3/manifest?runtime=cpu'
+        )
+    )
+    client._native_json_response(
+        distribution.urllib.request.Request(
+            'https://example.test/v1/dinov3/direct', data=b'{}', method='POST'
+        )
+    )
+    assert commands[0][0][commands[0][0].index('--max-time') + 1] == '900'
+    assert commands[0][1]['timeout'] == 910
+    assert commands[1][0][commands[1][0].index('--max-time') + 1] == '30'
+    assert commands[1][1]['timeout'] == 40
+
+
+@pytest.mark.parametrize(
+    ('new_data', 'stale_proxy'),
+    [(b'new', False), (b'newer', False), (b'new', True)],
+    ids=('same-size', 'different-size', 'stale-409'),
+)
+def test_proxy_refresh_race_recovers_whole_file(tmp_path, new_data, stale_proxy):
+    old_data = b'old'
+    first_id, second_id = '1' * 64, '2' * 64
+    old_token, new_token = 'A' * 43, 'B' * 43
+    manifest_calls = 0
+    proxy_tokens = []
+
+    def opener(request, timeout):
+        nonlocal manifest_calls
+        parsed = urlsplit(request.full_url)
+        if request.get_method() == 'GET' and parsed.path.endswith('/manifest'):
+            manifest_calls += 1
+            manifest_id, data = (
+                (first_id, old_data) if manifest_calls == 1 else (second_id, new_data)
+            )
+            return io.BytesIO(_manifest_bytes(manifest_id, 'DINOv3/a.bin', data))
+        if request.get_method() == 'POST' and parsed.path.endswith('/dinov3/direct'):
+            body = json.loads(request.data)
+            if body['manifest_id'] == first_id:
+                return io.BytesIO(_capability_bytes(body['path'], old_data, old_token))
+            return io.BytesIO(_capability_bytes(body['path'], new_data, new_token))
+        if parsed.path.startswith('/v1/proxy/'):
+            token = parsed.path.rsplit('/', 1)[-1]
+            proxy_tokens.append(token)
+            if stale_proxy and token == old_token:
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    409,
+                    'Conflict',
+                    {'Content-Type': 'application/json'},
+                    io.BytesIO(b'{"detail":"stale_manifest"}'),
+                )
+            return io.BytesIO(new_data)
+        raise AssertionError(request.full_url)
+
+    client = DinoV3DistributionClient('http://127.0.0.1/v1', opener=opener)
+    target = tmp_path / 'out'
+    client.download_tree('', target)
+    assert manifest_calls == 2
+    assert proxy_tokens == [old_token, new_token]
+    assert (target / 'a.bin').read_bytes() == new_data
+    assert sorted(path.name for path in target.iterdir()) == ['a.bin']
+
+
+def test_segmented_proxy_refresh_race_recovers_same_size_replacement(tmp_path, monkeypatch):
+    monkeypatch.setattr(distribution, 'PROXY_SEGMENT_BYTES', 4)
+    monkeypatch.setattr(distribution, 'PROXY_SEGMENT_THRESHOLD', 8)
+    old_data = b'old!' * 4
+    new_data = b'new!' * 4
+    first_id, second_id = '1' * 64, '2' * 64
+    old_token, new_token = 'A' * 43, 'B' * 43
+    manifest_calls = 0
+    proxy_tokens = []
+
+    def opener(request, timeout):
+        nonlocal manifest_calls
+        parsed = urlsplit(request.full_url)
+        if request.get_method() == 'GET' and parsed.path.endswith('/manifest'):
+            manifest_calls += 1
+            manifest_id, data = (
+                (first_id, old_data) if manifest_calls == 1 else (second_id, new_data)
+            )
+            return io.BytesIO(_manifest_bytes(manifest_id, 'DINOv3/a.bin', data))
+        if request.get_method() == 'POST' and parsed.path.endswith('/dinov3/direct'):
+            body = json.loads(request.data)
+            if body['manifest_id'] == first_id:
+                return io.BytesIO(_capability_bytes(body['path'], old_data, old_token))
+            return io.BytesIO(_capability_bytes(body['path'], new_data, new_token))
+        if parsed.path.startswith('/v1/proxy/'):
+            token = parsed.path.rsplit('/', 1)[-1]
+            proxy_tokens.append(token)
+            selected = request.get_header('Range')
+            start, end = map(int, selected[6:].split('-'))
+            stream = io.BytesIO(new_data[start:end + 1])
+            stream.status = 206
+            stream.headers = {
+                'Content-Range': f'bytes {start}-{end}/{len(old_data)}'
+            }
+            return stream
+        raise AssertionError(request.full_url)
+
+    client = DinoV3DistributionClient('http://127.0.0.1/v1', opener=opener)
+    target = tmp_path / 'out'
+    client.download_tree('', target)
+    assert manifest_calls == 2
+    assert proxy_tokens == [old_token] * 4 + [new_token] * 4
+    assert (target / 'a.bin').read_bytes() == new_data
+
+
+def test_integrity_failure_without_manifest_change_is_not_retried(tmp_path):
+    wanted = b'good'
+    corrupt = b'evil'
+    path = 'DINOv3/a.bin'
+    manifest_id = '1' * 64
+    token = 'A' * 43
+    manifest_calls = 0
+    proxy_calls = 0
+
+    def opener(request, timeout):
+        nonlocal manifest_calls, proxy_calls
+        parsed = urlsplit(request.full_url)
+        if request.get_method() == 'GET' and parsed.path.endswith('/manifest'):
+            manifest_calls += 1
+            return io.BytesIO(_manifest_bytes(manifest_id, path, wanted))
+        if request.get_method() == 'POST' and parsed.path.endswith('/dinov3/direct'):
+            return io.BytesIO(_capability_bytes(path, wanted, token))
+        if parsed.path.startswith('/v1/proxy/'):
+            proxy_calls += 1
+            return io.BytesIO(corrupt)
+        raise AssertionError(request.full_url)
+
+    target = tmp_path / 'out'
+    target.mkdir()
+    existing = target / 'a.bin'
+    existing.write_bytes(b'keep')
+    client = DinoV3DistributionClient('http://127.0.0.1/v1', opener=opener)
+    with pytest.raises(DinoV3DistributionError, match='sha256'):
+        client.download_tree('', target)
+    assert manifest_calls == 2
+    assert proxy_calls == 1
+    assert existing.read_bytes() == b'keep'
+    assert not (target / 'a.bin.download').exists()
 
 
 class Network:

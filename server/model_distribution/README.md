@@ -44,8 +44,13 @@ Ordinary manifest requests reuse a successful build for 60 seconds. Set
 `NERI_MODEL_MANIFEST_TTL=0` to disable reuse between requests. An explicit
 `?refresh=true` requests a rebuild. Concurrent requests share an in-progress
 build for the same catalog. The download capability lifetime is independent.
-Proxy reads use a dedicated thread pool and release the upstream response
-when a client disconnects.
+Direct capability requests validate against the most recently published
+snapshot for their catalog and do not trigger an upstream rebuild after the
+manifest TTL expires. A real manifest refresh that changes the content identity
+invalidates older direct requests with `409 stale_manifest`, allowing clients
+to fetch the new snapshot and reconcile their files. Proxy reads use a dedicated
+thread pool, release the upstream response when a client disconnects, and
+recreate that executor for each application lifespan.
 
 Like the training upload broker, the model service authenticates to OpenList on the
 server. Desktop users do not log in to OpenList. When both services use the same

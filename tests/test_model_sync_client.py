@@ -1,10 +1,17 @@
 import hashlib
+import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 
-from system.model_sync.protocol import ProtocolError, parse_capability, parse_manifest
+from system.model_sync.protocol import (
+    ModelManifestEntry,
+    ProtocolError,
+    parse_capability,
+    parse_manifest,
+)
 
 
 class ProtocolTests(unittest.TestCase):
@@ -127,6 +134,100 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(downloaded.size, 4)
             self.assertEqual(downloaded.sha256, hashlib.sha256(b'abcd').hexdigest())
         self.assertEqual(progress[-1][0], 4)
+
+    def test_direct_stale_manifest_is_distinct_and_keeps_short_timeout(self):
+        from system.model_sync.client import (
+            ModelDistributionClient,
+            StaleManifestError,
+        )
+        calls = []
+
+        def opener(request, timeout):
+            calls.append((request.full_url, timeout))
+            raise urllib.error.HTTPError(
+                request.full_url,
+                409,
+                'Conflict',
+                {'Content-Type': 'application/json'},
+                io.BytesIO(b'{"detail":"stale_manifest"}'),
+            )
+
+        client = ModelDistributionClient(
+            base_url='https://example.invalid/api/models/v1',
+            opener=opener,
+        )
+        entry = ModelManifestEntry('detect/a.pt', 3, 'a' * 64)
+        with self.assertRaises(StaleManifestError) as caught:
+            client.request_download('b' * 64, entry)
+        self.assertEqual(str(caught.exception), 'stale_manifest')
+        self.assertEqual(calls, [(
+            'https://example.invalid/api/models/v1/direct',
+            20,
+        )])
+
+    def test_direct_other_http_error_is_not_reported_as_stale(self):
+        from system.model_sync.client import (
+            ModelDistributionClient,
+            ModelDistributionError,
+            StaleManifestError,
+        )
+
+        def opener(request, timeout):
+            raise urllib.error.HTTPError(
+                request.full_url,
+                422,
+                'Unprocessable Entity',
+                {'Content-Type': 'application/json'},
+                io.BytesIO(b'{"detail":"checksum_mismatch"}'),
+            )
+
+        client = ModelDistributionClient(
+            base_url='https://example.invalid/api/models/v1',
+            opener=opener,
+        )
+        entry = ModelManifestEntry('detect/a.pt', 3, 'a' * 64)
+        with self.assertRaises(ModelDistributionError) as caught:
+            client.request_download('b' * 64, entry)
+        self.assertNotIsInstance(caught.exception, StaleManifestError)
+        self.assertEqual(str(caught.exception), 'model_service_unavailable')
+
+    def test_proxy_stale_manifest_is_distinct_and_preserves_target(self):
+        from system.model_sync.client import (
+            ModelDistributionClient,
+            StaleManifestError,
+        )
+        for raised in (True, False):
+            with self.subTest(raised=raised), tempfile.TemporaryDirectory() as temp_dir:
+                calls = []
+
+                def opener(request, timeout):
+                    calls.append((request.full_url, timeout))
+                    if raised:
+                        raise urllib.error.HTTPError(
+                            request.full_url,
+                            409,
+                            'Conflict',
+                            {'Content-Type': 'application/json'},
+                            io.BytesIO(b'{"detail":"stale_manifest"}'),
+                        )
+                    response = _FakeResponse(b'{"detail":"stale_manifest"}')
+                    response.status = 409
+                    return response
+
+                client = ModelDistributionClient(
+                    base_url='https://example.invalid/api/models/v1',
+                    opener=opener,
+                )
+                target = Path(temp_dir) / 'a.pt.part'
+                target.write_bytes(b'keep')
+                with self.assertRaises(StaleManifestError) as caught:
+                    client.download_to(client.proxy_url('A' * 43), {}, target)
+                self.assertEqual(str(caught.exception), 'stale_manifest')
+                self.assertEqual(target.read_bytes(), b'keep')
+                self.assertEqual(calls, [(
+                    'https://example.invalid/api/models/v1/proxy/' + 'A' * 43,
+                    20,
+                )])
 
 
 class RedirectSafetyTests(unittest.TestCase):
