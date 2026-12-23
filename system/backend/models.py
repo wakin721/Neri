@@ -361,6 +361,8 @@ class SimilarRejectionSearchResponse(BaseModel):
     items: list[dict[str, Any]] = Field(default_factory=list)
     indexed_count: int = 0
     missing_feature_count: int = 0
+    skipped_database_count: int = 0
+    skipped_directory_count: int = 0
     incompatible_feature_count: int = 0
     feature_space: str | None = None
     feature_space_version: int = 0

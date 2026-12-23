@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
+import os
 import threading
 import json
 from pathlib import Path
@@ -65,6 +67,7 @@ def _write_camera_db(folder: Path, items: list[tuple[str, list[dict], dict[str, 
                 "INSERT INTO validation(image_filename, is_validated, validated_at) VALUES(?,?,?)",
                 (img_path.name, 0, None),
             )
+    conn.close()
     return obs_ids
 
 
@@ -103,6 +106,536 @@ def _make_unclustered_box(bbox: list[float]) -> dict:
         "边界框": bbox,
         "sequence_pending": False,
     }
+
+
+def _camera_row(name: str):
+    bbox = [10.0, 12.0, 62.0, 68.0]
+    return name, [_make_box(bbox, 1)], {"0": {"bbox": bbox, "int8": _encode_int8(np.ones(32))}}
+
+
+def _lookup(root: Path, seed: str):
+    return rejection_search.search_similar_rejections(SimpleNamespace(
+        input_path=str(root), positive_observation_ids=[seed], min_similarity=-1.0,
+    ))
+
+
+def test_full_search_hidden_camera_and_legacy_database_preview_review_undo(tmp_path, monkeypatch):
+    from PIL import Image
+    from system.backend import cluster_images
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "library"
+    camera = root / ".camera"
+    standard = camera / "detections.db"
+    archive = camera / "archive.db"
+    old, untouched = _write_camera_db(camera, [_camera_row("old.jpg"), _camera_row("unused.jpg")])
+    standard.rename(archive)
+    (recent,) = _write_camera_db(camera, [_camera_row("recent.jpg")])
+    (seed,) = _write_camera_db(root / "ordinary", [_camera_row("seed.jpg")])
+    _write_camera_db(root / "previous_收藏媒体", [_camera_row("exported.jpg")])
+    Image.new("RGB", (90, 90), "green").save(camera / "old.jpg")
+    original = archive.read_bytes()
+    before = standard.read_bytes()
+    found = _lookup(root, seed)
+    assert {item["observation_id"] for item in found["items"]} == {seed, old, untouched, recent}
+    assert _lookup(camera / "old.jpg", old)["indexed_count"] == 1
+    assert cluster_images._render(old, False).startswith(b"\xff\xd8")
+    assert archive.read_bytes() == original and standard.read_bytes() == before
+    applied = cluster_review.apply_similar_review(SimpleNamespace(
+        input_path=str(root), observation_ids=[old, recent], species_name="赤狐",
+        feedback_operation_id="cr:legacy-two-rows",
+    ))
+    assert applied["count"] == 2
+    assert archive.read_bytes() == original
+    assert {item["observation_id"] for item in _lookup(root, seed)["items"]} == {seed, untouched}
+    with closing(sqlite3.connect(standard)) as db:
+        names = {row[0] for row in db.execute("SELECT image_filename FROM detections")}
+        assert names == {"old.jpg", "recent.jpg"}
+    assert cluster_review.revert_cluster_review("cr:legacy-two-rows")["restored_count"] == 2
+    assert {item["observation_id"] for item in _lookup(root, seed)["items"]} == {seed, old, untouched, recent}
+    assert archive.read_bytes() == original
+
+
+def test_old_camera_without_validation_and_timestamp_is_read_only_until_review(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "old"
+    (seed,) = _write_camera_db(root, [_camera_row("old.jpg")])
+    path = root / "detections.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE validation")
+        db.execute("ALTER TABLE detections DROP COLUMN updated_at")
+    before = path.read_bytes()
+    assert _lookup(root, seed)["indexed_count"] == 1
+    assert path.read_bytes() == before
+    assert cluster_review.apply_similar_review(SimpleNamespace(
+        input_path=str(root), observation_ids=[seed], species_name="赤狐",
+        feedback_operation_id="cr:old-schema",
+    ))["count"] == 1
+    assert cluster_review.revert_cluster_review("cr:old-schema")["restored_count"] == 1
+    assert _lookup(root, seed)["indexed_count"] == 1
+
+
+def test_corrupt_camera_warns_and_is_retried_without_hiding_good_cameras(tmp_path):
+    root = tmp_path / "survey"
+    (seed,) = _write_camera_db(root / "good", [_camera_row("photo.jpg")])
+    bad = root / "damaged"
+    bad.mkdir()
+    path = bad / "detections.db"
+    path.write_bytes(b"not a database")
+    with closing(sqlite3.connect(root / "unrelated.db")) as db, db:
+        db.execute("CREATE TABLE other(data)")
+    for _ in range(2):
+        result = _lookup(root, seed)
+        assert result["indexed_count"] == 1 and result["skipped_database_count"] == 1
+        assert not result["cache_hit"]
+    with pytest.raises(ValueError, match="无法读取"):
+        _lookup(bad, seed)
+    path.unlink()
+    _write_camera_db(bad, [_camera_row("new.jpg")])
+    result = _lookup(root, seed)
+    assert result["skipped_database_count"] == 0 and result["indexed_count"] == 2
+    assert _lookup(root, seed)["cache_hit"]
+
+
+def test_legacy_search_does_not_resurrect_overwritten_or_validated_rows(tmp_path):
+    root = tmp_path / "camera"
+    seed, stale, flagged = _write_camera_db(root, [
+        _camera_row("seed.jpg"), _camera_row("stale.jpg"), _camera_row("flagged.jpg"),
+    ])
+    standard = root / "detections.db"
+    standard.rename(root / "a-archive.db")
+    _write_camera_db(root, [_camera_row("stale.jpg")])
+    with closing(sqlite3.connect(standard)) as db, db:
+        db.execute("UPDATE detections SET detection_json = '{}'")
+        db.execute("INSERT INTO validation(image_filename, is_validated) VALUES ('flagged.jpg', 1)")
+    result = _lookup(root, seed)
+    assert [item["observation_id"] for item in result["items"]] == [seed]
+    assert all(item["observation_id"] not in (stale, flagged) for item in result["items"])
+
+
+def test_explicit_reopen_in_current_camera_supersedes_archived_validation(tmp_path):
+    root = tmp_path / "camera"
+    standard = root / "detections.db"
+    archive = root / "archive.db"
+    _write_camera_db(root, [_camera_row("reopened.jpg"), _camera_row("protected.jpg")])
+    standard.rename(archive)
+    seed, reopened, protected = _write_camera_db(root, [
+        _camera_row("seed.jpg"), _camera_row("reopened.jpg"), _camera_row("protected.jpg"),
+    ])
+    with closing(sqlite3.connect(archive)) as db, db:
+        db.executemany("INSERT OR REPLACE INTO validation(image_filename, is_validated) VALUES (?, 1)",
+                       [("reopened.jpg",), ("protected.jpg",)])
+    with closing(sqlite3.connect(standard)) as db, db:
+        db.execute("INSERT OR REPLACE INTO validation(image_filename, is_validated) VALUES ('reopened.jpg', 0)")
+        db.execute("DELETE FROM validation WHERE image_filename='protected.jpg'")
+    result = _lookup(root, seed)
+    assert {item["observation_id"] for item in result["items"]} == {seed, reopened}
+    assert all(item["observation_id"] != protected for item in result["items"])
+
+
+def test_invalid_archive_review_does_not_promote_row(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "camera"
+    standard = root / "detections.db"
+    archive = root / "archive.db"
+    (old,) = _write_camera_db(root, [_camera_row("old.jpg")])
+    standard.rename(archive)
+    _write_camera_db(root, [_camera_row("other.jpg")])
+    original = archive.read_bytes()
+    with pytest.raises(ValueError, match="簇|聚类"):
+        cluster_review.apply_cluster_review(SimpleNamespace(
+            input_path=str(root), observation_ids=[old], species_name="赤狐",
+            cluster_id="wrong-cluster", feedback_operation_id="cr:wrong-archive",
+        ))
+    assert archive.read_bytes() == original
+    with closing(sqlite3.connect(standard)) as db:
+        assert db.execute("SELECT image_filename FROM detections").fetchall() == [("other.jpg",)]
+
+
+def test_unrelated_writes_do_not_evict_search_cache_and_new_camera_is_detected(tmp_path):
+    root = tmp_path / "survey"
+    (seed,) = _write_camera_db(root / "camera", [_camera_row("seed.jpg")])
+    extra = root / "other.db"
+    with closing(sqlite3.connect(extra)) as db, db:
+        db.execute("CREATE TABLE other(x)")
+    assert not _lookup(root, seed)["cache_hit"]
+    with closing(sqlite3.connect(extra)) as db, db:
+        db.execute("INSERT INTO other VALUES(1)")
+    assert _lookup(root, seed)["cache_hit"]
+    with closing(sqlite3.connect(extra)) as db, db:
+        db.execute("CREATE TABLE detections(id INTEGER, payload TEXT)")
+    for expected_hit in (False, True):
+        partial = _lookup(root, seed)
+        assert partial["skipped_database_count"] == 1
+        assert partial["cache_hit"] is expected_hit
+    extra.unlink()
+    _write_camera_db(root, [_camera_row("extra.jpg")])
+    (root / "detections.db").rename(extra)
+    assert _lookup(root, seed)["indexed_count"] == 2
+
+
+@pytest.mark.skipif(
+    os.path.normcase("Aa") != os.path.normcase("aa"),
+    reason="Windows case-insensitive path behavior",
+)
+def test_windows_case_duplicate_keeps_canonical_row_and_disk_case(tmp_path, monkeypatch):
+    from system.backend import camera_records
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "library"
+    camera = root / "camera"
+    (seed,) = _write_camera_db(root / "seed", [_camera_row("seed.jpg")])
+    (old_photo,) = _write_camera_db(camera, [_camera_row("photo.jpg")])
+    archive = camera / "archive.db"
+    (camera / "detections.db").rename(archive)
+    (camera / "photo.jpg").unlink()
+    with closing(sqlite3.connect(archive)) as db, db:
+        raw = json.loads(db.execute(
+            "SELECT detection_json FROM detections WHERE image_filename='photo.jpg'"
+        ).fetchone()[0])
+        raw["物种名称"] = "旧归档"
+        db.execute(
+            "UPDATE detections SET detection_json=? WHERE image_filename='photo.jpg'",
+            (json.dumps(raw, ensure_ascii=False),),
+        )
+        db.execute("UPDATE validation SET is_validated=1 WHERE image_filename='photo.jpg'")
+    (canonical,) = _write_camera_db(camera, [_camera_row("Photo.JPG")])
+    with closing(sqlite3.connect(camera / "detections.db")) as db, db:
+        db.execute(
+            "UPDATE detections SET image_filename='PHOTO.JPG' "
+            "WHERE image_filename='Photo.JPG'"
+        )
+        db.execute(
+            "UPDATE validation SET image_filename='PHOTO.JPG' "
+            "WHERE image_filename='Photo.JPG'"
+        )
+        canonical_raw = db.execute(
+            "SELECT detection_json FROM detections WHERE image_filename='PHOTO.JPG'"
+        ).fetchone()[0]
+
+    result = _lookup(root, seed)
+    indexed = [item for item in result["items"] if item["observation_id"] != seed]
+    assert result["indexed_count"] == 2
+    assert len(indexed) == 1
+    assert indexed[0]["observation_id"] == canonical
+    assert indexed[0]["filename"] == "Photo.JPG"
+    assert Path(indexed[0]["file_path"]).name == "Photo.JPG"
+    assert canonical != old_photo
+    assert camera_records.review_json(camera / "Photo.JPG") == canonical_raw
+
+
+@pytest.mark.skipif(
+    os.path.normcase("Aa") != os.path.normcase("aa"),
+    reason="Windows case-insensitive path behavior",
+)
+def test_windows_single_file_and_thumbnail_find_case_variant_rows(tmp_path, monkeypatch):
+    from PIL import Image
+    from system.backend import camera_records, cluster_images
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    (old_id,) = _write_camera_db(camera, [_camera_row("lone.jpg")])
+    (camera / "detections.db").rename(camera / "archive.db")
+    (camera / "lone.jpg").unlink()
+    image_path = camera / "Lone.JPG"
+    Image.new("RGB", (90, 90), "green").save(image_path)
+
+    result = _lookup(image_path, old_id)
+    assert result["indexed_count"] == 1
+    assert result["items"][0]["filename"] == "Lone.JPG"
+    assert camera_records.review_json(image_path)
+    assert cluster_images._render(old_id, False).startswith(b"\xff\xd8")
+
+
+@pytest.mark.skipif(
+    os.path.normcase("Aa") == os.path.normcase("aa"),
+    reason="case-sensitive filesystem required",
+)
+def test_case_variant_files_remain_distinct_on_case_sensitive_paths(tmp_path):
+    root = tmp_path / "camera"
+    first, second = _write_camera_db(root, [
+        _camera_row("Photo.JPG"),
+        _camera_row("photo.jpg"),
+    ])
+    result = _lookup(root, first)
+    assert result["indexed_count"] == 2
+    assert {item["observation_id"] for item in result["items"]} == {first, second}
+    single = _lookup(root / "photo.jpg", second)
+    assert single["indexed_count"] == 1
+    assert single["items"][0]["observation_id"] == second
+
+
+def test_unreadable_subdirectory_is_skipped_reported_and_refreshed(tmp_path, monkeypatch):
+    from system.backend import camera_records
+    from system.backend.models import SimilarRejectionSearchResponse
+
+    assert SimilarRejectionSearchResponse().skipped_directory_count == 0
+    root = tmp_path / "survey"
+    (seed,) = _write_camera_db(root / "good", [_camera_row("seed.jpg")])
+    blocked = root / "blocked"
+    blocked.mkdir()
+    _write_camera_db(blocked, [_camera_row("blocked.jpg")])
+    real_walk = os.walk
+
+    def flaky_walk(top, onerror=None, followlinks=False):
+        for dirname, subdirs, filenames in real_walk(
+            top, onerror=onerror, followlinks=followlinks,
+        ):
+            if Path(dirname) == root.resolve() and "blocked" in subdirs:
+                subdirs.remove("blocked")
+                if onerror is not None:
+                    onerror(OSError(13, "Access denied", str(blocked)))
+            yield dirname, subdirs, filenames
+
+    monkeypatch.setattr(camera_records.os, "walk", flaky_walk)
+    for _ in range(2):
+        partial = _lookup(root, seed)
+        assert partial["indexed_count"] == 1
+        assert partial["skipped_directory_count"] == 1
+        assert not partial["cache_hit"]
+
+    monkeypatch.setattr(camera_records.os, "walk", real_walk)
+    refreshed = _lookup(root, seed)
+    assert refreshed["indexed_count"] == 2
+    assert refreshed["skipped_directory_count"] == 0
+    assert not refreshed["cache_hit"]
+    assert _lookup(root, seed)["cache_hit"]
+
+
+def test_unreadable_root_fails_instead_of_returning_partial(tmp_path, monkeypatch):
+    from system.backend import camera_records
+
+    root = tmp_path / "survey"
+    root.mkdir()
+
+    def failed_walk(top, onerror=None, followlinks=False):
+        if onerror is not None:
+            onerror(OSError(13, "Access denied", str(top)))
+        return iter(())
+
+    monkeypatch.setattr(camera_records.os, "walk", failed_walk)
+    with pytest.raises(OSError, match="无法扫描相似检索目录"):
+        camera_records.discover_databases(root)
+    with pytest.raises(OSError, match="无法扫描相似检索目录"):
+        _lookup(root, "unused-seed")
+
+
+def test_single_file_search_filters_validation_prefetch(tmp_path, monkeypatch):
+    from system.backend import camera_records
+
+    camera = tmp_path / "camera"
+    target_id, _other_id = _write_camera_db(camera, [
+        _camera_row("target.jpg"),
+        _camera_row("other.jpg"),
+    ])
+    (camera / "detections.db").rename(camera / "archive.db")
+    _write_camera_db(camera, [_camera_row("current.jpg")])
+    original = camera_records._validation_rows
+    called_names = []
+
+    def observe(conn, names=None):
+        called_names.append(None if names is None else set(names))
+        return original(conn, names)
+
+    monkeypatch.setattr(camera_records, "_validation_rows", observe)
+    result = _lookup(camera / "target.jpg", target_id)
+    assert result["indexed_count"] == 1
+    assert result["items"][0]["observation_id"] == target_id
+    assert None not in called_names
+    assert called_names and all(names == {"target.jpg"} for names in called_names)
+
+
+def test_prepare_review_rows_checks_json_without_relocating_boxes(tmp_path, monkeypatch):
+    from system.backend import camera_records
+    from system.dinov3 import observation_support
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    target_id, _other_id = _write_camera_db(camera, [
+        _camera_row("legacy.jpg"),
+        _camera_row("other.jpg"),
+    ])
+    (camera / "detections.db").rename(camera / "archive.db")
+    _write_camera_db(camera, [_camera_row("current.jpg")])
+    path = camera / "legacy.jpg"
+    decoded = (path, 0, [10.0, 12.0, 62.0, 68.0])
+    monkeypatch.setattr(
+        observation_support,
+        "_locate_raw_box",
+        lambda *args, **kwargs: pytest.fail("unexpected box relocation"),
+    )
+
+    copies = camera_records.prepare_review_rows({path: [(target_id, decoded)]})
+    assert path in copies
+    with closing(sqlite3.connect(camera / "archive.db")) as db, db:
+        db.execute(
+            "UPDATE detections SET detection_json='{}' WHERE image_filename='legacy.jpg'"
+        )
+    with pytest.raises(ValueError, match="检测记录无效"):
+        camera_records.prepare_review_rows({path: [(target_id, decoded)]})
+
+
+@pytest.mark.skipif(
+    os.path.normcase("Aa") != os.path.normcase("aa"),
+    reason="Windows case-insensitive path behavior",
+)
+def test_mixed_exact_and_case_variant_batch_lookup(tmp_path):
+    from system.backend import camera_records
+
+    db = tmp_path / "mixed.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE detections("
+            "base_name TEXT, image_filename TEXT, detection_json TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE validation(image_filename TEXT, is_validated INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO detections VALUES(?,?,?)",
+            [
+                ("exact", "exact.jpg", "{}"),
+                ("photo", "photo.jpg", "{}"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO validation VALUES(?,?)",
+            [
+                ("exact.jpg", 1),
+                ("PHOTO.JPG", 0),
+            ],
+        )
+    with closing(camera_records._reader(db)) as conn:
+        rows = list(camera_records._read_rows(conn, {"exact.jpg", "Photo.JPG"}))
+        assert {name: flag for name, _raw, flag in rows} == {
+            "exact.jpg": 1,
+            "photo.jpg": 0,
+        }
+        validation = camera_records._validation_rows(
+            conn, {"exact.jpg", "Photo.JPG"},
+        )
+        assert {name: flag for name, flag in validation} == {
+            "exact.jpg": 1,
+            "PHOTO.JPG": 0,
+        }
+
+
+@pytest.mark.skipif(
+    os.path.normcase("Aa") != os.path.normcase("aa"),
+    reason="Windows case-insensitive path behavior",
+)
+def test_full_search_matches_case_variant_validation_in_single_database(tmp_path):
+    camera = tmp_path / "camera"
+    target_id, other_id = _write_camera_db(camera, [
+        _camera_row("target.jpg"),
+        _camera_row("other.jpg"),
+    ])
+    with closing(sqlite3.connect(camera / "detections.db")) as db, db:
+        db.execute(
+            "UPDATE detections SET image_filename='TARGET.JPG' "
+            "WHERE image_filename='target.jpg'"
+        )
+        db.execute(
+            "UPDATE validation SET is_validated=1 WHERE image_filename='target.jpg'"
+        )
+    result = _lookup(camera, other_id)
+    assert result["indexed_count"] == 1
+    assert {item["observation_id"] for item in result["items"]} == {other_id}
+
+    with closing(sqlite3.connect(camera / "detections.db")) as db, db:
+        db.execute(
+            "UPDATE validation SET is_validated=0 WHERE image_filename='target.jpg'"
+        )
+    rejection_search.clear_search_cache()
+    result = _lookup(camera, other_id)
+    assert result["indexed_count"] == 2
+    assert {item["observation_id"] for item in result["items"]} == {target_id, other_id}
+
+
+@pytest.mark.skipif(
+    os.path.normcase("Aa") != os.path.normcase("aa"),
+    reason="Windows case-insensitive path behavior",
+)
+def test_prepare_review_rows_handles_mixed_exact_and_case_variant_targets(
+    tmp_path, monkeypatch,
+):
+    from system.backend import camera_records
+    from system.dinov3 import observation_support
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    _write_camera_db(camera, [
+        _camera_row(name)
+        for name in ("photo.jpg", "legacy.jpg", "Mixed.JPG", "A.jpg", "current.jpg")
+    ])
+    archive = camera / "archive.db"
+    (camera / "detections.db").rename(archive)
+    for old, new in (("photo.jpg", "Photo.JPG"), ("legacy.jpg", "Legacy.JPG")):
+        (camera / old).unlink()
+        (camera / new).write_bytes(b"fake-jpg")
+    with closing(sqlite3.connect(archive)) as db, db:
+        raw = json.loads(db.execute(
+            "SELECT detection_json FROM detections WHERE image_filename='legacy.jpg'"
+        ).fetchone()[0])
+        raw["物种名称"] = "archive-legacy"
+        db.execute(
+            "UPDATE detections SET detection_json=? WHERE image_filename='legacy.jpg'",
+            (json.dumps(raw, ensure_ascii=False),),
+        )
+        db.execute("UPDATE validation SET is_validated=1 WHERE image_filename='photo.jpg'")
+    _write_camera_db(camera, [
+        _camera_row("A.jpg"),
+        _camera_row("photo.jpg"),
+        _camera_row("current.jpg"),
+    ])
+    archive_before = archive.read_bytes()
+    monkeypatch.setattr(
+        observation_support,
+        "_locate_raw_box",
+        lambda *args, **kwargs: pytest.fail("unexpected box relocation"),
+    )
+    targets = {
+        camera / name: [(f"id-{name}", (camera / name, 0, [10.0, 12.0, 62.0, 68.0]))]
+        for name in ("A.jpg", "Photo.JPG", "Legacy.JPG", "Mixed.JPG")
+    }
+
+    copies = camera_records.prepare_review_rows(targets)
+    assert {path.name for path in copies} == {"Legacy.JPG", "Mixed.JPG"}
+    assert json.loads(copies[camera / "Legacy.JPG"])["物种名称"] == "archive-legacy"
+    assert archive.read_bytes() == archive_before
+    with closing(sqlite3.connect(camera / "detections.db")) as db:
+        names = {row[0] for row in db.execute("SELECT image_filename FROM detections")}
+    assert names == {"A.jpg", "photo.jpg", "current.jpg"}
+
+
+def test_validate_similar_selection_shares_resolved_path_cache(tmp_path, monkeypatch):
+    from system.backend import rejection_search
+
+    path = tmp_path / "clip.avi"
+    path.write_bytes(b"x")
+    boxes = []
+    ids = []
+    for index in range(50):
+        bbox = [10.0, 12.0, 62.0, 68.0]
+        box = _make_box(bbox, 1)
+        observation_id = make_dinov3_observation_id(path, index, bbox)
+        box["observation_id"] = observation_id
+        boxes.append(box)
+        ids.append(observation_id)
+    resolve = Path.resolve
+    resolutions = []
+
+    def count_resolves(self, *args, **kwargs):
+        if self == path:
+            resolutions.append(self)
+        return resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", count_resolves)
+    rejection_search.validate_similar_selection(
+        SimpleNamespace(observation_ids=ids, classification_model_path=None),
+        boxes,
+    )
+    assert resolutions == [path]
 
 
 def _write_model_manifest(

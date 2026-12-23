@@ -4,12 +4,11 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from concurrent.futures import Future
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
-import sqlite3
 import sys
 from tempfile import SpooledTemporaryFile
 from threading import Lock
@@ -18,7 +17,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from system.detection_db import get_db_path
+from .camera_records import discover_databases as _discover_camera_dbs, search_databases, search_records
 from system.dinov3.observation_support import (
     _box_bbox,
     decode_saved_box_id,
@@ -86,7 +85,15 @@ class _FeatureSpaceIndex:
 class _SearchIndex:
     """Index all stored feature spaces without ever scoring across them."""
 
-    def __init__(self, spaces, missing_feature_count):
+    def __init__(
+        self,
+        spaces,
+        missing_feature_count,
+        skipped_database_count=0,
+        skipped_directory_count=0,
+    ):
+        self.skipped_database_count = skipped_database_count
+        self.skipped_directory_count = skipped_directory_count
         self.spaces = spaces
         self.missing_feature_count = missing_feature_count
         self.obs_ids = []
@@ -134,31 +141,6 @@ def _unit_vec(vec: np.ndarray) -> np.ndarray:
     if norm <= 1e-12 or not np.isfinite(norm):
         return np.zeros_like(arr)
     return (arr / norm).astype(np.float32, copy=False)
-
-
-def _discover_camera_dbs(root: Path) -> list[Path]:
-    resolved = root.expanduser().resolve()
-    if not resolved.exists():
-        raise ValueError(f"输入路径不存在: {resolved}")
-    if resolved.is_file():
-        db = Path(get_db_path(str(resolved.parent)))
-        return [db] if db.is_file() and not db.is_symlink() else []
-    found: list[Path] = []
-    seen: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(resolved):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "__pycache__")
-        folder = Path(dirpath)
-        for name in filenames:
-            if name.lower() != "detections.db":
-                continue
-            candidate = folder / name
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            key = os.path.normcase(str(candidate.resolve()))
-            if key not in seen:
-                seen.add(key)
-                found.append(candidate.resolve())
-    return sorted(found, key=lambda p: str(p))
 
 
 def _db_stamp(db_path: Path) -> tuple:
@@ -313,19 +295,25 @@ def _box_fingerprint(box: Mapping[str, Any]) -> str:
     return str(fingerprint or "").strip()
 
 
-def _observation_source(identifier: Any) -> Path | None:
+def _observation_source(
+    identifier: Any,
+    resolved_paths: dict[str, Path] | None = None,
+) -> Path | None:
     text = str(identifier or "").strip()
     if not text:
         return None
     try:
-        decoded = decode_saved_box_id(text)
+        decoded = decode_saved_box_id(text, resolved_paths=resolved_paths)
     except KeyError:
         return None
     return decoded[0] if decoded is not None else None
 
 
-def _box_observation_source(box: Mapping[str, Any]) -> Path | None:
-    source = _observation_source(box.get("observation_id"))
+def _box_observation_source(
+    box: Mapping[str, Any],
+    resolved_paths: dict[str, Path] | None = None,
+) -> Path | None:
+    source = _observation_source(box.get("observation_id"), resolved_paths)
     if source is not None:
         return source
     candidates = box.get("候选项") or box.get("candidates")
@@ -333,7 +321,7 @@ def _box_observation_source(box: Mapping[str, Any]) -> Path | None:
         for entry in candidates:
             if not isinstance(entry, Mapping):
                 continue
-            source = _observation_source(entry.get("observation_id"))
+            source = _observation_source(entry.get("observation_id"), resolved_paths)
             if source is not None:
                 return source
     return None
@@ -343,12 +331,13 @@ def _box_feature_space(
     box: Mapping[str, Any],
     *,
     source: Any = None,
+    resolved_paths: dict[str, Path] | None = None,
 ) -> tuple[int, str]:
     fingerprint = _box_fingerprint(box)
     if fingerprint:
         return _feature_space_from_fingerprint(fingerprint)
     if source is None:
-        source = _box_observation_source(box)
+        source = _box_observation_source(box, resolved_paths)
     if source is not None:
         return 0, _unidentified_source_identity(source)
     return 0, _LEGACY_FEATURE_SPACE
@@ -388,7 +377,7 @@ def _selected_model_feature_space(model_path: Any) -> tuple[int, str]:
 def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
     single_file = root.is_file()
     missing_feature_count = 0
-    seen_obs: set[str] = set()
+    seen_obs: set[tuple] = set()
     space_obs: dict[tuple[int, str, int], list[str]] = {}
     space_meta: dict[tuple[int, str, int], list[dict[str, Any]]] = {}
 
@@ -397,95 +386,79 @@ def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
         buffered_bytes: dict[tuple[int, str, int], int] = {}
         spilled_spaces: set[tuple[int, str, int]] = set()
         buffered_total = 0
-        for db_path in db_paths:
-            camera_dir = db_path.parent
-            camera_name = camera_dir.name
-            uri = db_path.as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute(
-                    "SELECT d.image_filename, d.detection_json, v.is_validated "
-                    "FROM detections AS d "
-                    "LEFT JOIN validation AS v ON v.image_filename = d.image_filename"
+        skipped: set[Path] = set()
+        for file_path, raw_json in search_records(db_paths, only=root if single_file else None, skipped=skipped):
+            camera_name = file_path.parent.name
+            try:
+                data = json.loads(raw_json)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict) or _is_whole_image_manual(data) or data.get("sequence_pending"):
+                continue
+            boxes = data.get("检测框")
+            if not isinstance(boxes, list) or not boxes:
+                continue
+            for idx, box in enumerate(boxes):
+                if not isinstance(box, Mapping) or not _is_eligible_rejected_box(box):
+                    continue
+                vec = _decode_box_vector(idx, box, data)
+                if vec is None:
+                    missing_feature_count += 1
+                    continue
+                oid = _box_observation_id(file_path, idx, box)
+                observation_key = (os.path.normcase(str(file_path)), idx)
+                if observation_key in seen_obs:
+                    continue
+                seen_obs.add(observation_key)
+                version, identity = _box_feature_space(box, source=file_path)
+                space_key = (version, identity, int(vec.size))
+                buffer = vectors.get(space_key)
+                if buffer is None:
+                    buffer = stack.enter_context(SpooledTemporaryFile(
+                        max_size=max(1, _VECTOR_BUFFER_BYTES),
+                    ))
+                    vectors[space_key] = buffer
+                    buffered_bytes[space_key] = 0
+                rc = box.get("rejection_cluster") if isinstance(box.get("rejection_cluster"), Mapping) else {}
+                num_raw = rc.get("candidate_number")
+                try:
+                    cluster_num = int(num_raw) if num_raw not in (None, "") else 0
+                except (TypeError, ValueError):
+                    cluster_num = 0
+                status = str(rc.get("status") or "").strip().casefold()
+                is_noise = bool(rc.get("is_noise") is True or status == "noise")
+                conf_raw = box.get("置信度") if box.get("置信度") is not None else box.get("confidence")
+                try:
+                    conf = float(conf_raw) if conf_raw is not None else None
+                except (TypeError, ValueError):
+                    conf = None
+                space_obs.setdefault(space_key, []).append(oid)
+                buffer.write(vec.tobytes())
+                if space_key not in spilled_spaces:
+                    buffered_bytes[space_key] += vec.nbytes
+                    buffered_total += vec.nbytes
+                    if buffered_total > _VECTOR_BUFFER_BYTES:
+                        victim = max(buffered_bytes, key=buffered_bytes.get)
+                        buffered_total -= buffered_bytes.pop(victim)
+                        vectors[victim].rollover()
+                        spilled_spaces.add(victim)
+                space_meta.setdefault(space_key, []).append(
+                    {
+                        "observation_id": oid,
+                        "file_path": str(file_path),
+                        "filename": file_path.name,
+                        "camera": camera_name,
+                        "bbox": list(_box_bbox(box) or []),
+                        "frame_index": box.get("frame_index"),
+                        "timestamp": box.get("timestamp"),
+                        "cluster_id": str(rc.get("cluster_id") or ""),
+                        "cluster_number": 0 if is_noise else cluster_num,
+                        "is_noise": is_noise,
+                        "track_id": str(box.get("track_id") or ""),
+                        "best_known_species": str(box.get("best_known_species") or ""),
+                        "confidence": conf,
+                    }
                 )
-                for row in rows:
-                    if row["is_validated"]:
-                        continue
-                    raw_json = row["detection_json"]
-                    if not isinstance(raw_json, str):
-                        continue
-                    try:
-                        data = json.loads(raw_json)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(data, dict) or _is_whole_image_manual(data) or data.get("sequence_pending"):
-                        continue
-                    boxes = data.get("检测框")
-                    if not isinstance(boxes, list) or not boxes:
-                        continue
-                    file_path = camera_dir / str(row["image_filename"])
-                    if single_file and file_path != root:
-                        continue
-                    for idx, box in enumerate(boxes):
-                        if not isinstance(box, Mapping) or not _is_eligible_rejected_box(box):
-                            continue
-                        vec = _decode_box_vector(idx, box, data)
-                        if vec is None:
-                            missing_feature_count += 1
-                            continue
-                        oid = _box_observation_id(file_path, idx, box)
-                        if oid in seen_obs:
-                            continue
-                        seen_obs.add(oid)
-                        version, identity = _box_feature_space(box, source=file_path)
-                        space_key = (version, identity, int(vec.size))
-                        buffer = vectors.get(space_key)
-                        if buffer is None:
-                            buffer = stack.enter_context(SpooledTemporaryFile(
-                                max_size=max(1, _VECTOR_BUFFER_BYTES),
-                            ))
-                            vectors[space_key] = buffer
-                            buffered_bytes[space_key] = 0
-                        rc = box.get("rejection_cluster") if isinstance(box.get("rejection_cluster"), Mapping) else {}
-                        num_raw = rc.get("candidate_number")
-                        try:
-                            cluster_num = int(num_raw) if num_raw not in (None, "") else 0
-                        except (TypeError, ValueError):
-                            cluster_num = 0
-                        status = str(rc.get("status") or "").strip().casefold()
-                        is_noise = bool(rc.get("is_noise") is True or status == "noise")
-                        conf_raw = box.get("置信度") if box.get("置信度") is not None else box.get("confidence")
-                        try:
-                            conf = float(conf_raw) if conf_raw is not None else None
-                        except (TypeError, ValueError):
-                            conf = None
-                        space_obs.setdefault(space_key, []).append(oid)
-                        buffer.write(vec.tobytes())
-                        if space_key not in spilled_spaces:
-                            buffered_bytes[space_key] += vec.nbytes
-                            buffered_total += vec.nbytes
-                            if buffered_total > _VECTOR_BUFFER_BYTES:
-                                victim = max(buffered_bytes, key=buffered_bytes.get)
-                                buffered_total -= buffered_bytes.pop(victim)
-                                vectors[victim].rollover()
-                                spilled_spaces.add(victim)
-                        space_meta.setdefault(space_key, []).append(
-                            {
-                                "observation_id": oid,
-                                "file_path": str(file_path),
-                                "filename": file_path.name,
-                                "camera": camera_name,
-                                "bbox": list(_box_bbox(box) or []),
-                                "frame_index": box.get("frame_index"),
-                                "timestamp": box.get("timestamp"),
-                                "cluster_id": str(rc.get("cluster_id") or ""),
-                                "cluster_number": 0 if is_noise else cluster_num,
-                                "is_noise": is_noise,
-                                "track_id": str(box.get("track_id") or ""),
-                                "best_known_species": str(box.get("best_known_species") or ""),
-                                "confidence": conf,
-                            }
-                        )
 
         spaces = {}
         for space_key, buffer in vectors.items():
@@ -500,20 +473,28 @@ def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
                 raw,
                 space_meta[space_key],
             )
-    return _SearchIndex(spaces, missing_feature_count)
+    return _SearchIndex(spaces, missing_feature_count, len(skipped))
 
 
 def _get_index(root: Path, timing: dict | None = None) -> _SearchIndex:
     started = time.perf_counter()
     root_key = os.path.normcase(str(root.resolve()))
-    db_paths = _discover_camera_dbs(root)
-    stamps = tuple(_db_stamp(p) for p in db_paths)
-    key = (root_key, stamps)
+    skipped_directories: list[Path] = []
+    tracked, db_paths, stamps = search_databases(
+        _discover_camera_dbs(root, skipped_directories=skipped_directories),
+        _db_stamp,
+    )
+    skipped_directory_count = len(skipped_directories)
+    key = (
+        root_key,
+        stamps,
+        tuple(os.path.normcase(str(path)) for path in skipped_directories),
+    )
     if timing is not None:
         timing["scan_ms"] = round((time.perf_counter() - started) * 1000, 3)
     with _CACHE_LOCK:
         cached = _INDEX_CACHE.get(root_key)
-        if cached and cached[0] == stamps:
+        if cached and cached[0] == stamps and not skipped_directory_count:
             _INDEX_CACHE.move_to_end(root_key)
             if timing is not None:
                 timing["cache_hit"] = True
@@ -538,12 +519,17 @@ def _get_index(root: Path, timing: dict | None = None) -> _SearchIndex:
     try:
         build_started = time.perf_counter()
         index = _build_index(root, db_paths)
+        unavailable = index.skipped_database_count
+        index.skipped_database_count += len(tracked) - len(db_paths)
+        index.skipped_directory_count = skipped_directory_count
         if timing is not None:
             timing["build_ms"] = round((time.perf_counter() - build_started) * 1000, 3)
-        if stamps != tuple(_db_stamp(p) for p in db_paths):
+        if stamps != tuple(_db_stamp(p) for p in tracked):
             raise RuntimeError("检索期间标注已变化，请重试。")
         with _CACHE_LOCK:
             if (_BUILDING.get(key) is future
+                    and not unavailable
+                    and not skipped_directory_count
                     and index.cache_bytes <= _MAX_CACHE_BYTES
                     and index.mapped_bytes <= _MAX_MAPPED_BYTES):
                 _INDEX_CACHE[root_key] = (stamps, index)
@@ -616,12 +602,17 @@ def validate_similar_selection(request: Any, boxes: Sequence[Mapping[str, Any]])
 
     selected_spaces: set[tuple[int, str]] = set()
     unidentified_sources: list[Path | None] = []
+    resolved_paths: dict[str, Path] = {}
     for index, box in enumerate(selected_boxes):
         if not isinstance(box, Mapping):
             raise ValueError("相似检索提交包含无效检测框")
         identifier = observation_ids[index] if observation_ids else None
-        source = _observation_source(identifier) if identifier else _box_observation_source(box)
-        space = _box_feature_space(box, source=source)
+        source = (
+            _observation_source(identifier, resolved_paths)
+            if identifier
+            else _box_observation_source(box, resolved_paths)
+        )
+        space = _box_feature_space(box, source=source, resolved_paths=resolved_paths)
         selected_spaces.add(space)
         if _is_unidentified_feature_space(space[1]):
             unidentified_sources.append(source)
@@ -675,12 +666,19 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
     pos_locations = [
         index.obs_to_location[oid] for oid in pos_ids if oid in index.obs_to_location
     ]
-    if not pos_locations:
-        raise ValueError("所选目标框缺少已保存的视觉特征，请重新识别当前目录后再使用以例搜图")
     neg_locations = [
         index.obs_to_location[oid] for oid in neg_ids if oid in index.obs_to_location
     ]
     if len(pos_locations) != len(pos_ids) or len(neg_locations) != len(neg_ids):
+        if index.skipped_database_count or index.skipped_directory_count:
+            unavailable = []
+            if index.skipped_database_count:
+                unavailable.append(f"{index.skipped_database_count} 个数据库")
+            if index.skipped_directory_count:
+                unavailable.append(f"{index.skipped_directory_count} 个目录")
+            raise ValueError(f"有 {'、'.join(unavailable)}无法读取，部分所选样本不可用，请检查后重试")
+        if not pos_locations:
+            raise ValueError("所选目标框缺少已保存的视觉特征，请重新识别当前目录后再使用以例搜图")
         raise ValueError("部分正例或负例已失效或缺少视觉特征，请刷新后重新选择")
 
     selected_space_key = _selected_space(
@@ -753,6 +751,8 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
         "items": items,
         "indexed_count": len(group.obs_ids),
         "missing_feature_count": index.missing_feature_count,
+        "skipped_database_count": index.skipped_database_count,
+        "skipped_directory_count": index.skipped_directory_count,
         "incompatible_feature_count": incompatible_feature_count,
         "feature_space": identity,
         "feature_space_version": version,

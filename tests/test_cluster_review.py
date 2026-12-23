@@ -315,18 +315,30 @@ def test_tgef_mixed_cameras_subset_candidates_and_revert(api, tmp_path):
     assert after_b["检测框"][0]["候选项"] == original_box_b0["候选项"]
 
     after_apply = _snapshot(db_a, db_b)
-    duplicate = api.post(
+    apply_body = {
+        "input_path": str(root),
+        "classification_model_path": str(model),
+        "cluster_id": "run-tgef:1",
+        "observation_ids": [oid_a0, oid_a1, oid_b0],
+        "species_name": "岩羊",
+        "feedback_operation_id": "cr:tgef-batch",
+    }
+    retried = api.post(APPLY, json=apply_body)
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["operation_id"] == "cr:tgef-batch"
+    assert retried.json()["count"] == 3
+    assert len(retried.json()["items"]) == 2
+    assert _snapshot(db_a, db_b) == after_apply
+
+    other_cluster = api.post(APPLY, json={**apply_body, "cluster_id": "run-tgef:2"})
+    assert other_cluster.status_code == 400
+    assert "操作号" in other_cluster.json()["detail"]
+    reused = api.post(
         APPLY,
-        json={
-            "input_path": str(root),
-            "classification_model_path": str(model),
-            "cluster_id": "run-tgef:1",
-            "observation_ids": [oid_a0, oid_a1, oid_b0],
-            "species_name": "岩羊",
-            "feedback_operation_id": "cr:tgef-batch",
-        },
+        json={**apply_body, "species_name": "赤狐"},
     )
-    assert duplicate.status_code == 400
+    assert reused.status_code == 400
+    assert "操作号" in reused.json()["detail"]
     assert _snapshot(db_a, db_b) == after_apply
 
     wrong_model = tmp_path / "other.neri.json"
@@ -341,13 +353,11 @@ def test_tgef_mixed_cameras_subset_candidates_and_revert(api, tmp_path):
     assert wrong_revert.status_code == 400
     assert _snapshot(db_a, db_b) == after_apply
 
-    reverted = api.post(
-        REVERT,
-        json={
-            "classification_model_path": str(model),
-            "feedback_operation_id": applied["operation_id"],
-        },
-    )
+    revert_body = {
+        "classification_model_path": str(model),
+        "feedback_operation_id": applied["operation_id"],
+    }
+    reverted = api.post(REVERT, json=revert_body)
     assert reverted.status_code == 200, reverted.text
     undo = reverted.json()
     assert undo["operation_id"] == "cr:tgef-batch"
@@ -358,14 +368,19 @@ def test_tgef_mixed_cameras_subset_candidates_and_revert(api, tmp_path):
     assert _snapshot(db_a, db_b) == before
     assert _batch_table_count() == 0
 
-    again = api.post(
+    again = api.post(REVERT, json=revert_body)
+    assert again.status_code == 200, again.text
+    assert again.json()["operation_id"] == "cr:tgef-batch"
+    assert again.json()["restored_count"] == 3
+    assert _snapshot(db_a, db_b) == before
+
+    reused_revert = api.post(
         REVERT,
-        json={
-            "classification_model_path": str(model),
-            "feedback_operation_id": applied["operation_id"],
-        },
+        json={**revert_body, "classification_model_path": str(wrong_model)},
     )
-    assert again.status_code == 400
+    assert reused_revert.status_code == 400
+    assert "操作号" in reused_revert.json()["detail"]
+    assert _snapshot(db_a, db_b) == before
 
     with closing(learning._connect()) as conn:
         assert conn.execute("SELECT count(*) FROM samples").fetchone()[0] == 0

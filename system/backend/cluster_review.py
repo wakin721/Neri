@@ -1,11 +1,13 @@
 """Atomic, reversible cluster labeling for rejected DINOv3 detection boxes."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cached_property
 from hashlib import sha256
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import time
@@ -15,17 +17,19 @@ from system.detection_db import get_db_path
 from system.dinov3.observation_support import (
     _UNKNOWN_SPECIES,
     _box_bbox,
-    _locate_raw_box,
+    _index_requested_boxes,
+    _locate_raw_box_index,
     _same_observation_bbox,
     parse_dinov3_observation_id,
 )
 from . import dinov3_learning as learning
 from .annotation_review import review_issue, review_snapshot
-from .cluster_recovery import ClusterRecoveryJournal
+from .cluster_recovery import ClusterRecoveryJournal, RecoveryIntentRef
 from .dino_feedback_service import _path_identity, _recompute_detection_summary
 
 
 _BATCH_TABLE = "cluster_review_batches"
+_RECEIPT_TABLE = "cluster_review_receipts"
 _MAX_ATTACHED_CAMERAS = 9
 _REJECTED_BOX_SPECIES = {"", "Unknown", "unknown", "拒识/Unknown", "拒识/unknown"}
 _INVALID_LABELS = {
@@ -42,6 +46,9 @@ _INVALID_LABELS = {
     "待核实",
     "无",
 }
+_OFFLINE_CAMERA_MESSAGE = "当前机位没有可写的本地识别记录"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -58,6 +65,21 @@ class _CameraHandle:
     connection: sqlite3.Connection
     prefix: str
     standalone: bool
+    stored_names: dict[Path, tuple[str, str]] = field(default_factory=dict, compare=False)
+
+    @cached_property
+    def confirmed_filenames(self) -> set[str]:
+        from .camera_records import _filename_key
+
+        # Only the fallback for a missing exact flag needs this. Resolve
+        # case-only renames once per camera transaction, not once per file.
+        return {
+            _filename_key(name)
+            for (name,) in self.connection.execute(
+                f"SELECT image_filename FROM {self.prefix}validation WHERE is_validated != 0"
+            )
+            if isinstance(name, str)
+        }
 
 
 @dataclass(frozen=True)
@@ -82,6 +104,21 @@ def _ensure_batch_table(conn: sqlite3.Connection) -> None:
             input_path TEXT NOT NULL,
             changes TEXT NOT NULL,
             created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {_RECEIPT_TABLE}(
+            operation_id TEXT PRIMARY KEY,
+            apply_kind TEXT,
+            apply_fingerprint TEXT,
+            apply_result TEXT,
+            reverted INTEGER NOT NULL DEFAULT 0,
+            revert_fingerprint TEXT,
+            revert_result TEXT,
+            cleanup_token TEXT,
+            updated_at TEXT NOT NULL
         )
         """
     )
@@ -156,6 +193,177 @@ def _normalize_label(raw: Any) -> str:
     if label in _UNKNOWN_SPECIES or label.casefold() in _INVALID_LABELS:
         raise ValueError("请输入明确的物种名称，或使用“空”标记空框")
     return label
+
+
+def _request_fingerprint(action: str, **fields: Any) -> str:
+    payload = {"action": action, **fields}
+    try:
+        canonical = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("请求参数格式无效，请刷新") from exc
+    return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _apply_request_fingerprint(
+    *,
+    kind: str,
+    cluster_id: str | None,
+    operation_id: str,
+    input_path: str,
+    model_path: str,
+    observation_ids: list[str],
+    previous_boxes: Mapping[str, list[Any]],
+    label: str,
+) -> str:
+    return _request_fingerprint(
+        kind,
+        cluster_id=cluster_id,
+        operation_id=operation_id,
+        input_path=_path_identity(input_path),
+        model_path=_path_identity(model_path) if model_path else "",
+        observation_ids=observation_ids,
+        previous_boxes=[
+            [identifier, previous_boxes[identifier]]
+            for identifier in sorted(previous_boxes)
+        ],
+        species_name=label,
+    )
+
+
+def _revert_request_fingerprint(
+    operation_id: str,
+    model_request: Any,
+) -> str:
+    model_text = str(model_request or "").strip()
+    return _request_fingerprint(
+        "revert",
+        operation_id=operation_id,
+        model_path=_path_identity(model_text) if model_text else "",
+    )
+
+
+def _receipt_row(
+    conn: sqlite3.Connection,
+    operation_id: str,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        f"SELECT operation_id, apply_kind, apply_fingerprint, apply_result, "
+        f"reverted, revert_fingerprint, revert_result "
+        f"FROM {_RECEIPT_TABLE} WHERE operation_id = ?",
+        (operation_id,),
+    ).fetchone()
+
+
+def _encode_receipt_result(result: Mapping[str, Any]) -> str:
+    # Store the acknowledgement, not a second copy of every detection and
+    # candidate. A retry must not put stale boxes back into the client cache.
+    return json.dumps(
+        {key: value for key, value in result.items() if key != "items"},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _decode_receipt_result(raw: Any) -> dict[str, Any]:
+    try:
+        result = json.loads(str(raw))
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("批量标注回执损坏") from exc
+    if not isinstance(result, dict) or not isinstance(result.get("paths"), list):
+        raise ValueError("批量标注回执损坏")
+    grouped: dict[Path, list[Path]] = {}
+    for value in result["paths"]:
+        if not isinstance(value, str):
+            raise ValueError("批量标注回执损坏")
+        path = Path(value)
+        grouped.setdefault(path.parent, []).append(path)
+    current: dict[str, Any] = {}
+    for directory, paths in grouped.items():
+        try:
+            uri = _camera_db(directory).as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                handle = _CameraHandle(db, "", True)
+                for path in paths:
+                    detection, validated = _read_detection_row(handle, path)
+                    data = json.loads(detection)
+                    if isinstance(data, dict):
+                        current[str(path)] = _saved_items([(path, data, validated)])[0]
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            # The batch was already committed. An offline camera must not
+            # turn a successful operation into an error on retry.
+            logger.warning("Cannot reload reviewed items from %s: %s", directory, exc)
+    result["items"] = [current[path] for path in result["paths"] if path in current]
+    return result
+
+
+def _store_apply_receipt(
+    conn: sqlite3.Connection,
+    operation_id: str,
+    *,
+    kind: str,
+    fingerprint: str,
+    result: Mapping[str, Any],
+) -> None:
+    existing = _receipt_row(conn, operation_id)
+    if (
+        existing is not None
+        and existing["apply_fingerprint"]
+        and existing["apply_fingerprint"] != fingerprint
+    ):
+        raise ValueError("该批次操作号已使用，请勿用于其他请求")
+    if (
+        existing is not None
+        and existing["apply_fingerprint"] == fingerprint
+        and existing["apply_result"]
+    ):
+        return
+    payload = _encode_receipt_result(result)
+    now = datetime.now(timezone.utc).isoformat()
+    if existing is None:
+        conn.execute(
+            f"INSERT INTO {_RECEIPT_TABLE}("
+            "operation_id, apply_kind, apply_fingerprint, apply_result, "
+            "reverted, revert_fingerprint, revert_result, updated_at"
+            ") VALUES(?,?,?,?,0,?,?,?)",
+            (operation_id, kind, fingerprint, payload, None, None, now),
+        )
+    else:
+        conn.execute(
+            f"UPDATE {_RECEIPT_TABLE} SET apply_kind=?, apply_fingerprint=?, "
+            "apply_result=?, updated_at=? WHERE operation_id=?",
+            (kind, fingerprint, payload, now, operation_id),
+        )
+
+
+def _store_revert_receipt(
+    conn: sqlite3.Connection,
+    operation_id: str,
+    *,
+    fingerprint: str,
+    result: Mapping[str, Any],
+) -> None:
+    payload = _encode_receipt_result(result)
+    now = datetime.now(timezone.utc).isoformat()
+    existing = _receipt_row(conn, operation_id)
+    if existing is None:
+        conn.execute(
+            f"INSERT INTO {_RECEIPT_TABLE}("
+            "operation_id, apply_kind, apply_fingerprint, apply_result, "
+            "reverted, revert_fingerprint, revert_result, updated_at"
+            ") VALUES(?,?,?,?,1,?,?,?)",
+            (operation_id, None, None, None, fingerprint, payload, now),
+        )
+    else:
+        conn.execute(
+            f"UPDATE {_RECEIPT_TABLE} SET reverted=1, revert_fingerprint=?, "
+            "revert_result=?, updated_at=? WHERE operation_id=?",
+            (fingerprint, payload, now, operation_id),
+        )
 
 
 def _model_fingerprints(payload: Mapping[str, Any]) -> set[str]:
@@ -366,6 +574,8 @@ def _is_whole_image_manual(data: Mapping[str, Any]) -> bool:
 
 
 def _read_detection_row(handle: _CameraHandle, path: Path) -> tuple[str, int | None]:
+    from .camera_records import _case_insensitive_paths, _filename_key, _install_filename_key
+
     if not path.is_file() or path.is_symlink():
         raise ValueError(f"文件不存在或已改变：{path}")
     row = handle.connection.execute(
@@ -377,8 +587,24 @@ def _read_detection_row(handle: _CameraHandle, path: Path) -> tuple[str, int | N
         (path.stem, path.name),
     ).fetchone()
     if row is None:
-        raise ValueError("检测结果已变更，请刷新")
+        if not _case_insensitive_paths():
+            raise ValueError("检测结果已变更，请刷新")
+        # A camera database may predate a case-only rename. Resolve its
+        # original keys once and use them for the guarded update/rollback.
+        _install_filename_key(handle.connection)
+        matches = handle.connection.execute(
+            f"SELECT base_name, image_filename, detection_json FROM {handle.prefix}detections "
+            "WHERE neri_filename_key(base_name)=? AND neri_filename_key(image_filename)=? LIMIT 2",
+            (_filename_key(path.stem), _filename_key(path.name)),
+        ).fetchall()
+        if len(matches) != 1:
+            raise ValueError("检测结果已变更，请刷新")
+        base_name, filename, raw = matches[0]
+        handle.stored_names[path] = (base_name, filename)
+        row = (raw, None)
     raw, validated = row[0], row[1]
+    if validated is None and _case_insensitive_paths() and _filename_key(path.name) in handle.confirmed_filenames:
+        validated = 1
     if not isinstance(raw, str):
         raise ValueError("检测结果格式无效")
     return raw, None if validated is None else int(bool(validated))
@@ -395,7 +621,8 @@ def _replace_detection(
         f"SET detection_json = ?, updated_at = ? "
         f"WHERE base_name = ? AND image_filename = ?"
     )
-    parameters: list[Any] = [raw, int(time.time()), path.stem, path.name]
+    stored = handle.stored_names.get(path, (path.stem, path.name))
+    parameters: list[Any] = [raw, int(time.time()), *stored]
     if expected_raw is not None:
         sql += " AND detection_json = ?"
         parameters.append(expected_raw)
@@ -594,6 +821,141 @@ def _parse_recovery_changes(
     return entries
 
 
+def _unavailable_recovery_directories(
+    directories: list[Path],
+) -> list[Path]:
+    unavailable: list[Path] = []
+    for directory in sorted(
+        {directory.expanduser().resolve() for directory in directories}
+    ):
+        try:
+            if not directory.is_dir():
+                raise OSError("机位目录不可用")
+            db_path = _camera_db(directory)
+            with closing(
+                sqlite3.connect(
+                    db_path.as_uri() + "?mode=rw",
+                    uri=True,
+                    timeout=0.5,
+                )
+            ) as db:
+                db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except (ValueError, OSError, sqlite3.Error):
+            unavailable.append(directory)
+    return unavailable
+
+
+def _offline_warning(
+    operation_id: str,
+    directories: list[Path],
+) -> str:
+    names = "、".join(str(directory) for directory in directories[:3])
+    if len(directories) > 3:
+        names += f" 等 {len(directories)} 个机位"
+    return f"上次批量标注 {operation_id} 的机位暂不可用，已保留待恢复记录：{names}"
+
+
+def _recovery_result(
+    operation_id: str,
+    entries: list[dict[str, Any]],
+    *,
+    count_key: str,
+) -> dict[str, Any]:
+    return {
+        "operation_id": operation_id,
+        "paths": [str(entry["path"]) for entry in entries],
+        count_key: sum(entry["box_count"] for entry in entries),
+        "affected_species": [],
+    }
+
+
+def _store_recovered_apply_receipt(
+    conn: sqlite3.Connection,
+    operation_id: str,
+    payload: Mapping[str, Any],
+    entries: list[dict[str, Any]],
+) -> None:
+    fingerprint = payload.get("request_fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint:
+        return
+    existing = _receipt_row(conn, operation_id)
+    if (
+        existing is not None
+        and existing["apply_fingerprint"] == fingerprint
+        and existing["apply_result"]
+    ):
+        return
+    kind = str(payload.get("request_kind") or "recovery")
+    result = _recovery_result(
+        operation_id,
+        entries,
+        count_key="count",
+    )
+    _store_apply_receipt(
+        conn,
+        operation_id,
+        kind=kind,
+        fingerprint=fingerprint,
+        result=result,
+    )
+
+
+def _store_recovered_revert_receipt(
+    conn: sqlite3.Connection,
+    operation_id: str,
+    payload: Mapping[str, Any],
+    entries: list[dict[str, Any]],
+) -> None:
+    fingerprint = payload.get("request_fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint:
+        return
+    existing = _receipt_row(conn, operation_id)
+    if (
+        existing is not None
+        and existing["revert_fingerprint"] == fingerprint
+        and existing["revert_result"]
+    ):
+        return
+    result = _recovery_result(
+        operation_id,
+        entries,
+        count_key="restored_count",
+    )
+    _store_revert_receipt(
+        conn,
+        operation_id,
+        fingerprint=fingerprint,
+        result=result,
+    )
+
+
+def _cleanup_intent(journal: ClusterRecoveryJournal, ref: RecoveryIntentRef) -> None:
+    try:
+        journal.delete(ref)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not clean committed review intent %s: %s", ref.operation_id, exc)
+        # Commit has returned, so this particular intent must only be
+        # removed, never replayed over a later edit. The journal itself
+        # might be locked; record the token in the separate receipt DB.
+        try:
+            with learning._write_lock(durable=True) as conn:
+                conn.execute(
+                    f"UPDATE {_RECEIPT_TABLE} SET cleanup_token=? WHERE operation_id=?",
+                    (ref.token, ref.operation_id),
+                )
+        except Exception:  # noqa: BLE001
+            logger.exception("Cannot record pending cleanup for %s", ref.operation_id)
+
+
+def _cleanup_recovered_intents(
+    journal: ClusterRecoveryJournal,
+    recovered: list[dict[str, Any]],
+) -> None:
+    for item in recovered:
+        if item.get("token"):
+            _cleanup_intent(journal, RecoveryIntentRef(item["operation_id"], item["token"]))
+
+
 def _current_file_stamp(path: Path) -> tuple[int, int] | None:
     if path.is_symlink() or not path.is_file():
         return None
@@ -732,6 +1094,12 @@ def _recover_apply_intent(
                     f"DELETE FROM {_BATCH_TABLE} WHERE operation_id = ?",
                     (operation_id,),
                 )
+            # The main DB might have committed before the attached cameras.
+            # A compensated operation must not keep a success receipt.
+            conn.execute(
+                f"DELETE FROM {_RECEIPT_TABLE} WHERE operation_id=? AND reverted=0",
+                (operation_id,),
+            )
             return _conflict_warning(
                 operation_id,
                 "遇到其他修改，已保留并撤回可恢复项",
@@ -786,6 +1154,7 @@ def _recover_apply_intent(
                 ),
             ),
         )
+    _store_recovered_apply_receipt(conn, operation_id, payload, entries)
     return ""
 
 
@@ -886,6 +1255,11 @@ def _recover_revert_intent(
             "批量撤销恢复失败",
         )
     if retained_changes:
+        conn.execute(
+            f"UPDATE {_RECEIPT_TABLE} SET reverted=0, revert_fingerprint=NULL, "
+            "revert_result=NULL WHERE operation_id=?",
+            (operation_id,),
+        )
         if batch_row is None:
             conn.execute(
                 f"INSERT INTO {_BATCH_TABLE}("
@@ -916,6 +1290,7 @@ def _recover_revert_intent(
             f"DELETE FROM {_BATCH_TABLE} WHERE operation_id = ?",
             (operation_id,),
         )
+        _store_recovered_revert_receipt(conn, operation_id, payload, entries)
     if conflicts:
         return _conflict_warning(
             operation_id,
@@ -928,20 +1303,127 @@ def _recover_revert_intent(
 def _recover_pending_locked(
     conn: sqlite3.Connection,
     journal: ClusterRecoveryJournal,
-) -> list[dict[str, Any]]:
-    recovered = []
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    recovered: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
     for intent in journal.pending():
         operation_id = intent["operation_id"]
         kind = intent["kind"]
         payload = intent["payload"]
-        if kind == "apply":
-            warning = _recover_apply_intent(conn, operation_id, payload)
-        elif kind == "revert":
-            warning = _recover_revert_intent(conn, operation_id, payload)
-        else:
+        if conn.execute(
+            f"SELECT 1 FROM {_RECEIPT_TABLE} WHERE operation_id=? AND cleanup_token=?",
+            (operation_id, intent["token"]),
+        ).fetchone():
+            recovered.append({**intent, "warning": ""})
+            continue
+        if kind not in {"apply", "revert"}:
             raise ValueError("批量标注恢复记录损坏")
+        entries = _parse_recovery_changes(
+            payload,
+            state_key="new" if kind == "apply" else "applied",
+        )
+        directories = sorted(
+            {entry["directory"] for entry in entries}
+        )
+        unavailable = _unavailable_recovery_directories(directories)
+        if unavailable:
+            warning = _offline_warning(operation_id, unavailable)
+            logger.warning("%s", warning)
+            deferred.append(
+                {
+                    **intent,
+                    "warning": warning,
+                    "directories": directories,
+                    "unavailable": unavailable,
+                }
+            )
+            continue
+        conn.execute("SAVEPOINT cluster_review_recovery_intent")
+        try:
+            if kind == "apply":
+                warning = _recover_apply_intent(conn, operation_id, payload)
+            else:
+                warning = _recover_revert_intent(conn, operation_id, payload)
+        except (OSError, sqlite3.Error) as exc:
+            conn.execute("ROLLBACK TO cluster_review_recovery_intent")
+            conn.execute("RELEASE cluster_review_recovery_intent")
+            warning = (
+                f"上次批量标注 {operation_id} 的机位暂不可用，"
+                f"已保留待恢复记录：{exc}"
+            )
+            logger.warning("%s", warning)
+            deferred.append(
+                {
+                    **intent,
+                    "warning": warning,
+                    "directories": directories,
+                    "unavailable": directories,
+                }
+            )
+            continue
+        except ValueError as exc:
+            conn.execute("ROLLBACK TO cluster_review_recovery_intent")
+            conn.execute("RELEASE cluster_review_recovery_intent")
+            if str(exc) != _OFFLINE_CAMERA_MESSAGE:
+                raise
+            warning = _offline_warning(operation_id, directories)
+            logger.warning("%s", warning)
+            deferred.append(
+                {
+                    **intent,
+                    "warning": warning,
+                    "directories": directories,
+                    "unavailable": directories,
+                }
+            )
+            continue
+        except BaseException:
+            conn.execute("ROLLBACK TO cluster_review_recovery_intent")
+            conn.execute("RELEASE cluster_review_recovery_intent")
+            raise
+        else:
+            conn.execute("RELEASE cluster_review_recovery_intent")
         recovered.append({**intent, "warning": warning})
-    return recovered
+    return recovered, deferred
+
+
+def _recover_before_mutation(
+    conn: sqlite3.Connection,
+    journal: ClusterRecoveryJournal,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    recovered, deferred = _recover_pending_locked(conn, journal)
+    if recovered:
+        conn.commit()
+        _cleanup_recovered_intents(journal, recovered)
+        warnings = [item["warning"] for item in recovered if item["warning"]]
+        if warnings:
+            raise ValueError("；".join(warnings))
+        conn.execute("BEGIN IMMEDIATE")
+    return recovered, deferred
+
+
+def _raise_if_deferred_blocks(
+    deferred: list[dict[str, Any]],
+    operation_id: str,
+    directories: list[Path],
+) -> None:
+    if not deferred:
+        return
+    targets = {directory.expanduser().resolve() for directory in set(directories)}
+    for item in deferred:
+        if item["operation_id"] == operation_id:
+            raise ValueError(
+                f"上次批量标注 {operation_id} 尚未恢复，请等待机位恢复后重试"
+            )
+        overlap = targets.intersection(item["directories"])
+        if overlap:
+            names = "、".join(str(path) for path in sorted(overlap)[:3])
+            if len(overlap) > 3:
+                names += f" 等 {len(overlap)} 个机位"
+            raise ValueError(
+                f"上次批量标注 {item['operation_id']} 尚未恢复，"
+                f"当前机位暂不可写入：{names}"
+            )
 
 
 def recover_pending_reviews() -> dict[str, Any]:
@@ -951,11 +1433,9 @@ def recover_pending_reviews() -> dict[str, Any]:
     journal = _recovery_journal()
     with learning._write_lock(durable=True) as conn:
         _ensure_batch_table(conn)
-        recovered = _recover_pending_locked(conn, journal)
-        conn.commit()
-        for item in recovered:
-            journal.delete(item["operation_id"])
-    return {
+        recovered, deferred = _recover_pending_locked(conn, journal)
+    _cleanup_recovered_intents(journal, recovered)
+    result: dict[str, Any] = {
         "recovered": [
             {
                 "operation_id": item["operation_id"],
@@ -965,6 +1445,19 @@ def recover_pending_reviews() -> dict[str, Any]:
             for item in recovered
         ]
     }
+    if deferred:
+        result["deferred"] = [
+            {
+                "operation_id": item["operation_id"],
+                "kind": item["kind"],
+                "warning": item["warning"],
+                "unavailable_directories": [
+                    str(directory) for directory in item["unavailable"]
+                ],
+            }
+            for item in deferred
+        ]
+    return result
 
 
 def apply_cluster_review(request: Any) -> dict[str, Any]:
@@ -985,20 +1478,17 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
 
     operation_id = _operation_id(getattr(request, "feedback_operation_id", None))
     label = _normalize_label(getattr(request, "species_name", None))
-    root = Path(str(getattr(request, "input_path", "") or "")).expanduser().resolve()
-    if not root.exists():
-        raise ValueError(f"输入路径不存在: {root}")
+    root_text = str(getattr(request, "input_path", "") or "").strip()
     model_path = str(
         getattr(request, "classification_model_path", None) or ""
     ).strip()
-    model = _load_model(model_path) if model_path else None
 
     raw_ids = list(getattr(request, "observation_ids", None) or [])
     if not raw_ids:
         raise ValueError("请选择要标注的检测框")
     raw_previous = getattr(request, "previous_boxes", None)
     if raw_previous is None:
-        previous_boxes: Mapping[str, Any] = {}
+        previous_boxes: dict[str, list[Any]] = {}
     elif isinstance(raw_previous, Mapping):
         previous_boxes = {}
         for key, value in raw_previous.items():
@@ -1013,8 +1503,6 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
     else:
         raise ValueError("previous_boxes 格式无效，请刷新")
     seen_ids: set[str] = set()
-    seen_locations: set[tuple[str, int, tuple[float, ...] | None]] = set()
-    targets_by_file: dict[Path, list[tuple[str, tuple[Path, int, list[float]]]]] = {}
     ordered_ids: list[str] = []
     for raw_id in raw_ids:
         identifier = str(raw_id or "").strip()
@@ -1024,46 +1512,90 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
             raise ValueError("检测框列表包含重复项，请刷新后重试")
         seen_ids.add(identifier)
         ordered_ids.append(identifier)
-        try:
-            decoded = parse_dinov3_observation_id(identifier)
-        except KeyError as exc:
-            raise ValueError("检测框标识无效，请刷新后重试") from exc
-        path, box_index, bbox = decoded
-        if root.is_file():
-            if _path_identity(path) != _path_identity(root):
-                raise ValueError("检测目标不在当前文件")
-        elif root.is_dir():
-            if not path.is_relative_to(root):
-                raise ValueError("检测目标已移出当前目录")
-        else:
-            raise ValueError("输入路径无效")
-        if not path.is_file() or path.is_symlink():
-            raise ValueError(f"检测目标文件不存在: {path}")
-        bbox_key = tuple(round(float(value), 2) for value in bbox) if len(bbox) == 4 else None
-        location = (_path_identity(path), box_index, bbox_key)
-        if location in seen_locations:
-            raise ValueError("检测框列表包含重复框，请刷新后重试")
-        seen_locations.add(location)
-        targets_by_file.setdefault(path, []).append((identifier, decoded))
+
+    kind = "cluster_review" if cluster_id is not None else "similar_review"
+    request_fingerprint = _apply_request_fingerprint(
+        kind=kind,
+        cluster_id=cluster_id,
+        operation_id=operation_id,
+        input_path=root_text,
+        model_path=model_path,
+        observation_ids=ordered_ids,
+        previous_boxes=previous_boxes,
+        label=label,
+    )
 
     journal = _recovery_journal()
+    intent_ref: RecoveryIntentRef | None = None
     with learning._write_lock(durable=True) as conn:
         _ensure_batch_table(conn)
-        recovered = _recover_pending_locked(conn, journal)
-        if recovered:
-            conn.commit()
-            for item in recovered:
-                journal.delete(item["operation_id"])
-            warnings = [item["warning"] for item in recovered if item["warning"]]
-            if warnings:
-                raise ValueError("；".join(warnings))
-            conn.execute("BEGIN IMMEDIATE")
+        _recovered, deferred = _recover_before_mutation(conn, journal)
+        _raise_if_deferred_blocks(deferred, operation_id, [])
+        receipt = _receipt_row(conn, operation_id)
+        if receipt is not None:
+            if receipt["apply_fingerprint"] == request_fingerprint:
+                if receipt["reverted"]:
+                    raise ValueError("该批次操作已撤销，请刷新")
+                if not receipt["apply_result"]:
+                    raise ValueError("批量标注回执损坏")
+                return _decode_receipt_result(receipt["apply_result"])
+            raise ValueError("该批次操作号已使用，请勿用于其他请求")
         if _duplicate_operation(conn, operation_id):
             raise ValueError("该批次操作号已使用，请勿重复提交")
 
+        decoded_targets: list[
+            tuple[str, tuple[Path, int, list[float]]]
+        ] = []
+        resolved_paths: dict[str, Path] = {}
+        for identifier in ordered_ids:
+            try:
+                decoded = parse_dinov3_observation_id(identifier, resolved_paths=resolved_paths)
+            except KeyError as exc:
+                raise ValueError("检测框标识无效，请刷新后重试") from exc
+            decoded_targets.append((identifier, decoded))
+        _raise_if_deferred_blocks(
+            deferred,
+            operation_id,
+            [decoded[0].parent for _identifier, decoded in decoded_targets],
+        )
+
+        root = Path(root_text).expanduser().resolve()
+        if not root.exists():
+            raise ValueError(f"输入路径不存在: {root}")
+        seen_locations: set[tuple[str, int, tuple[float, ...] | None]] = set()
+        targets_by_file: dict[Path, list[tuple[str, tuple[Path, int, list[float]]]]] = {}
+        identities: dict[Path, str] = {}
+        single_input = root.is_file()
+        if not single_input and not root.is_dir():
+            raise ValueError("输入路径无效")
+        for identifier, decoded in decoded_targets:
+            path, box_index, bbox = decoded
+            if path not in identities:
+                identities[path] = _path_identity(path)
+                if single_input:
+                    if identities[path] != _path_identity(root):
+                        raise ValueError("检测目标不在当前文件")
+                elif not path.is_relative_to(root):
+                    raise ValueError("检测目标已移出当前目录")
+                if not path.is_file() or path.is_symlink():
+                    raise ValueError(f"检测目标文件不存在: {path}")
+            bbox_key = tuple(round(float(value), 2) for value in bbox) if len(bbox) == 4 else None
+            location = (identities[path], box_index, bbox_key)
+            if location in seen_locations:
+                raise ValueError("检测框列表包含重复框，请刷新后重试")
+            seen_locations.add(location)
+            targets_by_file.setdefault(path, []).append((identifier, decoded))
+
+        model = _load_model(model_path) if model_path else None
+        from .camera_records import insert_review_copy, prepare_review_rows
+
+        copies = prepare_review_rows(targets_by_file)
         directories = [path.parent for path in targets_by_file]
         history = review_snapshot()
         with _open_camera_handles(conn, directories) as (handles, attached):
+            for path, raw in copies.items():
+                handle = handles[path.parent]
+                insert_review_copy(handle.connection, handle.prefix, path, raw)
             mutations: list[_Mutation] = []
             notifications: list[tuple[Path, Mapping[str, Any], int | None]] = []
             seen_model_fingerprints: set[str] = set()
@@ -1113,17 +1645,15 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
 
                 targeted_indexes: set[int] = set()
                 selected_for_file: list[tuple[str, dict[str, Any]]] = []
+                positions = _index_requested_boxes(boxes, {identifier for identifier, _ in targets})
                 for identifier, decoded in targets:
                     try:
-                        box = _locate_raw_box(boxes, identifier, decoded)
+                        index = _locate_raw_box_index(boxes, identifier, decoded, positions)
                     except (KeyError, ValueError) as exc:
                         raise ValueError("检测框不存在或已过期，请刷新") from exc
-                    index = next(
-                        (position for position, candidate in enumerate(boxes) if candidate is box),
-                        -1,
-                    )
-                    if index < 0 or index in targeted_indexes:
+                    if index in targeted_indexes:
                         raise ValueError("检测框列表包含重复或无效目标，请刷新")
+                    box = boxes[index]
                     targeted_indexes.add(index)
                     _, _decoded_index, decoded_bbox = decoded
                     current_bbox = _box_bbox(box)
@@ -1217,7 +1747,7 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
                 sorted(seen_model_fingerprints)[0] if seen_model_fingerprints else ""
             )
             created_at = datetime.now(timezone.utc).isoformat()
-            journal.put(
+            intent_token = journal.put(
                 operation_id,
                 "apply",
                 {
@@ -1225,6 +1755,8 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
                     "model_fingerprint": model_fingerprint,
                     "input_path": str(root),
                     "created_at": created_at,
+                    "request_kind": kind,
+                    "request_fingerprint": request_fingerprint,
                     "changes": [
                         {
                             **change,
@@ -1235,6 +1767,9 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
                     ],
                 },
             )
+            if not intent_token:
+                intent_token = journal.last_token(operation_id)
+            intent_ref = RecoveryIntentRef(operation_id, intent_token)
             for mutation in mutations:
                 _replace_detection(
                     handles[mutation.directory],
@@ -1270,7 +1805,15 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
                 "items": _saved_items(notifications),
                 "affected_species": [],
             }
-    journal.delete(operation_id)
+            _store_apply_receipt(
+                conn,
+                operation_id,
+                kind=kind,
+                fingerprint=request_fingerprint,
+                result=result,
+            )
+    if intent_ref:
+        _cleanup_intent(journal, intent_ref)
     return result
 
 
@@ -1322,21 +1865,33 @@ def revert_cluster_review(request: Any) -> dict[str, Any]:
     if not operation_id.startswith("cr:"):
         raise ValueError("无效的簇标注操作号")
 
+    revert_fingerprint = _revert_request_fingerprint(operation_id, model_request)
     journal = _recovery_journal()
+    intent_ref: RecoveryIntentRef | None = None
     with learning._write_lock(durable=True) as conn:
         _ensure_batch_table(conn)
-        recovered = _recover_pending_locked(conn, journal)
-        if recovered:
-            conn.commit()
-            for item in recovered:
-                journal.delete(item["operation_id"])
-            warnings = [item["warning"] for item in recovered if item["warning"]]
-            if warnings:
-                raise ValueError("；".join(warnings))
-            for item in recovered:
-                if item["operation_id"] == operation_id and item["kind"] == "revert":
-                    return _revert_result_from_payload(operation_id, item["payload"])
-            conn.execute("BEGIN IMMEDIATE")
+        recovered, deferred = _recover_before_mutation(conn, journal)
+        _raise_if_deferred_blocks(deferred, operation_id, [])
+        receipt = _receipt_row(conn, operation_id)
+        if receipt is not None and receipt["revert_fingerprint"]:
+            if receipt["revert_fingerprint"] == revert_fingerprint:
+                if not receipt["revert_result"]:
+                    raise ValueError("批量标注回执损坏")
+                return _decode_receipt_result(receipt["revert_result"])
+            raise ValueError("该批次操作号已使用，请勿用于其他请求")
+        for item in recovered:
+            if item["operation_id"] == operation_id and item["kind"] == "revert":
+                legacy_result = _revert_result_from_payload(
+                    operation_id,
+                    item["payload"],
+                )
+                _store_revert_receipt(
+                    conn,
+                    operation_id,
+                    fingerprint=revert_fingerprint,
+                    result=legacy_result,
+                )
+                return legacy_result
         row = conn.execute(
             f"SELECT model, model_fingerprint, input_path, changes, created_at "
             f"FROM {_BATCH_TABLE} WHERE operation_id = ?",
@@ -1394,6 +1949,7 @@ def revert_cluster_review(request: Any) -> dict[str, Any]:
             entries.append((path, directory, original_raw, revision, box_count))
 
         directories = [entry[1] for entry in entries]
+        _raise_if_deferred_blocks(deferred, operation_id, directories)
         with _open_camera_handles(conn, directories) as (handles, attached):
             mutations: list[_Mutation] = []
             notifications: list[tuple[Path, Mapping[str, Any], int | None]] = []
@@ -1442,7 +1998,7 @@ def revert_cluster_review(request: Any) -> dict[str, Any]:
                     }
                 )
 
-            journal.put(
+            intent_token = journal.put(
                 operation_id,
                 "revert",
                 {
@@ -1450,9 +2006,13 @@ def revert_cluster_review(request: Any) -> dict[str, Any]:
                     "model_fingerprint": stored_model_fingerprint,
                     "input_path": stored_input_path,
                     "created_at": stored_created_at,
+                    "request_fingerprint": revert_fingerprint,
                     "changes": revert_changes,
                 },
             )
+            if not intent_token:
+                intent_token = journal.last_token(operation_id)
+            intent_ref = RecoveryIntentRef(operation_id, intent_token)
             for mutation in mutations:
                 _replace_detection(
                     handles[mutation.directory],
@@ -1484,5 +2044,12 @@ def revert_cluster_review(request: Any) -> dict[str, Any]:
                 "restored_count": sum(entry[4] for entry in entries),
                 "affected_species": [],
             }
-    journal.delete(operation_id)
+            _store_revert_receipt(
+                conn,
+                operation_id,
+                fingerprint=revert_fingerprint,
+                result=result,
+            )
+    if intent_ref:
+        _cleanup_intent(journal, intent_ref)
     return result

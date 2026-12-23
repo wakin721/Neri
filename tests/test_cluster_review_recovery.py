@@ -7,6 +7,8 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -156,6 +158,14 @@ def _delete_batch(operation_id: str) -> None:
         )
 
 
+def _delete_receipt(operation_id: str) -> None:
+    with closing(learning._connect()) as conn, conn:
+        conn.execute(
+            "DELETE FROM cluster_review_receipts WHERE operation_id=?",
+            (operation_id,),
+        )
+
+
 def _pending():
     journal = ClusterRecoveryJournal(
         learning._state_root() / "cluster_review_recovery.sqlite3"
@@ -265,6 +275,89 @@ def _put_revert_journal(
     )
 
 
+def test_review_writes_back_to_existing_camera_name_despite_case_difference(tmp_path, monkeypatch):
+    from system.backend import camera_records
+
+    monkeypatch.setattr(camera_records, "_case_insensitive_paths", lambda: True)
+    monkeypatch.setattr(camera_records, "_filename_key", str.lower)
+    root = tmp_path / "gallery"
+    cameras, ids = _make_dataset(root, [1])
+    database, photo = cameras[0]
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE detections SET base_name='PHOTO', image_filename='PHOTO.JPG'")
+    original = _snapshot(cameras)
+    request = _request(root, ids, "cr:legacy-case")
+    result = review.apply_similar_review(request)
+    assert result["count"] == 1 and len(result["paths"]) == 1
+    assert _species(cameras) == ["岩羊"]
+    assert review.revert_cluster_review(request)["restored_count"] == 1
+    assert _snapshot(cameras) == original
+    with closing(sqlite3.connect(database)) as db, db:
+        assert db.execute("SELECT image_filename FROM detections").fetchall() == [("PHOTO.JPG",)]
+        db.execute("INSERT OR REPLACE INTO validation VALUES (?, 1)", (photo.name,))
+    with pytest.raises(ValueError, match="校验"):
+        review.apply_similar_review(_request(root, ids, "cr:protected-case"))
+    assert _snapshot(cameras) == original
+
+
+def test_case_variant_validation_blocks_a_stale_submit_and_undo(tmp_path, monkeypatch):
+    from system.backend import camera_records
+
+    monkeypatch.setattr(camera_records, "_case_insensitive_paths", lambda: True)
+    monkeypatch.setattr(camera_records, "_filename_key", str.lower)
+    root = tmp_path / "gallery"
+    cameras, ids = _make_dataset(root, [1])
+    database, _ = cameras[0]
+
+    def mark(enabled):
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM validation")
+            if enabled:
+                db.execute("INSERT INTO validation VALUES('PHOTO.JPG', 1)")
+
+    request = _request(root, ids, "cr:case-validation")
+    mark(True)
+    with pytest.raises(ValueError, match="校验"):
+        review.apply_similar_review(request)
+    assert _species(cameras) == ["Unknown"]
+    mark(False)
+    review.apply_similar_review(request)
+    mark(True)
+    with pytest.raises(ValueError, match="已有新的标注"):
+        review.revert_cluster_review(request)
+    assert _species(cameras) == ["岩羊"]
+
+
+def test_many_targets_share_one_lookup_and_one_media_path(tmp_path, monkeypatch):
+    from system.dinov3 import observation_support
+
+    root = tmp_path / "gallery"
+    cameras, ids = _make_dataset(root, [200])
+    path = cameras[0][1]
+    selected = list(reversed(ids[-100:]))
+    original = _snapshot(cameras)
+    resolve = Path.resolve
+    media_resolutions = []
+
+    def count_resolves(self, *args, **kwargs):
+        if self == path:
+            media_resolutions.append(self)
+        return resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", count_resolves)
+    with patch.object(
+        observation_support, "_box_observation_ids", wraps=observation_support._box_observation_ids
+    ) as lookups:
+        result = review.apply_similar_review(_request(root, selected, "cr:large-clip"))
+    assert result["count"] == len(selected)
+    assert lookups.call_count <= len(ids) + len(selected)
+    assert len(media_resolutions) < 20
+    raw = json.loads(_snapshot(cameras)[cameras[0][0]])
+    assert [box["物种"] for box in raw["检测框"]] == ["Unknown"] * 100 + ["岩羊"] * 100
+    assert review.revert_cluster_review("cr:large-clip")["restored_count"] == 100
+    assert _snapshot(cameras) == original
+
+
 def test_64_boxes_across_11_cameras_commit_and_revert(tmp_path):
     root = tmp_path / "gallery"
     cameras, observation_ids = _make_dataset(
@@ -334,6 +427,7 @@ def test_similar_selection_validation_receives_request_order_before_mutation(
 def test_main_database_pre_commit_failure_recovers_after_restart(tmp_path):
     root = tmp_path / "gallery"
     cameras, observation_ids = _make_dataset(root, [1] * 10)
+    request = _request(root, observation_ids, "cr:pre-main-failure")
 
     with patch.object(
         review,
@@ -341,9 +435,7 @@ def test_main_database_pre_commit_failure_recovers_after_restart(tmp_path):
         side_effect=RuntimeError("injected before main commit"),
     ):
         with pytest.raises(RuntimeError, match="injected before main commit"):
-            review.apply_similar_review(
-                _request(root, observation_ids, "cr:pre-main-failure")
-            )
+            review.apply_similar_review(request)
 
     assert _species(cameras) == ["岩羊"] * 10
     assert _batch_count() == 0
@@ -361,6 +453,10 @@ def test_main_database_pre_commit_failure_recovers_after_restart(tmp_path):
     assert _species(cameras) == ["岩羊"] * 10
     assert _batch_count() == 1
     assert _pending() == []
+    retried = review.apply_similar_review(request)
+    assert retried["operation_id"] == "cr:pre-main-failure"
+    assert retried["count"] == 10
+    assert _species(cameras) == ["岩羊"] * 10
     assert review.revert_cluster_review("cr:pre-main-failure")["restored_count"] == 10
     assert _species(cameras) == ["Unknown"] * 10
 
@@ -684,6 +780,8 @@ def test_apply_recovery_with_main_marker_aborts_and_clears_batch_on_conflict(
     assert _species(cameras) == ["赤狐", "Unknown"]
     assert _batch_count() == 0
     assert _pending() == []
+    with closing(learning._connect()) as conn:
+        assert review._receipt_row(conn, "cr:apply-main-conflict") is None
 
 
 def test_partial_revert_failure_preserves_third_party_edit(tmp_path):
@@ -816,3 +914,427 @@ def test_revert_recovery_retains_changed_file_with_usable_revision(tmp_path):
     assert reverted["restored_count"] == 1
     assert _species(cameras) == ["Unknown", "Unknown"]
     assert _batch_count() == 0
+
+
+def test_apply_and_revert_cleanup_failures_are_idempotent(tmp_path):
+    root = tmp_path / "gallery"
+    cameras, observation_ids = _make_dataset(root, [1, 1])
+    request = _request(root, observation_ids, "cr:cleanup-receipt")
+    original_delete = ClusterRecoveryJournal.delete
+    fail_next = {"value": True}
+
+    def fail_once(journal, *args, **kwargs):
+        if fail_next["value"]:
+            fail_next["value"] = False
+            raise sqlite3.OperationalError("database is locked")
+        return original_delete(journal, *args, **kwargs)
+
+    with patch.object(ClusterRecoveryJournal, "delete", fail_once):
+        applied = review.apply_similar_review(request)
+
+    assert applied["count"] == 2
+    assert _species(cameras) == ["岩羊"] * 2
+    assert _batch_count() == 1
+    assert [item["kind"] for item in _pending()] == ["apply"]
+
+    changed = _request(root, observation_ids, "cr:cleanup-receipt")
+    changed.species_name = "赤狐"
+    with pytest.raises(ValueError, match="操作号"):
+        review.apply_similar_review(changed)
+    assert _species(cameras) == ["岩羊"] * 2
+    assert _batch_count() == 1
+
+    retried = review.apply_similar_review(request)
+    assert retried["operation_id"] == "cr:cleanup-receipt"
+    assert retried["count"] == 2
+    assert retried["paths"] == applied["paths"]
+    assert _species(cameras) == ["岩羊"] * 2
+    assert _batch_count() == 1
+    assert _pending() == []
+
+    fail_next["value"] = True
+    with patch.object(ClusterRecoveryJournal, "delete", fail_once):
+        reverted = review.revert_cluster_review(request)
+
+    assert reverted["restored_count"] == 2
+    assert _species(cameras) == ["Unknown"] * 2
+    assert _batch_count() == 0
+    assert [item["kind"] for item in _pending()] == ["revert"]
+
+    reverted_again = review.revert_cluster_review(request)
+    assert reverted_again["operation_id"] == "cr:cleanup-receipt"
+    assert reverted_again["restored_count"] == 2
+    assert reverted_again["paths"] == reverted["paths"]
+    with pytest.raises(ValueError, match="已撤销"):
+        review.apply_similar_review(request)
+    assert _species(cameras) == ["Unknown"] * 2
+    assert _batch_count() == 0
+    assert _pending() == []
+
+    different_revert = SimpleNamespace(
+        feedback_operation_id="cr:cleanup-receipt",
+        classification_model_path=str(tmp_path / "other.neri.json"),
+    )
+    with pytest.raises(ValueError, match="操作号"):
+        review.revert_cluster_review(different_revert)
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_cleanup_failure_then_later_edit_never_replays_committed_rows(tmp_path, undo):
+    root = tmp_path / "gallery"
+    cameras, observation_ids = _make_dataset(root, [1, 1])
+    request = _request(root, observation_ids, "cr:after-cleanup")
+    original = _snapshot(cameras)
+    if undo:
+        review.apply_similar_review(request)
+        original = _snapshot(cameras)
+
+    with patch.object(ClusterRecoveryJournal, "delete", side_effect=OSError("locked")):
+        if undo:
+            review.revert_cluster_review(request)
+        else:
+            review.apply_similar_review(request)
+
+    # A later editor may change a row or put it back exactly as it was.
+    _rewrite_first_box(cameras[0][0], "赤狐")
+    _write_raw(cameras[1][0], original[cameras[1][0]])
+    current = _snapshot(cameras)
+    review.recover_pending_reviews()
+    assert _snapshot(cameras) == current
+    assert _batch_count() == (0 if undo else 1)
+    assert _pending() == []
+    retry = (review.revert_cluster_review if undo else review.apply_similar_review)(request)
+    assert len(retry["items"]) == 2
+    assert "赤狐" in retry["items"][0].model_dump_json()
+    assert _snapshot(cameras) == current
+    with closing(learning._connect()) as conn:
+        row = conn.execute(
+            "SELECT apply_result, revert_result FROM cluster_review_receipts "
+            "WHERE operation_id=?", ("cr:after-cleanup",)
+        ).fetchone()
+    assert all("items" not in json.loads(value) for value in row if value)
+
+
+def test_revert_recovery_retry_returns_receipt(tmp_path):
+    root = tmp_path / "gallery"
+    cameras, observation_ids = _make_dataset(root, [1] * 10)
+    request = _request(root, observation_ids, "cr:revert-recovery-receipt")
+    review.apply_similar_review(request)
+
+    def interrupt_after_first_commit(handles, compensations, message):
+        first = sorted(handles)[0]
+        handles[first].connection.commit()
+        raise RuntimeError("interrupted revert")
+
+    with patch.object(
+        review,
+        "_commit_standalone",
+        side_effect=interrupt_after_first_commit,
+    ):
+        with pytest.raises(RuntimeError, match="interrupted revert"):
+            review.revert_cluster_review(request)
+    assert _species(cameras).count("Unknown") == 1
+    assert [item["kind"] for item in _pending()] == ["revert"]
+
+    recovered = review.recover_pending_reviews()
+    assert recovered["recovered"][0]["operation_id"] == (
+        "cr:revert-recovery-receipt"
+    )
+    assert _species(cameras) == ["Unknown"] * 10
+    assert _batch_count() == 0
+    assert _pending() == []
+
+    retried = review.revert_cluster_review(request)
+    assert retried["operation_id"] == "cr:revert-recovery-receipt"
+    assert retried["restored_count"] == 10
+    assert _species(cameras) == ["Unknown"] * 10
+    assert _batch_count() == 0
+    assert _pending() == []
+
+
+def test_legacy_batch_without_receipt_still_rejects_duplicate_apply(tmp_path):
+    root = tmp_path / "gallery"
+    cameras, observation_ids = _make_dataset(root, [1, 1])
+    request = _request(root, observation_ids, "cr:legacy-batch")
+    review.apply_similar_review(request)
+    _delete_receipt("cr:legacy-batch")
+
+    with pytest.raises(ValueError, match="重复"):
+        review.apply_similar_review(request)
+    assert _species(cameras) == ["岩羊"] * 2
+    assert _batch_count() == 1
+    assert review.revert_cluster_review(request)["restored_count"] == 2
+
+
+def test_journal_token_delete_is_safe_across_threads(tmp_path):
+    journal_path = learning._state_root() / "cluster_review_recovery.sqlite3"
+    first = ClusterRecoveryJournal(journal_path)
+    second = ClusterRecoveryJournal(journal_path)
+    apply_ready = threading.Event()
+    revert_written = threading.Event()
+    cleanup_done = threading.Event()
+    errors: list[BaseException] = []
+    observed: list[list[str]] = []
+
+    def old_writer():
+        try:
+            token = first.put("cr:threaded", "apply", {"changes": []})
+            apply_ready.set()
+            assert revert_written.wait(timeout=10)
+            first.delete("cr:threaded", token)
+            cleanup_done.set()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def new_writer():
+        try:
+            assert apply_ready.wait(timeout=10)
+            second.put("cr:threaded", "revert", {"changes": []})
+            revert_written.set()
+            assert cleanup_done.wait(timeout=10)
+            observed.append([item["kind"] for item in second.pending()])
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=old_writer),
+        threading.Thread(target=new_writer),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+    assert not errors, errors
+    assert observed == [["revert"]]
+    assert [item["kind"] for item in second.pending()] == ["revert"]
+
+
+def test_journal_token_delete_is_safe_across_processes(tmp_path):
+    journal_path = tmp_path / "journal.sqlite3"
+    ready = tmp_path / "apply-ready"
+    placed = tmp_path / "revert-placed"
+    cleaned = tmp_path / "cleanup-done"
+    script = r"""
+import os
+from pathlib import Path
+import time
+from system.backend.cluster_recovery import ClusterRecoveryJournal
+
+journal = ClusterRecoveryJournal(Path(os.environ["NERI_TEST_JOURNAL"]))
+ready = Path(os.environ["NERI_TEST_READY"])
+placed = Path(os.environ["NERI_TEST_PLACED"])
+cleaned = Path(os.environ["NERI_TEST_CLEANED"])
+deadline = time.monotonic() + 20
+while not ready.exists():
+    if time.monotonic() > deadline:
+        raise TimeoutError("apply intent not written")
+    time.sleep(0.02)
+journal.put("cr:process-token", "revert", {"changes": []})
+placed.write_text("1", encoding="utf-8")
+while not cleaned.exists():
+    if time.monotonic() > deadline:
+        raise TimeoutError("stale cleanup not finished")
+    time.sleep(0.02)
+print(",".join(item["kind"] for item in journal.pending()))
+"""
+    env = os.environ.copy()
+    env.update(
+        {
+            "NERI_TEST_JOURNAL": str(journal_path),
+            "NERI_TEST_READY": str(ready),
+            "NERI_TEST_PLACED": str(placed),
+            "NERI_TEST_CLEANED": str(cleaned),
+        }
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    journal = ClusterRecoveryJournal(journal_path)
+    token = journal.put("cr:process-token", "apply", {"changes": []})
+    ready.write_text("1", encoding="utf-8")
+    deadline = time.monotonic() + 20
+    while not placed.exists():
+        if time.monotonic() > deadline:
+            process.kill()
+            raise TimeoutError("revert intent not written by child")
+        time.sleep(0.02)
+    journal.delete("cr:process-token", token)
+    cleaned.write_text("1", encoding="utf-8")
+    stdout, stderr = process.communicate(timeout=30)
+    assert process.returncode == 0, stderr
+    assert stdout.strip() == "revert"
+    assert [item["kind"] for item in journal.pending()] == ["revert"]
+
+
+def test_apply_cleanup_cannot_delete_concurrent_revert_intent(tmp_path):
+    root = tmp_path / "gallery"
+    cameras, observation_ids = _make_dataset(root, [1] * 10)
+    request = _request(root, observation_ids, "cr:thread-overlap")
+    cleanup_waiting = threading.Event()
+    revert_durable = threading.Event()
+    cleanup_done = threading.Event()
+    errors: list[BaseException] = []
+    applied: list[dict] = []
+    original_delete = ClusterRecoveryJournal.delete
+    original_put = ClusterRecoveryJournal.put
+    original_commit = review._commit_standalone
+
+    def coordinated_delete(journal, *args, **kwargs):
+        if threading.current_thread().name == "first-apply":
+            cleanup_waiting.set()
+            assert revert_durable.wait(timeout=20)
+            result = original_delete(journal, *args, **kwargs)
+            cleanup_done.set()
+            return result
+        return original_delete(journal, *args, **kwargs)
+
+    def coordinated_put(journal, operation_id, kind, payload):
+        token = original_put(journal, operation_id, kind, payload)
+        if kind == "revert" and threading.current_thread().name == "revert":
+            assert [item["kind"] for item in journal.pending()] == ["revert"]
+            revert_durable.set()
+            assert cleanup_done.wait(timeout=20)
+        return token
+
+    def apply_thread():
+        try:
+            applied.append(review.apply_similar_review(request))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def revert_thread():
+        def interrupted(handles, compensations, message):
+            if not revert_durable.is_set():
+                return original_commit(handles, compensations, message)
+            first = sorted(handles)[0]
+            handles[first].connection.commit()
+            raise RuntimeError("interrupted revert")
+
+        with patch.object(review, "_commit_standalone", interrupted):
+            try:
+                review.revert_cluster_review(request)
+            except RuntimeError as exc:
+                if "interrupted revert" not in str(exc):
+                    errors.append(exc)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+    with (
+        patch.object(ClusterRecoveryJournal, "delete", coordinated_delete),
+        patch.object(ClusterRecoveryJournal, "put", coordinated_put),
+    ):
+        apply_worker = threading.Thread(target=apply_thread, name="first-apply")
+        apply_worker.start()
+        assert cleanup_waiting.wait(timeout=20)
+        revert_worker = threading.Thread(target=revert_thread, name="revert")
+        revert_worker.start()
+        apply_worker.join(timeout=30)
+        revert_worker.join(timeout=30)
+
+    assert not apply_worker.is_alive()
+    assert not revert_worker.is_alive()
+    assert not errors, errors
+    assert applied and applied[0]["count"] == 10
+    assert [item["kind"] for item in _pending()] == ["revert"]
+    assert _species(cameras).count("Unknown") == 1
+    assert _species(cameras).count("岩羊") == 9
+    assert _batch_count() == 1
+
+    recovered = review.recover_pending_reviews()
+    assert recovered["recovered"][0]["operation_id"] == "cr:thread-overlap"
+    assert _pending() == []
+    assert _species(cameras) == ["Unknown"] * 10
+    assert _batch_count() == 0
+
+
+def test_offline_pending_batch_is_isolated_and_blocks_same_camera(tmp_path):
+    root = tmp_path / "gallery"
+    cameras, observation_ids = _make_dataset(root, [1] * 10)
+    other = tmp_path / "other"
+    _other_cameras, other_ids = _make_dataset(other, [1])
+    with patch.object(review, "_saved_items", side_effect=RuntimeError("stop")):
+        with pytest.raises(RuntimeError, match="stop"):
+            review.apply_similar_review(
+                _request(root, observation_ids, "cr:offline-batch")
+            )
+    assert _batch_count() == 0
+    assert [item["kind"] for item in _pending()] == ["apply"]
+    assert _species(cameras) == ["岩羊"] * 10
+
+    disconnected = cameras[1][1].parent
+    renamed = root / "disconnected"
+    disconnected.rename(renamed)
+    try:
+        recovered = review.recover_pending_reviews()
+        assert recovered["recovered"] == []
+        assert recovered["deferred"][0]["operation_id"] == "cr:offline-batch"
+        assert [item["kind"] for item in _pending()] == ["apply"]
+
+        unrelated = review.apply_similar_review(
+            _request(other, other_ids, "cr:unrelated-online")
+        )
+        assert unrelated["count"] == 1
+        assert [item["kind"] for item in _pending()] == ["apply"]
+
+        same_camera = _request(root, [observation_ids[0]], "cr:same-camera")
+        same_camera.species_name = "赤狐"
+        with pytest.raises(ValueError, match="恢复|失联|尚未"):
+            review.apply_similar_review(same_camera)
+        assert _species([cameras[0]]) == ["岩羊"]
+        assert [item["kind"] for item in _pending()] == ["apply"]
+    finally:
+        renamed.rename(disconnected)
+
+    recovered = review.recover_pending_reviews()
+    assert recovered["recovered"][0]["operation_id"] == "cr:offline-batch"
+    assert _pending() == []
+    assert _species(cameras) == ["岩羊"] * 10
+    assert _batch_record("cr:offline-batch") is not None
+
+
+def test_offline_batch_does_not_block_other_pending_recovery(tmp_path):
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    first_cameras, first_ids = _make_dataset(first_root, [1] * 10)
+    second_cameras, second_ids = _make_dataset(second_root, [1] * 10)
+    with patch.object(review, "_saved_items", side_effect=RuntimeError("first")):
+        with pytest.raises(RuntimeError, match="first"):
+            review.apply_similar_review(
+                _request(first_root, first_ids, "cr:offline-first")
+            )
+
+    disconnected = first_cameras[1][1].parent
+    renamed = first_root / "disconnected"
+    disconnected.rename(renamed)
+    try:
+        with patch.object(review, "_saved_items", side_effect=RuntimeError("second")):
+            with pytest.raises(RuntimeError, match="second"):
+                review.apply_similar_review(
+                    _request(second_root, second_ids, "cr:online-second")
+                )
+
+        recovered = review.recover_pending_reviews()
+        assert [item["operation_id"] for item in recovered["recovered"]] == [
+            "cr:online-second"
+        ]
+        assert [item["operation_id"] for item in recovered["deferred"]] == [
+            "cr:offline-first"
+        ]
+        assert _species(second_cameras) == ["岩羊"] * 10
+        assert [item["operation_id"] for item in _pending()] == [
+            "cr:offline-first"
+        ]
+    finally:
+        renamed.rename(disconnected)
+
+    recovered = review.recover_pending_reviews()
+    assert [item["operation_id"] for item in recovered["recovered"]] == [
+        "cr:offline-first"
+    ]
+    assert _pending() == []
+    assert _species(first_cameras) == ["岩羊"] * 10

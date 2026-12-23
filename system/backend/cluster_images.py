@@ -3,20 +3,18 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from contextlib import closing
 import hashlib
 import json
 import math
 import sqlite3
 from threading import Lock
-from pathlib import Path
 from weakref import WeakKeyDictionary
 
 import anyio
 from fastapi import APIRouter, HTTPException, Response
 
 from system.config import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS
-from system.detection_db import get_db_path
+from .camera_records import review_json
 from system.dinov3.observation_support import (
     _box_bbox, _locate_raw_box, parse_dinov3_observation_id,
 )
@@ -98,28 +96,21 @@ def _render(observation_id: str, context: bool) -> bytes:
     path = decoded[0]
     if path.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS + SUPPORTED_VIDEO_EXTENSIONS:
         raise ValueError("不支持的媒体格式")
-    db = Path(get_db_path(str(path.parent)))
-    if not db.is_file() or db.resolve().parent != path.parent:
-        raise FileNotFoundError("当前机位缺少标注库")
     try:
         media_stat = path.stat()
         media_stamp: tuple[int, int] | None = (media_stat.st_mtime_ns, media_stat.st_size)
     except OSError:
         media_stamp = None
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
-        row = conn.execute("SELECT detection_json FROM detections WHERE base_name=? AND image_filename=?",
-                           (path.stem, path.name)).fetchone()
-    if not row:
-        raise FileNotFoundError("未找到该文件的检测记录")
+    raw = review_json(path)
     # Hash the committed row payload read through SQLite (which sees WAL frames
     # before checkpoint) instead of relying on the main DB file's mtime/size.
-    row_digest = hashlib.blake2b(row[0].encode("utf-8"), digest_size=16).hexdigest()
+    row_digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
     cache_key = (observation_id, bool(context), row_digest, media_stamp)
     if media_stamp is not None:
         cached = _cache_get(cache_key)
         if cached is not None:
             return cached
-    boxes = json.loads(row[0]).get("检测框") or []
+    boxes = json.loads(raw).get("检测框") or []
     # An edited rectangle may no longer match the coordinates encoded in its
     # stable observation ID. Always render the saved box and its exact frame.
     target = _locate_raw_box(boxes, observation_id, decoded)

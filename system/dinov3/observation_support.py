@@ -87,13 +87,19 @@ def make_local_box_id(file_path: str | Path, box_index: int, bbox: Sequence[floa
     return _LOCAL_BOX_PREFIX + encoded.removeprefix(_DINOV3_OBSERVATION_PREFIX)
 
 
-def decode_saved_box_id(identifier: str) -> tuple[Path, int, list[float]] | None:
+def decode_saved_box_id(
+    identifier: str, *, resolved_paths: dict[str, Path] | None = None,
+) -> tuple[Path, int, list[float]] | None:
     if identifier.startswith(_LOCAL_BOX_PREFIX):
         identifier = _DINOV3_OBSERVATION_PREFIX + identifier.removeprefix(_LOCAL_BOX_PREFIX)
-    return parse_dinov3_observation_id(identifier) if is_dinov3_observation_id(identifier) else None
+    if not is_dinov3_observation_id(identifier):
+        return None
+    return parse_dinov3_observation_id(identifier, resolved_paths=resolved_paths)
 
 
-def parse_dinov3_observation_id(observation_id: str) -> tuple[Path, int, list[float]]:
+def parse_dinov3_observation_id(
+    observation_id: str, *, resolved_paths: dict[str, Path] | None = None,
+) -> tuple[Path, int, list[float]]:
     try:
         text = str(observation_id or "")
         if not text.startswith(_DINOV3_OBSERVATION_PREFIX):
@@ -102,7 +108,12 @@ def parse_dinov3_observation_id(observation_id: str) -> tuple[Path, int, list[fl
         padded = token + "=" * (-len(token) % 4)
         decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
         payload = json.loads(decoded)
-        path = Path(str(payload["p"])).expanduser().resolve()
+        source = str(payload["p"])
+        path = resolved_paths.get(source) if resolved_paths is not None else None
+        if path is None:
+            path = Path(source).expanduser().resolve()
+            if resolved_paths is not None:
+                resolved_paths[source] = path
         index = int(payload.get("i", 0))
         bbox = [float(value) for value in payload.get("b", [])]
         return path, index, bbox
@@ -508,27 +519,50 @@ def _primary_candidate(raw_box: Mapping[str, Any]) -> Mapping[str, Any]:
     return {}
 
 
-def _locate_raw_box(
+def _index_requested_boxes(boxes: list[Any], requested: set[str]) -> dict[str, int]:
+    """Keep the first exact match, including candidate IDs, in one pass."""
+    positions: dict[str, int] = {}
+    for position, box in enumerate(boxes):
+        if not isinstance(box, dict):
+            continue
+        for value in _box_observation_ids(box):
+            if value in requested:
+                positions.setdefault(value, position)
+        if len(positions) == len(requested):
+            break
+    return positions
+
+
+def _locate_raw_box_index(
     boxes: list[Any],
     observation_id: str,
     decoded: tuple[Path, int, list[float]] | None,
-) -> dict[str, Any]:
+    positions: Mapping[str, int],
+) -> int:
     # A video can have thousands of boxes. Resolve paths only for a legacy
     # ID at its encoded index, never once per frame during an exact lookup.
-    for box in boxes:
-        if isinstance(box, dict) and observation_id in _box_observation_ids(box):
-            return box
+    if observation_id in positions:
+        return positions[observation_id]
     if decoded is not None:
         _path, box_index, bbox = decoded
         if 0 <= box_index < len(boxes) and isinstance(boxes[box_index], dict):
             candidate = boxes[box_index]
             identifiers = _box_observation_ids(candidate)
             if any(_same_dinov3_observation_id(observation_id, value) for value in identifiers):
-                return candidate
+                return box_index
             if not identifiers and bbox and _same_observation_bbox(bbox, _box_bbox(candidate)):
-                return candidate
+                return box_index
             raise ValueError("observation_id does not match the current box")
     raise KeyError(observation_id)
+
+
+def _locate_raw_box(
+    boxes: list[Any],
+    observation_id: str,
+    decoded: tuple[Path, int, list[float]] | None,
+) -> dict[str, Any]:
+    positions = _index_requested_boxes(boxes, {observation_id})
+    return boxes[_locate_raw_box_index(boxes, observation_id, decoded, positions)]
 
 
 def _candidate_entries(raw_box: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
