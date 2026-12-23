@@ -1390,10 +1390,15 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
 
   void _mergeClusterFeedbackItems(List<DetectionItem> updates) {
     _currentBuckets();
+    final scopedUpdates = <DetectionItem>[
+      for (final update in updates)
+        if (_bucketCacheItemByPath.containsKey(update.path)) update,
+    ];
+    if (scopedUpdates.isEmpty) return;
     _captureSelectionContextSnapshot();
     final selectedGroupPaths = _snapshotSelectedGroupPaths();
     final authoritative = <String, DetectionItem>{..._bucketCacheItemByPath};
-    for (final update in updates) {
+    for (final update in scopedUpdates) {
       authoritative[update.path] =
           authoritative[update.path]?.mergeValidationUpdate(update) ?? update;
     }
@@ -1414,7 +1419,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     _rebuildBucketLookups();
     _bucketCacheItemByPath = authoritative;
     _bucketCacheGroupingSignature = null;
-    _pendingValidationEchoPaths.addAll(updates.map((item) => item.path));
+    _pendingValidationEchoPaths.addAll(scopedUpdates.map((item) => item.path));
     _reconcileBucketAndSelection(selectedGroupPaths: selectedGroupPaths);
   }
 
@@ -1587,7 +1592,11 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     Iterable<String> paths,
   ) {
     if (saved.isNotEmpty) {
-      _pendingValidationEchoPaths.addAll(saved.map((item) => item.path));
+      _currentBuckets();
+      _pendingValidationEchoPaths.addAll([
+        for (final item in saved)
+          if (_bucketCacheItemByPath.containsKey(item.path)) item.path,
+      ]);
       final publish = widget.onItemsUpdated;
       if (publish != null) {
         publish(saved);

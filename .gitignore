@@ -222,6 +222,7 @@ frontend/windows/runner/*
 !frontend/test/species_search_test.dart
 !/tests/test_cluster_images.py
 !/tests/test_cluster_review.py
+!/tests/test_cluster_review_recovery.py
 !/tests/test_review_status.py
 
 # Local TGEF assets and the tests for merged features

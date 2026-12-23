@@ -420,15 +420,16 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
   Future<void> _undoRecentMarks() async {
     if (_interactionBlocked) return;
     if (_marking || _markHistory.isEmpty) return;
+    final undoEntry = _markHistory.last;
     final targets = _recentUndoTargets();
     if (targets.isEmpty) return;
     final quickMarkSpeciesToUndo = List<String>.from(
-      _markHistory.last.quickMarkSpecies,
+      undoEntry.quickMarkSpecies,
     );
-    final feedbackOperationId = _markHistory.last.feedbackOperationId?.trim();
-    final feedbackModel = _markHistory.last.feedbackModel;
+    final feedbackOperationId = undoEntry.feedbackOperationId?.trim();
+    final feedbackModel = undoEntry.feedbackModel;
 
-    if (_markHistory.last.boxFeedback && feedbackOperationId != null) {
+    if (undoEntry.boxFeedback && feedbackOperationId != null) {
       _setMarking(true);
       try {
         final result = await widget.apiClient.revertDinoFeedback(
@@ -439,7 +440,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
         final restored = result.item;
         DetectionItem? merged;
         _setState(() {
-          _markHistory.removeLast();
+          _removeMarkHistoryEntry(undoEntry);
           if (restored != null) merged = _mergeDinoFeedbackItem(restored);
         });
         if (merged != null) {
@@ -469,7 +470,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
       return;
     }
 
-    if (_markHistory.last.clusterFeedback && feedbackOperationId != null) {
+    if (undoEntry.clusterFeedback && feedbackOperationId != null) {
       _setMarking(true);
       try {
         await widget.apiClient.revertDinoFeedback(
@@ -479,7 +480,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
         if (!mounted) return;
         _setState(() {
           _mergeClusterFeedbackItems(targets);
-          _markHistory.removeLast();
+          _removeMarkHistoryEntry(undoEntry);
         });
         unawaited(widget.onRefresh().catchError((_) {}));
         _showSnackBar('已撤回簇确认和学习反馈');
@@ -491,9 +492,16 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
       return;
     }
 
+    _currentBuckets();
+    final localTargets = [
+      for (final target in targets)
+        if (_bucketCacheItemByPath.containsKey(target.path)) target,
+    ];
     final visibleBefore = _visibleItems(_currentBuckets());
-    final nextPath = _nextPathAfterBatch(visibleBefore, targets);
-    _deferRegroupForItems(targets);
+    final nextPath = localTargets.isEmpty
+        ? null
+        : _nextPathAfterBatch(visibleBefore, localTargets);
+    _deferRegroupForItems(localTargets);
 
     _setMarking(true);
     try {
@@ -504,12 +512,17 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
           feedbackOperationId: feedbackOperationId,
         );
       }
-      final lastUpdated = updatedItems.isEmpty ? null : updatedItems.last;
       if (!mounted) return;
+      DetectionItem? lastUpdated;
+      for (final item in updatedItems) {
+        if (_bucketCacheItemByPath.containsKey(item.path)) {
+          lastUpdated = item;
+        }
+      }
       _pendingValidationEchoPaths.addAll(
-        (updatedItems.isEmpty ? targets : updatedItems).map(
-          (item) => item.path,
-        ),
+        (updatedItems.isEmpty ? targets : updatedItems)
+            .where((item) => _bucketCacheItemByPath.containsKey(item.path))
+            .map((item) => item.path),
       );
       final targetPaths = targets.map((item) => item.path).toSet();
       _setState(() {
@@ -538,6 +551,10 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
     }
   }
 
+  void _removeMarkHistoryEntry(_MarkHistoryEntry entry) {
+    final index = _markHistory.indexOf(entry);
+    if (index >= 0) _markHistory.removeAt(index);
+  }
 
   Future<void> _redetectBatch(List<DetectionItem> items) async {
     if (items.isEmpty || _marking) return;

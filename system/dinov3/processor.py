@@ -954,6 +954,7 @@ def finalize_photo_job(
                      f"{tuple(float(v) for v in crop_items[i][1].bbox)}" for i in rejected],
                     model_fingerprint=fingerprint, scope_id=job_id or "",
                     is_cancelled=is_cancelled,
+                    predicted_species=[str(getattr(predictions[i], "best_known_species", "") or "") for i in rejected],
                     **({"part_views":tuple(v[rejected] for v in extra["part_views"])} if "part_views" in extra else {}),
                 )
             except ClusteringCancelled:

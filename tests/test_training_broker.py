@@ -242,6 +242,27 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(len(self.drive.files), 3)
         self.assertTrue(all('/狼/' in p for p in self.drive.files))
 
+    def test_retry_completed_upload_retires_old_files_after_drive_failure(self):
+        first = self.submission()
+        old = self.broker.create(first, 'client1')
+        self.drive.upload_all(old)
+        self.broker.complete(first.sample_id, first.revision, self.secret, 'client1')
+        old_paths = set(self.drive.files)
+
+        replacement = self.submission(revision=2, species=['狼'])
+        new = self.broker.create(replacement, 'client1')
+        self.drive.upload_all(new)
+        new_paths = self.drive.files.keys() - old_paths
+        with patch.object(self.drive, 'delete', side_effect=BrokerError(502, 'drive_unavailable')):
+            with self.assertRaises(BrokerError) as error:
+                self.broker.complete(first.sample_id, replacement.revision, self.secret, 'client1')
+        self.assertEqual(error.exception.status, 502)
+        self.assertEqual(set(self.drive.files), old_paths | new_paths)
+
+        self.broker = Broker(self.config, self.drive, clock=lambda: self.now)
+        self.assertTrue(self.broker.create(replacement, 'client1')['already_complete'])
+        self.assertEqual(set(self.drive.files), new_paths)
+
     def test_retry_completed_revision_is_idempotent_and_survives_restart(self):
         response = self.broker.create(self.submission(), 'client1')
         self.drive.upload_all(response)
@@ -269,6 +290,45 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(len(self.drive.files), 3)
         self.assertTrue(all('b' * 32 in p for p in self.drive.files))
         self.broker.delete('a' * 32, self.secret, 'client1')
+
+    def test_delete_retries_partly_removed_upload_after_restart(self):
+        submission = self.submission()
+        response = self.broker.create(submission, 'client1')
+        self.drive.upload_all(response)
+        self.broker.complete(submission.sample_id, submission.revision, self.secret, 'client1')
+        paths = list(self.drive.files)
+
+        delete_file = self.drive.delete
+
+        def fail_after_first_file(path):
+            if path == paths[1]:
+                raise BrokerError(502, 'drive_unavailable')
+            delete_file(path)
+
+        with patch.object(self.drive, 'delete', side_effect=fail_after_first_file):
+            with self.assertRaises(BrokerError) as error:
+                self.broker.delete(submission.sample_id, self.secret, 'client1')
+        self.assertEqual(error.exception.status, 502)
+        self.assertEqual(set(self.drive.files), set(paths[1:]))
+
+        self.broker = Broker(self.config, self.drive, clock=lambda: self.now)
+        with self.assertRaises(BrokerError) as error:
+            self.broker.complete(submission.sample_id, submission.revision, self.secret, 'client1')
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(self.broker.delete(submission.sample_id, self.secret, 'client1')['status'], 'deleted')
+        self.assertFalse(self.drive.files)
+
+    def test_cleanup_retries_deleted_upload_without_another_request(self):
+        submission = self.submission()
+        self.drive.upload_all(self.broker.create(submission, 'client1'))
+        with patch.object(self.drive, 'cancel', side_effect=BrokerError(502, 'cancel_failed')):
+            with self.assertRaises(BrokerError):
+                self.broker.delete(submission.sample_id, self.secret, 'client1')
+            self.broker.cleanup()
+        self.assertEqual(len(self.drive.files), 3)
+
+        self.broker.cleanup()
+        self.assertFalse(self.drive.files)
 
     def test_unrelated_sample_finishes_while_drive_session_is_blocked(self):
         first = self.submission()
@@ -434,6 +494,24 @@ class BrokerTests(unittest.TestCase):
                 'SELECT 1 FROM revisions WHERE id=? AND rev=?',
                 (submission.sample_id, submission.revision),
             ).fetchone())
+
+    def test_replacement_retries_cleanup_of_unfinished_upload(self):
+        submission = self.submission()
+        original = self.broker.create(submission, 'client1')
+        self.drive.upload_all(original)
+        old_paths = set(self.drive.files)
+        with patch.object(self.drive, 'delete', side_effect=BrokerError(502, 'drive_unavailable')):
+            with self.assertRaises(BrokerError) as error:
+                self.broker.create(submission, 'client1')
+        self.assertEqual(error.exception.status, 502)
+        self.assertEqual(set(self.drive.files), old_paths)
+        self.assertEqual(len(self.drive.sessions), 3)
+
+        replacement = self.broker.create(submission, 'client1')
+        self.assertFalse(self.drive.files)
+        self.drive.upload_all(replacement)
+        self.assertEqual(len(self.drive.files), 3)
+        self.assertFalse(old_paths & self.drive.files.keys())
 
 
 if __name__ == '__main__':

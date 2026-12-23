@@ -166,6 +166,9 @@ class Broker:
                 CREATE TABLE IF NOT EXISTS revisions(id TEXT NOT NULL,rev INTEGER NOT NULL,
                     signature TEXT NOT NULL,targets TEXT NOT NULL,complete INTEGER NOT NULL DEFAULT 0,
                     created REAL NOT NULL,PRIMARY KEY(id,rev));
+                CREATE TABLE IF NOT EXISTS pending_removals(id INTEGER PRIMARY KEY,
+                    sample_id TEXT NOT NULL,targets TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS pending_removals_sample ON pending_removals(sample_id);
                 CREATE TABLE IF NOT EXISTS budgets(key TEXT PRIMARY KEY,amount INTEGER NOT NULL);
             ''')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(samples)')}
@@ -246,6 +249,23 @@ class Broker:
         for target in targets:
             self.drive.delete(target['path'])
 
+    @staticmethod
+    def _retire_revisions(db, revisions):
+        for row in revisions:
+            db.execute('INSERT INTO pending_removals(sample_id,targets) VALUES (?,?)',
+                       (row['id'], row['targets']))
+            db.execute('DELETE FROM revisions WHERE id=? AND rev=?', (row['id'], row['rev']))
+
+    def _flush_pending_removals(self, sample_id):
+        # The caller holds this sample's lock, including while SQLite is closed.
+        with self.db() as db:
+            rows = db.execute('SELECT id,targets FROM pending_removals WHERE sample_id=? ORDER BY id',
+                              (sample_id,)).fetchall()
+        for row in rows:
+            self._remove(json.loads(row['targets']))
+            with self.db() as db:
+                db.execute('DELETE FROM pending_removals WHERE id=?', (row['id'],))
+
     def _public_targets(self, targets):
         return [{'kind': t['kind'], 'species': t['species'], 'chunk_size': 5242880,
                  'upload_url': t['remote_url'],
@@ -289,7 +309,6 @@ class Broker:
             sorted(annotation_sizes.items()), sorted(classes_sizes.items()),
         ])
         with self._sample_lock(data.sample_id):
-            old_targets_to_remove = []
             with self.db() as db:
                 sample = db.execute('SELECT * FROM samples WHERE id=?', (data.sample_id,)).fetchone()
                 if sample:
@@ -308,6 +327,8 @@ class Broker:
                 if old and old['signature'] != signature:
                     raise BrokerError(409, 'revision_payload_changed')
 
+            if sample is not None:
+                self._flush_pending_removals(data.sample_id)
             response = {'sample_id': data.sample_id, 'revision': data.revision,
                         'device_id': data.device_id, 'targets': []}
             if old and old['complete']:
@@ -328,14 +349,14 @@ class Broker:
                     targets.append({'kind': kind, 'species': species, 'path': path, 'size': size,
                                     'token': secrets.token_urlsafe(32)})
             with self.db() as db:
-                for row in db.execute('SELECT targets FROM revisions WHERE id=? AND complete=0', (data.sample_id,)):
-                    old_targets_to_remove.extend(json.loads(row['targets']))
-                db.execute('DELETE FROM revisions WHERE id=? AND complete=0', (data.sample_id,))
-                db.execute('INSERT OR REPLACE INTO revisions VALUES (?,?,?,?,0,?)',
+                old_revisions = db.execute('SELECT id,rev,targets FROM revisions WHERE id=? AND complete=0',
+                                           (data.sample_id,)).fetchall()
+                self._retire_revisions(db, old_revisions)
+                db.execute('INSERT INTO revisions VALUES (?,?,?,?,0,?)',
                            (data.sample_id, data.revision, signature, json.dumps(targets), self.clock()))
                 db.execute('UPDATE samples SET latest=?,updated=?,deleted=0 WHERE id=?', (data.revision, self.clock(), data.sample_id))
-            if old_targets_to_remove:
-                self._remove(old_targets_to_remove)
+            if old_revisions:
+                self._flush_pending_removals(data.sample_id)
             ensured_dirs = {device_folder}
             try:
                 self.drive.mkdir(device_folder)
@@ -411,15 +432,13 @@ class Broker:
                     with self.db() as db:
                         db.execute('DELETE FROM revisions WHERE id=? AND rev=?', (sample_id, revision))
                     raise BrokerError(413, 'uploaded_size_mismatch')
-            old_targets_to_remove = []
             with self.db() as db:
-                for old in db.execute('SELECT targets FROM revisions WHERE id=? AND rev<>?', (sample_id, revision)):
-                    old_targets_to_remove.extend(json.loads(old['targets']))
-                db.execute('DELETE FROM revisions WHERE id=? AND rev<>?', (sample_id, revision))
+                old_revisions = db.execute('SELECT id,rev,targets FROM revisions WHERE id=? AND rev<>?',
+                                           (sample_id, revision)).fetchall()
+                self._retire_revisions(db, old_revisions)
                 db.execute('UPDATE revisions SET complete=1 WHERE id=? AND rev=?', (sample_id, revision))
                 db.execute('UPDATE samples SET completed=?,updated=? WHERE id=?', (revision, self.clock(), sample_id))
-            if old_targets_to_remove:
-                self._remove(old_targets_to_remove)
+            self._flush_pending_removals(sample_id)
             return {'status': 'complete'}
 
     def delete(self, sample_id, secret, ip):
@@ -429,18 +448,11 @@ class Broker:
         with self._sample_lock(sample_id):
             with self.db() as db:
                 self.authorize(db, sample_id, secret)
-                targets = self._delete(db, sample_id)
-            if targets:
-                self._remove(targets)
+                revisions = db.execute('SELECT id,rev,targets FROM revisions WHERE id=?', (sample_id,)).fetchall()
+                self._retire_revisions(db, revisions)
+                db.execute('UPDATE samples SET deleted=1,completed=0,updated=? WHERE id=?', (self.clock(), sample_id))
+            self._flush_pending_removals(sample_id)
         return {'status': 'deleted'}
-
-    def _delete(self, db, sample_id):
-        targets = []
-        for row in db.execute('SELECT targets FROM revisions WHERE id=?', (sample_id,)):
-            targets.extend(json.loads(row['targets']))
-        db.execute('DELETE FROM revisions WHERE id=?', (sample_id,))
-        db.execute('UPDATE samples SET deleted=1,completed=0,updated=? WHERE id=?', (self.clock(), sample_id))
-        return targets
 
     def cleanup(self):
         now = self.clock()
@@ -448,7 +460,8 @@ class Broker:
         expired_condition = '(complete=0 AND created<?) OR created<?'
         with self.db() as db:
             candidates = db.execute(
-                f'SELECT id FROM revisions WHERE {expired_condition} ORDER BY id',
+                f'SELECT id FROM revisions WHERE {expired_condition} '
+                'UNION SELECT sample_id FROM pending_removals ORDER BY id',
                 cutoff,
             ).fetchall()
         for candidate in candidates:
@@ -456,19 +469,16 @@ class Broker:
             try:
                 with self._sample_lock(sample_id, blocking=False):
                     with self.db() as db:
-                        expired = [
-                            (row['id'], row['rev'], json.loads(row['targets']))
-                            for row in db.execute(
-                                f'SELECT id,rev,targets FROM revisions WHERE id=? AND ({expired_condition})',
-                                (sample_id, *cutoff),
-                            ).fetchall()
-                        ]
-                    for row_id, row_rev, targets in expired:
-                        self._remove(targets)
-                        with self.db() as db:
-                            db.execute('DELETE FROM revisions WHERE id=? AND rev=?', (row_id, row_rev))
-                            db.execute('UPDATE samples SET completed=0 WHERE id=? AND completed=?', (row_id, row_rev))
-            except BlockingIOError:
+                        expired = db.execute(
+                            f'SELECT id,rev,targets FROM revisions WHERE id=? AND ({expired_condition})',
+                            (sample_id, *cutoff),
+                        ).fetchall()
+                        self._retire_revisions(db, expired)
+                        db.executemany('UPDATE samples SET completed=0 WHERE id=? AND completed=?',
+                                       [(row['id'], row['rev']) for row in expired])
+                    self._flush_pending_removals(sample_id)
+            except (BlockingIOError, BrokerError):
+                # Busy samples and failed remote removals are retried by the next sweep.
                 continue
 
 

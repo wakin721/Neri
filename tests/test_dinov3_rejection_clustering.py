@@ -964,3 +964,131 @@ def test_job_manager_full_completion_passes_job_id_to_finalize(monkeypatch, tmp_
         assert captured_kwargs[0]["apply_data_fn"] is legacy._apply_detection_data
     finally:
         manager._executor.shutdown()
+
+
+def test_semantic_split_demotes_mixed_4_plus_3_cluster():
+    """Like Heihe Cluster 1: 4 gazelle + 3 hare tracks close together must not form a mixed cluster."""
+    rng = np.random.default_rng(2026122101)
+    dim = 64
+    features = _make_population(rng, 0, 7, dim, noise=0.015)
+    obs_ids = [f"cam/IMG_{i:02d}.JPG#box0" for i in range(7)]
+    cameras = ["cam_0"] * 7
+    tracks = [f"trk_{i}" for i in range(7)]
+    contents = [f"sha_{i}" for i in range(7)]
+    preds = ["鹅喉羚"] * 4 + ["灰尾兔"] * 3
+
+    res = cluster_rejections(
+        features, obs_ids, cameras, tracks, contents,
+        model_fingerprint="fp-sem", scope_id="s1", predicted_species=preds,
+    )
+    assert all(res[oid]["is_noise"] is True for oid in obs_ids)
+    assert all(res[oid]["candidate_number"] == 0 for oid in obs_ids)
+
+
+def test_semantic_split_separates_6_plus_6_mixed_cluster_into_two_pure_clusters():
+    rng = np.random.default_rng(2026122102)
+    dim = 64
+    mixed_vis = _make_population(rng, 0, 12, dim, noise=0.015)
+    other_vis = _make_population(rng, 2, 6, dim, noise=0.015)
+    features = np.vstack([mixed_vis, other_vis])
+    obs_ids = [f"cam/IMG_{i:02d}.JPG#box0" for i in range(18)]
+    cameras = ["cam_0"] * 18
+    tracks = [f"trk_{i}" for i in range(18)]
+    contents = [f"sha_{i}" for i in range(18)]
+    preds = ["鹅喉羚"] * 6 + ["灰尾兔"] * 6 + ["岩羊"] * 6
+
+    res = cluster_rejections(
+        features, obs_ids, cameras, tracks, contents,
+        model_fingerprint="fp-sem", scope_id="s2", predicted_species=preds,
+    )
+    gazelle_c = {res[oid]["candidate_number"] for oid in obs_ids[:6]}
+    hare_c = {res[oid]["candidate_number"] for oid in obs_ids[6:12]}
+    sheep_c = {res[oid]["candidate_number"] for oid in obs_ids[12:]}
+    assert len(gazelle_c) == 1 and 0 not in gazelle_c
+    assert len(hare_c) == 1 and 0 not in hare_c
+    assert len(sheep_c) == 1 and 0 not in sheep_c
+    assert len(gazelle_c | hare_c | sheep_c) == 3
+    assert res[obs_ids[0]]["dominant_prediction"] == "鹅喉羚"
+    assert res[obs_ids[6]]["dominant_prediction"] == "灰尾兔"
+    assert res[obs_ids[0]]["prediction_agreement"] == pytest.approx(1.0)
+    assert "internal_compactness" in res[obs_ids[0]]
+
+
+def test_knn_noise_absorption_respects_similarity_and_prediction_conflict():
+    rng = np.random.default_rng(2026122103)
+    dim = 64
+    core_a = _make_population(rng, 0, 6, dim, noise=0.005)
+    core_b = _make_population(rng, 1, 6, dim, noise=0.005)
+    probe_ok = np.zeros((1, dim), dtype=np.float32)
+    probe_ok[0, 0], probe_ok[0, 3] = 0.83, np.sqrt(1.0 - 0.83 ** 2)
+    probe_conflict = np.zeros((1, dim), dtype=np.float32)
+    probe_conflict[0, 0], probe_conflict[0, 4] = 0.83, np.sqrt(1.0 - 0.83 ** 2)
+    outlier = _make_population(rng, 2, 1, dim, noise=0.0)
+    reps = np.vstack([core_a, core_b, probe_ok, probe_conflict, outlier])
+    labels = np.array([0] * 6 + [1] * 6 + [-1, -1, -1], dtype=int)
+    strengths = np.array([1.0] * 12 + [0.0, 0.0, 0.0], dtype=float)
+    unit_preds = ["鹅喉羚"] * 6 + ["岩羊"] * 6 + ["鹅喉羚", "灰尾兔", "鹅喉羚"]
+
+    out_labels, out_strengths = rc._absorb_noise_knn(
+        labels, strengths, clustering_reps=reps, distances=None,
+        unit_preds=unit_preds, tau_knn=rc.NOISE_KNN_SIMILARITY_1X, is_cancelled=None,
+    )
+    assert out_labels[12] == 0
+    assert out_strengths[12] >= rc.NOISE_KNN_SIMILARITY_1X
+    assert out_labels[13] == -1
+    assert out_labels[14] == -1
+
+
+def test_complete_link_merge_forbids_conflicting_predictions():
+    rng = np.random.default_rng(2026122104)
+    dim = 64
+    base = np.zeros(dim, dtype=np.float32)
+    base[0] = 1.0
+    sub_a = _make_population(rng, 0, 6, dim, noise=0.01)
+    # Slightly shifted along dim 1 (~0.92 cosine to sub_a, well above 0.75 merge threshold)
+    shift = np.zeros(dim, dtype=np.float32)
+    shift[0], shift[1] = 0.92, 0.39
+    sub_b = shift[None, :] + 0.01 * rng.standard_normal((6, dim)).astype(np.float32)
+    sub_b /= np.linalg.norm(sub_b, axis=1, keepdims=True)
+    features = np.vstack([sub_a, sub_b])
+    obs_ids = [f"cam/IMG_{i:02d}.JPG#box0" for i in range(12)]
+    cameras = ["cam_0"] * 12
+    tracks = [f"trk_{i}" for i in range(12)]
+    contents = [f"sha_{i}" for i in range(12)]
+
+    same_res = cluster_rejections(
+        features, obs_ids, cameras, tracks, contents,
+        model_fingerprint="fp-m", scope_id="s4", predicted_species=["鹅喉羚"] * 12,
+    )
+    diff_res = cluster_rejections(
+        features, obs_ids, cameras, tracks, contents,
+        model_fingerprint="fp-m", scope_id="s4", predicted_species=["鹅喉羚"] * 6 + ["灰尾兔"] * 6,
+    )
+    assert len({same_res[oid]["candidate_number"] for oid in obs_ids}) == 1
+    assert diff_res[obs_ids[0]]["candidate_number"] != diff_res[obs_ids[6]]["candidate_number"]
+
+
+def test_semantic_features_fusion_seam():
+    rng = np.random.default_rng(2026122105)
+    dim = 64
+    # Identical visual vector for two populations, cleanly separated in semantic_features
+    vis = _make_population(rng, 0, 12, dim, noise=0.01)
+    sem = np.vstack([
+        _make_population(rng, 0, 6, 32, noise=0.02),
+        _make_population(rng, 1, 6, 32, noise=0.02),
+    ])
+    obs_ids = [f"cam/IMG_{i:02d}.JPG#box0" for i in range(12)]
+    cameras = ["cam_0"] * 12
+    tracks = [f"trk_{i}" for i in range(12)]
+    contents = [f"sha_{i}" for i in range(12)]
+
+    res_vis = cluster_rejections(
+        vis, obs_ids, cameras, tracks, contents, model_fingerprint="fp-f", scope_id="s5",
+    )
+    res_fused = cluster_rejections(
+        vis, obs_ids, cameras, tracks, contents, model_fingerprint="fp-f", scope_id="s5",
+        semantic_features=sem,
+    )
+    assert res_vis[obs_ids[0]]["run_id"] != res_fused[obs_ids[0]]["run_id"]
+    assert res_fused[obs_ids[0]]["algorithm"]["semantic_fusion"] == "centered_50_50"
+    assert res_fused[obs_ids[0]]["candidate_number"] != res_fused[obs_ids[6]]["candidate_number"]

@@ -70,6 +70,16 @@ async def app_lifespan(_app):
     queue = None
     from .dinov3_learning import resume_learning, stop_learning
     try:
+        from .cluster_review import recover_pending_reviews
+        recovered = recover_pending_reviews()
+        for review in recovered["recovered"]:
+            if review["warning"]:
+                logger.warning("Interrupted review %s: %s", review["operation_id"], review["warning"])
+    except Exception:
+        # A removable camera drive may be offline. Retain the intent for the
+        # next review and let the rest of the application start normally.
+        logger.exception("Interrupted review recovery will retry before the next batch")
+    try:
         resume_learning()
     except Exception:
         logger.exception("Automatic model learning could not resume")

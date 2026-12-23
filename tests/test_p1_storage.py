@@ -168,6 +168,14 @@ def test_frozen_reconcile_never_withdraws_or_prepares_samples(tmp_path, monkeypa
         assert conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0
 
 
+def test_durable_review_does_not_change_other_learning_connections(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    with learning._write_lock(durable=True) as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+    with learning._write_lock() as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+
 def test_reconcile_batch_is_indexed_and_preserves_video_withdrawal(
     tmp_path, monkeypatch,
 ):

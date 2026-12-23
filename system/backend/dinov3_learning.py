@@ -472,9 +472,13 @@ def resolve_learning_snapshot(model_path,payload):
 
 
 @contextmanager
-def _write_lock():
+def _write_lock(*, durable=False):
     """Serialize publication and annotation changes, also across backend processes."""
     with _LOCK, closing(_connect()) as conn:
+        if durable:
+            # Cross-camera review removes its recovery intent after this
+            # commit. The batch marker must be durable before that deletion.
+            conn.execute("PRAGMA synchronous=FULL")
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
