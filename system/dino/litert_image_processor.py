@@ -43,7 +43,7 @@ class LiteRtImageProcessor(ImageProcessor):
         )
         super().__init__(model_path, _backend=backend)
         self.detector = backend.detector
-        self.names = dict(backend.names)
+        self.names = backend.names
 
     def preload_batch_data(self, img_paths: List[str], *, check_cancelled=None):
         return preload_image_batch(

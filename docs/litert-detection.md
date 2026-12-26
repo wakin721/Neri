@@ -17,6 +17,23 @@
 
 发行包仅在 `res/model/detect/bundled` 附带 MegaDetector V6 `MDV6-yolov10-c.tflite`（动物 / 人 / 车辆）。45 类 Neri1.2preview LiteRT FP32 分类模型不再内置发行包，也不再上传至 GitHub，由用户在“设置 -> 环境维护”通过 NeriCloud 按需下载（自动硬件探测或显式选择 CPU/GPU）。`res/model/detect/bundled` 独立于云端同步目录。
 
+## 双类别 YOLO 的六列输出
+
+双类别 YOLO 和端到端探测器都可能输出 `[1,N,6]` 或 `[1,6,N]`。原始 YOLO 的六个值是中心坐标、宽高和两个类别分数，Neri 会按类做非极大值抑制（NMS）。端到端模型给出左上角、右下角、置信度和类别编号，Neri 直接使用这些结果。
+
+内置 MegaDetector V6 无需改动。使用自定义双类别模型时，建议在模型旁明确声明输出类型。例如，给 `wildlife.tflite` 配置同目录的 `wildlife.labels.json`。
+
+```json
+{
+  "output_kind": "raw",
+  "names": ["fox", "cat"]
+}
+```
+
+如果模型已经输出最终检测框，将 `output_kind` 设为 `"end2end"`。原有的 JSON 数组、编号到名称的字典和 `.labels.txt` 仍可使用。同名文本标签优先提供类别名称，JSON 中的输出类型仍生效。
+
+解码时依次采用 Python 构造参数 `output_kind`、同名 `.labels.json` 的声明、模型内附的检测元数据（`metadata.json` 中的 `end2end` 或 `args.nms`）。都没有声明时，Neri 会在反量化后检查第六列。出现明显的非整数类别分数时使用原始 YOLO 解码。若该列始终只有 0 或 1，两种格式可能完全相同，Neri 会沿用端到端解码。此时使用原始 YOLO 模型需显式设置 `"raw"`，避免漏检。
+
 ## 支持范围
 
 - 照片：完整支持，输出检测框、置信度和类别。

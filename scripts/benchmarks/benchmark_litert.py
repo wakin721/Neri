@@ -140,11 +140,11 @@ def benchmark_nms(args, rng):
     report = {"synthetic": cases}
     if args.detector_model is not None:
         detector = LiteRtDetector(args.detector_model)
-        if detector.output_kind != "raw":
-            raise ValueError("--detector-model requires a raw YOLO output head")
         edge = detector.input_size
         image = rng.integers(0, 256, (edge, edge, 3), dtype=np.uint8)
         detector.predict(image)
+        if detector.output_kind != "raw":
+            raise ValueError("--detector-model requires a raw YOLO output head")
         output = detector.interpreter.get_tensor(detector.output_index)
         if output.dtype != np.float32:
             scale, zero = detector.output_details["quantization"]
