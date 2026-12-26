@@ -63,6 +63,36 @@ def capture_source(db, directory):
     )
 
 
+def test_read_db_rows_chunks_large_filename_sets_in_one_snapshot(tmp_path, monkeypatch):
+    db = tmp_path / "detections.db"
+    names = [f"{i:05}.jpg" for i in range(32767)]
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.executescript("""
+            CREATE TABLE detections(image_filename TEXT PRIMARY KEY, detection_json TEXT);
+            CREATE TABLE validation(image_filename TEXT PRIMARY KEY, is_validated INTEGER);
+        """)
+        writer.executemany("INSERT INTO detections VALUES(?, '{}')",
+                           [(names[0],), (names[-1],), ("unrelated.jpg",)])
+        writer.execute("INSERT INTO validation VALUES(?, 1)", (names[-1],))
+        writer.commit()
+        expected = storage.read_db_rows(db)
+        expected.pop("unrelated.jpg")
+        assert storage.read_db_rows(db, []) == {}
+
+        original_hash = storage.record_hash
+
+        def change_between_batches(raw, validated):
+            if validated is None:
+                writer.execute("UPDATE validation SET is_validated=0")
+                writer.commit()
+            return original_hash(raw, validated)
+
+        monkeypatch.setattr(storage, "record_hash", change_between_batches)
+        assert storage.read_db_rows(db, [*names, names[0]]) == expected
+        assert writer.execute("SELECT is_validated FROM validation").fetchone() == (0,)
+
+
 def test_cold_warm_and_direct_same_results_without_decoding_twice(camera, monkeypatch):
     _, directory, _, _, db = camera
     before = snapshot(db)
