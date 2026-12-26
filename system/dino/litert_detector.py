@@ -263,14 +263,15 @@ class LiteRtDetector:
             raise ValueError("LiteRT 模型输入维度无效")
         if input_shape[1] == 3:
             self.channels_first = True
-            self.input_size = input_shape[2]
-            if input_shape[3] != 3:
-                raise ValueError("LiteRT 模型输入通道无效")
+            input_height, input_width = input_shape[2], input_shape[3]
         elif input_shape[3] == 3:
             self.channels_first = False
-            self.input_size = input_shape[1]
+            input_height, input_width = input_shape[1], input_shape[2]
         else:
             raise ValueError("LiteRT 模型输入通道无效")
+        if input_height < 1 or input_height != input_width:
+            raise ValueError("LiteRT 模型输入尺寸无效")
+        self.input_size = input_height
         self.input_dtype = inputs[0]["dtype"]
         if self.input_dtype not in (np.float32, np.uint8):
             raise ValueError("LiteRT 模型输入类型不受支持")
