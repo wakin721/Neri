@@ -2,7 +2,6 @@
 
 import os
 import logging
-import json
 import math
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -10,6 +9,7 @@ from datetime import datetime
 from collections import Counter
 
 from system.config import INDEPENDENT_DETECTION_THRESHOLD
+from system.settings_manager import read_settings_json
 from system.utils import resource_path
 from system.confidence import is_dinov3_decision, dinov3_final_species
 
@@ -103,15 +103,15 @@ def _resolve_confidence_settings(
     requested = dict(confidence_settings or {})
     resolved: Dict[str, float] = {}
     conf_path = _confidence_config_path()
-    if os.path.exists(conf_path):
-        try:
-            with open(conf_path, "r", encoding="utf-8") as f:
-                file_conf = json.load(f)
-                if isinstance(file_conf, dict):
-                    resolved.update(file_conf)
-                    logger.info(f"导出数据时已加载并应用阈值配置文件: {conf_path}")
-        except Exception as e:
-            logger.error(f"加载阈值配置文件失败: {e}，将继续使用默认设置", exc_info=True)
+    try:
+        file_conf = read_settings_json(conf_path)
+        if isinstance(file_conf, dict):
+            resolved.update(file_conf)
+            logger.info(f"导出数据时已加载并应用阈值配置文件: {conf_path}")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.error(f"加载阈值配置文件失败: {e}，将继续使用默认设置", exc_info=True)
     resolved.update(requested)
     return resolved
 

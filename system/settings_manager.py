@@ -5,10 +5,30 @@ import json
 import logging
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Dict, List, Any, Optional
 
 logger = logging.getLogger(__name__)
+_SETTINGS_IO_LOCK = threading.Lock()
+
+
+def _settings_io(action, *args):
+    # Windows can deny both opens during a rename and renames during an open.
+    # Serialize only the file access. Other processes may still hold the file.
+    for attempt in range(5):
+        try:
+            with _SETTINGS_IO_LOCK:
+                return action(*args)
+        except PermissionError:
+            if os.name != 'nt' or attempt == 4:
+                raise
+            time.sleep(0.01 * 2**attempt)
+
+
+def read_settings_json(path: str | Path) -> Any:
+    """在锁内读取完整快照，释放文件句柄后再解析。"""
+    return json.loads(_settings_io(Path(path).read_bytes))
 
 
 def write_settings_json(path: str | Path, data: Dict[str, Any]) -> None:
@@ -23,15 +43,7 @@ def write_settings_json(path: str | Path, data: Dict[str, Any]) -> None:
             json.dump(data, temp, ensure_ascii=False, indent=4)
             temp.flush()
             os.fsync(temp.fileno())
-        # Windows 上并发读取可能短暂阻止替换。
-        for attempt in range(5):
-            try:
-                os.replace(temp.name, target)
-                return
-            except PermissionError:
-                if os.name != 'nt' or attempt == 4:
-                    raise
-                time.sleep(0.01 * 2**attempt)
+        _settings_io(os.replace, temp.name, target)
     finally:
         Path(temp.name).unlink(missing_ok=True)
 
@@ -109,15 +121,13 @@ class SettingsManager:
         Returns:
             设置字典，如果加载失败则返回None
         """
-        if not os.path.exists(self.settings_file):
-            logger.info(f"设置文件不存在: {self.settings_file}")
-            return None
-
         try:
-            with open(self.settings_file, 'r', encoding='utf-8') as f:
-                settings = json.load(f)
+            settings = read_settings_json(self.settings_file)
             logger.info(f"设置已从 {self.settings_file} 加载")
             return settings
+        except FileNotFoundError:
+            logger.info(f"设置文件不存在: {self.settings_file}")
+            return None
         except Exception as e:
             logger.error(f"加载设置失败: {e}")
             return None
@@ -206,12 +216,11 @@ class SettingsManager:
     def load_confidence_settings(self) -> Dict[str, float]:
         """从conf.json加载物种置信度设置"""
         conf_file = os.path.join(self.settings_dir, "conf.json")
-        if not os.path.exists(conf_file):
-            return {}
         try:
-            with open(conf_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError) as e:
+            return read_settings_json(conf_file)
+        except FileNotFoundError:
+            return {}
+        except (json.JSONDecodeError, UnicodeError, IOError) as e:
             logger.error(f"加载置信度配置文件失败: {e}")
             return {}
 
@@ -227,12 +236,11 @@ class SettingsManager:
 
     def load_quick_mark_species(self) -> Dict[str, Any]:
         """从temp/quick_mark.json加载快速标记物种"""
-        if not os.path.exists(self.quick_mark_file):
-            return {}
         try:
-            with open(self.quick_mark_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError) as e:
+            return read_settings_json(self.quick_mark_file)
+        except FileNotFoundError:
+            return {}
+        except (json.JSONDecodeError, UnicodeError, IOError) as e:
             logger.error(f"加载快速标记物种文件失败: {e}")
             return {}
 

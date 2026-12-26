@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from system.settings_manager import read_settings_json
+
 from .vectors import cls_norms
 
 from .encoder import DinoV3Encoder, FEATURE_DIM, _INFERENCE_LOCK, sha256
@@ -36,7 +38,7 @@ def profile_weights():
 def saved_acceleration():
     """Learning workers run without a job. Honor the saved preference there."""
     try:
-        data = json.loads((_ROOT / "temp" / "settings.json").read_bytes())
+        data = read_settings_json(_ROOT / "temp" / "settings.json")
         return data.get("model_acceleration", "auto") if isinstance(data, dict) else "auto"
     except (OSError, ValueError):
         return "auto"

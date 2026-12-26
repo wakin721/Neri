@@ -38,6 +38,7 @@ from system.dinov3.display import model_display_name
 from system.metadata_extractor import ImageMetadataExtractor
 from system.media_identity import file_identity
 from system.utils import resource_path
+from system.settings_manager import read_settings_json
 from .manual_annotations import ManualAnnotationConflict, guard_detection_writes
 from .preview_fast import load_media_indexes, load_source_media_state
 from .inference_batching import InferenceBatcher, prefetched_path_batches
@@ -241,8 +242,8 @@ def _video_burst_settings() -> dict[str, Any]:
     """Snapshot UI grouping options without initializing or writing user settings."""
     defaults = dict(burst_size=3, gap_seconds=30, detect_burst=True)
     try:
-        data = json.loads((job_state_path().parent / "settings.json").read_text(encoding="utf-8-sig"))
-    except (FileNotFoundError, json.JSONDecodeError, UnicodeError):
+        data = read_settings_json(job_state_path().parent / "settings.json")
+    except (OSError, json.JSONDecodeError, UnicodeError):
         return defaults
     if not isinstance(data, dict):
         return defaults

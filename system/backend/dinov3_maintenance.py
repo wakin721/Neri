@@ -28,7 +28,7 @@ from system.dinov3.runtime_selection import (
     validate_runtime_choice,
 )
 from system.python_runtime import PYTHON_ISOLATION_ARGS, python_environment, python_module_command
-from system.settings_manager import write_settings_json
+from system.settings_manager import read_settings_json, write_settings_json
 from system.dinov3.download_diagnostics import event_line, exception_details, redact, sanitize_tree
 
 from . import maintenance as _maintenance
@@ -200,7 +200,7 @@ def _capture_selected_classification_context() -> dict[str, Any] | None:
     if not settings_path.is_file():
         return None
     try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings = read_settings_json(settings_path)
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     if not isinstance(settings, dict):
@@ -276,7 +276,7 @@ def _migrate_selected_classification_model(
         return
     settings_path: Path = context["settings_path"]
     try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings = read_settings_json(settings_path)
     except (OSError, UnicodeError, json.JSONDecodeError):
         return
     if not isinstance(settings, dict):

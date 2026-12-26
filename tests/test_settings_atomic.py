@@ -1,6 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from fastapi import HTTPException
@@ -60,3 +62,43 @@ def test_update_settings_reports_failed_quick_mark_save(tmp_path, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         main_core.update_settings(request)
     assert exc.value.status_code == 500
+
+
+def test_concurrent_managers_never_read_defaults_during_replace(tmp_path):
+    manager = SettingsManager(str(tmp_path))
+    assert manager.save_settings({"value": 0})
+    start = Barrier(5)
+
+    def read_snapshots():
+        reader = SettingsManager(str(tmp_path))
+        start.wait(timeout=10)
+        for _ in range(100):
+            snapshot = reader.load_settings()
+            assert snapshot is not None and 0 <= snapshot["value"] <= 20
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        readers = [pool.submit(read_snapshots) for _ in range(4)]
+        start.wait(timeout=10)
+        for value in range(1, 21):
+            assert manager.save_settings({"value": value})
+        for job in readers:
+            job.result()
+    assert manager.load_settings() == {"value": 20}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing violations")
+def test_transient_sharing_violation_retries_config_read(tmp_path, monkeypatch):
+    manager = SettingsManager(str(tmp_path))
+    assert manager.save_settings({"value": 3})
+    original = Path.read_bytes
+    calls = []
+
+    def blocked_once(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError("sharing violation")
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", blocked_once)
+    assert manager.load_settings() == {"value": 3}
+    assert calls == [Path(manager.settings_file)] * 2
