@@ -342,7 +342,7 @@ class DataProcessor:
 
         for info in image_info_list:
             date_taken = info.get('拍摄日期对象')
-            if date_taken:
+            if isinstance(date_taken, datetime):
                 working_days = (date_taken.date() - earliest_date.date()).days + 1
                 info['工作天数'] = working_days
 
@@ -353,15 +353,17 @@ class DataProcessor:
                                       min_frame_ratio: float = 0.0) -> List[Dict]:
         """处理独立探测首只标记 """
         confidence_settings = _resolve_confidence_settings(confidence_settings)
-        # 按拍摄日期排序
+        # Compare the recorded camera clock, as in media_time.camera_clock_time.
+        # Keep the EXIF offset on the source row and accept legacy export dates.
         sorted_images = sorted(
-            [img for img in image_info_list if img.get('拍摄日期对象')],
-            key=lambda x: x['拍摄日期对象']
+            ((dt.replace(tzinfo=None), img) for img in image_info_list
+             if isinstance(dt := img.get('拍摄日期对象'), datetime)),
+            key=lambda pair: pair[0],
         )
 
         species_last_detected = {}  # 记录每个物种的最后探测时间
 
-        for img_info in sorted_images:
+        for current_time, img_info in sorted_images:
             species_names = []
             annotation = img_info.get('image_annotation')
             has_human_annotation = isinstance(annotation, dict) and annotation.get('source') == 'human'
@@ -386,9 +388,7 @@ class DataProcessor:
                 if name not in {'', '空', 'Unknown', '拒识/Unknown'}
             ]
 
-            current_time = img_info.get('拍摄日期对象')
-
-            if not current_time or not species_names:
+            if not species_names:
                 img_info['独立探测首只'] = ''
                 continue
 
