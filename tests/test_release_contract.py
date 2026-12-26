@@ -18,10 +18,10 @@ class ReleaseContractTests(unittest.TestCase):
         for source in (cmake, (scripts / "package_windows.ps1").read_text(encoding="utf-8")):
             self.assertIn("flutter_accessibility_hotfix.py", source)
 
-    def test_nightly_version_is_3_1_2_alpha1_with_valid_build_number(self):
-        self.assertEqual(BASE_VERSION, "3.1.2-alpha1")
-        self.assertEqual(format_app_version("abc123"), "3.1.2_alpha1(abc123)")
-        self.assertEqual(format_pubspec_version(646), "3.1.2-alpha1+646")
+    def test_nightly_version_is_3_1_3_alpha1_with_valid_build_number(self):
+        self.assertEqual(BASE_VERSION, "3.1.3-alpha1")
+        self.assertEqual(format_app_version("abc123"), "3.1.3_alpha1(abc123)")
+        self.assertEqual(format_pubspec_version(646), "3.1.3-alpha1+646")
         self.assertGreaterEqual(DEFAULT_BUILD_NUMBER, 1)
         self.assertLessEqual(DEFAULT_BUILD_NUMBER, 65535)
 
