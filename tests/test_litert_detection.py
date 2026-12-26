@@ -3,9 +3,11 @@ from __future__ import annotations
 from system.backend import job_manager
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import threading
+import zipfile
 
 import numpy as np
 import pytest
@@ -260,6 +262,177 @@ def test_raw_detector_preserves_inclusive_thresholds_class_order_and_ties(tmp_pa
     assert [(box.class_id, box.x1) for box in result] == [(0, 0), (0, 32), (1, 0)]
     result = detector.predict(rgb, confidence=0.5, iou=0.3, classes=[1])
     assert [(box.class_id, box.x1) for box in result] == [(1, 0)]
+
+
+def _six_column_detector(path, output, **kwargs):
+    path.write_bytes(b"detector")
+    interpreter = FakeInterpreter(output, input_shape=(1, 100, 100, 3))
+    detector = LiteRtDetector(path, interpreter_factory=lambda **_: interpreter, **kwargs)
+    return detector, interpreter
+
+
+@pytest.mark.parametrize("channels_first", [False, True])
+@pytest.mark.parametrize("anchors", [3, 300, 8400])
+def test_two_class_raw_auto_decodes_both_layouts_with_class_aware_nms(tmp_path, channels_first, anchors):
+    output = np.zeros((1, anchors, 6), dtype=np.float32)
+    output[0, :3] = [
+        [50, 50, 40, 20, 0.05, 0.90],
+        [50, 50, 40, 20, 0.05, 0.80],
+        [50, 50, 40, 20, 0.75, 0.10],
+    ]
+    if channels_first:
+        output = output.transpose(0, 2, 1)
+    path = tmp_path / "animals.tflite"
+    path.with_suffix(".labels.txt").write_text("fox,0\ncat,1\n", encoding="utf-8")
+    detector, _ = _six_column_detector(path, output)
+    rgb = np.zeros((100, 100, 3), dtype=np.uint8)
+    result = detector.predict(rgb, confidence=0.75)
+    assert detector.output_kind == "raw"
+    assert detector.names == {0: "fox", 1: "cat"}
+    assert [d.class_id for d in result] == [0, 1]
+    assert [d.confidence for d in result] == pytest.approx([0.75, 0.9])
+    assert [(d.x1, d.y1, d.x2, d.y2) for d in result] == [(30, 40, 70, 60)] * 2
+    assert detector.predict(rgb, classes=[1]) == [result[1]]
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_two_class_end2end_is_not_raw_even_with_two_labels(tmp_path, transpose):
+    output = np.zeros((1, 300, 6), dtype=np.float32)
+    output[0, :2] = [[10, 20, 60, 70, 0.9, 1], [10, 20, 60, 70, 0.8, 1]]
+    path = tmp_path / "animals.litert"
+    path.with_suffix(".labels.json").write_text('["fox", "cat"]', encoding="utf-8")
+    detector, _ = _six_column_detector(path, output.transpose(0, 2, 1) if transpose else output)
+    result = detector.predict(np.zeros((100, 100, 3), dtype=np.uint8))
+    assert detector.output_kind == "end2end"
+    assert detector.names == {0: "fox", 1: "cat"}
+    assert [(d.class_id, d.x1, d.y2) for d in result] == [(1, 10, 70)] * 2
+    assert [d.confidence for d in result] == pytest.approx([0.9, 0.8])
+
+
+def test_empty_first_frame_does_not_lock_out_raw_and_later_integer_scores_remain_raw(tmp_path):
+    detector, interpreter = _six_column_detector(tmp_path / "wild.litert", np.zeros((1, 1, 6)))
+    rgb = np.zeros((100, 100, 3), dtype=np.uint8)
+    assert detector.predict(rgb) == []
+    interpreter.output[0, 0] = [0.25, 0.25, 0.5, 0.5, 0.01, 0.8]
+    result = detector.predict(rgb)
+    assert [(d.class_id, d.x1, d.x2) for d in result] == [(1, 0, 50)]
+    interpreter.output[0, 0, 4:] = [0, 1]
+    assert detector.predict(rgb)[0].confidence == 1.0
+
+
+def test_unlabelled_raw_head_updates_photo_result_names(tmp_path):
+    path = tmp_path / "wild.tflite"
+    path.write_bytes(b"detector")
+    interpreter = FakeInterpreter([[[0.5, 0.5, 0.4, 0.2, 0.05, 0.9]]])
+    processor = LiteRtImageProcessor(str(path), interpreter_factory=lambda **_: interpreter)
+    rgb = np.zeros((100, 100, 3), dtype=np.uint8)
+    result = processor.model([rgb])[0]
+    assert result.boxes.cls.tolist() == [1]
+    assert result.names == processor.model.names == processor.names == {0: "class_0", 1: "class_1"}
+
+
+def test_sidecar_head_resolves_identical_six_column_values_and_class_listing(tmp_path):
+    path = tmp_path / "two.tflite"
+    output = [[[25, 25, 50, 50, 0.5, 1]]]
+    rgb = np.zeros((100, 100, 3), dtype=np.uint8)
+    sidecar = path.with_suffix(".labels.json")
+    sidecar.write_text(json.dumps({"output_kind": "raw", "names": ["fox", "cat"]}), encoding="utf-8")
+    detector, _ = _six_column_detector(path, output)
+    assert read_model_classes(path) == detector.names == {0: "fox", 1: "cat"}
+    raw = detector.predict(rgb)[0]
+    assert (raw.class_id, raw.confidence, raw.x1, raw.x2) == (1, 1.0, 0, 50)
+    forced, _ = _six_column_detector(path, output, output_kind="end2end")
+    end = forced.predict(rgb)[0]
+    assert (end.class_id, end.confidence, end.x1, end.x2) == (1, 0.5, 25, 50)
+
+
+@pytest.mark.parametrize("end2end,nms,expected", [(False, False, "raw"), (True, False, "end2end"),
+                                                 (False, True, "end2end")])
+def test_embedded_detect_metadata_disambiguates_head(tmp_path, end2end, nms, expected):
+    path = tmp_path / "two.tflite"
+    metadata = {"task": "detect", "end2end": end2end, "args": {"nms": nms},
+                "names": {"0": "fox", "1": "cat"}}
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("metadata.json", json.dumps(metadata))
+    output = [[[25, 25, 50, 50, 0.5, 1]]]
+    detector = LiteRtDetector(path, interpreter_factory=lambda **_: FakeInterpreter(output))
+    assert detector.output_kind == expected
+    assert read_model_classes(path) == detector.names == {0: "fox", 1: "cat"}
+
+
+@pytest.mark.parametrize("class_value,expected", [(10, "end2end"), (8, "raw")])
+def test_dequantized_class_id_rounding_is_not_evidence_of_a_raw_head(tmp_path, class_value, expected):
+    path = tmp_path / "quantized.tflite"
+    path.write_bytes(b"detector")
+    interpreter = FakeInterpreter([[[2, 2, 6, 6, 7, class_value]]])
+    interpreter.output = interpreter.output.astype(np.uint8)
+    interpreter.get_output_details = lambda: [{
+        "shape": interpreter.output.shape, "index": 1, "dtype": np.uint8, "quantization": (0.099, 0),
+    }]
+    detector = LiteRtDetector(path, interpreter_factory=lambda **_: interpreter)
+    result = detector.predict(np.zeros((100, 100, 3), dtype=np.uint8))
+    assert detector.output_kind == expected
+    assert result[0].class_id == 1
+    assert result[0].confidence == pytest.approx((7 if expected == "end2end" else 8) * 0.099)
+
+
+def test_legacy_labels_and_explicit_head_take_precedence_over_embedded_metadata(tmp_path):
+    path = tmp_path / "overridden.tflite"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("metadata.json", json.dumps({"task": "detect", "end2end": False}))
+    labels = path.with_suffix(".labels.json")
+    labels.write_text('{"0":"fox","1":"cat"}', encoding="utf-8")
+    assert read_model_classes(path) == {0: "fox", 1: "cat"}
+    labels.write_text('{"output_kind":"end2end"}', encoding="utf-8")
+    path.with_suffix(".labels.txt").write_text("0,fox\n1,cat\n", encoding="utf-8")
+    detector = LiteRtDetector(path, interpreter_factory=lambda **_: FakeInterpreter([[[1, 2, 3, 4, 0.8, 1]]]))
+    assert detector.output_kind == "end2end"
+    assert detector.names == {0: "fox", 1: "cat"}
+    labels.write_text('{"output_kind":"typo"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="output_kind"):
+        read_model_classes(path)
+
+
+def test_invalid_frame_does_not_permanently_switch_legacy_head(tmp_path):
+    detector, interpreter = _six_column_detector(tmp_path / "wild.tflite", [[[np.nan, 2, 3, 4, 0.8, 0.2]]])
+    rgb = np.zeros((100, 100, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match="非有限值"):
+        detector.predict(rgb)
+    interpreter.output[0, 0] = [10, 20, 30, 40, 0.8, 1]
+    assert detector.predict(rgb)[0].x1 == 10
+    assert detector.output_kind == "end2end"
+
+
+def test_inconclusive_integer_scores_keep_legacy_decode_and_warn_once(tmp_path, caplog):
+    detector, _ = _six_column_detector(tmp_path / "two.tflite", [[[25, 25, 50, 50, 0.5, 1]]])
+    for _ in range(2):
+        row = detector.predict(np.zeros((100, 100, 3), dtype=np.uint8))[0]
+        assert (row.class_id, row.confidence, row.x1) == (1, 0.5, 25)
+    assert caplog.text.count("two.labels.json") == 1
+
+
+def test_explicit_head_controls_low_information_frames_without_overriding_names(tmp_path):
+    path = tmp_path / "two.tflite"
+    path.with_suffix(".labels.json").write_text('{"output_kind":"raw"}', encoding="utf-8")
+    (tmp_path / "labels.txt").write_text("fox,0\ncat,1\n", encoding="utf-8")
+    detector, _ = _six_column_detector(path, [[[50, 50, 20, 20, 0.8, 0]]])
+    assert detector.names == read_model_classes(path) == {0: "fox", 1: "cat"}
+    row = detector.predict(np.zeros((100, 100, 3), dtype=np.uint8))[0]
+    assert (row.class_id, row.x1, row.x2) == (0, 40, 60)
+    with pytest.raises(ValueError, match="6"):
+        _six_column_detector(path, np.zeros((1, 7, 10)), output_kind="end2end")
+
+
+def test_bundled_mdv6_six_column_output_remains_end2end():
+    pytest.importorskip("ai_edge_litert.interpreter")
+    path = Path(__file__).resolve().parents[1] / "res/model/detect/bundled/MDV6-yolov10-c.tflite"
+    detector = LiteRtDetector(path)
+    rgb = np.zeros((detector.input_size, detector.input_size, 3), dtype=np.uint8)
+    results = detector.predict(rgb, confidence=0)
+    assert detector.output_kind == "end2end"
+    assert detector.names == {0: "animal", 1: "person", 2: "car"}
+    assert results
+    assert all(d.class_id in detector.names for d in results)
 
 
 def test_nms_clamps_small_union_before_thresholding():
