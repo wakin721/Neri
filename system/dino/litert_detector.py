@@ -74,8 +74,11 @@ def _parse_label_lines(text: str) -> dict[int, str]:
 def _label_map(value) -> dict[int, str]:
     if isinstance(value, list):
         return {index: str(name) for index, name in enumerate(value)}
-    if isinstance(value, dict) and all(str(key).isdigit() for key in value):
-        return {int(key): str(name) for key, name in value.items()}
+    if isinstance(value, dict):
+        try:
+            return {int(key): str(name) for key, name in value.items()}
+        except ValueError:
+            return {}
     return {}
 
 
@@ -100,19 +103,26 @@ def _embedded_detection_info(path: Path) -> tuple[dict[int, str], str | None]:
     return names, None
 
 
-def _detection_info(path: Path) -> tuple[dict[int, str], str | None]:
-    embedded_names, kind = _embedded_detection_info(path)
+def _detection_info(path: Path, *, six_columns: bool = False) -> tuple[dict[int, str], str | None, str | None]:
+    embedded_names, embedded_kind = _embedded_detection_info(path)
+    # Exporter settings are hints only for an ambiguous six-column tensor.
+    # Never let them override the layout of an ordinary, unambiguous raw head.
+    kind = embedded_kind if six_columns else None
     names = {}
+    layout = None
     sidecar = path.with_suffix(".labels.json")
     if sidecar.is_file():
         try:
             payload = json.loads(sidecar.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeError, json.JSONDecodeError):
             payload = None
-        if isinstance(payload, dict) and "output_kind" in payload:
-            kind = payload["output_kind"]
-            if kind not in ("raw", "end2end"):
+        if isinstance(payload, dict) and ("output_kind" in payload or "output_layout" in payload):
+            kind = payload.get("output_kind", kind)
+            if kind not in (None, "raw", "end2end"):
                 raise ValueError(f"{sidecar.name} 的 output_kind 必须为 raw 或 end2end")
+            layout = payload.get("output_layout")
+            if layout not in (None, "channels_first", "channels_last"):
+                raise ValueError(f"{sidecar.name} 的 output_layout 必须为 channels_first 或 channels_last")
             payload = payload.get("names")
         names = _label_map(payload)
     # Preserve the existing text label priority, independent of the head override.
@@ -121,7 +131,7 @@ def _detection_info(path: Path) -> tuple[dict[int, str], str | None]:
         text = path.parent / "labels.txt"
     if text.is_file():
         names = _parse_label_lines(text.read_text(encoding="utf-8-sig")) or names
-    return names or embedded_names, kind
+    return names or embedded_names, kind, layout
 
 
 def _default_names(class_count: int | None) -> dict[int, str]:
@@ -134,7 +144,7 @@ def _default_names(class_count: int | None) -> dict[int, str]:
 
 def read_model_classes(path: Path, *, class_count: int | None = None) -> dict[int, str]:
     """Read the same labels as the detector without loading the interpreter."""
-    names, _ = _detection_info(Path(path))
+    names, _, _ = _detection_info(Path(path))
     return names or _default_names(class_count)
 
 
@@ -242,14 +252,18 @@ def _decode_end2end(output, confidence, classes):
     ).astype(np.float32)
 
 
+def _raw_channels_first(shape):
+    # A two-class export can have fewer anchors than channels.
+    return shape[2] != 6 and (shape[1] == 6 or shape[1] < shape[2])
+
+
 def _decode_raw(output, confidence, iou, classes, max_detections):
     import numpy as np
 
     shape = output.shape
     if len(shape) != 3 or shape[0] != 1:
         raise ValueError("LiteRT YOLO 输出维度无效")
-    # A two-class export can have fewer anchors than channels.
-    channels_first = shape[2] != 6 and (shape[1] == 6 or shape[1] < shape[2])
+    channels_first = _raw_channels_first(shape)
     channels = shape[1] if channels_first else shape[2]
     anchors = shape[2] if channels_first else shape[1]
     class_count = channels - 4
@@ -301,6 +315,7 @@ class LiteRtDetector:
         max_detections: int = DEFAULT_MAX_DETECTIONS,
         interpreter_factory=None,
         output_kind: str | None = None,
+        output_layout: str | None = None,
     ):
         import numpy as np
 
@@ -343,17 +358,28 @@ class LiteRtDetector:
         output_shape = tuple(int(value) for value in self.output_details["shape"])
         if len(output_shape) != 3 or output_shape[0] != 1:
             raise ValueError("LiteRT 模型输出维度无效")
-        names, declared = _detection_info(path)
+        six_columns = 6 in output_shape[1:]
+        names, declared, declared_layout = _detection_info(path, six_columns=six_columns)
         if output_kind is None:
             output_kind = declared
         if output_kind not in (None, "raw", "end2end"):
             raise ValueError("LiteRT output_kind 必须为 raw 或 end2end")
-        six_columns = 6 in output_shape[1:]
+        if output_layout is None:
+            output_layout = declared_layout
+        if output_layout not in (None, "channels_first", "channels_last"):
+            raise ValueError("LiteRT output_layout 必须为 channels_first 或 channels_last")
+        if output_layout and output_shape[1 if output_layout == "channels_first" else 2] != 6:
+            raise ValueError("LiteRT output_layout 与六列输出形状不匹配")
+        # [1,6,6] cannot reveal which axis holds the six values. Preserve
+        # the original row-major convention unless the model says otherwise.
+        self._transpose_square = output_shape[1:] == (6, 6) and output_layout == "channels_first"
         self._auto_six = six_columns and output_kind is None
         self._hint_path = path.with_suffix(".labels.json") if self._auto_six and len(names) <= 2 else None
         if six_columns:
             self.output_kind = output_kind or "end2end"
-            class_count = 2 if self.output_kind == "raw" else 3
+            # The class picker reads labels before inference. Keep the same
+            # fallback aliases even after a previously unknown head resolves.
+            class_count = None
         else:
             if output_kind == "end2end":
                 raise ValueError("LiteRT end2end 模型必须有 6 个输出列")
@@ -361,8 +387,21 @@ class LiteRtDetector:
             class_count = min(output_shape[1], output_shape[2]) - 4
             if class_count < 1:
                 raise ValueError("LiteRT 模型输出类别数无效")
-        self._has_labels = bool(names)
         self.names = names or _default_names(class_count)
+
+    def _read_output(self):
+        import numpy as np
+
+        output = self.interpreter.get_tensor(self.output_index)
+        if self._transpose_square:
+            output = output.transpose(0, 2, 1)
+        scale = 0.0
+        if output.dtype != np.float32:
+            scale, zero = self.output_details.get("quantization", (0.0, 0))
+            if not scale:
+                raise ValueError("LiteRT 量化输出缺少 scale")
+            output = (output.astype(np.float32) - zero) * scale
+        return output, scale
 
     def predict(self, rgb, *, confidence=None, iou=None, classes=None):
         import numpy as np
@@ -377,13 +416,7 @@ class LiteRtDetector:
             tensor = tensor.transpose(0, 3, 1, 2).copy()
         self.interpreter.set_tensor(self.input_index, tensor)
         self.interpreter.invoke()
-        output = self.interpreter.get_tensor(self.output_index)
-        scale = 0.0
-        if output.dtype != np.float32:
-            scale, zero = self.output_details.get("quantization", (0.0, 0))
-            if not scale:
-                raise ValueError("LiteRT 量化输出缺少 scale")
-            output = (output.astype(np.float32) - zero) * scale
+        output, scale = self._read_output()
         conf = self.confidence if confidence is None else float(confidence)
         threshold = self.iou if iou is None else float(iou)
         # Empty frames or exact 0/1 scores are inconclusive. Preserve legacy
@@ -399,9 +432,6 @@ class LiteRtDetector:
         if inferred:
             self.output_kind = inferred
             self._auto_six = False
-            if inferred == "raw" and not self._has_labels:
-                self.names.clear()
-                self.names.update(_default_names(2))
         elif self._auto_six and self._hint_path is not None and np.any(_six_column_rows(output)[:, 4:]):
             logger.warning(
                 "LiteRT 六列输出暂按 end2end 解码。若使用双类别原始 YOLO 模型，"

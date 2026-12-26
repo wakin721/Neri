@@ -320,15 +320,26 @@ def test_empty_first_frame_does_not_lock_out_raw_and_later_integer_scores_remain
     assert detector.predict(rgb)[0].confidence == 1.0
 
 
-def test_unlabelled_raw_head_updates_photo_result_names(tmp_path):
+@pytest.mark.parametrize("declared", [False, True])
+def test_unlabelled_raw_keeps_picker_names_and_filter_across_batches(tmp_path, declared):
     path = tmp_path / "wild.tflite"
     path.write_bytes(b"detector")
-    interpreter = FakeInterpreter([[[0.5, 0.5, 0.4, 0.2, 0.05, 0.9]]])
+    if declared:
+        path.with_suffix(".labels.json").write_text('{"output_kind":"raw"}', encoding="utf-8")
+    interpreter = FakeInterpreter([[
+        [0.5, 0.5, 0.4, 0.2, 0.05, 0.9],
+        [0.5, 0.5, 0.4, 0.2, 0.9, 0.05],
+    ]])
+    picker_names = read_model_classes(path)
     processor = LiteRtImageProcessor(str(path), interpreter_factory=lambda **_: interpreter)
     rgb = np.zeros((100, 100, 3), dtype=np.uint8)
-    result = processor.model([rgb])[0]
-    assert result.boxes.cls.tolist() == [1]
-    assert result.names == processor.model.names == processor.names == {0: "class_0", 1: "class_1"}
+    for _ in range(2):
+        selected = job_manager._selected_inference_class_ids(processor, ["人"])
+        assert selected == [1]
+        result = processor.model([rgb], classes=selected)[0]
+        assert result.boxes.cls.tolist() == [1]
+        assert result.names == processor.model.names == processor.names == picker_names
+        assert processor.detector.output_kind == "raw"
 
 
 def test_sidecar_head_resolves_identical_six_column_values_and_class_listing(tmp_path):
@@ -358,6 +369,17 @@ def test_embedded_detect_metadata_disambiguates_head(tmp_path, end2end, nms, exp
     detector = LiteRtDetector(path, interpreter_factory=lambda **_: FakeInterpreter(output))
     assert detector.output_kind == expected
     assert read_model_classes(path) == detector.names == {0: "fox", 1: "cat"}
+
+
+def test_embedded_export_hint_cannot_change_a_non_six_column_raw_head(tmp_path):
+    path = tmp_path / "legacy.tflite"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("metadata.json", '{"task":"detect","end2end":true}')
+    output = np.zeros((1, 7, 8), dtype=np.float32)
+    output[0, :, 0] = [50, 50, 20, 20, 0.1, 0.1, 0.9]
+    detector = LiteRtDetector(path, interpreter_factory=lambda **_: FakeInterpreter(output))
+    assert detector.output_kind == "raw"
+    assert detector.predict(np.zeros((640, 640, 3), dtype=np.uint8))[0].class_id == 2
 
 
 @pytest.mark.parametrize("class_value,expected", [(10, "end2end"), (8, "raw")])
@@ -401,6 +423,28 @@ def test_invalid_frame_does_not_permanently_switch_legacy_head(tmp_path):
     interpreter.output[0, 0] = [10, 20, 30, 40, 0.8, 1]
     assert detector.predict(rgb)[0].x1 == 10
     assert detector.output_kind == "end2end"
+
+
+@pytest.mark.parametrize("kind,row", [
+    ("raw", [50, 50, 40, 20, 0.05, 0.9]),
+    ("end2end", [30, 40, 70, 60, 0.9, 1]),
+])
+def test_square_six_by_six_outputs_respect_explicit_axis_and_legacy_default(tmp_path, kind, row):
+    path = tmp_path / "square.tflite"
+    output = np.zeros((1, 6, 6), dtype=np.float32)
+    output[0, 0] = row
+    rgb = np.zeros((100, 100, 3), dtype=np.uint8)
+    legacy, _ = _six_column_detector(path, output)
+    expected = legacy.predict(rgb)
+    assert len(expected) == 1 and expected[0].class_id == 1
+    assert legacy.output_kind == kind
+    path.with_suffix(".labels.json").write_text(
+        json.dumps({"output_kind": kind, "output_layout": "channels_first"}), encoding="utf-8"
+    )
+    transposed, _ = _six_column_detector(path, output.transpose(0, 2, 1))
+    assert transposed.predict(rgb) == expected
+    with pytest.raises(ValueError, match="output_layout"):
+        _six_column_detector(path, np.zeros((1, 7, 6)))
 
 
 def test_inconclusive_integer_scores_keep_legacy_decode_and_warn_once(tmp_path, caplog):

@@ -109,16 +109,18 @@ def compare_timings(before, current, *, repeats, iterations=1):
         if repeat % 2:
             cases.reverse()
         for name, function in cases:
+            if function is None:
+                continue
             started = time.perf_counter()
             for _ in range(iterations):
                 function()
             if repeat:
                 timings[name].append((time.perf_counter() - started) * 1000 / iterations)
-    return {name: statistics.median(samples) for name, samples in timings.items()}
+    return {name: statistics.median(samples) if samples else None for name, samples in timings.items()}
 
 
 def benchmark_nms(args, rng):
-    from system.dino.litert_detector import LiteRtDetector, _decode_raw, _nms
+    from system.dino.litert_detector import LiteRtDetector, _decode_raw, _nms, _raw_channels_first
 
     previous = load_baseline("system.dino.litert_detector", args.baseline)
     cases = []
@@ -145,22 +147,23 @@ def benchmark_nms(args, rng):
         detector.predict(image)
         if detector.output_kind != "raw":
             raise ValueError("--detector-model requires a raw YOLO output head")
-        output = detector.interpreter.get_tensor(detector.output_index)
-        if output.dtype != np.float32:
-            scale, zero = detector.output_details["quantization"]
-            output = (output.astype(np.float32) - zero) * scale
-        _, rows, columns = output.shape
-        scores = output[0, 4:, :] if rows < columns else output[0, :, 4:].T
+        output, _ = detector._read_output()
+        scores = output[0, 4:, :] if _raw_channels_first(output.shape) else output[0, :, 4:].T
+        # Older decoders treat the shorter dimension as channels. There is no
+        # meaningful baseline timing when a two-class head has <6 anchors.
+        comparable = not (scores.shape[0] == 2 and scores.shape[1] < 6)
         measured = []
         for confidence in (0.25, 0.01, 0.0001):
             values = (output, confidence, 0.5, None, 300)
-            expected = previous._decode_raw(*values)
-            np.testing.assert_array_equal(expected, _decode_raw(*values))
+            decoded = _decode_raw(*values)
+            if comparable:
+                np.testing.assert_array_equal(previous._decode_raw(*values), decoded)
             measured.append({
                 "confidence": confidence, "candidates": int(np.count_nonzero(scores.max(axis=0) >= confidence)),
-                "kept": len(expected),
+                "kept": len(decoded),
                 "median_ms": compare_timings(
-                    lambda: previous._decode_raw(*values), lambda: _decode_raw(*values),
+                    (lambda: previous._decode_raw(*values)) if comparable else None,
+                    lambda: _decode_raw(*values),
                     repeats=args.repeats, iterations=100,
                 ),
             })

@@ -54,9 +54,7 @@ class _Result:
 
 class _ModelHandle:
     def __init__(self, names, path: str, detector=None):
-        # Unlabelled LiteRT heads may resolve on the first informative frame.
-        # Keep the live map here and snapshot it only when building _Result.
-        self.names = names
+        self.names = dict(names)
         self.path = path
         self.detector = detector
 
@@ -117,6 +115,6 @@ class LiteRtBackend:
             Path(model_path),
             interpreter_factory=interpreter_factory,
         )
-        self.names = self.detector.names
+        self.names = dict(self.detector.names)
         self.model = _ModelHandle(self.names, self.model_path, self.detector)
         self.translation_dict = dict(LITERT_TRANSLATIONS)
