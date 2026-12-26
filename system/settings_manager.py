@@ -3,9 +3,38 @@
 import os
 import json
 import logging
+from pathlib import Path
+import tempfile
+import time
 from typing import Dict, List, Any, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def write_settings_json(path: str | Path, data: Dict[str, Any]) -> None:
+    """写入同目录临时文件，完整落盘后再替换，读者始终看到完整的配置。"""
+    target = Path(path)
+    temp = tempfile.NamedTemporaryFile(
+        mode='w', encoding='utf-8', dir=target.parent,
+        prefix=f'.{target.name}.', suffix='.tmp', delete=False,
+    )
+    try:
+        with temp:
+            json.dump(data, temp, ensure_ascii=False, indent=4)
+            temp.flush()
+            os.fsync(temp.fileno())
+        # Windows 上并发读取可能短暂阻止替换。
+        for attempt in range(5):
+            try:
+                os.replace(temp.name, target)
+                return
+            except PermissionError:
+                if os.name != 'nt' or attempt == 4:
+                    raise
+                time.sleep(0.01 * 2**attempt)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
 
 class SettingsManager:
     """配置管理器类，用于处理应用程序设置的保存和加载"""
@@ -67,8 +96,7 @@ class SettingsManager:
             保存是否成功
         """
         try:
-            with open(self.settings_file, 'w', encoding='utf-8') as f:
-                json.dump(settings, f, ensure_ascii=False, indent=4)
+            write_settings_json(self.settings_file, settings)
             logger.info(f"设置已保存到: {self.settings_file}")
             return True
         except Exception as e:
@@ -191,8 +219,7 @@ class SettingsManager:
         """保存物种置信度设置到conf.json"""
         conf_file = os.path.join(self.settings_dir, "conf.json")
         try:
-            with open(conf_file, 'w', encoding='utf-8') as f:
-                json.dump(conf_data, f, ensure_ascii=False, indent=4)
+            write_settings_json(conf_file, conf_data)
             return True
         except Exception as e:
             logger.error(f"保存置信度配置文件失败: {e}")
@@ -212,8 +239,7 @@ class SettingsManager:
     def save_quick_mark_species(self, species_data: Dict[str, Any]) -> bool:
         """保存快速标记物种到temp/quick_mark.json"""
         try:
-            with open(self.quick_mark_file, 'w', encoding='utf-8') as f:
-                json.dump(species_data, f, ensure_ascii=False, indent=4)
+            write_settings_json(self.quick_mark_file, species_data)
             return True
         except Exception as e:
             logger.error(f"保存快速标记物种文件失败: {e}")

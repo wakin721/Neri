@@ -28,6 +28,7 @@ from system.dinov3.runtime_selection import (
     validate_runtime_choice,
 )
 from system.python_runtime import PYTHON_ISOLATION_ARGS, python_environment, python_module_command
+from system.settings_manager import write_settings_json
 from system.dinov3.download_diagnostics import event_line, exception_details, redact, sanitize_tree
 
 from . import maintenance as _maintenance
@@ -286,10 +287,7 @@ def _migrate_selected_classification_model(
     if settings.get("selected_classification_model") == target_value:
         return
     settings["selected_classification_model"] = target_value
-    settings_path.write_text(
-        json.dumps(settings, ensure_ascii=False, indent=4),
-        encoding="utf-8",
-    )
+    write_settings_json(settings_path, settings)
 
 
 def _missing_dino_dependencies(*, runtime: str = "gpu") -> list[str]:

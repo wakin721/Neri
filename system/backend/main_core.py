@@ -529,7 +529,8 @@ def update_settings(request: SettingsUpdateRequest) -> SettingsResponse:
             for key, value in usage_counts.items():
                 if isinstance(value, (int, float)):
                     quick_mark_settings[str(key)] = int(value)
-        settings_manager.save_quick_mark_species(quick_mark_settings)
+        if not settings_manager.save_quick_mark_species(quick_mark_settings):
+            raise HTTPException(status_code=500, detail="主设置已保存，但快速标记配置保存失败，请重试。")
     reuse_catalog = effective_changed_keys <= _PREFERENCE_ONLY_SETTINGS_KEYS
     if not reuse_catalog:
         clear_gpu_probe_cache()
