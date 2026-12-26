@@ -1,0 +1,93 @@
+name: Neri Release Bot
+run-name: Neri release · CI run ${{ github.event.workflow_run.id || inputs.run_id }}
+
+on:
+  workflow_run:
+    workflows: [Build Windows x64, Validation performance verification]
+    types: [completed]
+    branches: [nightly]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Windows push run ID on nightly
+        required: true
+        type: string
+      dry_run:
+        description: Verify the exact ZIP without creating a tag or a release
+        type: boolean
+        default: true
+      stable_version:
+        description: For stable releases only, enter the exact version and approve the deployment
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: neri-release
+  cancel-in-progress: false
+
+env:
+  RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+  STABLE_VERSION: ${{ inputs.stable_version || '' }}
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'wakin721/Neri' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      environment: ${{ steps.plan.outputs.environment }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/neri_release
+      - name: Test release policy
+        run: python3 -m unittest discover -s .github/neri_release
+      - name: Check both successful push runs for the exact nightly commit
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/neri_release/publish.py "$RUN_ID" --mode plan --stable "$STABLE_VERSION"
+
+  publish:
+    needs: plan
+    if: >-
+      needs.plan.outputs.environment != '' &&
+      (needs.plan.outputs.environment == 'neri-preview' ||
+       (github.event_name == 'workflow_dispatch' && inputs.stable_version != ''))
+    environment: ${{ needs.plan.outputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/neri_release
+      - name: Create short-lived installation token for this repository
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        with:
+          client-id: ${{ vars.NERI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.NERI_APP_PRIVATE_KEY }}
+          owner: wakin721
+          repositories: Neri
+          permission-actions: read
+          permission-contents: ${{ inputs.dry_run && 'read' || 'write' }}
+          permission-workflows: ${{ !inputs.dry_run && 'write' || '' }}
+      - name: Verify ZIP, stage both assets, then publish
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          RELEASE_ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+          RELEASE_SHA: ${{ needs.plan.outputs.sha }}
+          RELEASE_MODE: ${{ inputs.dry_run && 'check' || 'publish' }}
+        run: python3 .github/neri_release/publish.py "$RUN_ID" --mode "$RELEASE_MODE" --stable "$STABLE_VERSION"
