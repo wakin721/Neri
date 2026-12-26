@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 import zipfile
 
 import numpy as np
@@ -477,6 +478,35 @@ def test_bundled_mdv6_six_column_output_remains_end2end():
     assert detector.names == {0: "animal", 1: "person", 2: "car"}
     assert results
     assert all(d.class_id in detector.names for d in results)
+
+
+@pytest.mark.parametrize("anchors", [3, 7])
+def test_raw_benchmark_skips_only_an_incompatible_historical_decoder(tmp_path, monkeypatch, anchors):
+    from scripts.benchmarks import benchmark_litert
+    from system.dino import litert_detector
+
+    path = tmp_path / "two.tflite"
+    output = np.zeros((1, 6, anchors), dtype=np.float32)
+    output[0, :, :2] = [[50, 50], [50, 50], [30, 30], [30, 30], [0, 0], [0.9, 0.8]]
+    detector, _ = _six_column_detector(path, output)
+    monkeypatch.setattr(litert_detector, "LiteRtDetector", lambda model_path: detector)
+
+    def historical_decode(*args):
+        assert anchors >= 6, "the historical decoder cannot handle this shape"
+        return litert_detector._decode_raw(*args)
+
+    baseline = SimpleNamespace(_nms=_nms, _decode_raw=historical_decode)
+    monkeypatch.setattr(benchmark_litert, "load_baseline", lambda *_: baseline)
+    report = benchmark_litert.benchmark_nms(
+        SimpleNamespace(detector_model=path, baseline="fixture", repeats=1),
+        np.random.default_rng(42),
+    )
+    cases = report["actual_raw_output"]["cases"]
+    assert len(cases) == 3
+    for case in cases:
+        assert (case["candidates"], case["kept"]) == (2, 1)
+        assert case["median_ms"]["current"] >= 0
+        assert (case["median_ms"]["before"] is None) == (anchors < 6)
 
 
 def test_nms_clamps_small_union_before_thresholding():
