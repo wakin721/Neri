@@ -76,8 +76,7 @@ def read_db_rows(db, names=None):
             requested = [str(name) for name in sorted(set(names))]
             if not requested:
                 return rows
-            placeholders = ",".join("?" for _ in requested)
-            cursor = conn.execute(query + f" WHERE d.image_filename IN ({placeholders})", requested)
+            cursor = _selected_db_rows(conn, query, requested)
         for name, raw, flag in cursor:
             if not name or Path(name).name != name:
                 continue
@@ -85,6 +84,19 @@ def read_db_rows(db, names=None):
                 raw = str(raw)
             rows[name] = (raw, flag, record_hash(raw, flag))
     return rows
+
+
+def _selected_db_rows(conn, query, requested):
+    batch_size = 500
+    if hasattr(conn, "getlimit"):
+        batch_size = min(batch_size, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+    # All batches must see the same validation and detection snapshot.
+    if len(requested) > batch_size:
+        conn.execute("BEGIN")
+    for start in range(0, len(requested), batch_size):
+        batch = requested[start:start + batch_size]
+        placeholders = ",".join("?" for _ in batch)
+        yield from conn.execute(query + f" WHERE d.image_filename IN ({placeholders})", batch)
 
 
 def geometry_record(path, data):

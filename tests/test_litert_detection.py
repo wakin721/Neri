@@ -170,6 +170,68 @@ def test_end2end_detector_decodes_normalized_boxes(tmp_path):
     assert detections[0].y2 == pytest.approx(75.0, abs=1e-3)
 
 
+@pytest.mark.parametrize(
+    "input_shape, channels_first",
+    [
+        ((1, 3, 8, 8), True),
+        ((1, 8, 8, 3), False),
+    ],
+)
+def test_detector_accepts_square_rgb_layouts_and_prepares_input_tensor(
+    tmp_path, input_shape, channels_first
+):
+    output = np.zeros((1, 1, 6), dtype=np.float32)
+    interpreter = FakeInterpreter(output, input_shape=input_shape)
+    detector = LiteRtDetector(
+        _model_file(tmp_path),
+        interpreter_factory=lambda **_kwargs: interpreter,
+    )
+    rgb = np.zeros((8, 8, 3), dtype=np.uint8)
+    rgb[..., 0] = 255
+    rgb[..., 1] = 64
+
+    assert detector.predict(rgb) == []
+
+    expected = np.zeros((8, 8, 3), dtype=np.float32)
+    expected[..., 0] = 1.0
+    expected[..., 1] = 64 / 255
+    if channels_first:
+        expected = expected.transpose(2, 0, 1)[None]
+    else:
+        expected = expected[None]
+    assert detector.channels_first is channels_first
+    assert detector.input_size == 8
+    assert interpreter.input.shape == input_shape
+    assert interpreter.input.dtype == np.float32
+    np.testing.assert_allclose(interpreter.input, expected, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "input_shape, error",
+    [
+        ((1, 3, 8, 6), "尺寸"),
+        ((1, 8, 6, 3), "尺寸"),
+        ((1, 3, 0, 0), "尺寸"),
+        ((1, 0, 0, 3), "尺寸"),
+        ((1, 3, -1, -1), "尺寸"),
+        ((1, -1, -1, 3), "尺寸"),
+        ((1, 4, 8, 8), "通道"),
+        ((1, 8, 8, 4), "通道"),
+    ],
+)
+def test_detector_rejects_invalid_input_size_and_channels(
+    tmp_path, input_shape, error
+):
+    output = np.zeros((1, 1, 6), dtype=np.float32)
+    interpreter = FakeInterpreter(output, input_shape=input_shape)
+
+    with pytest.raises(ValueError, match=error):
+        LiteRtDetector(
+            _model_file(tmp_path),
+            interpreter_factory=lambda **_kwargs: interpreter,
+        )
+
+
 @pytest.mark.parametrize("channels_first", [True, False])
 def test_raw_detector_preserves_inclusive_thresholds_class_order_and_ties(tmp_path, channels_first):
     output = np.zeros((1, 7, 8), dtype=np.float32)

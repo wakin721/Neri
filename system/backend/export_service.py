@@ -146,6 +146,7 @@ def export_validation_data(request: ValidationExportRequest) -> ValidationExport
         earliest_date = min(
             (row["拍摄日期对象"] for row in rows
              if isinstance(row.get("拍摄日期对象"), datetime)),
+            key=datetime.date,
             default=None,
         )
         if earliest_date:

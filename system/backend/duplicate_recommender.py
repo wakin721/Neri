@@ -47,6 +47,10 @@ def _area(bbox: Sequence[float]) -> float:
     return width * height
 
 
+def _same_area(left_area: float, right_area: float) -> bool:
+    return math.isclose(left_area, right_area, rel_tol=1e-12, abs_tol=0.0)
+
+
 def _iou(left: Sequence[float], right: Sequence[float]) -> float:
     if len(left) < 4 or len(right) < 4:
         return 0.0
@@ -243,7 +247,9 @@ def record_feedback(
     for other in _overlapping_boxes(current_bbox, other_boxes):
         other_bbox = other.get("bbox") or []
         other_area = _area(other_bbox)
-        current_is_kept = current_area >= other_area if keep_size == "larger" else current_area <= other_area
+        if _same_area(current_area, other_area):
+            continue
+        current_is_kept = current_area > other_area if keep_size == "larger" else current_area < other_area
         connection.execute(
             "INSERT INTO duplicate_i_feedback(features,label,keep_size,created_at) VALUES(?,?,?,datetime('now'))",
             (json.dumps(pair_features(current_bbox, other_bbox, dinov3_score=dinov3_score)),
@@ -270,7 +276,8 @@ def recommend_keep(
 ) -> dict[str, Any] | None:
     """Recommend which size to retain and identify the active model."""
     valid = _overlapping_boxes(current_bbox, other_boxes)
-    if not valid or _area(current_bbox) <= 0:
+    current_area = _area(current_bbox)
+    if not valid or current_area <= 0:
         return None
     keep = "larger"
     model_name = "几何兜底"
@@ -286,15 +293,22 @@ def recommend_keep(
     try:
         booster = booster or (_load_booster(connection) if connection is not None else None)
         if booster is not None:
-            current_area = _area(current_bbox)
-            votes = []
+            larger_votes = smaller_votes = 0
             for other in valid:
+                other_area = _area(other["bbox"])
+                if _same_area(current_area, other_area):
+                    continue
                 features = [pair_features(current_bbox, other["bbox"], dinov3_score=dinov3_score)]
                 current_probability = float(booster.predict(features)[0])
-                votes.append(current_probability >= 0.5)
-            if votes:
-                keep = "larger" if sum(votes) >= len(votes) / 2 else "smaller"
-                confidence = sum(1.0 if value else 0.0 for value in votes) / len(votes)
+                # The model predicts the first box, not a size preference.
+                current_is_kept = current_probability >= 0.5
+                if current_is_kept == (current_area > other_area):
+                    larger_votes += 1
+                else:
+                    smaller_votes += 1
+            if larger_votes or smaller_votes:
+                keep = "larger" if larger_votes >= smaller_votes else "smaller"
+                confidence = max(larger_votes, smaller_votes) / (larger_votes + smaller_votes)
                 model_name = "DINOv3 + 单 LightGBM（I 方案）"
         return {
             "keep": keep,

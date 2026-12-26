@@ -28,6 +28,7 @@ from system.dinov3.runtime_selection import (
     validate_runtime_choice,
 )
 from system.python_runtime import PYTHON_ISOLATION_ARGS, python_environment, python_module_command
+from system.settings_manager import write_settings_json
 from system.dinov3.download_diagnostics import event_line, exception_details, redact, sanitize_tree
 
 from . import maintenance as _maintenance
@@ -286,10 +287,7 @@ def _migrate_selected_classification_model(
     if settings.get("selected_classification_model") == target_value:
         return
     settings["selected_classification_model"] = target_value
-    settings_path.write_text(
-        json.dumps(settings, ensure_ascii=False, indent=4),
-        encoding="utf-8",
-    )
+    write_settings_json(settings_path, settings)
 
 
 def _missing_dino_dependencies(*, runtime: str = "gpu") -> list[str]:
@@ -941,9 +939,6 @@ def _start(
     python_exe = _maintenance.toolkit_python()
     if not python_exe.exists():
         raise FileNotFoundError(f"未找到嵌入式 Python: {python_exe}")
-    current = _maintenance.read_maintenance_status()
-    if current.get("state") in _maintenance.ACTIVE_STATES:
-        raise RuntimeError("已有环境维护任务正在执行，请等待其完成。")
     source_key, _, _ = _maintenance.resolve_package_source(package_source)
     message = (
         (
@@ -954,21 +949,10 @@ def _start(
         if operation == "install_dinov3"
         else "联合模型组件删除已开始。"
     )
-    status = {
-        "operation": operation,
-        "state": "starting",
-        "message": message,
-        "progress": 0,
-        "started_at": _maintenance._utc_now(),
-        "updated_at": _maintenance._utc_now(),
-        "log_path": str(_maintenance.maintenance_log_path()),
-        "status_path": str(_maintenance.maintenance_status_path()),
-    }
+    details = {}
     if operation == "install_dinov3":
-        status["runtime_choice"] = validated_runtime
-        status["acceleration"] = validated_acceleration
-        status["repair_only"] = bool(repair_only)
-    _maintenance._write_status(status, replace=True)
+        details.update(runtime_choice=validated_runtime, acceleration=validated_acceleration,
+                       repair_only=bool(repair_only))
     command = python_module_command(
         python_exe,
         _maintenance.project_root(),
@@ -988,16 +972,7 @@ def _start(
     )
     if repair_only:
         command.append("--repair-only")
-    process = subprocess.Popen(
-        command,
-        cwd=str(_maintenance.project_root()),
-        env=python_environment(),
-        creationflags=_maintenance._creation_flags(),
-        close_fds=True,
-    )
-    status["maintenance_pid"] = process.pid
-    _maintenance._write_status({"maintenance_pid": process.pid})
-    return status
+    return _maintenance._launch_maintenance(command, operation, message, **details)
 
 
 def start_dinov3_install(
@@ -1077,6 +1052,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
         {
             "state": "running",
             "message": "正在准备联合模型组件环境维护...",
+            "maintenance_pid": os.getpid(),
             "progress": 2,
         }
     )

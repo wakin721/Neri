@@ -30,6 +30,8 @@ BACKEND_HOST = "127.0.0.1"
 BACKEND_PORT = "721"
 BACKEND_APP = "system.backend.main:app"
 ACTIVE_STATES = {"starting", "waiting_for_backend", "running", "restarting"}
+_MAINTENANCE_LOCK = threading.RLock()
+_PID_GRACE_SECONDS = 30
 ULTRALYTICS_PACKAGE_SPEC = "ultralytics==8.4.244"
 PYTORCH_CPU_INDEX_URL = "https://download.pytorch.org/whl/cpu"
 PYTORCH_XPU_INDEX_URL = "https://download.pytorch.org/whl/xpu"
@@ -137,7 +139,7 @@ def toolkit_site_packages_dir() -> Path:
     return toolkit_python().parent / "Lib" / "site-packages"
 
 
-def read_maintenance_status() -> dict[str, Any]:
+def _read_status_file() -> dict[str, Any]:
     path = maintenance_status_path()
     if not path.exists():
         return {"state": "idle", "message": ""}
@@ -148,6 +150,57 @@ def read_maintenance_status() -> dict[str, Any]:
     except Exception:
         pass
     return {"state": "idle", "message": ""}
+
+
+def _worker_exited(status: dict[str, Any]) -> bool:
+    pid = status.get("maintenance_pid")
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        # A launcher can die between publishing "starting" and recording the PID.
+        try:
+            updated = datetime.fromisoformat(status.get("updated_at") or status.get("started_at")).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            try:
+                updated = maintenance_status_path().stat().st_mtime
+            except OSError:
+                return False
+        return time.time() - updated >= _PID_GRACE_SECONDS
+    if os.name == "nt":
+        # os.kill(pid, 0) can terminate a Windows process. Wait on a handle instead.
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+            try:
+                return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+            finally:
+                _winapi.CloseHandle(handle)
+        except OSError as exc:
+            return getattr(exc, "winerror", None) == 87  # ERROR_INVALID_PARAMETER: no such PID
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass  # If inspection is denied, keep the active task protected.
+    return False
+
+
+def read_maintenance_status() -> dict[str, Any]:
+    with _MAINTENANCE_LOCK:
+        status = _read_status_file()
+        if status.get("state") not in ACTIVE_STATES or not _worker_exited(status):
+            return status
+        # A worker may have published its final state while we checked the PID.
+        current = _read_status_file()
+        if current != status:
+            return current
+        status.update(
+            state="failed", return_code=1,
+            message="上次环境维护任务已中断，可以重新安装。",
+            error="maintenance worker is no longer running",
+        )
+        _write_status(status, replace=True)
+        return _read_status_file()
 
 
 def intel_graphics_driver_status() -> dict[str, Any]:
@@ -389,22 +442,6 @@ def _start_maintenance(operation: str, extra_args: list[str], message: str) -> d
     if not python_exe.exists():
         raise FileNotFoundError(f"未找到嵌入式 Python: {python_exe}")
 
-    current_status = read_maintenance_status()
-    if current_status.get("state") in ACTIVE_STATES:
-        raise RuntimeError("已有环境维护任务正在执行，请等待其完成。")
-
-    status = {
-        "operation": operation,
-        "state": "starting",
-        "message": message,
-        "progress": 0,
-        "started_at": _utc_now(),
-        "updated_at": _utc_now(),
-        "log_path": str(maintenance_log_path()),
-        "status_path": str(maintenance_status_path()),
-    }
-    _write_status(status, replace=True)
-
     command = python_module_command(
         python_exe,
         project_root(),
@@ -415,16 +452,46 @@ def _start_maintenance(operation: str, extra_args: list[str], message: str) -> d
         str(os.getpid()),
         *extra_args,
     )
-    process = subprocess.Popen(
-        command,
-        cwd=str(project_root()),
-        env=python_environment(),
-        creationflags=_creation_flags(),
-        close_fds=True,
-    )
-    status["maintenance_pid"] = process.pid
-    _write_status({"maintenance_pid": process.pid})
-    return status
+    return _launch_maintenance(command, operation, message)
+
+
+def _launch_maintenance(
+    command: Sequence[str], operation: str, message: str, **details: Any,
+) -> dict[str, Any]:
+    """Serialize both maintenance entry points through the same startup check."""
+    with _MAINTENANCE_LOCK:
+        if read_maintenance_status().get("state") in ACTIVE_STATES:
+            raise RuntimeError("已有环境维护任务正在执行，请等待其完成。")
+        now = _utc_now()
+        status = {
+            "operation": operation,
+            "state": "starting",
+            "message": message,
+            "progress": 0,
+            "started_at": now,
+            "updated_at": now,
+            "log_path": str(maintenance_log_path()),
+            "status_path": str(maintenance_status_path()),
+            **details,
+        }
+        _write_status(status, replace=True)
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(project_root()),
+                env=python_environment(),
+                creationflags=_creation_flags(),
+                close_fds=True,
+            )
+        except Exception:
+            _write_status({
+                "state": "failed", "return_code": 1,
+                "message": "无法启动环境维护进程，请重试。", "error": "maintenance launch failed",
+            })
+            raise
+        status["maintenance_pid"] = process.pid
+        _write_status({"maintenance_pid": process.pid})
+        return status
 
 
 def _validate_package_spec(package_spec: str) -> str:
@@ -587,6 +654,7 @@ def _run_cli(argv: Sequence[str] | None = None) -> int:
             {
                 "operation": args.operation,
                 "state": "waiting_for_backend",
+                "maintenance_pid": os.getpid(),
                 "message": "正在等待旧 Python 后端退出...",
                 "progress": 5,
             }
@@ -1706,10 +1774,10 @@ def _write_status(updates: dict[str, Any], *, replace: bool = False) -> None:
     if replace:
         status: dict[str, Any] = {}
     else:
-        status = read_maintenance_status()
+        status = _read_status_file()
     status.update(updates)
     status["updated_at"] = _utc_now()
-    temp_path = path.with_suffix(".tmp")
+    temp_path = path.with_suffix(f".{os.getpid()}.tmp")
     temp_path.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
     # Windows readers can briefly deny replacement while polling a download.
     # Retain the last valid JSON until the new status is atomically published.

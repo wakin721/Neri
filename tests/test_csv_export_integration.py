@@ -1,5 +1,7 @@
 """Exercise real annotation persistence, reload and CSV serialization together."""
 import csv
+from datetime import datetime
+import os
 from copy import deepcopy
 from contextlib import closing
 import json
@@ -203,6 +205,34 @@ def test_combined_export_retains_camera_identity_status_and_tie_order(media):
     assert indexed['cam-b/empty.JPG']['检测状态'] == '已检测'
     assert indexed['cam-b/empty.JPG']['物种名称'] == '空'
     assert {row['格式'] for row in rows} == {'JPG'}
+
+
+def test_export_mixes_exif_offsets_and_video_on_one_camera_clock(media):
+    root, create = media
+    # UTC conversion would reorder these captures and move them to different days.
+    for name, timestamp, offset in [
+        ('late.JPG', '2026:11:14 00:40:00', '+08:00'),
+        ('first.JPG', '2026:11:13 23:50:00', '-05:00'),
+        ('next.JPG', '2026:11:14 00:05:00', None),
+    ]:
+        path = create(name, {'检测框': [box('fox', 0.9)]})
+        exif = Image.Exif()
+        exif[36867] = timestamp
+        if offset:
+            exif[36881] = offset
+        with Image.new('RGB', (20, 20)) as image:
+            image.save(path, exif=exif)
+    video = create('video.mp4')
+    stamp = datetime(2026, 11, 14, 0, 1).timestamp()
+    os.utime(video, (stamp, stamp))
+
+    rows = {row['文件名']: row for row in export_rows(root)}
+    assert rows['first.JPG']['拍摄时间'] == '23:50:00'
+    assert rows['first.JPG']['工作天数'] == '1'
+    assert rows['video.mp4']['工作天数'] == '2'
+    assert rows['next.JPG']['工作天数'] == '2'
+    assert rows['late.JPG']['工作天数'] == '2'
+    assert [rows[name]['独立探测首只'] for name in ('first.JPG', 'next.JPG', 'late.JPG')] == ['1', '', '1']
 
 
 def test_export_uses_current_source_identity_instead_of_stale_payload(media):

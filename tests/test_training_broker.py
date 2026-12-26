@@ -445,6 +445,20 @@ class BrokerTests(unittest.TestCase):
             self.broker.cancel_upload(second['targets'][0]['cancel_url'].rsplit('/', 1)[1], 'client1')
         self.assertEqual(len(self.drive.files), 3)
 
+    def test_one_cancel_token_removes_all_multi_species_targets(self):
+        response = self.broker.create(self.submission(species=['赤狐', '狼']), 'client1')
+        self.assertEqual(len(response['targets']), 6)
+        self.drive.upload_all(response)
+        token = response['targets'][-1]['cancel_url'].rsplit('/', 1)[1]
+        self.assertEqual(self.broker.cancel_upload(token, 'client1'), {'status': 'cancelled'})
+        self.assertFalse(self.drive.files)
+        self.assertEqual(
+            set(self.drive.cancelled),
+            {target['upload_url'] for target in response['targets']},
+        )
+        with self.broker.db() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM revisions').fetchone())
+
     def test_retry_partial_upload_removes_owned_files_and_uses_new_names(self):
         first = self.broker.create(self.submission(), 'client1')
         path, size = self.drive.sessions[first['targets'][0]['upload_url']]

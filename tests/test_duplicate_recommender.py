@@ -1,10 +1,22 @@
 import sqlite3
+from contextlib import closing
+
+import pytest
 
 from system.backend.duplicate_recommender import (
     pair_features,
     recommend_keep,
     record_feedback,
 )
+
+
+class _SequencedBooster:
+    def __init__(self, probabilities):
+        self._probabilities = iter(probabilities)
+
+    def predict(self, features):
+        assert len(features) == 1
+        return [next(self._probabilities)]
 
 
 def test_i_scheme_features_and_fallback_recommendation():
@@ -44,3 +56,42 @@ def test_keep_size_feedback_is_persisted_as_pair_labels():
         "SELECT label, keep_size FROM duplicate_i_feedback ORDER BY id"
     ).fetchall()
     assert [(row[0], row[1]) for row in rows] == [(0, "smaller"), (1, "smaller")]
+
+
+@pytest.mark.parametrize("keep, label", [("smaller", 1), ("larger", 0)])
+def test_feedback_labels_smaller_current_and_skips_equal_areas(keep, label):
+    with closing(sqlite3.connect(":memory:")) as connection:
+        count = record_feedback(
+            connection,
+            current_bbox=[0.1, 0.1, 0.5, 0.5],
+            other_boxes=[{"bbox": [0.0, 0.1, 0.8, 0.3]}, {"bbox": [0.05, 0.05, 0.95, 0.95]}],
+            keep_size=keep,
+            fit=False,
+        )
+        assert count == 2
+        rows = connection.execute("SELECT label FROM duplicate_i_feedback ORDER BY id").fetchall()
+        assert rows == [(label,), (1 - label,)]
+
+
+@pytest.mark.parametrize("sizes, probabilities, keep, confidence", [
+    ([0.8], [0.9], "smaller", 1.0),
+    ([0.8], [0.1], "larger", 1.0),
+    ([0.2], [0.9], "larger", 1.0),
+    ([0.2], [0.1], "smaller", 1.0),
+    ([0.2, 0.8], [0.9, 0.2], "larger", 1.0),
+    ([0.2, 0.8], [0.9, 0.9], "larger", 0.5),
+    ([0.8, 0.9, 0.2], [0.9, 0.8, 0.9], "smaller", 0.6667),
+    ([0.5, 0.8], [0.8], "smaller", 1.0),
+    ([0.5], [], "larger", 0.5),
+])
+def test_model_votes_by_relative_size_and_reports_winner_confidence(sizes, probabilities, keep, confidence):
+    with closing(sqlite3.connect(":memory:")) as connection:
+        recommendation = recommend_keep(
+            [0, 0, 0.5, 0.5],
+            [{"bbox": [0, 0, side, side]} for side in sizes],
+            connection=connection,
+            booster=_SequencedBooster(probabilities),
+        )
+    assert recommendation["keep"] == keep
+    assert recommendation["confidence"] == confidence
+    assert (recommendation["model"] == "几何兜底") == (not probabilities)
