@@ -15,6 +15,13 @@ class LocalMaintenanceStatusStore {
     'restarting',
   };
   final Directory? _logsDirectory;
+  (String?, int?)? _missingWorker;
+  int _missingChecks = 0;
+
+  // Both python_module_command and older script-based installations.
+  static final workerCommand = RegExp(
+    r'(?:\bsystem\.backend\.(?:dinov3_)?maintenance|[\\/](?:dinov3_)?maintenance\.py)"?\s+--operation\b',
+  );
 
   File get statusFile => File(
     [
@@ -62,11 +69,12 @@ class LocalMaintenanceStatusStore {
       if (Platform.isWindows) {
         final pidFilter = status.maintenancePid == null
             ? ''
-            : ' -and \$_.ProcessId -eq ${status.maintenancePid}';
+            : " -Filter 'ProcessId = ${status.maintenancePid}'";
         final script =
-            r'$process = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | '
-            r'''Where-Object { $_.CommandLine -match '[\\/]maintenance\.py|system\.backend\.dinov3_maintenance\s+--operation' '''
-            '$pidFilter }; '
+            r'try { $workers = Get-CimInstance Win32_Process -ErrorAction Stop'
+            '$pidFilter } catch { exit 2 }; '
+            r'$process = $workers | Where-Object { $_.CommandLine -match '
+            "'${workerCommand.pattern}' }; "
             r'if ($null -ne $process) { exit 0 }; exit 1';
         final result = await Process.run('powershell', [
           '-NoProfile',
@@ -75,7 +83,7 @@ class LocalMaintenanceStatusStore {
           '-Command',
           script,
         ]).timeout(const Duration(seconds: 5));
-        return result.exitCode == 0;
+        return result.exitCode != 1;
       }
 
       final result = await Process.run('ps', [
@@ -85,11 +93,7 @@ class LocalMaintenanceStatusStore {
       if (result.exitCode != 0) return true;
       final expectedPid = status.maintenancePid;
       return result.stdout.toString().split('\n').any((line) {
-        if ((!line.contains('maintenance.py') &&
-                !line.contains('system.backend.dinov3_maintenance')) ||
-            !line.contains('--operation')) {
-          return false;
-        }
+        if (!workerCommand.hasMatch(line)) return false;
         if (expectedPid == null) return true;
         return line.trimLeft().startsWith('$expectedPid ');
       });
@@ -100,15 +104,31 @@ class LocalMaintenanceStatusStore {
     }
   }
 
-  Future<void> markInterrupted(MaintenanceStatus status) async {
+  Future<MaintenanceStatus> checkWorker(MaintenanceStatus status) async {
+    if (!isActive(status) || await isWorkerRunning(status)) {
+      _missingChecks = 0;
+      return status;
+    }
+    final key = (status.operation, status.maintenancePid);
+    if (_missingWorker != key) {
+      _missingWorker = key;
+      _missingChecks = 0;
+    }
+    if (++_missingChecks < 3) return status;
     final file = status.statusPath == null || status.statusPath!.isEmpty
         ? await _statusFileAsync
         : File(status.statusPath!);
-    Map<String, dynamic> data = <String, dynamic>{};
-    try {
-      final decoded = jsonDecode(await file.readAsString(encoding: utf8));
-      if (decoded is Map<String, dynamic>) data = decoded;
-    } catch (_) {}
+    final raw = await file.readAsString();
+    final data = jsonDecode(raw) as Map<String, dynamic>;
+    final latest = MaintenanceStatus.fromJson(data);
+    if (!isActive(latest) || (latest.operation, latest.maintenancePid) != key) {
+      _missingChecks = 0;
+      return latest;
+    }
+    if (latest.maintenancePid == null &&
+        DateTime.now().difference(await file.lastModified()).inSeconds < 30) {
+      return latest;
+    }
     data.addAll({
       'state': 'failed',
       'message': '上次环境维护任务已中断，可以重新安装。',
@@ -116,10 +136,21 @@ class LocalMaintenanceStatusStore {
       'return_code': 1,
       'error': 'maintenance worker is no longer running',
     });
-    await file.writeAsString(
-      const JsonEncoder.withIndent('  ').convert(data),
-      encoding: utf8,
-      flush: true,
+    final temp = File(
+      '${file.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.tmp',
     );
+    try {
+      await temp.writeAsString(
+        const JsonEncoder.withIndent('  ').convert(data),
+        flush: true,
+      );
+      // The worker may have completed or been replaced during the process check.
+      if (await file.readAsString() != raw) return read(path: file.path);
+      await temp.rename(file.path);
+      _missingChecks = 0;
+      return MaintenanceStatus.fromJson(data);
+    } finally {
+      if (await temp.exists()) await temp.delete();
+    }
   }
 }

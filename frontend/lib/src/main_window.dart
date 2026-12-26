@@ -988,20 +988,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     var status = await _maintenanceStatusStore.tryRead();
     if (status == null || !_maintenanceStatusStore.isActive(status)) return;
 
-    var missingWorkerChecks = 0;
     while (mounted && !_closeFlowBlocksBackendStartup) {
       if (!_maintenanceStatusStore.isActive(status!)) break;
       setState(() => _startupMaintenanceStatus = status);
 
-      if (await _maintenanceStatusStore.isWorkerRunning(status)) {
-        missingWorkerChecks = 0;
-      } else {
-        missingWorkerChecks++;
-        if (missingWorkerChecks >= 3) {
-          await _maintenanceStatusStore.markInterrupted(status);
-          break;
-        }
-      }
+      status = await _maintenanceStatusStore.checkWorker(status);
+      if (!_maintenanceStatusStore.isActive(status)) break;
 
       await Future<void>.delayed(const Duration(seconds: 1));
       status =

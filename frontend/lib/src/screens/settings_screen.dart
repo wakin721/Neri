@@ -232,6 +232,7 @@ class SettingsScreenState extends State<SettingsScreen> {
   int _draftRevision = 0;
   Timer? _autoSaveTimer;
   Timer? _maintenanceTimer;
+  bool _pollingMaintenance = false;
   String? _maintenanceOperation;
   String? _maintenanceMessage;
   double? _maintenanceProgress;

@@ -663,13 +663,17 @@ extension _SettingsMaintenanceController on SettingsScreenState {
   }
 
   Future<void> _pollMaintenanceStatus() async {
-    if (!_maintenanceInProgress) return;
+    if (!_maintenanceInProgress || _pollingMaintenance) return;
+    _pollingMaintenance = true;
     try {
       late final MaintenanceStatus status;
       try {
-        status = await widget.apiClient.fetchMaintenanceStatus();
+        status = await widget.apiClient.fetchMaintenanceStatus().timeout(
+          const Duration(seconds: 5),
+        );
       } catch (_) {
-        status = await _readLocalMaintenanceStatus();
+        final local = await _maintenanceStatusStore.read(path: _maintenanceStatusPath);
+        status = await _maintenanceStatusStore.checkWorker(local);
       }
       if (!mounted || !_maintenanceInProgress) return;
       final operation = status.operation ?? _maintenanceOperation;
@@ -698,11 +702,9 @@ extension _SettingsMaintenanceController on SettingsScreenState {
       _setState(() {
         _maintenanceMessage = '正在安装，暂时无法读取最新进度；Python 后端完成后会自动重启...';
       });
+    } finally {
+      _pollingMaintenance = false;
     }
-  }
-
-  Future<MaintenanceStatus> _readLocalMaintenanceStatus() async {
-    return _maintenanceStatusStore.read(path: _maintenanceStatusPath);
   }
 
   bool get _maintenanceInProgress =>

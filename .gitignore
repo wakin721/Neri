@@ -264,3 +264,5 @@ frontend/windows/runner/*
 !/tests/test_branch_method_comparison.py
 !/tests/test_startup_settings.py
 !/tests/test_settings_atomic.py
+!/tests/test_maintenance_recovery.py
+!frontend/test/local_maintenance_status_test.dart
