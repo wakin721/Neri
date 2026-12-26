@@ -349,6 +349,8 @@ extension _MainWindowUi on _MainWindowState {
                 downloadSource: downloadSource,
               ),
       onShowMessage: _showSnackBar,
+      onRecoverBackendAfterMaintenanceInterruption:
+          _recoverBackendAfterMaintenanceInterruption,
       onOpenDinoCandidateValidation: _openDinoCandidateValidation,
       onManageCameraMemory: _manageCameraMemory,
       onOpenGuide: _canOpenGuide ? _openGuide : null,

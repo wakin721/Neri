@@ -312,6 +312,42 @@ extension _MainWindowRuntime on _MainWindowState {
     }
   }
 
+  Future<MaintenanceBackendRecoveryResult>
+  _recoverBackendAfterMaintenanceInterruption() async {
+    if (!mounted || _closeFlowBlocksBackendStartup) {
+      return MaintenanceBackendRecoveryResult.cancelled;
+    }
+    final shutdownTask = _backendShutdownTask;
+    if (shutdownTask != null) {
+      try {
+        await shutdownTask;
+      } catch (_) {}
+      if (!mounted || _closeFlowBlocksBackendStartup) {
+        return MaintenanceBackendRecoveryResult.cancelled;
+      }
+    }
+    if (_backendStarting) {
+      while (mounted && !_closeFlowBlocksBackendStartup && _backendStarting) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (!mounted || _closeFlowBlocksBackendStartup) {
+        return MaintenanceBackendRecoveryResult.cancelled;
+      }
+      return _backendReady
+          ? MaintenanceBackendRecoveryResult.ready
+          : MaintenanceBackendRecoveryResult.notReady;
+    }
+
+    final generation = _backendStartupGeneration;
+    await _startBackendAndInitialRefresh();
+    if (!mounted || _closeFlowBlocksBackendStartup) {
+      return MaintenanceBackendRecoveryResult.cancelled;
+    }
+    return _backendReady && _backendStartupGeneration > generation
+        ? MaintenanceBackendRecoveryResult.ready
+        : MaintenanceBackendRecoveryResult.notReady;
+  }
+
   void _stopGlobalLoading() {
     if (!mounted || !_loading) return;
     _setState(() => _loading = false);

@@ -672,7 +672,9 @@ extension _SettingsMaintenanceController on SettingsScreenState {
           const Duration(seconds: 5),
         );
       } catch (_) {
-        final local = await _maintenanceStatusStore.read(path: _maintenanceStatusPath);
+        final local = await _maintenanceStatusStore.read(
+          path: _maintenanceStatusPath,
+        );
         status = await _maintenanceStatusStore.checkWorker(local);
       }
       if (!mounted || !_maintenanceInProgress) return;
@@ -696,7 +698,7 @@ extension _SettingsMaintenanceController on SettingsScreenState {
         return;
       }
 
-      _finishMaintenanceWatch(message);
+      await _finishOrRecoverMaintenance(status, message);
     } catch (_) {
       if (!mounted || !_maintenanceInProgress) return;
       _setState(() {
@@ -705,6 +707,47 @@ extension _SettingsMaintenanceController on SettingsScreenState {
     } finally {
       _pollingMaintenance = false;
     }
+  }
+
+  bool _isInterruptedMaintenance(MaintenanceStatus status) =>
+      status.state == 'failed' &&
+      status.error == 'maintenance worker is no longer running';
+
+  Future<void> _finishOrRecoverMaintenance(
+    MaintenanceStatus status,
+    String fallbackMessage,
+  ) async {
+    final recover = widget.onRecoverBackendAfterMaintenanceInterruption;
+    if (!_isInterruptedMaintenance(status) || recover == null) {
+      _finishMaintenanceWatch(fallbackMessage);
+      return;
+    }
+
+    _maintenanceTimer?.cancel();
+    _maintenanceTimer = null;
+    const recoveryMessage = '环境维护任务异常中断，正在自动恢复 Python 后端...';
+    _setState(() {
+      _maintenanceMessage = recoveryMessage;
+      _maintenanceProgress = null;
+    });
+    widget.onShowMessage(recoveryMessage);
+
+    MaintenanceBackendRecoveryResult result;
+    try {
+      result = await recover();
+    } catch (_) {
+      result = MaintenanceBackendRecoveryResult.notReady;
+    }
+    if (!mounted) return;
+
+    final finishedMessage = switch (result) {
+      MaintenanceBackendRecoveryResult.ready => '环境维护任务异常中断，Python 后端已自动恢复。',
+      MaintenanceBackendRecoveryResult.notReady =>
+        '环境维护任务异常中断，Python 后端尚未就绪，请稍后重试或重新启动 Neri。',
+      MaintenanceBackendRecoveryResult.cancelled =>
+        '环境维护任务异常中断，已取消自动恢复 Python 后端。',
+    };
+    _finishMaintenanceWatch(finishedMessage);
   }
 
   bool get _maintenanceInProgress =>

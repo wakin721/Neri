@@ -171,6 +171,11 @@ typedef SoftwareUpdateCheckCallback =
       required String downloadSource,
     });
 
+enum MaintenanceBackendRecoveryResult { ready, notReady, cancelled }
+
+typedef MaintenanceBackendRecoveryCallback =
+    Future<MaintenanceBackendRecoveryResult> Function();
+
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     required this.settings,
@@ -183,6 +188,8 @@ class SettingsScreen extends StatefulWidget {
     required this.onSaveSettings,
     required this.onCheckForUpdates,
     required this.onShowMessage,
+    this.maintenanceStatusStore,
+    this.onRecoverBackendAfterMaintenanceInterruption,
     this.onOpenDinoCandidateValidation,
     this.onManageCameraMemory,
     this.onOpenGuide,
@@ -202,6 +209,9 @@ class SettingsScreen extends StatefulWidget {
   final Future<void> Function(Map<String, dynamic> settings) onSaveSettings;
   final SoftwareUpdateCheckCallback onCheckForUpdates;
   final ValueChanged<String> onShowMessage;
+  final LocalMaintenanceStatusStore? maintenanceStatusStore;
+  final MaintenanceBackendRecoveryCallback?
+  onRecoverBackendAfterMaintenanceInterruption;
   final ValueChanged<Set<String>>? onOpenDinoCandidateValidation;
   final VoidCallback? onManageCameraMemory;
   final VoidCallback? onOpenGuide;
@@ -215,7 +225,7 @@ class SettingsScreen extends StatefulWidget {
 
 class SettingsScreenState extends State<SettingsScreen> {
   final _packageController = TextEditingController();
-  final _maintenanceStatusStore = LocalMaintenanceStatusStore();
+  late final LocalMaintenanceStatusStore _maintenanceStatusStore;
   Map<String, dynamic> _draft = <String, dynamic>{};
   int _sectionIndex = 0;
   bool _saving = false;
@@ -249,6 +259,8 @@ class SettingsScreenState extends State<SettingsScreen> {
   @override
   void initState() {
     super.initState();
+    _maintenanceStatusStore =
+        widget.maintenanceStatusStore ?? LocalMaintenanceStatusStore();
     _packageController.addListener(_handlePackageChanged);
     _resetDraft();
     WidgetsBinding.instance.addPostFrameCallback((_) {
