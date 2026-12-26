@@ -70,9 +70,13 @@ class LocalMaintenanceStatusStore {
         final pidFilter = status.maintenancePid == null
             ? ''
             : " -Filter 'ProcessId = ${status.maintenancePid}'";
+        final protectUnknown = status.maintenancePid == null
+            ? ''
+            : r'if ($workers -and !$workers.CommandLine) { exit 2 }; ';
         final script =
             r'try { $workers = Get-CimInstance Win32_Process -ErrorAction Stop'
             '$pidFilter } catch { exit 2 }; '
+            '$protectUnknown'
             r'$process = $workers | Where-Object { $_.CommandLine -match '
             "'${workerCommand.pattern}' }; "
             r'if ($null -ne $process) { exit 0 }; exit 1';
@@ -118,6 +122,25 @@ class LocalMaintenanceStatusStore {
     final file = status.statusPath == null || status.statusPath!.isEmpty
         ? await _statusFileAsync
         : File(status.statusPath!);
+    // Match the backend's byte ranges for status updates and a surviving pip
+    // process. A busy or inaccessible lock must not trigger a backend restart.
+    final lock = await File('${file.path}.lock').open(mode: FileMode.append);
+    try {
+      try {
+        await lock.lock(FileLock.exclusive, 0, 2);
+      } on FileSystemException {
+        return status;
+      }
+      return await _markInterrupted(file, key);
+    } finally {
+      await lock.close();
+    }
+  }
+
+  Future<MaintenanceStatus> _markInterrupted(
+    File file,
+    (String?, int?) key,
+  ) async {
     final raw = await file.readAsString();
     final data = jsonDecode(raw) as Map<String, dynamic>;
     final latest = MaintenanceStatus.fromJson(data);

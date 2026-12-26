@@ -74,7 +74,7 @@ void main() {
     expect(failed.state, 'failed');
     expect(failed.progress, 62);
     expect((await store.read()).state, 'failed');
-    expect(logs.listSync(), hasLength(1));
+    expect(logs.listSync().where((f) => f.path.endsWith('.tmp')), isEmpty);
   });
 
   test(
@@ -89,6 +89,27 @@ void main() {
         expect((await store.read()).state, state);
       }
     },
+  );
+
+  test(
+    'a live installer prevents interruption after the worker exits',
+    () async {
+      final active = await publish('running');
+      final lock = await File(
+        '${store.statusFile.path}.lock',
+      ).open(mode: FileMode.append);
+      try {
+        await lock.lock(FileLock.exclusive, 1, 2);
+        for (var i = 0; i < 3; i++) {
+          expect((await store.checkWorker(active)).state, 'running');
+        }
+        expect((await store.read()).state, 'running');
+      } finally {
+        await lock.close();
+      }
+      expect((await store.checkWorker(active)).state, 'failed');
+    },
+    skip: !Platform.isWindows,
   );
 
   test('a task without a PID has a bounded startup grace period', () async {

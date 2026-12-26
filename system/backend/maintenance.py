@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import hashlib
 import http.client
 import json
@@ -18,6 +17,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import Future
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +25,7 @@ from typing import Any, Sequence
 
 from system.config import XPU_ENABLED
 from system.python_runtime import PYTHON_ISOLATION_ARGS, python_environment, python_module_command
+from system.backend.maintenance_guard import MaintenanceBusy, guard
 
 BACKEND_HOST = "127.0.0.1"
 BACKEND_PORT = "721"
@@ -32,6 +33,7 @@ BACKEND_APP = "system.backend.main:app"
 ACTIVE_STATES = {"starting", "waiting_for_backend", "running", "restarting"}
 _MAINTENANCE_LOCK = threading.RLock()
 _PID_GRACE_SECONDS = 30
+_WORKER_ID: str | None = None
 ULTRALYTICS_PACKAGE_SPEC = "ultralytics==8.4.244"
 PYTORCH_CPU_INDEX_URL = "https://download.pytorch.org/whl/cpu"
 PYTORCH_XPU_INDEX_URL = "https://download.pytorch.org/whl/xpu"
@@ -164,6 +166,10 @@ def _worker_exited(status: dict[str, Any]) -> bool:
             except OSError:
                 return False
         return time.time() - updated >= _PID_GRACE_SECONDS
+    return _process_exited(pid)
+
+
+def _process_exited(pid: int) -> bool:
     if os.name == "nt":
         # os.kill(pid, 0) can terminate a Windows process. Wait on a handle instead.
         import _winapi
@@ -190,17 +196,35 @@ def read_maintenance_status() -> dict[str, Any]:
         status = _read_status_file()
         if status.get("state") not in ACTIVE_STATES or not _worker_exited(status):
             return status
-        # A worker may have published its final state while we checked the PID.
-        current = _read_status_file()
-        if current != status:
-            return current
-        status.update(
-            state="failed", return_code=1,
-            message="上次环境维护任务已中断，可以重新安装。",
-            error="maintenance worker is no longer running",
-        )
-        _write_status(status, replace=True)
-        return _read_status_file()
+        try:
+            with guard(maintenance_status_path()):
+                # A worker may have finished or another launcher won the race.
+                current = _read_status_file()
+                if current == status:
+                    _write_status({
+                        "state": "failed", "return_code": 1,
+                        "message": "上次环境维护任务已中断，可以重新安装。",
+                        "error": "maintenance worker is no longer running",
+                    })
+                return _read_status_file()
+        except MaintenanceBusy:
+            # A surviving installer can still be changing the environment.
+            return _read_status_file()
+
+
+def _claim_worker(maintenance_id: str | None) -> bool:
+    """Wait for the launcher to publish our PID before making any changes."""
+    global _WORKER_ID
+    if not maintenance_id:
+        return True  # Direct CLI invocation without a launcher.
+    with guard(maintenance_status_path(), length=1, timeout=10):
+        status = _read_status_file()
+        if (status.get("maintenance_id") != maintenance_id
+                or status.get("maintenance_pid") != os.getpid()
+                or status.get("state") != "starting"):
+            return False
+        _WORKER_ID = maintenance_id
+        return True
 
 
 def intel_graphics_driver_status() -> dict[str, Any]:
@@ -459,12 +483,15 @@ def _launch_maintenance(
     command: Sequence[str], operation: str, message: str, **details: Any,
 ) -> dict[str, Any]:
     """Serialize both maintenance entry points through the same startup check."""
-    with _MAINTENANCE_LOCK:
-        if read_maintenance_status().get("state") in ACTIVE_STATES:
-            raise RuntimeError("已有环境维护任务正在执行，请等待其完成。")
+    with _MAINTENANCE_LOCK, guard(maintenance_status_path()):
+        current = _read_status_file()
+        if current.get("state") in ACTIVE_STATES and not _worker_exited(current):
+            raise MaintenanceBusy()
         now = _utc_now()
+        maintenance_id = uuid.uuid4().hex
         status = {
             "operation": operation,
+            "maintenance_id": maintenance_id,
             "state": "starting",
             "message": message,
             "progress": 0,
@@ -477,20 +504,22 @@ def _launch_maintenance(
         _write_status(status, replace=True)
         try:
             process = subprocess.Popen(
-                command,
+                [*command, "--maintenance-id", maintenance_id],
                 cwd=str(project_root()),
                 env=python_environment(),
                 creationflags=_creation_flags(),
                 close_fds=True,
             )
+            status["maintenance_pid"] = process.pid
+            _write_status({"maintenance_pid": process.pid})
         except Exception:
+            # An unpublished child cannot pass _claim_worker, even if the
+            # following failure report also hits a disk error.
             _write_status({
                 "state": "failed", "return_code": 1,
                 "message": "无法启动环境维护进程，请重试。", "error": "maintenance launch failed",
             })
             raise
-        status["maintenance_pid"] = process.pid
-        _write_status({"maintenance_pid": process.pid})
         return status
 
 
@@ -643,12 +672,16 @@ def _run_cli(argv: Sequence[str] | None = None) -> int:
         choices=["install_pytorch", "reinstall_package", "install_yolo_dependencies"],
     )
     parser.add_argument("--backend-pid", type=int, required=True)
+    parser.add_argument("--maintenance-id")
     parser.add_argument("--env-choice", default="自动检测")
     parser.add_argument("--package", default="")
     parser.add_argument("--package-source", default="auto")
     parser.add_argument("--install-intel-driver", action="store_true")
     args = parser.parse_args(argv)
 
+    if not _claim_worker(args.maintenance_id):
+        return 1
+    backend_stopped = False
     try:
         _write_status(
             {
@@ -661,6 +694,7 @@ def _run_cli(argv: Sequence[str] | None = None) -> int:
         )
         _wait_for_process_exit(args.backend_pid)
         _wait_for_port_release()
+        backend_stopped = True
 
         if args.operation == "install_pytorch":
             _run_pytorch_install(
@@ -713,11 +747,14 @@ def _run_cli(argv: Sequence[str] | None = None) -> int:
         _write_status(
             {
                 "state": "failed",
-                "message": f"环境维护失败，正在尝试恢复 Python 后端: {exc}",
+                "message": (f"环境维护失败，正在尝试恢复 Python 后端: {exc}" if backend_stopped
+                            else f"环境维护已取消: {exc}"),
                 "return_code": 1,
                 "error": str(exc),
             }
         )
+        if not backend_stopped:
+            return 1
         try:
             _start_backend()
         except Exception as restart_exc:  # noqa: BLE001
@@ -994,6 +1031,16 @@ def _run_ultralytics_install(
     )
 
 
+def _guard_pip_command(command: list[str], maintenance_id: str) -> list[str]:
+    prefix = [*PYTHON_ISOLATION_ARGS, "-m", "pip"]
+    if command[1:1 + len(prefix)] != prefix:
+        raise ValueError("维护命令必须使用隔离的 pip 解释器。")
+    return python_module_command(
+        command[0], project_root(), "system.backend.maintenance_guard",
+        str(maintenance_status_path()), maintenance_id, *command[1 + len(prefix):],
+    )
+
+
 def _run_commands(
     commands: list[list[str]],
     *,
@@ -1035,8 +1082,9 @@ def _run_commands(
             _write_status(
                 {"progress": command_progress_start, "message": command_message}
             )
-            process = subprocess.Popen(
-                command,
+            launch = _guard_pip_command(command, _WORKER_ID) if _WORKER_ID else command
+            with subprocess.Popen(
+                launch,
                 cwd=str(project_root()),
                 env=python_environment(),
                 stdout=subprocess.PIPE,
@@ -1045,19 +1093,19 @@ def _run_commands(
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-            )
-            tracker = _PipProgressTracker(
-                command,
-                progress_start=command_progress_start,
-                progress_end=command_progress_end,
-                base_message=command_message,
-            )
-            if process.stdout is not None:
-                for line in process.stdout:
-                    log.write(line)
-                    log.flush()
-                    tracker.consume(line)
-            return_code = process.wait()
+            ) as process:
+                tracker = _PipProgressTracker(
+                    command,
+                    progress_start=command_progress_start,
+                    progress_end=command_progress_end,
+                    base_message=command_message,
+                )
+                if process.stdout is not None:
+                    for line in process.stdout:
+                        log.write(line)
+                        log.flush()
+                        tracker.consume(line)
+                return_code = process.wait()
             if return_code != 0:
                 raise RuntimeError(f"命令执行失败 ({return_code}): {_format_command(command)}")
             completed_weight += weights[index]
@@ -1739,22 +1787,12 @@ def _start_backend(*, timeout_seconds: float = 45) -> None:
 
 
 def _wait_for_process_exit(pid: int, timeout_seconds: float = 30) -> None:
-    if os.name == "nt":
-        synchronize = 0x00100000
-        handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, pid)
-        if handle:
-            try:
-                ctypes.windll.kernel32.WaitForSingleObject(handle, int(timeout_seconds * 1000))
-                return
-            finally:
-                ctypes.windll.kernel32.CloseHandle(handle)
-
+    if not 0 < pid <= 0xFFFFFFFF:
+        raise ValueError("旧后端进程 ID 无效。")
     deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return
+    while not _process_exited(pid):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("等待旧 Python 后端退出超时，未开始安装。")
         time.sleep(0.25)
 
 
@@ -1766,9 +1804,20 @@ def _wait_for_port_release(timeout_seconds: float = 30) -> None:
             if sock.connect_ex((BACKEND_HOST, int(BACKEND_PORT))) != 0:
                 return
         time.sleep(0.25)
+    raise TimeoutError("等待旧 Python 后端释放端口超时，未开始安装。")
 
 
 def _write_status(updates: dict[str, Any], *, replace: bool = False) -> None:
+    if _WORKER_ID:
+        with _MAINTENANCE_LOCK, guard(maintenance_status_path(), length=1, timeout=10):
+            if _read_status_file().get("maintenance_id") != _WORKER_ID:
+                raise RuntimeError("环境维护任务已被替换。")
+            _publish_status(updates, replace=replace)
+    else:
+        _publish_status(updates, replace=replace)
+
+
+def _publish_status(updates: dict[str, Any], *, replace: bool) -> None:
     path = maintenance_status_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if replace:

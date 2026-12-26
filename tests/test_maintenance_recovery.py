@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from threading import Barrier
@@ -133,3 +134,100 @@ def test_simultaneous_starts_share_one_worker(status_path, monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(start, [True, False])) == [False, True]
     assert len(launches) == 1
+
+
+def test_unpublished_pid_cannot_authorize_an_install(status_path, monkeypatch):
+    launched = []
+    write = maintenance._write_status
+
+    def fail_pid(updates, **kwargs):
+        if "maintenance_pid" in updates:
+            raise PermissionError("PID write denied")
+        write(updates, **kwargs)
+
+    def launch(command, **kwargs):
+        launched.append(command)
+        return SimpleNamespace(pid=os.getpid())
+
+    monkeypatch.setattr(maintenance, "_write_status", fail_pid)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(PermissionError, match="PID write denied"):
+        maintenance._start_maintenance("reinstall_package", [], "start")
+    command = launched[0]
+    assert not maintenance._claim_worker(command[command.index("--maintenance-id") + 1])
+    assert maintenance.read_maintenance_status()["state"] == "failed"
+
+
+@pytest.mark.parametrize("dino", [False, True])
+@pytest.mark.parametrize("blocked", ["process", "port"])
+def test_timeout_never_installs_or_restarts_over_an_existing_backend(status_path, monkeypatch, dino, blocked):
+    def unexpected(*args, **kwargs):
+        pytest.fail("old backend is still active")
+
+    monkeypatch.setattr(maintenance, "_run_package_reinstall", unexpected)
+    monkeypatch.setattr(dinov3_maintenance, "remove_dinov3_component", unexpected)
+    monkeypatch.setattr(maintenance, "_start_backend", unexpected)
+    wait_pid = maintenance._wait_for_process_exit
+    wait_port = maintenance._wait_for_port_release
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        monkeypatch.setattr(maintenance, "BACKEND_PORT", str(listener.getsockname()[1]))
+        monkeypatch.setattr(maintenance, "_wait_for_process_exit",
+                            lambda pid: wait_pid(pid, 0) if blocked == "process" else None)
+        monkeypatch.setattr(maintenance, "_wait_for_port_release", lambda: wait_port(0.1))
+        run = dinov3_maintenance._run if dino else maintenance._run_cli
+        operation = "remove_dinov3" if dino else "reinstall_package"
+        assert run(["--operation", operation, "--backend-pid", str(os.getpid())]) == 1
+    state = maintenance.read_maintenance_status()
+    assert state["state"] == "failed"
+    assert "超时" in state["error"]
+
+
+def test_delayed_worker_cannot_overwrite_new_task(status_path, monkeypatch):
+    task = {"maintenance_pid": os.getpid(), "maintenance_id": "first", "state": "starting"}
+    maintenance._write_status(task, replace=True)
+    monkeypatch.setattr(maintenance, "_WORKER_ID", None)
+    assert not maintenance._claim_worker("wrong")
+    assert maintenance._claim_worker("first")
+    maintenance._write_status({"state": "running"})
+    newer = dict(task, maintenance_id="second")
+    status_path.write_text(json.dumps(newer), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="已被替换"):
+        maintenance._write_status({"state": "failed"})
+    assert maintenance.read_maintenance_status() == newer
+
+
+def test_surviving_pip_prevents_recovery_and_a_second_launcher(status_path, monkeypatch):
+    # Run the real command wrapper with a stand-in pip module. The process
+    # holds its own lock while the launcher PID is already gone.
+    task = {"maintenance_id": "test", "state": "running", "maintenance_pid": 123}
+    maintenance._write_status(task, replace=True)
+    monkeypatch.setattr(maintenance, "_process_exited", lambda pid: True)
+    def unexpected(*args, **kwargs):
+        pytest.fail("cannot start a new worker while pip is active")
+
+    root = Path(maintenance.__file__).resolve().parents[2]
+    monkeypatch.setattr(maintenance, "project_root", lambda: root)
+    cmd = maintenance._guard_pip_command(
+        [sys.executable, *maintenance.PYTHON_ISOLATION_ARGS, "-m", "pip", "--version"], "test",
+    )
+    # Substitute only the pip entry point, leaving the guard's own runpy launch intact.
+    code_index = cmd.index("-c") + 1
+    cmd[code_index] = (
+        "import runpy,sys; original=runpy.run_module; "
+        "runpy.run_module=lambda name,**kw: input('locked\\n') if name=='pip' else original(name,**kw); "
+        + cmd[code_index]
+    )
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            assert child.stdout.readline().strip() == "locked"
+            assert maintenance.read_maintenance_status()["state"] == "running"
+            with monkeypatch.context() as patch:
+                patch.setattr(subprocess, "Popen", unexpected)
+                with pytest.raises(RuntimeError, match="已有环境维护"):
+                    maintenance._start_maintenance("reinstall_package", [], "start")
+        finally:
+            child.communicate("\n", timeout=15)
+    assert child.returncode == 0
+    assert maintenance.read_maintenance_status()["state"] == "failed"

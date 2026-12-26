@@ -1037,6 +1037,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
         required=True,
     )
     parser.add_argument("--backend-pid", type=int, required=True)
+    parser.add_argument("--maintenance-id")
     parser.add_argument("--env-choice", default="自动检测")
     parser.add_argument("--package-source", default="auto")
     parser.add_argument("--runtime-choice", choices=list(RUNTIME_CHOICES), default="auto")
@@ -1048,6 +1049,9 @@ def _run(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repair-only", action="store_true")
     args = parser.parse_args(argv)
 
+    if not _maintenance._claim_worker(args.maintenance_id):
+        return 1
+    backend_stopped = False
     _maintenance._write_status(
         {
             "state": "running",
@@ -1059,6 +1063,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
     try:
         _maintenance._wait_for_process_exit(args.backend_pid)
         _maintenance._wait_for_port_release()
+        backend_stopped = True
         if args.operation == "install_dinov3":
             _, validated_acceleration = _validate_install_choices(
                 args.runtime_choice,
@@ -1215,6 +1220,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
                 "download_cache_preserved": args.operation == 'install_dinov3',
             }
         )
+        if not backend_stopped:
+            return 1
         try:
             _maintenance._start_backend()
         except Exception as restart_exc:  # noqa: BLE001
