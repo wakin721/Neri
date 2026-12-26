@@ -8,6 +8,7 @@ import urllib.request
 from system.transfer_policy import valid_upload_url
 
 DEFAULT_CHUNK_BYTES = 5 * 1024 * 1024
+CANCEL_TIMEOUT_SECONDS = 10
 
 
 class UploadCancelled(Exception):
@@ -32,7 +33,12 @@ class HttpTransport:
     def _request(self, url, method, body=None, headers=None):
         request = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
         try:
-            with self.opener.open(request, timeout=self.timeout) as response:
+            timeout = self.timeout
+            if method == "DELETE" and self._valid_cancel(url):
+                timeout = CANCEL_TIMEOUT_SECONDS
+                if self.timeout is not None:
+                    timeout = min(timeout, self.timeout)
+            with self.opener.open(request, timeout=timeout) as response:
                 content = response.read(1024 * 1024 + 1)
                 if len(content) > 1024 * 1024:
                     raise UploadError("response_too_large")
@@ -146,12 +152,12 @@ class HttpTransport:
             )
             complete = True
         finally:
-            if not complete:
-                for target in targets:
-                    try:
-                        self._request(target["cancel_url"], "DELETE")
-                    except Exception:
-                        pass
+            if not complete and targets:
+                # A single target token revokes the entire unfinished revision.
+                try:
+                    self._request(targets[0]["cancel_url"], "DELETE")
+                except Exception:
+                    pass
 
     def delete(self, job, is_current):
         if not is_current():
