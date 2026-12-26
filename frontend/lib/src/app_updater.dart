@@ -1031,6 +1031,170 @@ function Expand-UpdateArchive([string]$Source, [string]$Destination) {
     }
 }
 
+$ManagedPythonComponents = @(
+    [pscustomobject]@{
+        PackageName = 'scipy'
+        LibraryNames = @('scipy.libs')
+        MetadataPattern = 'scipy-*.dist-info'
+    },
+    [pscustomobject]@{
+        PackageName = 'sklearn'
+        LibraryNames = @('sklearn.libs', 'scikit_learn.libs')
+        MetadataPattern = 'scikit_learn-*.dist-info'
+    }
+)
+
+function Get-NormalizedPath([string]$Path) {
+    $FullPath = [System.IO.Path]::GetFullPath($Path)
+    $RootPath = [System.IO.Path]::GetPathRoot($FullPath)
+    while ($FullPath.Length -gt $RootPath.Length -and ($FullPath.EndsWith('\') -or $FullPath.EndsWith('/'))) {
+        $FullPath = $FullPath.Substring(0, $FullPath.Length - 1)
+    }
+    return $FullPath
+}
+
+function Assert-PathWithinRoot([string]$Path, [string]$Root, [string]$Label) {
+    $NormalizedRoot = Get-NormalizedPath $Root
+    $NormalizedPath = Get-NormalizedPath $Path
+    if ($NormalizedPath.Equals($NormalizedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $NormalizedPath
+    }
+    $Prefix = $NormalizedRoot
+    if (-not $Prefix.EndsWith('\')) {
+        $Prefix += '\'
+    }
+    if (-not $NormalizedPath.StartsWith($Prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "$Label 路径超出允许目录：$NormalizedPath"
+    }
+    return $NormalizedPath
+}
+
+function Assert-SafeChildName([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name) -or $Name -eq '.' -or $Name -eq '..') {
+        throw "拒绝不安全的组件名称：$Name"
+    }
+    if ($Name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+        throw "组件名称包含非法字符：$Name"
+    }
+    if ($Name.EndsWith('.') -or $Name.EndsWith(' ')) {
+        throw "组件名称不能以点或空格结尾：$Name"
+    }
+    $Stem = ($Name -split '\.', 2)[0].ToUpperInvariant()
+    if ($Stem -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') {
+        throw "组件名称使用了 Windows 保留名：$Name"
+    }
+}
+
+function Get-SafeDirectChildPath([string]$Root, [string]$Name) {
+    Assert-SafeChildName $Name
+    $NormalizedRoot = Get-NormalizedPath $Root
+    $Candidate = Get-NormalizedPath (Join-Path $NormalizedRoot $Name)
+    $Parent = Get-NormalizedPath ([System.IO.Path]::GetDirectoryName($Candidate))
+    if (-not $Parent.Equals($NormalizedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "拒绝非直接子项路径：$Candidate"
+    }
+    return $Candidate
+}
+
+function Assert-NoReparseSegments([string]$Root, [string]$RelativePath, [string]$Label) {
+    $Current = Get-NormalizedPath $Root
+    foreach ($Segment in @($RelativePath -split '[\\/]+' | Where-Object { $_ })) {
+        $Current = Get-SafeDirectChildPath $Current $Segment
+        if (Test-Path -LiteralPath $Current) {
+            $Item = Get-Item -LiteralPath $Current -Force
+            if (($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "$Label 包含重解析点，拒绝跨目录操作：$Current"
+            }
+        }
+    }
+    return $Current
+}
+
+function Assert-ManagedItemPath([string]$Root, $Item, [string]$Label) {
+    $Expected = Get-SafeDirectChildPath $Root $Item.Name
+    $Actual = Get-NormalizedPath $Item.FullName
+    if (-not $Actual.Equals($Expected, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "$Label 路径不是预期直接子项：$Actual"
+    }
+    if (($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "$Label 是重解析点，拒绝替换：$Actual"
+    }
+}
+
+function Move-FileSystemEntry([string]$Source, [string]$Destination) {
+    $Item = Get-Item -LiteralPath $Source -Force
+    if ($Item.PSIsContainer) {
+        [System.IO.Directory]::Move($Source, $Destination)
+    } else {
+        [System.IO.File]::Move($Source, $Destination)
+    }
+}
+
+function Remove-PathSafely([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    $Item = Get-Item -LiteralPath $Path -Force
+    if (($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if ($Item.PSIsContainer) {
+            [System.IO.Directory]::Delete($Item.FullName, $false)
+        } else {
+            [System.IO.File]::Delete($Item.FullName)
+        }
+        return
+    }
+    if ($Item.PSIsContainer) {
+        foreach ($Child in @(Get-ChildItem -LiteralPath $Item.FullName -Force)) {
+            Remove-PathSafely $Child.FullName
+        }
+        [System.IO.Directory]::Delete($Item.FullName, $false)
+        return
+    }
+    if (($Item.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+        [System.IO.File]::SetAttributes($Item.FullName, [System.IO.FileAttributes]::Normal)
+    }
+    [System.IO.File]::Delete($Item.FullName)
+}
+
+function Invoke-PythonRuntimeProbe([string]$PythonExecutable, [string]$WorkingDirectory) {
+    $ProbeCode = 'import scipy.sparse.linalg; from sklearn.cluster import HDBSCAN'
+    $StartInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $StartInfo.FileName = $PythonExecutable
+    $StartInfo.Arguments = '-I -B -c "' + $ProbeCode + '"'
+    $StartInfo.WorkingDirectory = $WorkingDirectory
+    $StartInfo.UseShellExecute = $false
+    $StartInfo.CreateNoWindow = $true
+    $StartInfo.RedirectStandardOutput = $true
+    $StartInfo.RedirectStandardError = $true
+    $Process = New-Object System.Diagnostics.Process
+    $Process.StartInfo = $StartInfo
+    try {
+        if (-not $Process.Start()) {
+            throw '无法启动 toolkit/python.exe 依赖探针'
+        }
+        $StandardOutputTask = $Process.StandardOutput.ReadToEndAsync()
+        $StandardErrorTask = $Process.StandardError.ReadToEndAsync()
+        if (-not $Process.WaitForExit(60000)) {
+            try {
+                $Process.Kill()
+            } catch {}
+            throw 'toolkit/python.exe 依赖探针运行超时'
+        }
+        $ExitCode = $Process.ExitCode
+        $StandardOutput = $StandardOutputTask.Result
+        $StandardError = $StandardErrorTask.Result
+    } finally {
+        $Process.Dispose()
+    }
+    if ($ExitCode -ne 0) {
+        $Detail = (($StandardError, $StandardOutput) -join "`n").Trim()
+        if ($Detail.Length -gt 800) {
+            $Detail = $Detail.Substring(0, 800)
+        }
+        throw "Python 依赖导入验证失败（退出码 $ExitCode）：$Detail"
+    }
+}
+
 try {
     Write-UpdateLog "等待 Neri 进程退出（PID $ParentProcessId）"
     $Deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -1073,6 +1237,127 @@ try {
         $PayloadDirectory = $TopLevelDirectories[0].FullName
     }
 
+    $InstallRoot = Get-NormalizedPath $InstallDirectory
+    if (-not (Test-Path -LiteralPath $InstallRoot -PathType Container)) {
+        throw "安装目录不存在：$InstallRoot"
+    }
+    $PayloadDirectory = Assert-PathWithinRoot $PayloadDirectory $ExtractDirectory '更新包有效负载'
+    $PayloadRootItem = Get-Item -LiteralPath $PayloadDirectory -Force
+    if (($PayloadRootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "更新包有效负载是重解析点，拒绝安装：$PayloadDirectory"
+    }
+
+    $ManagedReplacements = @()
+    $PayloadSitePackages = Join-Path $PayloadDirectory 'toolkit\Lib\site-packages'
+    if (Test-Path -LiteralPath $PayloadSitePackages -PathType Container) {
+        $PayloadSitePackages = Assert-NoReparseSegments $PayloadDirectory 'toolkit\Lib\site-packages' '更新包 site-packages'
+        $PayloadEntries = @(Get-ChildItem -LiteralPath $PayloadSitePackages -Force)
+        foreach ($Bundle in $ManagedPythonComponents) {
+            $PayloadPackage = @($PayloadEntries | Where-Object { $_.Name -ieq $Bundle.PackageName }) | Select-Object -First 1
+            $PayloadMetadata = @($PayloadEntries | Where-Object {
+                $_.PSIsContainer -and $_.Name -like $Bundle.MetadataPattern
+            })
+            if ($null -eq $PayloadPackage -or $PayloadMetadata.Count -eq 0) {
+                continue
+            }
+            if (-not $PayloadPackage.PSIsContainer) {
+                throw "更新包中的 $($Bundle.PackageName) 不是目录，拒绝覆盖依赖"
+            }
+            if ($PayloadMetadata.Count -ne 1) {
+                throw "更新包包含多个 $($Bundle.PackageName) 元数据目录，拒绝覆盖依赖"
+            }
+            $PayloadLibraries = @($PayloadEntries | Where-Object {
+                $Bundle.LibraryNames -contains $_.Name
+            })
+            $PayloadItems = New-Object System.Collections.ArrayList
+            [void]$PayloadItems.Add($PayloadPackage)
+            foreach ($PayloadLibrary in $PayloadLibraries) {
+                if (-not $PayloadLibrary.PSIsContainer) {
+                    throw "更新包中的 $($PayloadLibrary.Name) 不是目录，拒绝覆盖依赖"
+                }
+                [void]$PayloadItems.Add($PayloadLibrary)
+            }
+            [void]$PayloadItems.Add($PayloadMetadata[0])
+            foreach ($PayloadItem in $PayloadItems) {
+                Assert-ManagedItemPath $PayloadSitePackages $PayloadItem "更新包 $($Bundle.PackageName) 组件"
+            }
+            $ManagedReplacements += [pscustomobject]@{
+                Bundle = $Bundle
+                PayloadItems = $PayloadItems
+            }
+            Write-UpdateLog "检测到完整随包组件：$($Bundle.PackageName)"
+        }
+    }
+
+    $ManagedChangesStarted = $false
+    $ManagedBackups = New-Object System.Collections.ArrayList
+    $OriginalManagedPaths = @{}
+    $MovedManagedPaths = @{}
+    $NewManagedTargetPaths = New-Object System.Collections.ArrayList
+    $BackupDirectory = $null
+
+    if ($ManagedReplacements.Count -gt 0) {
+        $InstallSitePackages = Assert-PathWithinRoot (
+            Join-Path $InstallRoot 'toolkit\Lib\site-packages'
+        ) $InstallRoot '已安装 site-packages'
+        foreach ($Replacement in $ManagedReplacements) {
+            foreach ($PayloadItem in $Replacement.PayloadItems) {
+                [void]$NewManagedTargetPaths.Add(
+                    (Get-SafeDirectChildPath $InstallSitePackages $PayloadItem.Name)
+                )
+            }
+        }
+
+        $ExistingManagedItems = New-Object System.Collections.ArrayList
+        if (Test-Path -LiteralPath $InstallSitePackages -PathType Container) {
+            $InstallSitePackages = Assert-NoReparseSegments $InstallRoot 'toolkit\Lib\site-packages' '已安装 site-packages'
+            $ExistingEntries = @(Get-ChildItem -LiteralPath $InstallSitePackages -Force)
+            foreach ($Replacement in $ManagedReplacements) {
+                $Bundle = $Replacement.Bundle
+                $ExistingMatches = @($ExistingEntries | Where-Object {
+                    $_.Name -ieq $Bundle.PackageName -or
+                    $Bundle.LibraryNames -contains $_.Name -or
+                    $_.Name -like $Bundle.MetadataPattern
+                })
+                foreach ($Existing in $ExistingMatches) {
+                    $Expected = Get-SafeDirectChildPath $InstallSitePackages $Existing.Name
+                    $Actual = Get-NormalizedPath $Existing.FullName
+                    if (-not $Actual.Equals($Expected, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw "已安装组件路径异常：$Actual"
+                    }
+                    if (-not $OriginalManagedPaths.ContainsKey($Actual)) {
+                        $OriginalManagedPaths[$Actual] = $true
+                        [void]$ExistingManagedItems.Add($Existing)
+                    }
+                }
+            }
+        }
+
+        $ManagedChangesStarted = $true
+        if ($ExistingManagedItems.Count -gt 0) {
+            [void](Assert-NoReparseSegments $InstallRoot 'temp' '组件备份目录')
+            $BackupDirectory = Assert-PathWithinRoot (
+                Join-Path $InstallRoot ('temp\update-component-backup-{0}-{1}' -f $PID, [guid]::NewGuid().ToString('N'))
+            ) $InstallRoot '组件备份目录'
+            New-Item -ItemType Directory -Path $BackupDirectory -Force | Out-Null
+            Write-UpdateLog "旧依赖组件将备份至：$BackupDirectory"
+            foreach ($Existing in $ExistingManagedItems) {
+                $OriginalPath = Get-NormalizedPath $Existing.FullName
+                $BackupPath = Get-SafeDirectChildPath $BackupDirectory $Existing.Name
+                Move-FileSystemEntry $OriginalPath $BackupPath
+                if ((Test-Path -LiteralPath $OriginalPath) -or -not (Test-Path -LiteralPath $BackupPath)) {
+                    throw "旧组件备份校验失败：$OriginalPath"
+                }
+                [void]$ManagedBackups.Add([pscustomobject]@{
+                    OriginalPath = $OriginalPath
+                    BackupPath = $BackupPath
+                })
+                $MovedManagedPaths[$OriginalPath] = $true
+                Write-UpdateLog "已备份旧组件：$($Existing.Name)"
+            }
+        }
+    }
+
     Write-UpdateLog "正在覆盖安装目录 $InstallDirectory"
     $PreservedNames = @('temp', 'logs')
     foreach ($Item in Get-ChildItem -LiteralPath $PayloadDirectory -Force) {
@@ -1081,11 +1366,88 @@ try {
         }
         Copy-Item -LiteralPath $Item.FullName -Destination $InstallDirectory -Recurse -Force
     }
+
+    if ($ManagedReplacements.Count -gt 0) {
+        $ToolkitPython = Join-Path $InstallRoot 'toolkit\python.exe'
+        if (Test-Path -LiteralPath $ToolkitPython -PathType Leaf) {
+            $ToolkitDirectory = Assert-NoReparseSegments $InstallRoot 'toolkit' 'Python 运行时目录'
+            $ToolkitPython = Get-SafeDirectChildPath $ToolkitDirectory 'python.exe'
+            $ToolkitPythonItem = Get-Item -LiteralPath $ToolkitPython -Force
+            if (($ToolkitPythonItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "toolkit/python.exe 是重解析点，拒绝执行依赖探针：$ToolkitPython"
+            }
+            Write-UpdateLog '正在验证 scipy.sparse.linalg 与 sklearn.cluster.HDBSCAN 导入'
+            Invoke-PythonRuntimeProbe $ToolkitPython $InstallRoot
+            Write-UpdateLog 'Python 依赖导入验证通过'
+        } else {
+            Write-UpdateLog '未找到 toolkit/python.exe，跳过依赖导入探针'
+        }
+    }
+
     $Succeeded = $true
     Write-UpdateLog '更新安装完成'
+    if ($BackupDirectory -and (Test-Path -LiteralPath $BackupDirectory)) {
+        try {
+            Remove-PathSafely $BackupDirectory
+            Write-UpdateLog '已清理旧组件备份'
+        } catch {
+            Write-UpdateLog "清理旧组件备份失败：$($_.Exception.Message)；备份保留在 $BackupDirectory"
+        }
+    }
 } catch {
     $Message = $_.Exception.Message
     Write-UpdateLog "更新失败：$Message"
+    if ($ManagedChangesStarted) {
+        try {
+            $RemovalPaths = @{}
+            foreach ($MovedPath in $MovedManagedPaths.Keys) {
+                $RemovalPaths[$MovedPath] = $true
+            }
+            foreach ($TargetPath in $NewManagedTargetPaths) {
+                if ($MovedManagedPaths.ContainsKey($TargetPath) -or -not $OriginalManagedPaths.ContainsKey($TargetPath)) {
+                    $RemovalPaths[$TargetPath] = $true
+                }
+            }
+            $RollbackErrors = New-Object System.Collections.ArrayList
+            foreach ($RemovalPath in @($RemovalPaths.Keys)) {
+                try {
+                    $SafeRemovalPath = Assert-PathWithinRoot $RemovalPath $InstallRoot '回滚目标'
+                    Remove-PathSafely $SafeRemovalPath
+                } catch {
+                    [void]$RollbackErrors.Add($_.Exception.Message)
+                    Write-UpdateLog "清理新版依赖组件失败：$($_.Exception.Message)"
+                }
+            }
+            for ($Index = $ManagedBackups.Count - 1; $Index -ge 0; $Index--) {
+                $Record = $ManagedBackups[$Index]
+                try {
+                    if (Test-Path -LiteralPath $Record.BackupPath) {
+                        if (Test-Path -LiteralPath $Record.OriginalPath) {
+                            throw "恢复目标仍存在：$($Record.OriginalPath)"
+                        }
+                        Move-FileSystemEntry $Record.BackupPath $Record.OriginalPath
+                    }
+                } catch {
+                    [void]$RollbackErrors.Add($_.Exception.Message)
+                    Write-UpdateLog "恢复旧依赖组件失败：$($_.Exception.Message)"
+                }
+            }
+            if ($RollbackErrors.Count -gt 0) {
+                throw "旧组件回滚未完全成功（$($RollbackErrors.Count) 项）"
+            }
+            if ($BackupDirectory -and (Test-Path -LiteralPath $BackupDirectory)) {
+                Remove-PathSafely $BackupDirectory
+            }
+            Write-UpdateLog '故障恢复完成：已恢复旧版 SciPy/scikit-learn 组件'
+        } catch {
+            $RollbackMessage = $_.Exception.Message
+            Write-UpdateLog "旧组件回滚失败：$RollbackMessage"
+            if ($BackupDirectory) {
+                Write-UpdateLog "旧组件备份保留在：$BackupDirectory"
+            }
+            $Message = "$Message`n$RollbackMessage"
+        }
+    }
     if (-not $NoFailureDialog) {
         try {
             Add-Type -AssemblyName PresentationFramework

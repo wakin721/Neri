@@ -9,6 +9,14 @@ import 'package:neri_flutter/src/widgets/detection_media_viewer_impl.dart'
 
 import 'support/fake_validation_video_backend.dart';
 
+class _SyncThrowingDisposeBackend extends FakeValidationVideoBackend {
+  @override
+  Future<void> dispose() {
+    disposed = true;
+    throw StateError('dispose failed synchronously');
+  }
+}
+
 DetectionItem _videoItem(
   String path, {
   List<DetectionBox> boxes = const <DetectionBox>[],
@@ -853,4 +861,393 @@ void main() {
     expect(printed.single, contains('https://example.com/v.mp4'));
     expect(printed.single, contains('requestId=1'));
   });
+
+  testWidgets(
+    'switching video to photo and back reuses video backend and pauses while hidden',
+    (tester) async {
+      var backendBuilds = 0;
+      final backend = FakeValidationVideoBackend();
+      FakeValidationVideoBackend factory() {
+        backendBuilds += 1;
+        return backend;
+      }
+
+      final firstVideo = _videoItem(
+        'first.mp4',
+        boxes: const [
+          DetectionBox(species: 'fox', bbox: [1, 2, 3, 4], timestamp: 0.5),
+        ],
+      );
+      final photoItem = DetectionItem(
+        filename: 'still.jpg',
+        path: 'still.jpg',
+        fileType: 'jpg',
+      );
+      final secondVideo = _videoItem('second.mp4');
+
+      await tester.pumpWidget(
+        _buildViewerHarness(item: firstVideo, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      expect(backendBuilds, 1);
+      expect(backend.isPlaying, isTrue);
+      expect(backend.disposed, isFalse);
+
+      // Switch to photo: backend stays alive and pauses instead of disposing.
+      await tester.pumpWidget(
+        _buildViewerHarness(item: photoItem, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      expect(backendBuilds, 1);
+      expect(backend.disposed, isFalse);
+      expect(backend.isPlaying, isFalse);
+      final hiddenPlayer = tester.widget<viewer_impl.ValidationVideoPlayer>(
+        find.byType(viewer_impl.ValidationVideoPlayer, skipOffstage: false),
+      );
+      expect(hiddenPlayer.visibleBoxes, isEmpty);
+      expect(hiddenPlayer.detectionData, isEmpty);
+
+      // Switch to another video: reuses the exact same backend instance.
+      await tester.pumpWidget(
+        _buildViewerHarness(item: secondVideo, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      expect(backendBuilds, 1);
+      expect(backend.disposed, isFalse);
+      expect(backend.currentMediaId, 'second.mp4');
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(backend.disposed, isTrue);
+    },
+  );
+
+  testWidgets(
+    'idle video on a photo releases its backend after 60 seconds and restores on return',
+    (tester) async {
+      final backends = <FakeValidationVideoBackend>[];
+      FakeValidationVideoBackend factory() {
+        final backend = FakeValidationVideoBackend();
+        backends.add(backend);
+        return backend;
+      }
+
+      final video = _videoItem('camera-a/clip.mp4');
+      final photo = DetectionItem(
+        filename: 'still.jpg',
+        path: 'camera-a/still.jpg',
+        fileType: 'jpg',
+      );
+
+      await tester.pumpWidget(
+        _buildViewerHarness(item: video, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(1));
+      expect(backends.single.isPlaying, isTrue);
+
+      await tester.pumpWidget(
+        _buildViewerHarness(item: photo, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(1));
+      expect(backends.single.disposed, isFalse);
+      expect(backends.single.isPlaying, isFalse);
+
+      await tester.pump(const Duration(seconds: 59));
+      expect(backends.single.disposed, isFalse);
+      await tester.pump(const Duration(seconds: 1));
+      await _flushMicrotasks(tester);
+      expect(backends.single.disposed, isTrue);
+      expect(
+        find.byType(viewer_impl.ValidationVideoPlayer, skipOffstage: false),
+        findsNothing,
+      );
+
+      await tester.pumpWidget(
+        _buildViewerHarness(item: video, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(2));
+      expect(backends.last.currentMediaId, video.path);
+      expect(backends.last.isPlaying, isTrue);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(backends.last.disposed, isTrue);
+    },
+  );
+
+  testWidgets(
+    'hidden page releases its idle video after 60 seconds and restores on return',
+    (tester) async {
+      final backends = <FakeValidationVideoBackend>[];
+      FakeValidationVideoBackend factory() {
+        final backend = FakeValidationVideoBackend();
+        backends.add(backend);
+        return backend;
+      }
+
+      final video = _videoItem('camera-a/clip.mp4');
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: video,
+          backendFactory: factory,
+          visible: true,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(1));
+      expect(backends.single.isPlaying, isTrue);
+
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: video,
+          backendFactory: factory,
+          visible: false,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(1));
+      expect(backends.single.disposed, isFalse);
+      expect(backends.single.isPlaying, isFalse);
+
+      await tester.pump(const Duration(seconds: 60));
+      await _flushMicrotasks(tester);
+      expect(backends.single.disposed, isTrue);
+      expect(
+        find.byType(viewer_impl.ValidationVideoPlayer, skipOffstage: false),
+        findsNothing,
+      );
+
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: video,
+          backendFactory: factory,
+          visible: true,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(2));
+      expect(backends.last.currentMediaId, video.path);
+      expect(backends.last.isPlaying, isTrue);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(backends.last.disposed, isTrue);
+    },
+  );
+
+  testWidgets(
+    'switching camera releases the old backend immediately while same-camera switches reuse it',
+    (tester) async {
+      final backends = <FakeValidationVideoBackend>[];
+      FakeValidationVideoBackend factory() {
+        final backend = FakeValidationVideoBackend();
+        backends.add(backend);
+        return backend;
+      }
+
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: _videoItem('camera-a/first.mp4'),
+          backendFactory: factory,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      final firstBackend = backends.single;
+
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: _videoItem('camera-a/second.mp4'),
+          backendFactory: factory,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(1));
+      expect(firstBackend.disposed, isFalse);
+      expect(firstBackend.currentMediaId, 'camera-a/second.mp4');
+      expect(firstBackend.isPlaying, isTrue);
+
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: _videoItem('camera-b/first.mp4'),
+          backendFactory: factory,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(2));
+      expect(firstBackend.disposed, isTrue);
+      final secondBackend = backends.last;
+      expect(secondBackend.disposed, isFalse);
+      expect(secondBackend.currentMediaId, 'camera-b/first.mp4');
+      expect(secondBackend.isPlaying, isTrue);
+
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: _videoItem('camera-b/second.mp4'),
+          backendFactory: factory,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(2));
+      expect(secondBackend.disposed, isFalse);
+      expect(secondBackend.currentMediaId, 'camera-b/second.mp4');
+      expect(
+        secondBackend.operations
+            .where((operation) => operation.startsWith('open:'))
+            .toList(),
+        ['open:camera-b/first.mp4', 'open:camera-b/second.mp4'],
+      );
+
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: const DetectionItem(
+            filename: 'still.jpg',
+            path: 'camera-c/still.jpg',
+            fileType: 'jpg',
+          ),
+          backendFactory: factory,
+        ),
+      );
+      await _flushMicrotasks(tester);
+      expect(secondBackend.disposed, isTrue);
+      expect(backends, hasLength(2));
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(secondBackend.disposed, isTrue);
+    },
+  );
+
+  testWidgets(
+    'memory pressure releases an idle hidden video immediately without interrupting an active video',
+    (tester) async {
+      final backends = <FakeValidationVideoBackend>[];
+      FakeValidationVideoBackend factory() {
+        final backend = FakeValidationVideoBackend();
+        backends.add(backend);
+        return backend;
+      }
+
+      final video = _videoItem('camera-a/clip.mp4');
+      final photo = DetectionItem(
+        filename: 'still.jpg',
+        path: 'camera-a/still.jpg',
+        fileType: 'jpg',
+      );
+      await tester.pumpWidget(
+        _buildViewerHarness(item: video, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      final activeBackend = backends.single;
+      tester.binding.handleMemoryPressure();
+      await tester.pump();
+      expect(activeBackend.disposed, isFalse);
+      expect(activeBackend.isPlaying, isTrue);
+
+      await tester.pumpWidget(
+        _buildViewerHarness(item: photo, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      expect(activeBackend.disposed, isFalse);
+      expect(activeBackend.isPlaying, isFalse);
+
+      tester.binding.handleMemoryPressure();
+      await tester.pump();
+      expect(activeBackend.disposed, isTrue);
+
+      await tester.pumpWidget(
+        _buildViewerHarness(item: video, backendFactory: factory),
+      );
+      await _flushMicrotasks(tester);
+      expect(backends, hasLength(2));
+      expect(backends.last.isPlaying, isTrue);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(backends.last.disposed, isTrue);
+    },
+  );
+
+  testWidgets(
+    'disposing with a pending idle release timer does not update state later',
+    (tester) async {
+      final backend = FakeValidationVideoBackend();
+      final video = _videoItem('camera-a/clip.mp4');
+      final photo = DetectionItem(
+        filename: 'still.jpg',
+        path: 'camera-a/still.jpg',
+        fileType: 'jpg',
+      );
+      await tester.pumpWidget(
+        _buildViewerHarness(item: video, backendFactory: () => backend),
+      );
+      await _flushMicrotasks(tester);
+      await tester.pumpWidget(
+        _buildViewerHarness(item: photo, backendFactory: () => backend),
+      );
+      await _flushMicrotasks(tester);
+      expect(backend.disposed, isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(backend.disposed, isTrue);
+      await tester.pump(const Duration(seconds: 61));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'disposing while an open is pending safely ignores its late completion',
+    (tester) async {
+      Completer<void>? pendingOpen;
+      var factoryCalls = 0;
+      late FakeValidationVideoBackend backend;
+      backend = FakeValidationVideoBackend(
+        onOpen: (path, b) async {
+          final pending = Completer<void>();
+          pendingOpen = pending;
+          await pending.future;
+          b.currentMediaId = path;
+        },
+      );
+
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: _videoItem('camera-a/clip.mp4'),
+          backendFactory: () {
+            factoryCalls++;
+            return backend;
+          },
+        ),
+      );
+      await tester.pump();
+      expect(factoryCalls, 1);
+      expect(pendingOpen, isNotNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(backend.disposed, isTrue);
+      pendingOpen!.complete();
+      await _flushMicrotasks(tester);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'controller dispose catches synchronous backend disposal errors',
+    (tester) async {
+      final logs = <String>[];
+      final backend = _SyncThrowingDisposeBackend();
+      await tester.pumpWidget(
+        _buildViewerHarness(
+          item: _videoItem('camera-a/clip.mp4'),
+          backendFactory: () => backend,
+          logger: (message, {error, stackTrace}) {
+            logs.add('$message | $error');
+          },
+        ),
+      );
+      await _flushMicrotasks(tester);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(backend.disposed, isTrue);
+      expect(logs.any((entry) => entry.contains('Failed to dispose')), isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

@@ -18,7 +18,7 @@ from system.settings_manager import SettingsManager
 from system.training import get_queue
 from system.training.api import privacy_router
 
-from . import __version__, acceleration
+from . import __version__, acceleration, preview_priority, preview_row_cache
 from .crash_logging import configure_backend_crash_logging
 from .environment_api import router as environment_router
 from .models import (
@@ -127,6 +127,7 @@ async def unhandled_api_exception(request: Request, exc: Exception) -> JSONRespo
 
 job_manager = ProcessingJobManager()
 settings_manager = SettingsManager()
+preview_row_cache.configure(settings_manager.load_settings())
 
 
 def _start_parent_watchdog() -> None:
@@ -243,6 +244,7 @@ _PREFERENCE_ONLY_SETTINGS_KEYS = frozenset({
     "export_empty_photos",
     "favorite_photo_paths",
     "favorite_photo_export_mode",
+    "validation_filters",
     "empty_photo_delete_mode",
     "theme_mode",
     "seed_color",
@@ -515,6 +517,8 @@ def update_settings(request: SettingsUpdateRequest) -> SettingsResponse:
             current_settings["classification_selection_version"] = 1
         if not settings_manager.save_settings(current_settings):
             raise HTTPException(status_code=500, detail="Failed to save settings")
+        if "preview_cache_max_mb" in effective_changed_keys:
+            preview_row_cache.configure(current_settings)
         quick_mark_settings = settings_manager.load_quick_mark_species() or {}
         quick_mark_list = current_settings.get("quick_mark_list")
         if isinstance(quick_mark_list, list):
@@ -687,8 +691,17 @@ def preview(
 
     def read(cancelled, report):
         options = {"defer_false_positives": True, "progress": report} if defer_false_positives else {}
-        return preview_media_items(input_path, output_dir, include_cached=include_cached,
-                                   cancelled=cancelled, **options)
+        if getattr(preview_media_items, "_neri_compact_preview_supported", False):
+            options["compact_detection_data"] = True
+
+        def load(check_cancelled):
+            return preview_media_items(input_path, output_dir, include_cached=include_cached,
+                                       cancelled=check_cancelled, **options)
+
+        if background:
+            return load(preview_priority.background_cancelled(cancelled))
+        with preview_priority.foreground_scan():
+            return load(cancelled)
 
     try:
         return coordinator.run(key, scan_id, read)

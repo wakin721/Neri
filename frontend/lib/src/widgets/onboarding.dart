@@ -46,11 +46,11 @@ class _OnboardingState extends State<Onboarding>
     ('先找到动物，再认物种', '探测模型框出动物，分类模型判断物种。要使用联合模型，请同时选择探测模型。', '下一步'),
     ('开始处理照片', '确认参数后点「开始处理」。旁边的「任务历史」可以查看进度和处理结果。', '下一步'),
     ('看看相机拍到了什么', '在「预览」里逐张查看照片和识别框，看看有没有漏掉的动物。', '下一步'),
-    ('核对识别出的物种', '这张示例图中是梅花鹿。如果识别有误，可以在「校验」中更正物种。', '了解按簇标注'),
+    ('核对识别出的物种', '这张示例图中是梅花鹿。接下来，在「校验」的物种栏里找到需要人工核对的照片。', '练习人工校验'),
     (
-      '右击识别框，批量校验',
-      '相似的待定目标会归到同一个簇。右击带簇编号的框，选择「按簇批量标注」来统一赋标。遇到重复误检，可以用「联动标空」一起处理。接下来用示例练习，不会修改真实标注。',
-      '开始练习',
+      '从物种栏进入人工校验',
+      '在「校验」左侧的物种栏里，标有「需人工校验」的分组需要你核对。用下面的示例试一次，练习不会修改真实标注。',
+      '练习标空误检',
     ),
   ];
   static const _variants = [
@@ -73,6 +73,7 @@ class _OnboardingState extends State<Onboarding>
   String _choice = 'auto';
   bool _busy = false;
   bool _accepted = false;
+  bool _validationDone = false;
   String? _message;
   Rect? _hole;
   Size? _size;
@@ -86,7 +87,7 @@ class _OnboardingState extends State<Onboarding>
 
   static OnboardingPage _pageFor(int step) => switch (step) {
     5 => OnboardingPage.preview,
-    6 || 7 || 8 => OnboardingPage.validation,
+    >= 6 => OnboardingPage.validation,
     _ => OnboardingPage.start,
   };
 
@@ -181,8 +182,9 @@ class _OnboardingState extends State<Onboarding>
           if (!_busy) widget.onClose();
         },
         if (tip) ...{
-          const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
-              _go(_step + 1),
+          if (_step != 7 || _validationDone)
+            const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+                _go(_step + 1),
           const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
               _go(_step - 1),
         },
@@ -213,7 +215,7 @@ class _OnboardingState extends State<Onboarding>
                   CustomSingleChildLayout(
                     delegate: _GuidePosition(
                       hole,
-                      _step == 8
+                      _step >= 8
                           ? 860
                           : tip
                           ? 374
@@ -225,11 +227,15 @@ class _OnboardingState extends State<Onboarding>
                         scale: .94 + _motion.value * .06,
                         child: child,
                       ),
-                      child: _step == 8
+                      child: _step >= 8
                           ? OnboardingCluster(
-                              onBack: () => _go(7),
+                              cameraPractice:
+                                  _step == OnboardingCluster.lastStep,
+                              onBack: () => _go(_step - 1),
                               onSkip: widget.onClose,
-                              onFinish: widget.onClose,
+                              onFinish: _step == OnboardingCluster.lastStep
+                                  ? widget.onClose
+                                  : () => _go(_step + 1),
                             )
                           : Material(
                               color: colors.surfaceContainerHigh,
@@ -281,8 +287,8 @@ class _OnboardingState extends State<Onboarding>
     icon: const Icon(Icons.arrow_back_rounded),
   );
 
-  Widget _next(String label) => FilledButton.icon(
-    onPressed: () => _go(_step + 1),
+  Widget _next(String label, {bool enabled = true}) => FilledButton.icon(
+    onPressed: enabled ? () => _go(_step + 1) : null,
     iconAlignment: IconAlignment.end,
     icon: const Icon(Icons.arrow_forward_rounded),
     label: Text(label),
@@ -314,7 +320,7 @@ class _OnboardingState extends State<Onboarding>
                 ),
               ),
               const SizedBox(height: 8),
-              const Text('从下载识别模型到按簇标注，跟着示例走一遍。'),
+              const Text('跟着示例安装模型、校验物种，再练习处理重复误检。'),
               const SizedBox(height: 24),
               _actions(_skip(), _next('开始体验')),
             ],
@@ -350,7 +356,7 @@ class _OnboardingState extends State<Onboarding>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '新手指引  1 / 8',
+                    '新手指引  1 / ${OnboardingCluster.lastStep}',
                     style: theme.textTheme.labelLarge?.copyWith(
                       color: colors.primary,
                     ),
@@ -479,7 +485,7 @@ class _OnboardingState extends State<Onboarding>
             spacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              for (int i = 1; i <= 8; i++)
+              for (int i = 1; i <= OnboardingCluster.lastStep; i++)
                 Container(
                   width: i == _step ? 24 : 7,
                   height: 7,
@@ -489,7 +495,7 @@ class _OnboardingState extends State<Onboarding>
                   ),
                 ),
               Text(
-                '  $_step / 8',
+                '  $_step / ${OnboardingCluster.lastStep}',
                 style: theme.textTheme.labelLarge?.copyWith(
                   color: colors.primary,
                 ),
@@ -513,7 +519,14 @@ class _OnboardingState extends State<Onboarding>
           ),
         ),
         const SizedBox(height: 20),
-        _actions(_back(), _next(next)),
+        if (_step == 7) ...[
+          OnboardingValidationPractice(
+            completed: _validationDone,
+            onCompleted: (value) => setState(() => _validationDone = value),
+          ),
+          const SizedBox(height: 12),
+        ],
+        _actions(_back(), _next(next, enabled: _step != 7 || _validationDone)),
       ],
     );
   }

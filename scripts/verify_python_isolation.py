@@ -41,10 +41,20 @@ for name in ("torch", "torchvision", "torchaudio", "ultralytics", "tensorrt", "p
 sys.path.insert(0, str(root))
 from ai_edge_litert.interpreter import Interpreter
 import av, cv2, lap, lightgbm, openpyxl, pandas, PIL, pip, pypinyin
+import numpy as np
+from scipy.sparse.linalg import svds
 from sklearn.cluster import HDBSCAN
 from fastapi import FastAPI
 from uvicorn.importer import import_from_string
 
+# Exercise both native paths: an old flat _propack binary may shadow
+# the bundled SciPy package after an in-place upgrade.
+values = svds(np.diag([1., 2., 4., 8.]), k=1, solver="propack",
+              return_singular_vectors=False, rng=1)
+assert np.allclose(values, [8.]), values
+points = np.r_[0:6, 100:106].reshape(-1, 1)
+labels = HDBSCAN(min_cluster_size=3, copy=True).fit_predict(points)
+assert len(set(labels) - {-1}) == 2, labels
 assert isinstance(import_from_string("system.backend.main:app"), FastAPI)
 '''
     result = subprocess.run(

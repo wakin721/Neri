@@ -402,7 +402,8 @@ def test_similar_selection_validation_receives_request_order_before_mutation(
     ]
     captured = []
 
-    def capture(_request, boxes):
+    def capture(_request, boxes, *, records):
+        assert set(records) == set(requested)
         captured.append(
             (
                 [box["observation_id"] for box in boxes],

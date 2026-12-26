@@ -11,6 +11,8 @@ import 'settings_progress_indicator.dart';
 const double tgefStandardMargin = 0.05;
 const double tgefStrictMargin = 0.15;
 const double tgefStrictMinProbability = 0.7311;
+const String tgefAutoFullMode = 'auto_full';
+const Set<String> _tgefModes = {'auto_full', 'off', 'manual'};
 
 enum TgefSpeciesRole { ignore, positive, negative }
 
@@ -49,6 +51,8 @@ class TgefAdaptationSnapshot {
     required this.revision,
     required this.sources,
     required this.source,
+    this.mode,
+    this.eligibleCount = 0,
   });
 
   factory TgefAdaptationSnapshot.fromJson(Map<String, dynamic> json) {
@@ -64,6 +68,8 @@ class TgefAdaptationSnapshot {
       revision: json['revision']?.toString() ?? '',
       sources: _sourceList(json['sources']),
       source: json['source']?.toString().trim() ?? '',
+      mode: _tgefMode(json['mode']),
+      eligibleCount: _intValue(json['eligible_count']),
     );
   }
 
@@ -77,21 +83,35 @@ class TgefAdaptationSnapshot {
   final String revision;
   final List<TgefAdaptationSource> sources;
   final String source;
+  final String? mode;
+  final int eligibleCount;
 
   bool get hasSavedSelection =>
       active || positiveSpecies.isNotEmpty || negativeSpecies.isNotEmpty;
+
+  bool get hasMode => mode != null;
+
+  bool get isLegacy => mode == null;
+
+  bool get isAutoFull => mode == tgefAutoFullMode;
+
+  bool get isManual => mode == 'manual';
+
+  bool get isOff => mode == 'off';
 }
 
 class TgefAdaptationSubmission {
   const TgefAdaptationSubmission({
+    this.mode,
     required this.enabled,
-    required this.positiveSpecies,
-    required this.negativeSpecies,
-    required this.profile,
+    this.positiveSpecies = const <String>[],
+    this.negativeSpecies = const <String>[],
+    this.profile = 'standard',
     required this.revision,
-    required this.source,
+    this.source = '',
   });
 
+  final String? mode;
   final bool enabled;
   final List<String> positiveSpecies;
   final List<String> negativeSpecies;
@@ -138,6 +158,7 @@ class _DinoTgefAdaptationPanelState extends State<DinoTgefAdaptationPanel> {
   String _serverSignature = '';
   String _candidateSignature = '';
   bool _submitting = false;
+  bool? _pendingEnabled;
   String? _error;
 
   bool get _locked => _submitting || widget.submitting;
@@ -434,6 +455,7 @@ class _DinoTgefAdaptationPanelState extends State<DinoTgefAdaptationPanel> {
     );
     setState(() {
       _submitting = true;
+      _pendingEnabled = enabled;
       _error = null;
     });
     try {
@@ -444,7 +466,38 @@ class _DinoTgefAdaptationPanelState extends State<DinoTgefAdaptationPanel> {
       }
     } finally {
       if (mounted) {
-        setState(() => _submitting = false);
+        setState(() {
+          _submitting = false;
+          _pendingEnabled = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _submitAuto({required bool enabled}) async {
+    if (_locked) return;
+    final submission = TgefAdaptationSubmission(
+      mode: tgefAutoFullMode,
+      enabled: enabled,
+      revision: widget.snapshot.revision,
+    );
+    setState(() {
+      _submitting = true;
+      _pendingEnabled = enabled;
+      _error = null;
+    });
+    try {
+      await widget.onApply(submission);
+    } catch (error) {
+      if (mounted) {
+        setState(() => _error = _formatError(error));
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _pendingEnabled = null;
+        });
       }
     }
   }
@@ -480,8 +533,245 @@ class _DinoTgefAdaptationPanelState extends State<DinoTgefAdaptationPanel> {
     return trimmed.length <= 10 ? trimmed : trimmed.substring(0, 10);
   }
 
+  String _autoModeLabel(TgefAdaptationSnapshot snapshot) {
+    if (snapshot.isAutoFull) return '全量自动';
+    if (snapshot.isManual) return '旧版手动';
+    return '未开启';
+  }
+
+  Widget _buildAuto(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final text = theme.textTheme;
+    final snapshot = widget.snapshot;
+    final eligible = snapshot.eligibleCount;
+    final fitted = snapshot.positiveCount;
+    final autoEnabled = snapshot.isAutoFull;
+    final autoLoaded = autoEnabled && snapshot.active && !snapshot.stale;
+    final waitingForSamples = autoEnabled && !snapshot.active && eligible <= 0;
+    final autoFitting = autoEnabled && !snapshot.active && eligible > 0;
+    final manualActive = snapshot.active && snapshot.isManual;
+    final canEnable = !_locked && !autoEnabled;
+    final canRollback = !_locked && (autoEnabled || snapshot.active);
+    final title = manualActive
+        ? '旧版手动拟合'
+        : autoLoaded
+        ? '自动全量拟合'
+        : waitingForSamples
+        ? '等待动物样本'
+        : autoFitting
+        ? '正在自动拟合'
+        : '自动全量拟合未开启';
+    final subtitle = manualActive
+        ? '当前加载旧版手动拟合。可改用自动全量，或回退原模型。'
+        : autoLoaded
+        ? '当前加载 $fitted 个有效动物样本的拟合模型，后续样本会自动更新。'
+        : waitingForSamples
+        ? '已开启自动全量拟合。确认或导入有效动物样本后会自动开始。'
+        : autoFitting
+        ? '已开启自动全量拟合，正在后台更新；完成前新任务加载原模型。'
+        : '当前加载原模型。开启后使用全部机位的有效动物样本自动拟合。';
+    final actionLabel = _submitting && _pendingEnabled == true
+        ? '正在开启…'
+        : manualActive
+        ? '改用自动全量'
+        : '开启自动全量';
+    final footerSummary =
+        '候选 $eligible 个 · 拟合样本 $fitted 个'
+        '${snapshot.isManual ? ' · 旧版手动' : ''}';
+
+    return Column(
+      children: [
+        Expanded(
+          child: ListView(
+            key: const PageStorageKey('tgef-adaptation-panel'),
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+            children: [
+              SectionCard(
+                title: title,
+                icon: snapshot.active
+                    ? Icons.verified_rounded
+                    : autoEnabled
+                    ? Icons.sync_rounded
+                    : Icons.auto_awesome_rounded,
+                subtitle: subtitle,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Wrap(
+                      spacing: 20,
+                      runSpacing: 10,
+                      children: [
+                        _Metric(
+                          label: '当前加载',
+                          value: snapshot.active ? '本地拟合' : '原模型',
+                        ),
+                        _Metric(label: '模式', value: _autoModeLabel(snapshot)),
+                        _Metric(label: '候选样本', value: '$eligible'),
+                        _Metric(label: '拟合样本', value: '$fitted'),
+                      ],
+                    ),
+                    if (snapshot.stale && snapshot.isManual)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: colors.errorContainer,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                Icons.warning_amber_rounded,
+                                color: colors.onErrorContainer,
+                                size: 20,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  '样本已变化，当前仍加载上次手动拟合。',
+                                  style: text.bodyMedium?.copyWith(
+                                    color: colors.onErrorContainer,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              SectionCard(
+                title: '范围、候选与已生效',
+                icon: Icons.camera_alt_rounded,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('覆盖全部机位的已确认有效动物样本。', style: text.bodyMedium),
+                    const SizedBox(height: 6),
+                    Text(
+                      snapshot.active
+                          ? '已生效：$fitted 个拟合样本，新任务加载本地拟合。'
+                          : '已生效：无，当前新任务加载原模型。',
+                      style: text.titleSmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      autoEnabled
+                          ? waitingForSamples
+                                ? '当前候选 $eligible 个；确认或导入有效动物样本后会自动开始。'
+                                : autoFitting
+                                ? '当前候选 $eligible 个；后台自动更新中，完成后自动生效。'
+                                : '当前候选 $eligible 个；后续样本变化会自动重新拟合。'
+                          : '当前候选 $eligible 个；未开启时不会改变原模型，开启后自动拟合并持续更新。',
+                      style: text.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              Card.filled(
+                color: colors.secondaryContainer.withValues(alpha: 0.55),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Text(
+                    '回退仅停用本地拟合并恢复原模型，不会删除确认记录、学习样本或候选数据；可随时重新开启。已有识别结果不会自动改变。',
+                    style: text.bodySmall,
+                  ),
+                ),
+              ),
+              if (eligible <= 0)
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    autoEnabled
+                        ? '暂无可用动物样本。确认或导入有效动物样本后会自动开始拟合。'
+                        : '暂无可用动物样本；仍可先开启，后续有效动物样本会自动拟合。',
+                    style: text.bodyMedium?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                footerSummary,
+                style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+              ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    '操作失败：$_error',
+                    style: text.bodySmall?.copyWith(color: colors.error),
+                  ),
+                ),
+              const SizedBox(height: 8),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    key: const ValueKey('tgef-history-import'),
+                    onPressed: _locked ? null : _openHistoryImport,
+                    icon: const Icon(Icons.history_rounded),
+                    label: const Text('导入历史样本'),
+                  ),
+                  if (autoEnabled || snapshot.active)
+                    OutlinedButton.icon(
+                      key: const ValueKey('tgef-disable-adaptation'),
+                      onPressed: canRollback
+                          ? () => _submitAuto(enabled: false)
+                          : null,
+                      icon: _submitting && _pendingEnabled == false
+                          ? const SettingsProgressIndicator()
+                          : const Icon(Icons.undo_rounded),
+                      label: Text(
+                        _submitting && _pendingEnabled == false
+                            ? '正在回退…'
+                            : '回退原模型',
+                      ),
+                    ),
+                  if (!autoEnabled)
+                    FilledButton.icon(
+                      key: const ValueKey('tgef-apply-adaptation'),
+                      onPressed: canEnable
+                          ? () => _submitAuto(enabled: true)
+                          : null,
+                      icon: _submitting && _pendingEnabled == true
+                          ? const SettingsProgressIndicator()
+                          : const Icon(Icons.auto_awesome_rounded),
+                      label: Text(actionLabel),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!widget.snapshot.isLegacy) return _buildAuto(context);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final text = theme.textTheme;
@@ -925,7 +1215,10 @@ class _Metric extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        OverflowMarquee(value, style: text.titleMedium?.copyWith(color: colors.primary)),
+        OverflowMarquee(
+          value,
+          style: text.titleMedium?.copyWith(color: colors.primary),
+        ),
         Text(
           label,
           style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant),
@@ -1112,4 +1405,10 @@ int _intValue(dynamic value) {
   if (value is num) return value.toInt();
   if (value is String) return int.tryParse(value.trim()) ?? 0;
   return 0;
+}
+
+String? _tgefMode(dynamic value) {
+  if (value is! String) return null;
+  final normalized = value.trim().toLowerCase();
+  return _tgefModes.contains(normalized) ? normalized : null;
 }

@@ -282,6 +282,11 @@ DetectionBox _withSynthesizedDinoV3ObservationId(
     feedbackStatus: box.feedbackStatus,
     photoBoxNumber: box.photoBoxNumber,
     falsePositive: box.falsePositive,
+    falsePositiveProtected: box.falsePositiveProtected,
+    labelSource: box.labelSource,
+    sequencePending: box.sequencePending,
+    accepted: box.accepted,
+    source: box.source,
     rejectionCluster: box.rejectionCluster,
   );
 }
@@ -297,7 +302,10 @@ class _FalsePositiveSearchException implements Exception {
 
 class SpeciesValidationScreen extends StatefulWidget {
   const SpeciesValidationScreen({
+    this.reviewQuality,
     this.groupView = defaultValidationGroupView,
+    this.boxFilters = defaultValidationBoxFilters,
+    this.onBoxFiltersChanged,
     this.onTargetsChanged,
     this.onShowAllGroups,
     required this.apiClient,
@@ -350,7 +358,10 @@ class SpeciesValidationScreen extends StatefulWidget {
   });
 
   final NeriApiClient apiClient;
+  final ReviewQualityBackfill? reviewQuality;
   final ValidationGroupView groupView;
+  final ValidationBoxFilters boxFilters;
+  final ValueChanged<ValidationBoxFilters>? onBoxFiltersChanged;
   final ValueChanged<ValidationTargets?>? onTargetsChanged;
   final VoidCallback? onShowAllGroups;
   final String inputPath;

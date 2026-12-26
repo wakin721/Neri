@@ -14,7 +14,7 @@ const previewCacheLimitSettingKey = 'preview_cache_max_mb';
 const defaultPreviewCacheLimitMb = 512;
 const maximumPreviewCacheLimitMb = 16384;
 const previewCacheMegabyte = 1024 * 1024;
-const _previewSnapshotVersion = 2;
+const _previewSnapshotVersion = 3;
 
 int normalizePreviewCacheLimitMb(Object? value) {
   final parsed = value is int
@@ -34,6 +34,8 @@ class PreviewSnapshot {
 
   final List<DetectionItem> items;
   final List<String> directories;
+
+  bool get isProvisional => items.any((item) => item.isCachedPreview);
 }
 
 /// Disposable scan snapshots, separate from preferences and detection databases.
@@ -76,7 +78,14 @@ class PreviewSnapshotCache {
     List<String> directories = const [],
   }) {
     if (_maxBytes == 0) return _pendingWrite;
+    // A child scan can finish while the root still contains old siblings.
+    // Never replace the full snapshot or discard its newer review patches.
+    if (items.any((item) => item.isCachedPreview)) {
+      return patch(scope, items);
+    }
     final key = _scopeKey(scope);
+    final snapshotItems = [for (final item in items) _snapshotItemJson(item)];
+    final snapshotDirectories = List<String>.of(directories);
     // Keep writes ordered so an older scan cannot replace a newer snapshot.
     return _pendingWrite = _pendingWrite.then((_) async {
       // A newly selected limit also applies to scans already waiting to save.
@@ -85,8 +94,8 @@ class PreviewSnapshotCache {
       await compute(_writeSnapshot, (
         directory: directory,
         scope: key,
-        items: items,
-        directories: directories,
+        items: snapshotItems,
+        directories: snapshotDirectories,
         maxBytes: _maxBytes,
       ));
     });
@@ -95,7 +104,11 @@ class PreviewSnapshotCache {
   Future<void> patch(String scope, List<DetectionItem> updates) {
     if (updates.isEmpty || _maxBytes == 0) return _pendingWrite;
     final key = _scopeKey(scope);
-    final copiedUpdates = List<DetectionItem>.of(updates);
+    final copiedUpdates = [
+      for (final update in updates)
+        if (!update.isCachedPreview) _snapshotItemJson(update),
+    ];
+    if (copiedUpdates.isEmpty) return _pendingWrite;
     // Keep patches in the same queue as full writes so persisted operations
     // are applied in call order.
     return _pendingWrite = _pendingWrite.then((_) async {
@@ -155,15 +168,19 @@ Future<PreviewSnapshot?> _readSnapshot((String, String, int) request) async {
         data['directories'] is! List) {
       return null;
     }
-    final baseItems = (data['items'] as List)
-        .cast<Map<String, dynamic>>()
-        .map(DetectionItem.fromJson)
-        .toList();
+    final baseItems = _snapshotItemMaps(data['items']);
     final updates = hasPatch
-        ? await _readPatchItems(patchFile, scope)
-        : const <DetectionItem>[];
+        ? await _readPatchItemMaps(patchFile, scope)
+        : const <Map<String, dynamic>>[];
+    final updatesByPath = _indexSnapshotItems(updates);
+    final effectiveItems = [
+      for (final item in baseItems)
+        updatesByPath[previewPathKey(item['path'] as String? ?? '')] ?? item,
+    ];
     return PreviewSnapshot(
-      sortMediaItemsForDisplay(_applyPatchUpdates(baseItems, updates)),
+      sortMediaItemsForDisplay([
+        for (final item in effectiveItems) _cachedSnapshotItem(item),
+      ]),
       (data['directories'] as List).cast<String>().toList(),
     );
   } on FileSystemException {
@@ -175,7 +192,44 @@ Future<PreviewSnapshot?> _readSnapshot((String, String, int) request) async {
   }
 }
 
-Future<List<DetectionItem>> _readPatchItems(File file, String scope) async {
+List<Map<String, dynamic>> _snapshotItemMaps(Object? value) {
+  if (value is! List) {
+    throw const FormatException('Invalid preview cache items');
+  }
+  return [
+    for (final entry in value)
+      if (entry is Map<String, dynamic>)
+        entry
+      else
+        throw const FormatException('Invalid preview cache item'),
+  ];
+}
+
+DetectionItem _cachedSnapshotItem(Map<String, dynamic> json) {
+  return DetectionItem(
+    filename: json['filename'] as String? ?? '',
+    path: json['path'] as String? ?? '',
+    fileType: json['file_type'] as String? ?? '',
+    dateTaken: json['date_taken'] as String?,
+    modifiedAt: json['modified_at'] as String?,
+    width: json['width'] as int?,
+    height: json['height'] as int?,
+    sizeBytes: json['size_bytes'] as int?,
+    species: (json['species'] as List<dynamic>? ?? const <dynamic>[])
+        .map((item) => item.toString())
+        .toList(),
+    confidence: (json['confidence'] as num?)?.toDouble(),
+    error: json['error'] as String?,
+    validated: json['validated'] as bool?,
+    reviewStatus: json['review_status'] as String?,
+    isCachedPreview: true,
+  );
+}
+
+Future<List<Map<String, dynamic>>> _readPatchItemMaps(
+  File file,
+  String scope,
+) async {
   final data = jsonDecode(await file.readAsString());
   if (data is! Map<String, dynamic> ||
       data['version'] != _previewSnapshotVersion ||
@@ -183,48 +237,38 @@ Future<List<DetectionItem>> _readPatchItems(File file, String scope) async {
       data['items'] is! List) {
     throw const FormatException('Invalid preview cache patch');
   }
-  return (data['items'] as List)
-      .cast<Map<String, dynamic>>()
-      .map(DetectionItem.fromJson)
-      .toList();
+  return _snapshotItemMaps(data['items']);
 }
 
-Future<List<DetectionItem>> _readPatchItemsForUpdate(
+Future<List<Map<String, dynamic>>> _readPatchItemsForUpdate(
   File file,
   String scope,
 ) async {
-  if (!await file.exists()) return const <DetectionItem>[];
+  if (!await file.exists()) return const <Map<String, dynamic>>[];
   try {
-    return await _readPatchItems(file, scope);
+    return await _readPatchItemMaps(file, scope);
   } on FormatException {
-    return const <DetectionItem>[];
+    return const <Map<String, dynamic>>[];
   } on TypeError {
-    return const <DetectionItem>[];
+    return const <Map<String, dynamic>>[];
   }
 }
 
-List<DetectionItem> _applyPatchUpdates(
-  List<DetectionItem> items,
-  List<DetectionItem> updates,
+Map<String, Map<String, dynamic>> _indexSnapshotItems(
+  Iterable<Map<String, dynamic>> items,
 ) {
-  if (updates.isEmpty) return items;
-  final updatesByPath = <String, DetectionItem>{};
-  for (final update in updates) {
-    final key = previewPathKey(update.path);
+  final updatesByPath = <String, Map<String, dynamic>>{};
+  for (final update in items) {
+    final key = previewPathKey(update['path'] as String? ?? '');
     if (key.isNotEmpty) updatesByPath[key] = update;
   }
-  if (updatesByPath.isEmpty) return items;
-  // Replace only rows already present in the full snapshot. Never introduce a
-  // new path from a patch sidecar.
-  return [
-    for (final item in items) updatesByPath[previewPathKey(item.path)] ?? item,
-  ];
+  return updatesByPath;
 }
 
 typedef _WriteRequest = ({
   String directory,
   String scope,
-  List<DetectionItem> items,
+  List<Map<String, dynamic>> items,
   List<String> directories,
   int maxBytes,
 });
@@ -244,7 +288,7 @@ Future<void> _writeSnapshot(_WriteRequest request) async {
         'version': _previewSnapshotVersion,
         'scope': request.scope,
         'directories': request.directories,
-        'items': request.items.map(_itemJson).toList(),
+        'items': request.items,
       }),
       flush: true,
     );
@@ -273,7 +317,7 @@ Future<void> _writeSnapshot(_WriteRequest request) async {
 typedef _PatchRequest = ({
   String directory,
   String scope,
-  List<DetectionItem> updates,
+  List<Map<String, dynamic>> updates,
   int maxBytes,
 });
 
@@ -286,9 +330,9 @@ Future<void> _patchSnapshot(_PatchRequest request) async {
     await directory.create(recursive: true);
     final target = _patchFile(request.directory, request.scope);
     final existing = await _readPatchItemsForUpdate(target, request.scope);
-    final updatesByPath = <String, DetectionItem>{};
+    final updatesByPath = <String, Map<String, dynamic>>{};
     for (final update in [...existing, ...request.updates]) {
-      final key = previewPathKey(update.path);
+      final key = previewPathKey(update['path'] as String? ?? '');
       if (key.isNotEmpty) updatesByPath[key] = update;
     }
     if (updatesByPath.isEmpty) return;
@@ -299,7 +343,7 @@ Future<void> _patchSnapshot(_PatchRequest request) async {
       jsonEncode({
         'version': _previewSnapshotVersion,
         'scope': request.scope,
-        'items': updatesByPath.values.map(_itemJson).toList(),
+        'items': updatesByPath.values.toList(),
       }),
       flush: true,
     );
@@ -402,35 +446,18 @@ Future<void> _trimSnapshots((String, int) request) async {
   }
 }
 
-Map<String, dynamic> _itemJson(DetectionItem item) => {
+Map<String, dynamic> _snapshotItemJson(DetectionItem item) => {
   'filename': item.filename,
   'path': item.path,
   'file_type': item.fileType,
-  'date_taken': item.dateTaken,
-  'modified_at': item.modifiedAt,
-  'width': item.width,
-  'height': item.height,
-  'size_bytes': item.sizeBytes,
-  'species': item.species,
-  'confidence': item.confidence,
-  'detection_boxes': [
-    for (final box in item.detectionBoxes)
-      {
-        'species': box.species,
-        'bbox': box.bbox,
-        'confidence': box.confidence,
-        'frame_index': box.frameIndex,
-        'timestamp': box.timestamp,
-        'track_id': box.trackId,
-        'observation_id': box.observationId,
-        'registry_id': box.registryId,
-        'predicted_species': box.predictedSpecies,
-        'feedback_status': box.feedbackStatus,
-        'candidates': box.candidates,
-      },
-  ],
-  'detection_data': item.detectionData,
-  'error': item.error,
-  'validated': item.validated,
-  'review_status': item.reviewStatus,
+  if (item.dateTaken != null) 'date_taken': item.dateTaken,
+  if (item.modifiedAt != null) 'modified_at': item.modifiedAt,
+  if (item.width != null) 'width': item.width,
+  if (item.height != null) 'height': item.height,
+  if (item.sizeBytes != null) 'size_bytes': item.sizeBytes,
+  'species': List<String>.of(item.species),
+  if (item.confidence != null) 'confidence': item.confidence,
+  if (item.error != null) 'error': item.error,
+  if (item.validated != null) 'validated': item.validated,
+  if (item.reviewStatus != null) 'review_status': item.reviewStatus,
 };

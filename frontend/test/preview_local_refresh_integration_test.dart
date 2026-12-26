@@ -111,6 +111,79 @@ void main() {
   );
 
   testWidgets(
+    'legacy tracks load before idle quality work and keep the active validation items',
+    (tester) async {
+      final backend = startup.StartupBackend()..hasJobs = false;
+      final pending = Completer<http.Response>();
+      final batches = <Map<String, dynamic>>[];
+      backend.qualityHandler = (body) {
+        batches.add(body);
+        return pending.future;
+      };
+      final items = [
+        for (var i = 0; i < 2; i++)
+          {
+            ...itemJson('camera/fox$i.png'),
+            'detection_boxes': [
+              {
+                'species': '豹猫',
+                'bbox': [.1, .2, .6, .7],
+                'observation_id': 'dinov3:old$i',
+                'track_id': 'event:cam:track_1',
+              },
+            ],
+          },
+      ];
+      await startup.mount(
+        tester,
+        backend,
+        preferences: {'last_input_path': rootDirectory.path},
+      );
+      backend.preview.complete(_jsonResponse(items));
+      await startup.settleStartup(tester);
+      await tester.tap(find.text('校验').first);
+      await tester.pump();
+      await startup.settleStartup(tester);
+      final original = validationScreen(tester).items;
+      expect(original, hasLength(2));
+      expect(batches, isEmpty);
+      await tester.pump(const Duration(seconds: 1));
+      await startup.settleStartup(tester);
+      expect(batches.single['tracks'], [
+        ['dinov3:old0', 'dinov3:old1'],
+      ]);
+      expect(validationScreen(tester).interactionBlocked, isFalse);
+      expect(backend.submittedOptions, isEmpty);
+      pending.complete(
+        _jsonResponse({
+          'metrics': {
+            'dinov3:old1': {
+              'bbox': [.1, .2, .6, .7],
+              'review_sharpness': 17,
+              'review_track_cosine': .91,
+            },
+          },
+        }),
+      );
+      await startup.settleStartup(tester);
+      await tester.pump(const Duration(milliseconds: 150));
+      final screen = validationScreen(tester);
+      expect(
+        screen.reviewQuality!.lookup('dinov3:old1', [
+          .1,
+          .2,
+          .6,
+          .7,
+        ], null)?['review_sharpness'],
+        17,
+      );
+      expect(screen.items, same(original));
+      expect(backend.previewChangesBodies, isEmpty);
+      await startup.cleanup(tester, backend);
+    },
+  );
+
+  testWidgets(
     'saved results are interactive while the memory task runs, and new edits win',
     (tester) async {
       const name = 'camera-a/fox.png';
@@ -272,6 +345,13 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     await startup.settleStartup(tester);
     expect(backend.memoryRequests, hasLength(1));
+    // In automatic count mode a species tap submits immediately. Exercise
+    // the manual selection that must survive an incoming comparison.
+    final autoCount = find.byKey(const ValueKey('quick-mark-auto-count'));
+    if (autoCount.evaluate().isNotEmpty) {
+      await tester.tap(autoCount);
+      await tester.pump();
+    }
     final mark = find.byKey(const ValueKey('species-赤狐'));
     await tester.tap(mark);
     await tester.pump();
@@ -349,11 +429,10 @@ void main() {
     },
   );
 
-  testWidgets('batch clears survive late job results and cached reloads', (
-    tester,
-  ) async {
-    final names = ['camera-a/IMAG0429.png', 'camera-a/IMAG0430.png'];
-    for (final name in names) {
+  testWidgets(
+    'geometry-only edits on disk survive polling after reopening validation',
+    (tester) async {
+      const name = 'camera-a/IMAG2345.png';
       File(path(name))
         ..createSync(recursive: true)
         ..writeAsBytesSync(
@@ -361,62 +440,108 @@ void main() {
             'iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAFUlEQVR4nGP8//8/A27AhEduBEsDAKXjAxF9kqZqAAAAAElFTkSuQmCC',
           ),
         );
-    }
-    Map<String, dynamic> row(String name, {required bool cleared}) => {
-      ...itemJson(name, species: '赤狐'),
-      'detection_data': {
-        '物种名称': cleared ? '赤狐' : '赤狐,Unknown',
-        '物种数量': cleared ? '1' : '1,1',
-        'sequence_completed': true,
-      },
-      'detection_boxes': [
-        {
-          'species': '赤狐',
-          'bbox': [.5, .3, .8, .6],
-          'observation_id': 'fox-$name',
+      Map<String, dynamic> row(double left) => {
+        ...itemJson(
+          name,
+          species: 'Unknown',
+          bbox: [left, 1052.34375, 4000, 1285.15625],
+        ),
+        'detection_data': {'物种名称': 'Unknown', '最低置信度': '0.492'},
+        'review_status': 'pending',
+      };
+      const saved = 3892.6300578034693;
+      final backend = await mountValidation(tester, [row(saved)]);
+      final before = backend.details.length;
+      backend.jobResults = [row(3725)];
+      backend.processed++;
+      await tester.pump(const Duration(seconds: 3));
+      await _waitFor(
+        tester,
+        () => backend.details.length > before,
+        'no job poll',
+      );
+      await startup.settleStartup(tester);
+      final current = validationScreen(tester).items.single;
+      expect(current.detectionBoxes.single.bbox.first, saved);
+      expect(current.detectionBoxes.single.hasHumanLabel, isFalse);
+      expect(current.reviewStatus, 'pending');
+      await startup.cleanup(tester, backend);
+    },
+  );
+
+  testWidgets(
+    'batch clears survive late job results and cached reloads remain provisional',
+    (tester) async {
+      final names = ['camera-a/IMAG0429.png', 'camera-a/IMAG0430.png'];
+      for (final name in names) {
+        File(path(name))
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            base64Decode(
+              'iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAFUlEQVR4nGP8//8/A27AhEduBEsDAKXjAxF9kqZqAAAAAElFTkSuQmCC',
+            ),
+          );
+      }
+      Map<String, dynamic> row(String name, {required bool cleared}) => {
+        ...itemJson(name, species: '赤狐'),
+        'detection_data': {
+          '物种名称': cleared ? '赤狐' : '赤狐,Unknown',
+          '物种数量': cleared ? '1' : '1,1',
+          'sequence_completed': true,
         },
-        {
-          'species': cleared ? '空' : 'Unknown',
-          'bbox': [.2, .3, .4, .5],
-          'observation_id': 'spot-$name',
-          if (cleared) 'feedback_status': 'confirmed',
-        },
-      ],
-    };
-    final stale = [for (final name in names) row(name, cleared: false)];
-    final backend = await mountValidation(tester, stale);
-    final before = backend.details.length;
-    validationScreen(tester).onItemsUpdated!([
-      for (final name in names)
-        DetectionItem.fromJson(row(name, cleared: true)),
-    ]);
-    await tester.pump();
-    backend.jobResults = stale;
-    backend.processed++;
-    await tester.pump(const Duration(seconds: 3));
-    await _waitFor(
-      tester,
-      () => backend.details.length > before,
-      'job polling did not run',
-    );
-    await startup.settleStartup(tester);
-    final current = validationScreen(tester).items;
-    expect(current.length, 2);
-    for (final file in current) {
-      expect(file.detectionBoxes.last.species, '空');
-      expect(file.detectionBoxes.last.feedbackStatus, 'confirmed');
-    }
-    await startup.flushPreviewCache(tester, backend.previewCache);
-    final cached = await tester.runAsync(
-      () => backend.previewCache.read(rootDirectory.path),
-    );
-    expect(cached?.items.length, 2);
-    for (final file in cached!.items) {
-      expect(file.detectionBoxes.last.species, '空');
-      expect(file.detectionData['物种数量'], '1');
-    }
-    await startup.cleanup(tester, backend);
-  });
+        'detection_boxes': [
+          {
+            'species': '赤狐',
+            'bbox': [.5, .3, .8, .6],
+            'observation_id': 'fox-$name',
+          },
+          {
+            'species': cleared ? '空' : 'Unknown',
+            'bbox': [.2, .3, .4, .5],
+            'observation_id': 'spot-$name',
+            if (cleared) 'feedback_status': 'confirmed',
+          },
+        ],
+      };
+      final stale = [for (final name in names) row(name, cleared: false)];
+      final backend = await mountValidation(tester, stale);
+      final before = backend.details.length;
+      validationScreen(tester).onItemsUpdated!([
+        for (final name in names)
+          DetectionItem.fromJson(row(name, cleared: true)),
+      ]);
+      await tester.pump();
+      backend.jobResults = stale;
+      backend.processed++;
+      await tester.pump(const Duration(seconds: 3));
+      await _waitFor(
+        tester,
+        () => backend.details.length > before,
+        'job polling did not run',
+      );
+      await startup.settleStartup(tester);
+      final current = validationScreen(tester).items;
+      expect(current.length, 2);
+      for (final file in current) {
+        expect(file.detectionBoxes.last.species, '空');
+        expect(file.detectionBoxes.last.feedbackStatus, 'confirmed');
+      }
+      await startup.flushPreviewCache(tester, backend.previewCache);
+      final cached = await tester.runAsync(
+        () => backend.previewCache.read(rootDirectory.path),
+      );
+      expect(cached, isNotNull);
+      expect(cached!.isProvisional, isTrue);
+      expect(cached.items, hasLength(2));
+      for (final file in cached.items) {
+        expect(file.isCachedPreview, isTrue);
+        expect(file.species, ['赤狐']);
+        expect(file.detectionBoxes, isEmpty);
+        expect(file.detectionData, isEmpty);
+      }
+      await startup.cleanup(tester, backend);
+    },
+  );
 
   testWidgets(
     'local preview changes use only the changed camera and keep item order',

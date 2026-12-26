@@ -183,13 +183,10 @@ extension _SpeciesValidationPreparation on SpeciesValidationScreenState {
         final species = widget.autoGroup
             ? _primarySpeciesForGroup(group)
             : _bucketSpeciesForItem(group.items.first);
-        final groupLabels = _clusterBucketLabels(group, species);
-        labels[group.signature] =
-            widget.autoGroup && _usesDinoClusterGrouping(group)
-            ? groupLabels.map((e) => e.title).join('、')
-            : species;
+        final category = _categoryForGroup(group, species);
+        labels[group.signature] = _categoryTitle(category);
         groupIndices[group.signature] = i;
-        for (final label in _withReviewLabels(group, groupLabels)) {
+        for (final label in _withReviewLabels(group, category)) {
           final validated = _groupCompleteForBucket(group, label);
           final key = '${validated ? 1 : 0}::${label.key}';
           final bucket = bucketMap.putIfAbsent(
@@ -224,6 +221,8 @@ extension _SpeciesValidationPreparation on SpeciesValidationScreenState {
             item.groupingTime.modifiedAt ?? '',
             item.fileType,
             _primarySpeciesAfterConfidenceFilter(item),
+            _hasHiddenRejection(item),
+            _anomalySignature(item),
             item.effectiveReview,
             item.sampledWithoutTarget,
             _rejectionGroupingSignature(item),

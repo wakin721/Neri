@@ -22,16 +22,113 @@ _REASONS = {
     "excluded": "已保存整图标注；这些检测框已设置不参与学习。",
 }
 
+_BOX_KEYS = ("边界框", "bbox", "box", "xyxy")
+
+
+def _box_bbox_values(box):
+    for key in _BOX_KEYS:
+        bbox = box.get(key)
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        if any(isinstance(value, bool) for value in bbox):
+            continue
+        try:
+            values = [float(value) for value in bbox]
+        except (TypeError, ValueError):
+            continue
+        if all(math.isfinite(value) for value in values):
+            return values
+    return []
+
 
 def _valid_crop(box):
-    bbox = box.get("边界框") or box.get("bbox") or []
-    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+    values = _box_bbox_values(box)
+    if len(values) != 4:
         return False
-    try:
-        left, top, right, bottom = map(float, bbox)
-        return all(math.isfinite(v) for v in (left, top, right, bottom)) and right > left and bottom > top
-    except (TypeError, ValueError):
-        return False
+    left, top, right, bottom = values
+    return right > left and bottom > top
+
+
+def _box_species(box):
+    for key in ("物种", "species"):
+        value = box.get(key)
+        if value is not None:
+            text = str(value).strip()
+            if text:
+                return text
+    return ""
+
+
+def _is_manually_empty_box(box):
+    return (
+        box.get("label_source") != "image_annotation"
+        and box.get("feedback_status") == "confirmed"
+        and _box_species(box) == "空"
+    )
+
+
+def _normalize_label_all_species(species_name):
+    text = str(species_name or "").strip()
+    names = [part.strip() for part in re.split(r"[,，、;；\n]+", text) if part.strip()]
+    if len(names) != 1 or names[0] == "空" or names[0].casefold() in _UNKNOWN:
+        raise ValueError("标记全部框需要提供一个明确的单一物种。")
+    return names[0]
+
+
+def _label_all_box_plan(data, path):
+    if not isinstance(data, dict) or not isinstance(data.get("检测框"), list):
+        raise ValueError(
+            f"{Path(path).name} 缺少原始检测数据，无法标记全部框，请改用手动填写物种和数量。"
+        )
+    from system.data_processor import _is_auto_excluded_box
+
+    candidates = [
+        (index, box)
+        for index, box in enumerate(data["检测框"])
+        if isinstance(box, dict)
+        and _valid_crop(box)
+        and not _is_manually_empty_box(box)
+        and not _is_auto_excluded_box(box)
+    ]
+    if not candidates:
+        raise ValueError(
+            f"{Path(path).name} 没有可标记的有效检测框，无法标记全部框，请改用手动填写物种和数量。"
+        )
+    from .video_learning import is_video
+
+    video = is_video(Path(path)) or any(
+        box.get("frame_index") is not None for _, box in candidates
+    )
+    video_groups, representatives = (
+        _video_representatives(candidates) if video else ({}, set())
+    )
+    return {
+        "candidates": candidates,
+        "is_video": video,
+        "representatives": representatives,
+        "count": len(video_groups) if video else len(candidates),
+    }
+
+
+def prepare_label_all_boxes(data, path, species_name):
+    species = _normalize_label_all_species(species_name)
+    # Older jobs expose these boxes through the same preview as 检测框.
+    # Preserve the source records and project edits into the canonical list.
+    legacy_source = None
+    if "检测框" not in data:
+        for key in ("detect_results", "objects"):
+            if isinstance(data.get(key), list):
+                legacy_source = key
+                data["检测框"] = data[key]
+                break
+        else:
+            if isinstance(data.get("tracks"), dict):
+                from .job_manager import _boxes_from_tracks
+                legacy_source = "tracks"
+                data["检测框"] = _boxes_from_tracks(data["tracks"])
+    plan = _label_all_box_plan(data, path)
+    plan["legacy_source"] = legacy_source
+    return species, str(plan["count"]), plan
 
 
 def _video_track_key(box, index):
@@ -125,24 +222,43 @@ def restore_frozen_image_labels(data: dict, path: Path) -> dict:
     return restored
 
 
-def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: str, *, allow_learning=True):
+def prepare_image_feedback(
+    data: dict, path: Path, action: str, operation_id: str, *,
+    allow_learning=True, label_all_plan=None,
+):
     """Return (box, queue_action) pairs without replacing human image counts."""
     boxes = deepcopy(data.get("检测框") or [])
-    targets = [(index, box) for index, box in enumerate(boxes)
-               if isinstance(box, dict) and is_dinov3_box_mapping(box, data)]
+    label_all = action == "label_all_boxes"
+    plan = (
+        label_all_plan if label_all_plan is not None
+        else _label_all_box_plan(data, path) if label_all
+        else None
+    )
+    if plan is not None:
+        targets = [(index, boxes[index]) for index, _box in plan["candidates"]]
+    else:
+        targets = [
+            (index, box) for index, box in enumerate(boxes)
+            if isinstance(box, dict) and (
+                is_dinov3_box_mapping(box, data)
+                or box.get("label_source") == "image_annotation"
+            )
+        ]
     species_text = str(data.get("物种名称") or "").strip()
     count_text = str(data.get("物种数量") or "").strip()
     names = list(dict.fromkeys(p.strip() for p in re.split(r"[,，、;；\n]+", species_text) if p.strip()))
     count = int(count_text) if re.fullmatch(r"\d+", count_text) else None
 
-    def excluded(box):
-        return (box.get("label_source") != "image_annotation"
-                and box.get("feedback_status") == "confirmed" and box.get("物种") == "空")
-
-    candidates = [(index, box) for index, box in targets if not excluded(box)]
-    is_video = any(box.get("frame_index") is not None for _, box in candidates)
-    video_groups, representatives = _video_representatives(candidates) if is_video else ({}, set())
-    box_count = len(video_groups) if is_video else len(candidates)
+    if plan is not None:
+        candidates = targets
+        is_video = plan["is_video"]
+        representatives = plan["representatives"]
+        box_count = plan["count"]
+    else:
+        candidates = [(index, box) for index, box in targets if not _is_manually_empty_box(box)]
+        is_video = any(box.get("frame_index") is not None for _, box in candidates)
+        video_groups, representatives = _video_representatives(candidates) if is_video else ({}, set())
+        box_count = len(video_groups) if is_video else len(candidates)
     if action == "unverified":
         status = "unverified"
     elif action == "empty" or species_text == "空" or count == 0:
@@ -164,22 +280,30 @@ def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: st
 
     if status == "empty":
         data["物种名称"] = species_text = "空"
+    previous = data.get("image_annotation")
+    legacy_source = previous.get("legacy_source") if isinstance(previous, dict) else None
+    if plan is not None:
+        legacy_source = plan.get("legacy_source") or legacy_source
     if status == "unverified":
         data.pop("image_annotation", None)
     else:
         data["image_annotation"] = {
             "species": species_text, "count": count_text, "source": "human", "operation_id": operation_id,
         }
+        if legacy_source:
+            data["image_annotation"]["legacy_source"] = legacy_source
     staged = []
     for index, box in targets:
-        if excluded(box):
+        dino_box = is_dinov3_box_mapping(box, data)
+        if _is_manually_empty_box(box):
             box["learning_eligible"] = False
             queue_action = "unverified"
         elif status in {"unverified", "multiple_species", "unknown_species"}:
             original = _original(box)
-            if status == "unverified":
+            if status == "unverified" and dino_box:
                 original.pop("feedback_status", None)
-            original["learning_eligible"] = False
+            if dino_box:
+                original["learning_eligible"] = False
             boxes[index] = box = original
             queue_action = "unverified"
         elif status == "empty":
@@ -189,16 +313,20 @@ def prepare_image_feedback(data: dict, path: Path, action: str, operation_id: st
         else:
             box.setdefault("image_annotation_original", _original(box))
             representative = not is_video or index in representatives
-            eligible = (allow_learning and status == "eligible" and representative
+            eligible = (allow_learning and status == "eligible" and dino_box and representative
                         and box.get("learning_excluded") is not True)
             box.update(物种=names[0], feedback_status="confirmed" if eligible else "image_label",
                        label_source="image_annotation", learning_eligible=eligible)
             queue_action = "update" if eligible else "unverified"
-        box["observation_id"] = box.get("observation_id") or make_dinov3_observation_id(
-            path, index, box.get("边界框") or box.get("bbox"))
+        if dino_box:
+            box["observation_id"] = box.get("observation_id") or make_dinov3_observation_id(
+                path, index, box.get("边界框") or box.get("bbox"))
         if queue_action == "update":
             staged.append((box, queue_action))
-    data["检测框"] = boxes
+    if status == "unverified" and legacy_source in ("detect_results", "objects", "tracks") and legacy_source in data:
+        data.pop("检测框", None)
+    else:
+        data["检测框"] = boxes
     if not allow_learning:
         data.pop("learning_feedback", None)
         return []

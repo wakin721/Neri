@@ -285,6 +285,8 @@ void main() {
       await show(undo: true);
       expect(find.byIcon(Icons.pending_actions_rounded), findsOneWidget);
       await show(videoTarget: true);
+      expect(find.text('中亚兔（需人工校验）'), findsOneWidget);
+      expect(find.text('拒识（未分簇）'), findsNothing);
       expect(find.byIcon(Icons.pending_actions_rounded), findsOneWidget);
     },
   );
@@ -366,7 +368,11 @@ void main() {
           .map((field) => field.controller?.text)
           .toList();
       expect(text, contains('Unknown'));
-      expect(text, contains('3'));
+      expect(text, contains('全框 ×3'));
+      await tester.tap(find.byTooltip('手动填写数量'));
+      await tester.pumpAndSettle();
+      final countField = find.byKey(const ValueKey('other-species-count'));
+      expect(tester.widget<TextField>(countField).controller!.text, '3');
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -1066,6 +1072,173 @@ void main() {
     },
   );
 
+  for (final reloadFails in [false, true]) {
+    testWidgets(
+      'stale drag reloads only this file and never retries the write (reloadFails=$reloadFails)',
+      (tester) async {
+        _setSize(tester, 1280);
+        final writes = <Map<String, dynamic>>[];
+        var reads = 0;
+        final published = <DetectionItem>[];
+        var refreshes = 0;
+        const latest = [.3, .2, .9, .8];
+        Map<String, dynamic> snapshot(List<double> coords) => {
+          'filename': 'bird.png',
+          'path': imagePath,
+          'file_type': 'png',
+          'species': ['中亚兔'],
+          'detection_boxes': [
+            {'species': '中亚兔', 'observation_id': 'bird-1', 'bbox': coords},
+          ],
+        };
+        final api = NeriApiClient(
+          httpClient: MockClient((request) async {
+            if (request.method == 'GET') {
+              reads++;
+              expect(request.url.path, '/api/preview/item');
+              expect(request.url.queryParameters['file_path'], imagePath);
+              if (reloadFails) return http.Response('offline', 503);
+              return _jsonResponse(snapshot(latest));
+            }
+            final body =
+                jsonDecode(utf8.decode(request.bodyBytes))
+                    as Map<String, dynamic>;
+            writes.add(body);
+            if (writes.length == 1) {
+              return http.Response(
+                '{"detail":"previous_bbox is stale and does not match the current box"}',
+                400,
+              );
+            }
+            return _jsonResponse({
+              'operation_id': body['feedback_operation_id'],
+              'item': snapshot(List<double>.from(body['bbox'] as List)),
+            });
+          }),
+        );
+        addTearDown(api.close);
+        await tester.pumpWidget(
+          _screen(
+            api,
+            directory.path,
+            item(),
+            onItemUpdated: published.add,
+            onRefresh: () async {
+              refreshes++;
+            },
+          ),
+        );
+        await _waitForImage(tester);
+        final center = tester.getCenter(find.byType(Image));
+        await tester.tapAt(center);
+        await tester.pumpAndSettle();
+        await tester.dragFrom(
+          center,
+          const Offset(30, 0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pumpAndSettle();
+        expect(writes, hasLength(1));
+        expect(reads, 1);
+        expect(refreshes, 0);
+        expect(find.textContaining('previous_bbox'), findsNothing);
+        expect(
+          find.textContaining(reloadFails ? '自动刷新失败' : '已加载最新位置'),
+          findsOneWidget,
+        );
+        final viewer = tester.widget<DetectionMediaViewer>(
+          find.byType(DetectionMediaViewer),
+        );
+        expect(
+          viewer.visibleBoxes.single.bbox,
+          reloadFails ? [.2, .2, .8, .8] : latest,
+        );
+        expect(
+          tester
+              .widget<IconButton>(
+                find.widgetWithIcon(IconButton, Icons.undo_rounded),
+              )
+              .onPressed,
+          isNull,
+        );
+        if (reloadFails) {
+          expect(published, isEmpty);
+        } else {
+          expect(published.single.detectionBoxes.single.bbox, latest);
+          await tester.dragFrom(
+            center,
+            const Offset(-30, 0),
+            kind: PointerDeviceKind.mouse,
+          );
+          await tester.pumpAndSettle();
+          expect(writes, hasLength(2));
+          expect(writes.last['previous_bbox'], latest);
+          expect(
+            published.last.detectionBoxes.single.bbox,
+            writes.last['bbox'],
+          );
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'a refresh during drag cannot authorize an edit based on old bounds',
+    (tester) async {
+      _setSize(tester, 1280);
+      final fresh = <String, dynamic>{
+        'filename': 'bird.png',
+        'path': imagePath,
+        'file_type': 'png',
+        'width': 10,
+        'height': 10,
+        'species': ['中亚兔'],
+        'detection_boxes': [
+          {
+            'species': '中亚兔',
+            'observation_id': 'bird-1',
+            'bbox': [.3, .2, .9, .8],
+          },
+        ],
+      };
+      final methods = <String>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          methods.add(request.method);
+          return _jsonResponse(fresh);
+        }),
+      );
+      addTearDown(api.close);
+      await tester.pumpWidget(_screen(api, directory.path, item()));
+      await _waitForImage(tester);
+      final center = tester.getCenter(find.byType(Image));
+      await tester.tapAt(center, kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      final drag = await tester.startGesture(
+        center,
+        kind: PointerDeviceKind.mouse,
+      );
+      await drag.moveBy(const Offset(32, 0));
+      await tester.pump();
+      await tester.pumpWidget(
+        _screen(api, directory.path, DetectionItem.fromJson(fresh)),
+      );
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(methods, ['GET']);
+      expect(
+        tester
+            .widget<DetectionMediaViewer>(find.byType(DetectionMediaViewer))
+            .visibleBoxes
+            .single
+            .bbox,
+        [.3, .2, .9, .8],
+      );
+      expect(find.textContaining('本次拖动未保存'), findsOneWidget);
+    },
+  );
+
   testWidgets('a failed drag keeps the saved box and creates no undo entry', (
     tester,
   ) async {
@@ -1314,9 +1487,13 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  for (final model in <String?>['model.dino', null]) {
+  for (final (model, tracks) in <(String?, bool)>[
+    ('model.dino', false),
+    (null, false),
+    ('model.dino', true),
+  ]) {
     testWidgets(
-      'linked empty previews the current burst and undoes one operation ($model)',
+      'linked empty previews the current burst and undoes one operation ($model, track=$tracks)',
       (tester) async {
         _setSize(tester, 1280);
         final secondPath = '${directory.path}/other.png';
@@ -1373,6 +1550,7 @@ void main() {
             }
             if (endpoint == 'review') {
               expect(body['scope'], 'burst');
+              expect(body['track_review'], isTrue);
               expect(
                 body['burst_paths'],
                 unorderedEquals([imagePath, secondPath]),
@@ -1380,9 +1558,16 @@ void main() {
               expect(body['observation_id'], 'bird-1');
               return _jsonResponse({
                 'review_id': 'session',
+                if (tracks) 'track_review': true,
                 'candidates': [
-                  for (var i = 0; i < 2; i++)
+                  for (var i = 0; i < (tracks ? 1 : 2); i++)
                     {
+                      if (tracks) ...{
+                        'track_id': 'event:a:track_1',
+                        'linked_count': 2,
+                        'linked_file_count': 2,
+                        'linked_paths': [imagePath, secondPath],
+                      },
                       'path': i == 0 ? imagePath : secondPath,
                       'bbox': [.2, .2, .8, .8],
                       'seed': i == 0,
@@ -1396,7 +1581,10 @@ void main() {
             }
             if (endpoint == 'apply') {
               expect(body['review_id'], 'session');
-              expect(body['observation_ids'], ['bird-1', 'bird-2']);
+              expect(body['observation_ids'], [
+                'bird-1',
+                if (!tracks) 'bird-2',
+              ]);
               return _jsonResponse({
                 'operation_id': 'fp:batch',
                 'paths': [imagePath, secondPath],
@@ -1455,8 +1643,16 @@ void main() {
           );
           await tester.pump();
         }
+        if (tracks) {
+          expect(find.text('连拍组联动标空复核'), findsOneWidget);
+          expect(find.text('总影响 2 框 / 1 轨迹'), findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('fp-candidate-card-1')),
+            findsNothing,
+          );
+        }
         for (final key in [
-          'fp-select-all',
+          if (!tracks) 'fp-select-all',
           'fp-batch-submit',
           'fp-confirm-batch',
         ]) {
@@ -1495,7 +1691,7 @@ void main() {
   }
 
   testWidgets(
-    'camera search reports progress and recognises a single validation burst',
+    'camera search waits for file totals and keeps them across phases',
     (tester) async {
       _setSize(tester, 1280);
       final secondPath = '${directory.path}/other.png';
@@ -1517,6 +1713,7 @@ void main() {
           if (request.method == 'POST' && endpoint == 'search') {
             final body = jsonDecode(request.body) as Map<String, dynamic>;
             expect(body['scope'], 'camera');
+            expect(body['track_review'], isTrue);
             expect(body['file_path'], imagePath);
             expect(body['observation_id'], 'bird-1');
             expect(body.containsKey('burst_paths'), isFalse);
@@ -1524,10 +1721,8 @@ void main() {
               _searchJob(
                 jobId: 'job-normal',
                 state: 'running',
-                phase: '正在比对同机位照片',
-                completed: 2,
-                total: 5,
-                progress: 0.4,
+                phase: '正在准备同机位相似框',
+                progress: 0.01,
               ),
             );
           }
@@ -1538,10 +1733,27 @@ void main() {
                 _searchJob(
                   jobId: 'job-normal',
                   state: 'running',
+                  phase: '正在比对同机位照片',
+                  completed: 2,
+                  total: 5,
+                  progress: 0.4,
+                  photoCount: 7,
+                  cameraPhotoTotal: 2562,
+                  cameraVideoTotal: 853,
+                ),
+              );
+            }
+            if (polls == 2) {
+              return _jsonResponse(
+                _searchJob(
+                  jobId: 'job-normal',
+                  state: 'running',
                   phase: '正在检查视频帧',
                   completed: 3,
                   total: 5,
                   progress: 0.6,
+                  cameraPhotoTotal: 2562,
+                  cameraVideoTotal: 853,
                 ),
               );
             }
@@ -1555,6 +1767,8 @@ void main() {
                 progress: 1,
                 photosReady: true,
                 photoCount: 1,
+                cameraPhotoTotal: 2562,
+                cameraVideoTotal: 853,
                 result: _reviewResult(
                   reviewId: 'review-normal',
                   seedPath: imagePath,
@@ -1594,9 +1808,28 @@ void main() {
       await tester.pump();
 
       expect(find.byKey(const ValueKey('fp-review-progress')), findsOneWidget);
+      expect(find.text('正在准备同机位相似框'), findsOneWidget);
+      expect(find.text('正在统计…'), findsOneWidget);
+      expect(find.textContaining('0/0'), findsNothing);
+      expect(find.text('1%'), findsNothing);
+      expect(
+        tester
+            .widget<LinearProgressIndicator>(
+              find.byKey(const ValueKey('fp-review-progress-bar')),
+            )
+            .value,
+        isNull,
+      );
+      expect(find.text('先看照片'), findsNothing);
+      expect(find.byKey(const ValueKey('fp-review-cancel')), findsOneWidget);
+
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
       expect(find.text('正在比对同机位照片'), findsOneWidget);
+      expect(find.text('本机位 2562 张照片 · 853 个视频'), findsOneWidget);
       expect(find.text('40%'), findsOneWidget);
       expect(find.text('已检查 2/5'), findsOneWidget);
+      expect(find.text('正在统计…'), findsNothing);
       expect(
         tester
             .widget<LinearProgressIndicator>(
@@ -1605,12 +1838,11 @@ void main() {
             .value,
         closeTo(0.4, 0.0001),
       );
-      expect(find.text('先看照片'), findsNothing);
-      expect(find.byKey(const ValueKey('fp-review-cancel')), findsOneWidget);
 
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
       expect(find.text('正在检查视频帧'), findsOneWidget);
+      expect(find.text('本机位 2562 张照片 · 853 个视频'), findsOneWidget);
       expect(find.text('60%'), findsOneWidget);
       expect(find.text('已检查 3/5'), findsOneWidget);
 
@@ -1646,9 +1878,10 @@ void main() {
         applyBody?['observation_ids'],
         unorderedEquals(['bird-1', 'bird-2']),
       );
-      expect(polls, 2);
+      expect(polls, 3);
       expect(calls, [
         'POST /api/dino/feedback/false-positives/search',
+        'GET /api/dino/feedback/false-positives/search/job-normal',
         'GET /api/dino/feedback/false-positives/search/job-normal',
         'GET /api/dino/feedback/false-positives/search/job-normal',
         'POST /api/dino/feedback/false-positives/apply',
@@ -2280,7 +2513,13 @@ void main() {
     await tester.tap(find.text('导出全部目录'));
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('选择导出格式'), findsOneWidget);
-    await tester.tap(find.text('CSV'));
+    final csv = find.widgetWithText(FilledButton, 'CSV');
+    final excel = find.widgetWithText(TextButton, 'Excel');
+    expect(
+      tester.getRect(csv).left,
+      greaterThanOrEqualTo(tester.getRect(excel).right),
+    );
+    await tester.tap(csv);
     await tester.pump(const Duration(milliseconds: 300));
     expect(exportBody?['input_path'], directory.parent.path);
     expect(exportBody?['per_directory'], true);
@@ -4202,6 +4441,8 @@ Map<String, dynamic> _searchJob({
   double progress = 0,
   bool photosReady = false,
   int photoCount = 0,
+  int cameraPhotoTotal = 0,
+  int cameraVideoTotal = 0,
   String? error,
   Map<String, dynamic>? result,
 }) => {
@@ -4213,6 +4454,8 @@ Map<String, dynamic> _searchJob({
   'progress': progress,
   'photos_ready': photosReady,
   'photo_count': photoCount,
+  'camera_photo_total': cameraPhotoTotal,
+  'camera_video_total': cameraVideoTotal,
   if (error != null) 'error': error,
   if (result != null) 'result': result,
 };

@@ -46,6 +46,14 @@ def _has_joint_detection_boxes(data: dict[str, Any]) -> bool:
     )
 
 
+def _has_image_annotated_boxes(data: dict[str, Any]) -> bool:
+    boxes = data.get("检测框")
+    return isinstance(boxes, list) and any(
+        isinstance(box, dict) and box.get("label_source") == "image_annotation"
+        for box in boxes
+    )
+
+
 def make_mark_validation_items(services_module: Any):
     """Build the common batched annotation path, with learning for supported models."""
 
@@ -91,6 +99,8 @@ def make_mark_validation_items(services_module: Any):
         from .video_learning import is_video, video_metadata
 
         operation_id = request.feedback_operation_id or uuid.uuid4().hex
+        label_all_boxes = request.action == "label_all_boxes"
+        label_all_plans: dict[Path, dict[str, Any]] = {}
         staged_boxes = []
         ids_by_path = {}
         updates: list[tuple[Path, dict[str, Any], bool | None]] = []
@@ -100,18 +110,27 @@ def make_mark_validation_items(services_module: Any):
         review_history = review_snapshot()
         for path in paths:
             item = services_module._build_fast_metadata_item(path)
+            raw_detection_data = detection_data_for(path)
             detection_data, validated = services_module._build_validation_update(
                 request,
                 path,
-                detection_data_for(path),
+                raw_detection_data,
                 validation_flags=validation_flags,
                 metadata_item=item,
                 review_history=review_history,
+                label_all_plans=label_all_plans,
             )
-            if joint_model or frozen_model or (not model_path and _has_joint_detection_boxes(detection_data)):
+            if (
+                label_all_boxes
+                or joint_model
+                or frozen_model
+                or _has_image_annotated_boxes(detection_data)
+                or (not model_path and _has_joint_detection_boxes(detection_data))
+            ):
                 from .dinov3_image_feedback import prepare_image_feedback
                 for box, queue_action in prepare_image_feedback(
-                    detection_data, path, request.action, operation_id, allow_learning=joint_model,
+                    detection_data, path, request.action, operation_id,
+                    allow_learning=joint_model, label_all_plan=label_all_plans.pop(path, None),
                 ):
                     ids_by_path.setdefault(path, set()).add(box["observation_id"])
                     video = None

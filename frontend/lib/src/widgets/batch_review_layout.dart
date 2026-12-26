@@ -427,11 +427,13 @@ class ReviewTile extends StatelessWidget {
     required this.selected,
     required this.onTap,
     required this.child,
+    this.onSecondaryTapUp,
     this.protected = false,
     this.excluded = false,
   });
   final bool active, selected, protected, excluded;
   final VoidCallback onTap;
+  final GestureTapUpCallback? onSecondaryTapUp;
   final Widget child;
 
   @override
@@ -464,7 +466,11 @@ class ReviewTile extends StatelessWidget {
               : BorderSide.none,
         ),
         clipBehavior: Clip.antiAlias,
-        child: InkWell(onTap: onTap, child: child),
+        child: InkWell(
+          onTap: onTap,
+          onSecondaryTapUp: onSecondaryTapUp,
+          child: child,
+        ),
       ),
     );
   }

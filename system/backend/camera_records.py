@@ -3,15 +3,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import lru_cache
 import json
 import logging
 import os
 from pathlib import Path
 import sqlite3
+from typing import Callable
 
-from system.detection_db import DB_FILENAME, get_db_path, init_db
+from system.detection_db import DB_FILENAME, get_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +41,14 @@ def camera_databases(directory: Path) -> list[Path]:
 
 def discover_databases(
     root: Path, *, skipped_directories: list[Path] | None = None,
+    media_stamps: dict[Path, int] | None = None,
+    file_counts: dict[Path, int] | None = None,
+    progress: Callable[[int], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> list[Path]:
     """Follow the same media scope as the job. Keep canonical rows ahead of archives."""
     from .job_manager import _is_generated_favorite_export_path
+    from system.config import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS
 
     root = root.expanduser().resolve(strict=True)
     if _is_generated_favorite_export_path(root):
@@ -65,7 +71,11 @@ def discover_databases(
             logger.warning("Skipping unreadable similar-search directory %s: %s", failed_path, exc)
 
     found = []
+    extension_scope = None
+    walked = 0
     for dirname, subdirs, filenames in os.walk(root, onerror=failed):
+        if check_cancelled is not None:
+            check_cancelled()
         folder = Path(dirname)
         subdirs[:] = sorted(
             child for child in subdirs
@@ -73,21 +83,35 @@ def discover_databases(
             and not _is_generated_favorite_export_path(folder / child)
             and not os.path.isjunction(folder / child)
         )
-        # Do not rescan every folder or stat every media file in a warm search.
+        # Reuse the directory listing for warm searches. Deleting a photo
+        # changes the membership even when neither SQLite nor its WAL changes.
+        previous_count = len(found)
         for name in sorted((f for f in filenames if f.lower().endswith(".db")),
                            key=lambda f: (os.path.normcase(f) != os.path.normcase(DB_FILENAME), f.casefold())):
             db = folder / name
             if not db.is_symlink() and db.is_file():
                 found.append(db)
+        if len(found) != previous_count:
+            if extension_scope is None:
+                extension_scope = SUPPORTED_IMAGE_EXTENSIONS + SUPPORTED_VIDEO_EXTENSIONS
+            if media_stamps is not None:
+                media_stamps[folder] = hash(frozenset(
+                    name for name in filenames if name.lower().endswith(extension_scope)
+                ))
+            if file_counts is not None:
+                file_counts[folder] = sum(
+                    1 for name in filenames if name.lower().endswith(extension_scope)
+                )
+        walked += 1
+        if progress is not None:
+            progress(walked)
     return found
 
 
 def _folder_names(folder: Path) -> dict[str, str]:
-    try:
-        with os.scandir(folder) as entries:
-            return {_filename_key(entry.name): entry.name for entry in entries}
-    except OSError:
-        return {}
+    with os.scandir(folder) as entries:
+        return {_filename_key(entry.name): entry.name for entry in entries
+                if entry.is_file(follow_symlinks=False)}
 
 
 def _actual_media_path(path: Path) -> Path:
@@ -127,10 +151,20 @@ def _archive_kind(path: Path, version: tuple) -> str:
         return "camera"
 
 
-def search_databases(paths: Iterable[Path], stamp):
+def search_databases(
+    paths: Iterable[Path],
+    stamp,
+    *,
+    progress: Callable[[int, int], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+):
     """Exclude unrelated writes from index invalidation. Retry read errors."""
+    paths = list(paths)
+    total = len(paths)
     tracked, usable, versions = [], [], []
-    for path in paths:
+    for index, path in enumerate(paths, 1):
+        if check_cancelled is not None:
+            check_cancelled()
         version = stamp(path)
         kind = "camera"
         if path.name.casefold() != DB_FILENAME.casefold():
@@ -146,6 +180,8 @@ def search_databases(paths: Iterable[Path], stamp):
         versions.append(version)
         if kind == "camera":
             usable.append(path)
+        if progress is not None:
+            progress(index, total)
     return tracked, usable, tuple(versions)
 
 
@@ -286,6 +322,9 @@ def _report_unreadable(path, skipped, exc):
 
 def search_records(
     db_paths: Iterable[Path], *, only: Path | None, skipped: set[Path],
+    total_files: int | None = None,
+    progress: Callable[[int, int], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> Iterator[tuple[Path, str]]:
     """Stream the first row for each local filename, including unlabelled legacy rows."""
     grouped = defaultdict(list)
@@ -293,7 +332,23 @@ def search_records(
         grouped[db.parent].append(db)
     if only is not None:
         only = _actual_media_path(only)
+    total = max(0, int(total_files)) if total_files is not None else 0
+    completed = 0
+
+    def report() -> None:
+        if progress is not None:
+            reported = min(completed, total) if total > 0 else completed
+            progress(reported, total)
+
+    if progress is not None:
+        report()
+        from system.config import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS
+        media_extensions = SUPPORTED_IMAGE_EXTENSIONS + SUPPORTED_VIDEO_EXTENSIONS
+    else:
+        media_extensions = ()
     for folder, paths in grouped.items():
+        if check_cancelled is not None:
+            check_cancelled()
         ordered = sorted(paths, key=lambda db: db.name.casefold() != DB_FILENAME.casefold())
         names = {only.name} if only is not None else None
         # A separate validation-only database can mark a legacy row as reviewed.
@@ -309,32 +364,44 @@ def search_records(
                 except (OSError, sqlite3.Error) as exc:
                     _report_unreadable(db, skipped, exc)
         seen: set[str] | None = set() if len(ordered) > 1 or _case_insensitive_paths() else None
-        disk_names: dict[str, str] | None = None
+        try:
+            disk_names = _folder_names(folder) if only is None else {
+                _filename_key(only.name): only.name
+            }
+        except OSError as exc:
+            for db in ordered:
+                _report_unreadable(db, skipped, exc)
+            continue
+        processed_media: set[str] = set()
 
-        def media_path(filename: str) -> Path:
-            nonlocal disk_names
-            if not _case_insensitive_paths():
-                return folder / filename
-            if (
-                only is not None
-                and _filename_key(str(folder)) == _filename_key(str(only.parent))
-                and _filename_key(filename) == _filename_key(only.name)
-            ):
-                return only
-            if disk_names is None:
-                disk_names = _folder_names(folder)
-            return folder / disk_names.get(_filename_key(filename), filename)
+        def count_file(key: str) -> None:
+            nonlocal completed
+            if progress is None or key in processed_media or key not in disk_names:
+                return
+            name = disk_names[key]
+            if not name.lower().endswith(media_extensions):
+                return
+            processed_media.add(key)
+            completed += 1
+            report()
 
         for db in ordered:
+            if check_cancelled is not None:
+                check_cancelled()
             if db in skipped:
                 continue
             try:
                 with closing(_reader(db)) as conn:
                     conn.execute("BEGIN")
                     for filename, raw, validated in _read_rows(conn, names):
+                        if check_cancelled is not None:
+                            check_cancelled()
                         if not isinstance(filename, str) or not filename or Path(filename).name != filename:
                             continue
                         key = _filename_key(filename)
+                        if key not in disk_names:
+                            continue
+                        count_file(key)
                         if seen is not None:
                             if key in seen:
                                 continue
@@ -346,9 +413,19 @@ def search_records(
                             if key in protected and not (current and validated is not None):
                                 continue
                         if not validated and isinstance(raw, str):
-                            yield media_path(filename), raw
+                            yield folder / disk_names[key], raw
             except (OSError, sqlite3.Error) as exc:
                 _report_unreadable(db, skipped, exc)
+        if check_cancelled is not None:
+            check_cancelled()
+        if progress is not None:
+            remaining = sum(
+                1 for key, name in disk_names.items()
+                if key not in processed_media and name.lower().endswith(media_extensions)
+            )
+            if remaining:
+                completed += remaining
+                report()
 
 
 def _lookup_order(folder: Path) -> Iterator[Path]:
@@ -391,8 +468,10 @@ def review_json(path: Path) -> str:
     raise FileNotFoundError("未找到该文件的检测记录")
 
 
-def prepare_review_rows(targets_by_file: Mapping[Path, list]) -> dict[Path, str]:
-    """Prepare legacy rows only on explicit review, before the journal captures originals.
+def prepare_review_rows(
+    targets_by_file: Mapping[Path, list], *, upgrades: set[Path] | None = None,
+) -> dict[Path, str]:
+    """Plan legacy imports without creating or changing a database.
 
     The editable copy belongs in detections.db, beside other validation writes.
     Never replace a canonical row or update the source archive. Copy the *original*
@@ -413,10 +492,10 @@ def prepare_review_rows(targets_by_file: Mapping[Path, list]) -> dict[Path, str]
         if canonical.is_file():
             with closing(_reader(canonical)) as conn:
                 tables = _tables(conn)
-                columns = {row[1] for row in conn.execute("PRAGMA table_info(detections)")}
-                if "detections" in tables and not {"base_name", "image_filename", "detection_json"} <= columns:
+                columns = {row[1].casefold() for row in conn.execute("PRAGMA table_info(detections)")}
+                if "detections" in tables and not {"image_filename", "detection_json"} <= columns:
                     raise ValueError("当前机位识别记录格式不支持写入")
-                upgrade = "validation" not in tables or "updated_at" not in columns
+                upgrade = "validation" not in tables or not {"base_name", "updated_at"} <= columns
                 if "detections" in tables:
                     missing.difference_update(
                         _filename_key(name)
@@ -429,7 +508,7 @@ def prepare_review_rows(targets_by_file: Mapping[Path, list]) -> dict[Path, str]
         for db in camera_databases(folder) if missing or check_flags else ():
             if db == canonical:
                 continue
-            with closing(_reader(db)) as conn:
+            with _archive_for_review(db) as conn:
                 conn.execute("BEGIN")
                 if check_flags and "validation" in _tables(conn):
                     check_names = sorted(requested_by_key[key] for key in check_flags)
@@ -452,14 +531,71 @@ def prepare_review_rows(targets_by_file: Mapping[Path, list]) -> dict[Path, str]
                     missing.remove(key)
         if missing:
             raise ValueError("检测结果已变更，请刷新")
-        if canonical.is_file() and not upgrade:
-            continue
-        init_db(str(canonical))
-        with closing(sqlite3.connect(canonical.as_uri() + "?mode=rw", uri=True)) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if "updated_at" not in {row[1] for row in conn.execute("PRAGMA table_info(detections)")}:
-                conn.execute("ALTER TABLE detections ADD COLUMN updated_at INTEGER")
+        if upgrades is not None and (upgrade or not canonical.is_file()):
+            upgrades.add(folder)
     return copies
+
+
+@contextmanager
+def _archive_for_review(db: Path):
+    try:
+        with closing(_reader(db)) as conn:
+            yield conn
+    except (OSError, sqlite3.Error) as exc:
+        # A damaged archive might contain a manual validation flag. Never
+        # silently copy a fallback row over a label we could not check.
+        raise ValueError(f"无法核实旧数据库 {db.name} 的校验状态，请检查后重试") from exc
+
+
+def review_snapshot_rows(targets_by_file, copies):
+    """Read all selected rows before an old camera needs any DDL or new files."""
+    rows = {path: (raw, None) for path, raw in copies.items()}
+    grouped = defaultdict(dict)
+    for path in targets_by_file:
+        grouped[path.parent][_filename_key(path.name)] = path
+    for folder, paths in grouped.items():
+        canonical = Path(get_db_path(str(folder)))
+        if not canonical.is_file():
+            continue
+        with closing(_reader(canonical)) as conn:
+            conn.execute("BEGIN")
+            # An older canonical DB can contain a validation table only.
+            # Its explicit reopen flag survives the archive import.
+            archived = [path.name for path in paths.values() if path in copies]
+            if archived:
+                for name, flag in _validation_rows(conn, archived):
+                    path = paths[_filename_key(name)]
+                    rows[path] = (copies[path], None if flag is None else int(bool(flag)))
+            for name, raw, validated in _read_rows(conn, [p.name for p in paths.values()]):
+                path = paths[_filename_key(name)]
+                if path in rows or not isinstance(raw, str):
+                    raise ValueError("旧数据库中的检测记录重复或无效，请检查后重试")
+                rows[path] = (raw, None if validated is None else int(bool(validated)))
+    if len(rows) != len(targets_by_file):
+        raise ValueError("检测结果已变更，请刷新")
+    return rows
+
+
+def upgrade_review_schema(conn, prefix: str):
+    """Upgrade legacy detection keys inside the guarded camera transaction."""
+    columns = {row[1].casefold() for row in conn.execute(f"PRAGMA {prefix}table_info(detections)")}
+    if not columns:
+        conn.execute(f"CREATE TABLE {prefix}detections (base_name TEXT PRIMARY KEY, "
+                     "image_filename TEXT NOT NULL, detection_json TEXT NOT NULL, updated_at INTEGER)")
+        conn.execute(f"CREATE INDEX {prefix}idx_det_imgfile ON detections(image_filename)")
+    elif "base_name" not in columns:
+        # Do not pick a winner when two old filenames have the same stem.
+        conn.create_function("neri_stem", 1, lambda name: Path(name).stem if name else None)
+        conn.execute(f"ALTER TABLE {prefix}detections ADD COLUMN base_name TEXT")
+        conn.execute(f"UPDATE {prefix}detections SET base_name=neri_stem(image_filename)")
+        try:
+            conn.execute(f"CREATE UNIQUE INDEX {prefix}idx_neri_base_name ON detections(base_name)")
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("旧数据库中存在同名媒体，无法唯一定位检测记录") from exc
+    if columns and "updated_at" not in columns:
+        conn.execute(f"ALTER TABLE {prefix}detections ADD COLUMN updated_at INTEGER")
+    conn.execute(f"CREATE TABLE IF NOT EXISTS {prefix}validation ("
+                 "image_filename TEXT PRIMARY KEY, is_validated INTEGER NOT NULL)")
 
 
 def insert_review_copy(connection, prefix: str, path: Path, raw: str) -> None:

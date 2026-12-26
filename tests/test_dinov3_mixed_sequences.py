@@ -112,10 +112,13 @@ class RejectSecondCrop(Classifier):
 
 
 @pytest.mark.parametrize("mixed", [True, False], ids=["mixed-job", "standalone-video"])
-def test_video_rejections_survive_save_search_review_and_undo(tmp_path, monkeypatch, mixed):
+@pytest.mark.parametrize("identified", [True, False], ids=["shared-encoder", "no-fingerprint"])
+def test_video_rejections_survive_save_search_review_and_undo(tmp_path, monkeypatch, mixed, identified):
     monkeypatch.setattr(dinov3_learning, "_state_root", lambda: tmp_path / "state")
     detector, items, videos = fixture(tmp_path, count=2, frames=2)
     classifier = detector.dinov3_classifier = RejectSecondCrop()
+    if identified:
+        classifier.model_fingerprint = "a" * 64 + ":" + "b" * 64
     video, frames, info = videos[items[1].path]
     # Same bbox at a different timestamp, with a distinct embedding.
     frames[1][3][1] = record(video_frame_key(video.path, 25), 1, 2)
@@ -146,7 +149,8 @@ def test_video_rejections_survive_save_search_review_and_undo(tmp_path, monkeypa
     query = SimpleNamespace(input_path=str(tmp_path), positive_observation_ids=[seed], min_similarity=-1)
     result = rejection_search.search_similar_rejections(query)
     assert result["missing_feature_count"] == 0
-    assert result["indexed_count"] == (3 if mixed else 2)
+    assert result["indexed_count"] == (3 if mixed and identified else 2)
+    assert result["incompatible_feature_count"] == int(mixed and not identified)
     assert result["items"][0]["observation_id"] == seed
     assert result["items"][0]["frame_index"] == 25
     assert result["items"][0]["timestamp"] == 1

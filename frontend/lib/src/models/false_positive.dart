@@ -37,6 +37,11 @@ class FalsePositiveCandidate {
     this.bbox = const <double>[],
     this.score = 0,
     this.seed = false,
+    this.linkedCount = 1,
+    this.linkedFileCount = 1,
+    this.linkedPaths = const [],
+    this.linkedViews = const [],
+    this.trackId,
     this.frameIndex,
     this.previewPath,
     this.previewBytes,
@@ -60,6 +65,17 @@ class FalsePositiveCandidate {
       bbox: _bboxFromJson(json['bbox']),
       score: parsedScore != null && parsedScore.isFinite ? parsedScore : 0,
       seed: _boolFromJson(json['seed']),
+      linkedCount: _intFromJson(json['linked_count']) ?? 1,
+      linkedFileCount: _intFromJson(json['linked_file_count']) ?? 1,
+      linkedPaths:
+          (json['linked_paths'] as List?)?.whereType<String>().toList() ??
+          const [],
+      linkedViews:
+          (json['linked_views'] as List?)
+              ?.whereType<Map<String, dynamic>>()
+              .toList(growable: false) ??
+          const [],
+      trackId: _optionalStringFromJson(json['track_id']),
       frameIndex: _intFromJson(json['frame_index']),
       previewPath: _optionalStringFromJson(json['preview_path']),
       otherBoxes: _otherBoxesFromJson(json['other_boxes']),
@@ -81,6 +97,11 @@ class FalsePositiveCandidate {
   final List<double> bbox;
   final double score;
   final bool seed;
+  final int linkedCount;
+  final int linkedFileCount;
+  final List<String> linkedPaths;
+  final List<Map<String, dynamic>> linkedViews;
+  final String? trackId;
   final int? frameIndex;
   final String? previewPath;
 
@@ -108,6 +129,11 @@ class FalsePositiveCandidate {
       'bbox': List<double>.from(bbox),
       'score': score,
       'seed': seed,
+      'linked_count': linkedCount,
+      'linked_file_count': linkedFileCount,
+      if (linkedPaths.isNotEmpty) 'linked_paths': linkedPaths,
+      if (linkedViews.isNotEmpty) 'linked_views': linkedViews,
+      'track_id': trackId,
       'frame_index': frameIndex,
       'preview_path': previewPath,
       'other_boxes': <Map<String, dynamic>>[

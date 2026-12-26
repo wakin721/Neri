@@ -212,6 +212,9 @@ def clear_debug_storage(
                     delete_file(path)
 
     if clear_software_cache:
+        from . import preview_row_cache
+
+        preview_row_cache.clear()
         temp_root = root / "temp"
         if temp_root.exists():
             for path in sorted(temp_root.iterdir()):

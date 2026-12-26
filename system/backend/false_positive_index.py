@@ -14,7 +14,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
-from time import time_ns
+from time import monotonic, time_ns
 
 import numpy as np
 
@@ -23,8 +23,10 @@ from system.config import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS
 from . import false_positive_match as match
 
 log = logging.getLogger(__name__)
-# Bump on descriptor, geometry or indexing policy changes.
+# Keep the existing RTree and compatible visual descriptors in the v2 file.
+# The additive track tables have their own version and publication signature.
 _VERSION = 2
+_FIXED_INDEX_VERSION = 1
 _BATCH = 64
 
 
@@ -65,13 +67,43 @@ def record_hash(raw, validated):
     return hashlib.sha256(f"{validated}/{raw}".encode()).hexdigest()
 
 
-def read_db_rows(db, names=None):
+def _fixed_group_text(key):
+    return json.dumps(list(key), ensure_ascii=False, separators=(",", ":"))
+
+
+def _fixed_group_for_record(path, index, box, data):
+    from . import fixed_background
+
+    key = fixed_background.group_key(path, index, box, record=data)
+    return _fixed_group_text(key), key[0] == "single"
+
+
+def _with_progress(items, total, check, report, phase, start, end):
+    """Count completed work, including the final partial batch."""
+    last_report = monotonic()
+    if report and total:
+        report(phase, 0, total, start)
+    for done, item in enumerate(items, 1):
+        if check and (done - 1) % _BATCH == 0:
+            check()
+        yield item
+        if report and total and (done % _BATCH == 0 or done == total or monotonic() - last_report >= .2):
+            last_report = monotonic()
+            report(phase, done, total, start + (end - start) * done / total)
+
+
+def read_db_rows(db, names=None, *, check=None, report=None):
     rows = {}
     with closing(sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True)) as conn:
         query = ("SELECT d.image_filename,d.detection_json,v.is_validated FROM detections d "
                  "LEFT JOIN validation v ON v.image_filename=d.image_filename")
         if names is None:
+            if report:
+                conn.execute("BEGIN")
+                total = conn.execute("SELECT count(*) FROM detections").fetchone()[0]
             cursor = conn.execute(query)
+            if report:
+                cursor = _with_progress(cursor, total, check, report, "读取机位标注", .02, .06)
         else:
             requested = [str(name) for name in sorted(set(names))]
             if not requested:
@@ -100,14 +132,18 @@ def _selected_db_rows(conn, query, requested):
 
 
 def geometry_record(path, data):
-    boxes = [None] * len(data["检测框"]) if isinstance(data["检测框"], list) else []
+    raw_boxes = data.get("检测框")
+    boxes = [None] * len(raw_boxes) if isinstance(raw_boxes, list) else []
+    fixed_groups = [None] * len(boxes)
     for i, box in match._record_box_entries(data):
         boxes[i] = {
             "边界框": match._raw_bbox_values(box),
             "frame_index": match._frame_index(path, data, box),
             "false_positive_protected": match._manual_box(box),
         }
+        fixed_groups[i] = _fixed_group_for_record(path, i, box, data)
     record = {"检测框": boxes, "is_video": match._is_video(path, data)}
+    record["_fixed_groups"] = fixed_groups
     size = match._MatchContext.record_dimensions(data)
     if size:
         record["width"], record["height"] = size
@@ -129,14 +165,14 @@ def record_extent(record):
     return max(max_x, 1.0), max(max_y, 1.0)
 
 
-def project_database_rows(directory, rows, names=None):
+def project_database_rows(directory, rows, names=None, *, check=None, report=None):
     from .false_positive import _is_manual
 
     directory = Path(directory)
     records = {}
     validated = set()
     selected = set(rows) if names is None else set(names)
-    for name in sorted(selected):
+    for name in _with_progress(sorted(selected), len(selected), check, report, "解析机位标注", .06, .08):
         if name not in rows:
             continue
         raw, flag, _ = rows[name]
@@ -153,22 +189,36 @@ def project_database_rows(directory, rows, names=None):
     return records, validated
 
 
-def media_stamps(directory, check):
+def media_stamps(directory, check, *, report=None, inventory=None):
     # On Windows scandir already has the size and last-write timestamp.
     stamps = {}
-    with os.scandir(directory) as entries:
+
+    def media(entries):
         for i, entry in enumerate(entries):
             if i % _BATCH == 0:
                 check()
-            if not entry.is_file(follow_symlinks=False) or entry.is_symlink():
-                continue
             if not entry.name.lower().endswith(SUPPORTED_IMAGE_EXTENSIONS + SUPPORTED_VIDEO_EXTENSIONS):
                 continue
+            if entry.is_file(follow_symlinks=False) and not entry.is_symlink():
+                yield entry
+
+    with os.scandir(directory) as entries:
+        work = media(entries)
+        if report or inventory:
+            files = list(work)
+            if inventory:
+                photos = sum(e.name.lower().endswith(SUPPORTED_IMAGE_EXTENSIONS) for e in files)
+                inventory(photos, len(files) - photos)
+            work = _with_progress(files, len(files), check, report, "检查机位文件", 0., .02)
+        for entry in work:
             try:
                 stat = entry.stat(follow_symlinks=False)
             except FileNotFoundError:
                 continue
             stamps[directory / entry.name] = (stat.st_size, stat.st_mtime_ns)
+    if inventory and len(stamps) != len(files):
+        photos = sum(path.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS for path in stamps)
+        inventory(photos, len(stamps) - photos)
     return stamps
 
 
@@ -196,6 +246,36 @@ _SCHEMA = """
         bounds_count INTEGER NOT NULL DEFAULT 0,
         file_count INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS fixed_boxes (
+        name TEXT NOT NULL,
+        idx INTEGER NOT NULL,
+        media INTEGER NOT NULL,
+        group_key TEXT NOT NULL,
+        single INTEGER NOT NULL,
+        PRIMARY KEY(name, idx)
+    );
+    CREATE INDEX IF NOT EXISTS fixed_boxes_group_key ON fixed_boxes(group_key);
+    CREATE INDEX IF NOT EXISTS fixed_boxes_media ON fixed_boxes(media);
+    CREATE TABLE IF NOT EXISTS fixed_features (
+        name TEXT NOT NULL,
+        idx INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        cache_key BLOB NOT NULL,
+        target BLOB NOT NULL,
+        grayscale BLOB NOT NULL,
+        background BLOB NOT NULL,
+        luma REAL NOT NULL,
+        chroma REAL NOT NULL,
+        PRIMARY KEY(name, idx)
+    );
+    CREATE TABLE IF NOT EXISTS fixed_index_state (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        version INTEGER NOT NULL,
+        complete INTEGER NOT NULL DEFAULT 0,
+        box_count INTEGER NOT NULL DEFAULT 0,
+    file_count INTEGER NOT NULL DEFAULT 0,
+    signature TEXT NOT NULL
+    );
 """
 
 _REQUIRED_COLUMNS = {
@@ -205,6 +285,11 @@ _REQUIRED_COLUMNS = {
     "features": {"name", "idx", "stamp", "target", "background"},
     "files": {"name", "size", "mtime", "record_hash", "extent_x", "extent_y"},
     "index_state": {"id", "version", "complete", "bounds_count", "file_count"},
+    "fixed_boxes": {"name", "idx", "media", "group_key", "single"},
+    "fixed_features": {
+        "name", "idx", "version", "cache_key", "target", "grayscale", "background", "luma", "chroma",
+    },
+    "fixed_index_state": {"id", "version", "complete", "box_count", "file_count", "signature"},
 }
 
 
@@ -222,7 +307,10 @@ def _initialize_schema(conn):
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
-        for table in ("bounds", "features", "dimensions", "files", "index_state", "metadata"):
+        for table in (
+            "fixed_boxes", "fixed_features", "fixed_index_state",
+            "bounds", "features", "dimensions", "files", "index_state", "metadata",
+        ):
             conn.execute(f"DROP TABLE IF EXISTS {table}")
         conn.commit()
     except Exception:
@@ -308,12 +396,14 @@ class CameraIndex:
         self.directory = Path(directory).expanduser().resolve()
         self.conn = conn
         self.pending = []
+        self.fixed_pending = []
         self.stamps = {}
         self.extent = None
         self.sizes = {}
         self.published_signature = None
         self.published_extent = None
         self.schema_ready = False
+        self.fixed_ready = False
 
     def signature(self, db, stamps=None, db_stamp=None):
         current = self.stamps if stamps is None else stamps
@@ -337,6 +427,7 @@ class CameraIndex:
         self.schema_ready = bool(
             state and int(state[0]) == _VERSION and int(state[1]) == 1
         )
+        self.fixed_ready = False
         self.sizes = {}
         for name, size, mtime, width, height in self.conn.execute("SELECT * FROM dimensions"):
             path = self.directory / name
@@ -347,6 +438,26 @@ class CameraIndex:
             actual_files = self.conn.execute("SELECT count(*) FROM files").fetchone()[0]
             if actual_bounds != int(state[2]) or actual_files != int(state[3]):
                 log.warning("Camera index tables are inconsistent; rebuilding")
+                self.schema_ready = False
+                self.extent = None
+                return False
+            fixed_state = self.conn.execute(
+                "SELECT version,complete,box_count,file_count,signature FROM fixed_index_state WHERE id=1"
+            ).fetchone()
+            fixed_boxes = self.conn.execute("SELECT count(*) FROM fixed_boxes").fetchone()[0]
+            fixed_files = self.conn.execute(
+                "SELECT count(DISTINCT name) FROM fixed_boxes"
+            ).fetchone()[0]
+            self.fixed_ready = bool(
+                fixed_state
+                and int(fixed_state[0]) == _FIXED_INDEX_VERSION
+                and int(fixed_state[1]) == 1
+                and int(fixed_state[2]) == fixed_boxes
+                and int(fixed_state[3]) == fixed_files
+                and fixed_state[4] == self.published_signature
+            )
+            if not self.fixed_ready:
+                log.warning("Fixed camera index is missing or inconsistent; rebuilding")
                 self.schema_ready = False
                 self.extent = None
                 return False
@@ -405,6 +516,43 @@ class CameraIndex:
             for path, size in self.sizes.items()
             if path in self.stamps and (names is None or path.name in names)
         ]
+
+    def _fixed_box_rows(self, context, path, data):
+        rows = []
+        projected_groups = data.get("_fixed_groups")
+        if not isinstance(projected_groups, (list, tuple)):
+            projected_groups = ()
+        media = 1 if match._is_video(path, data) else 0
+        for index, box in context.boxes(path, data):
+            projected = (
+                projected_groups[index]
+                if index < len(projected_groups) and isinstance(projected_groups[index], (list, tuple))
+                and len(projected_groups[index]) == 2
+                else None
+            )
+            if projected is not None:
+                group_key, single = str(projected[0]), bool(projected[1])
+            else:
+                group_key, single = _fixed_group_for_record(path, index, box, data)
+            rows.append((
+                path.name, index, media, group_key, int(single),
+            ))
+        return rows
+
+    def _fixed_counts(self):
+        box_count, file_count = self.conn.execute(
+            "SELECT count(*),count(DISTINCT name) FROM fixed_boxes"
+        ).fetchone()
+        return int(box_count), int(file_count)
+
+    def _delete_fixed_features(self, names):
+        selected = sorted(set(names))
+        for start in range(0, len(selected), 500):
+            chunk = selected[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            self.conn.execute(
+                f"DELETE FROM fixed_features WHERE name IN ({placeholders})", chunk,
+            )
 
     def _feature_keys(self, context, path, data):
         keys = {}
@@ -498,9 +646,12 @@ class CameraIndex:
             prepare()
         report("建立空间索引", 0, len(context.rows), .40)
         bounds = []
+        fixed_rows = []
         valid_keys = {}
         for n, (path, data) in enumerate(context.rows, 1):
             check()
+            file_fixed = self._fixed_box_rows(context, path, data)
+            fixed_rows.extend(file_fixed)
             if path in validated:
                 continue
             file_bounds = []
@@ -526,6 +677,22 @@ class CameraIndex:
                 self.conn.executemany("INSERT INTO bounds VALUES(NULL,?,?,?,?,?,?)", bounds[i:i+512])
             check()
             self._prune_features(valid_keys)
+            self.conn.execute("DELETE FROM fixed_boxes")
+            for start in range(0, len(fixed_rows), 512):
+                check()
+                self.conn.executemany(
+                    "INSERT INTO fixed_boxes VALUES(?,?,?,?,?)",
+                    fixed_rows[start:start + 512],
+                )
+            fixed_box_count, fixed_file_count = self._fixed_counts()
+            self.conn.execute(
+                "DELETE FROM fixed_features WHERE name NOT IN "
+                "(SELECT DISTINCT name FROM fixed_boxes)",
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO fixed_index_state VALUES(1,?,1,?,?,?)",
+                (_FIXED_INDEX_VERSION, fixed_box_count, fixed_file_count, signature),
+            )
             entries = self._manifest_entries(records, validated, manifest)
             self._apply_finish(
                 signature, check,
@@ -533,6 +700,7 @@ class CameraIndex:
                 dimensions=self._dimension_rows(),
                 bounds_count=len(bounds),
             )
+            self.fixed_ready = True
             self.conn.commit()
         except Exception:
             self.conn.rollback()
@@ -559,6 +727,202 @@ class CameraIndex:
         ):
             hits.setdefault(self.directory / name, set()).add(i)
         return hits
+
+    def camera_candidates(self, geom, check):
+        """Conservative bounds for the camera matcher only, never for history rules."""
+        if geom is None:
+            return {}
+        hits = {}
+        seed_area = geom.area
+        # SQLite RTree expands bounds to float32. On [0, 1] two endpoints
+        # together move by less than 1e-6. Keep uncertain hits: only the
+        # original, full precision boxes may decide a match or its score.
+        pad = 1e-6
+        ratio = match._CROSS_MIN_AREA_RATIO
+        floor = match._CROSS_IOU_FLOOR
+        rows = self.conn.execute(
+            "SELECT x1,x2,y1,y2,name,idx FROM bounds "
+            "WHERE x1<=? AND x2>=? AND y1<=? AND y2>=?",
+            (geom.x2, geom.x1, geom.y2, geom.y1),
+        )
+        for n, (x1, x2, y1, y2, name, i) in enumerate(rows):
+            if n % 512 == 0:
+                check()
+            width, height = x2 - x1, y2 - y1
+            min_area = max(0., width - pad) * max(0., height - pad)
+            max_area = (width + pad) * (height + pad)
+            if max_area < seed_area * ratio or seed_area < min_area * ratio:
+                continue
+            # Upper bound on intersection, lower bound on union. These
+            # inequalities are necessary even when the two boxes nest.
+            overlap = (
+                (min(x2, geom.x2) - max(x1, geom.x1) + pad)
+                * (min(y2, geom.y2) - max(y1, geom.y1) + pad)
+            )
+            if overlap < floor * (seed_area + min_area - overlap):
+                continue
+            hits.setdefault(self.directory / name, set()).add(i)
+        return hits
+
+    def fixed_all_names(self):
+        return {
+            row[0] for row in self.conn.execute("SELECT DISTINCT name FROM fixed_boxes")
+        }
+
+    def fixed_video_names(self):
+        return {
+            row[0] for row in self.conn.execute(
+                "SELECT DISTINCT name FROM fixed_boxes WHERE media=1"
+            )
+        }
+
+    def fixed_group_candidates(self, rectangles, initial_names=()):
+        names = set(initial_names)
+        hits = set()
+        for x1, y1, x2, y2 in rectangles:
+            for name, index in self.conn.execute(
+                "SELECT name,idx FROM bounds "
+                "WHERE x1<=? AND x2>=? AND y1<=? AND y2>=?",
+                (float(x2), float(x1), float(y2), float(y1)),
+            ):
+                hits.add((name, int(index)))
+                names.add(name)
+        ordered_hits = sorted(hits)
+        matched = 0
+        group_keys = set()
+        for start in range(0, len(ordered_hits), 200):
+            chunk = ordered_hits[start:start + 200]
+            condition = " OR ".join("(name=? AND idx=?)" for _ in chunk)
+            params = [value for pair in chunk for value in pair]
+            for group_key, single in self.conn.execute(
+                f"SELECT group_key,single FROM fixed_boxes WHERE {condition}",
+                params,
+            ):
+                matched += 1
+                if not int(single):
+                    group_keys.add(group_key)
+        if matched != len(ordered_hits):
+            raise IndexConflict("Fixed camera index group membership is incomplete")
+        selected = set(names)
+        pending = set(selected)
+        expanded = set()
+        while pending:
+            # Loading a file brings every box in that file into the matcher,
+            # so all groups present in a selected file must be completed too.
+            ordered_pending = sorted(pending)
+            pending.clear()
+            for start in range(0, len(ordered_pending), 400):
+                chunk = ordered_pending[start:start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                group_keys.update(row[0] for row in self.conn.execute(
+                    "SELECT DISTINCT group_key FROM fixed_boxes "
+                    f"WHERE name IN ({placeholders}) AND single=0",
+                    chunk,
+                ))
+            fresh = group_keys - expanded
+            if not fresh:
+                break
+            expanded.update(fresh)
+            ordered_keys = sorted(fresh)
+            added = set()
+            for start in range(0, len(ordered_keys), 400):
+                chunk = ordered_keys[start:start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                added.update(row[0] for row in self.conn.execute(
+                    f"SELECT DISTINCT name FROM fixed_boxes WHERE group_key IN ({placeholders})",
+                    chunk,
+                ))
+            pending = added - selected
+            selected.update(added)
+        return selected
+
+    def fixed_feature_key(self, ref, geometry, frame_geoms, image_key, version):
+        try:
+            path = Path(ref.path)
+            source = match._video_source(path, ref.record) if match._is_video(path, ref.record) else path
+            def stamp_for(candidate):
+                candidate = Path(candidate)
+                stamp = self.stamps.get(candidate)
+                if stamp is None and not candidate.is_absolute():
+                    candidate = self.directory / candidate
+                    stamp = self.stamps.get(candidate)
+                return candidate, stamp
+
+            source, source_stamp = stamp_for(source)
+            if source_stamp is None:
+                return None
+            stamps = [(match._path_key(source), int(source_stamp[0]), int(source_stamp[1]))]
+            path, path_stamp = stamp_for(path)
+            normalized_path = match._path_key(path)
+            if path_stamp is not None and normalized_path != stamps[0][0]:
+                stamps.append((normalized_path, int(path_stamp[0]), int(path_stamp[1])))
+            payload = (
+                int(version),
+                normalized_path,
+                int(ref.index),
+                tuple(image_key),
+                tuple(stamps),
+                (
+                    float(geometry.x1), float(geometry.y1),
+                    float(geometry.x2), float(geometry.y2),
+                ),
+                tuple(
+                    (float(item.x1), float(item.y1), float(item.x2), float(item.y2))
+                    for item in frame_geoms
+                ),
+            )
+            return hashlib.sha256(repr(payload).encode("utf-8")).digest()
+        except (AttributeError, OSError, TypeError, ValueError):
+            return None
+
+    def fixed_feature_get(self, ref, key, version):
+        if not self.fixed_ready or key is None:
+            return None
+        try:
+            row = self.conn.execute(
+                "SELECT version,cache_key,target,grayscale,background,luma,chroma "
+                "FROM fixed_features WHERE name=? AND idx=?",
+                (ref.path.name, int(ref.index)),
+            ).fetchone()
+            if (not row or int(row[0]) != int(version)
+                    or bytes(row[1]) != bytes(key)):
+                return None
+            target = np.frombuffer(row[2], dtype="<f8").copy()
+            grayscale = np.frombuffer(row[3], dtype="<f4").copy()
+            background = np.frombuffer(row[4], dtype="<f8").copy()
+            luma, chroma = float(row[5]), float(row[6])
+            if (target.ndim != 1 or grayscale.ndim != 1 or background.ndim != 1
+                    or not target.size or target.shape != background.shape
+                    or not grayscale.size
+                    or not np.isfinite(target).all() or not np.isfinite(grayscale).all()
+                    or not np.isfinite(background).all()
+                    or not math.isfinite(luma) or not math.isfinite(chroma)):
+                return None
+            return target, grayscale, background, luma, chroma
+        except (sqlite3.Error, ValueError, TypeError):
+            return None
+
+    def fixed_feature_put(self, ref, key, version, target, grayscale, background, luma, chroma):
+        if (not self.fixed_ready or key is None or target is None or grayscale is None
+                or background is None):
+            return
+        target = np.asarray(target, dtype="<f8")
+        grayscale = np.asarray(grayscale, dtype="<f4")
+        background = np.asarray(background, dtype="<f8")
+        luma, chroma = float(luma), float(chroma)
+        if (target.ndim != 1 or grayscale.ndim != 1 or background.ndim != 1
+                or not target.size or target.shape != background.shape
+                or not grayscale.size
+                or not np.isfinite(target).all() or not np.isfinite(grayscale).all()
+                or not np.isfinite(background).all()
+                or not math.isfinite(luma) or not math.isfinite(chroma)):
+            return
+        self.fixed_pending.append((
+            ref.path.name, int(ref.index), int(version), bytes(key),
+            target.tobytes(), grayscale.tobytes(), background.tobytes(), luma, chroma,
+        ))
+        if len(self.fixed_pending) >= _BATCH:
+            self.flush()
 
     def feature_key(self, context, ref):
         stamp = self.stamps.get(ref.path)
@@ -602,6 +966,26 @@ class CameraIndex:
         if len(self.pending) >= _BATCH:
             self.flush()
 
+    def fixed_compatible_target(self, context, ref):
+        path = Path(ref.path)
+        if match._is_video(path, ref.record):
+            source = Path(match._video_source(path, ref.record))
+            if match._path_key(source) != match._path_key(path):
+                return None
+        if self.stamps.get(path) is None:
+            return None
+        key = self.feature_key(context, ref)
+        if key is None:
+            return None
+        hit = self.get(ref, key)
+        if hit is None:
+            return None
+        target = hit[0]
+        if (target is None or target.ndim != 1 or not target.size
+                or not np.isfinite(target).all()):
+            return None
+        return target.astype("<f8", copy=True)
+
     def update(self, records, validated, dirty_paths, removed, entries, signature,
                expected_signature, expected_extent, new_extent, check, report=None,
                *, prepare=None, verify=None):
@@ -624,17 +1008,23 @@ class CameraIndex:
             if any((v := match._raw_bbox_values(b)) and max(v) > 1
                    for _, b in context.boxes(path, data)):
                 work.append(path)
-        self._read_photo_sizes(work, check, report, .02, .04)
+        self._read_photo_sizes(work, check, report, .08, .32)
 
         bounds_by_name = {}
+        fixed_by_name = {}
         valid_keys = {}
         for path in sorted(dirty_paths):
             data = records.get(path)
-            if data is None or path in validated:
+            if data is None:
+                fixed_by_name[path.name] = []
                 bounds_by_name[path.name] = []
                 continue
             context = match._MatchContext({path: data})
             self.configure(context)
+            fixed_by_name[path.name] = self._fixed_box_rows(context, path, data)
+            if path in validated:
+                bounds_by_name[path.name] = []
+                continue
             file_bounds = []
             for i, box in context.boxes(path, data):
                 if match._manual_box(box):
@@ -652,8 +1042,13 @@ class CameraIndex:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             current_state = self.conn.execute("SELECT version,complete FROM index_state WHERE id=1").fetchone()
+            current_fixed = self.conn.execute(
+                "SELECT version,complete,signature FROM fixed_index_state WHERE id=1"
+            ).fetchone()
             current_metadata = self.conn.execute("SELECT signature,width,height FROM metadata WHERE id=1").fetchone()
             if (not current_state or int(current_state[0]) != _VERSION or int(current_state[1]) != 1
+                    or not current_fixed or int(current_fixed[0]) != _FIXED_INDEX_VERSION
+                    or int(current_fixed[1]) != 1 or current_fixed[2] != expected_signature
                     or not current_metadata or current_metadata[0] != expected_signature):
                 raise IndexConflict("Camera index changed concurrently")
             if verify is not None:
@@ -662,6 +1057,8 @@ class CameraIndex:
                 self.conn.execute("DELETE FROM bounds WHERE name=?", (name,))
                 self.conn.execute("DELETE FROM dimensions WHERE name=?", (name,))
                 self.conn.execute("DELETE FROM files WHERE name=?", (name,))
+                self.conn.execute("DELETE FROM fixed_boxes WHERE name=?", (name,))
+            self._delete_fixed_features(dirty_names | removed)
             for name in sorted(dirty_names):
                 check()
                 file_bounds = bounds_by_name.get(name, [])
@@ -670,6 +1067,12 @@ class CameraIndex:
                     self.conn.executemany(
                         "INSERT INTO bounds VALUES(NULL,?,?,?,?,?,?)",
                         file_bounds[start:start + 512],
+                    )
+                fixed_rows = fixed_by_name.get(name, [])
+                for start in range(0, len(fixed_rows), 512):
+                    self.conn.executemany(
+                        "INSERT INTO fixed_boxes VALUES(?,?,?,?,?)",
+                        fixed_rows[start:start + 512],
                     )
             if dirty_names:
                 self._prune_features(valid_keys, dirty_names)
@@ -705,19 +1108,34 @@ class CameraIndex:
                 "INSERT OR REPLACE INTO index_state VALUES(1,?,1,?,?)",
                 (_VERSION, bounds_count, file_count),
             )
+            fixed_box_count, fixed_file_count = self._fixed_counts()
+            self.conn.execute(
+                "INSERT OR REPLACE INTO fixed_index_state VALUES(1,?,1,?,?,?)",
+                (_FIXED_INDEX_VERSION, fixed_box_count, fixed_file_count, signature),
+            )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
         self.published_signature = signature
         self.published_extent = expected_extent
+        self.fixed_ready = True
 
     def flush(self):
-        if not self.pending:
+        if not self.pending and not self.fixed_pending:
             return
         try:
             with self.conn:
-                self.conn.executemany("INSERT OR REPLACE INTO features VALUES(?,?,?,?,?)", self.pending)
+                if self.pending:
+                    self.conn.executemany(
+                        "INSERT OR REPLACE INTO features VALUES(?,?,?,?,?)", self.pending,
+                    )
+                if self.fixed_pending:
+                    self.conn.executemany(
+                        "INSERT OR REPLACE INTO fixed_features VALUES(?,?,?,?,?,?,?,?,?)",
+                        self.fixed_pending,
+                    )
         except sqlite3.Error:
             log.warning("Could not store review features", exc_info=True)
         self.pending.clear()
+        self.fixed_pending.clear()

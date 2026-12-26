@@ -9,11 +9,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
 import '../models/false_positive.dart';
+import '../models/review_frame.dart';
+import '../utils/media_file_types.dart';
 import '../utils/preview_change_refresh.dart';
+import '../utils/review_quality.dart';
 import 'batch_review_layout.dart';
 import 'expressive_dialog.dart';
 import 'review_guide.dart';
+import 'review_frame_dialog.dart';
+import 'review_preview_pane.dart';
+import 'review_zoom_viewport.dart';
 import 'rounded_scroll_viewport.dart';
+import 'track_photo_pager.dart';
 
 enum EmptyReviewPractice { markEmpty, keepAnimal }
 
@@ -21,8 +28,11 @@ Future<List<FalsePositiveCandidate>?> showFalsePositiveReview(
   BuildContext context, {
   required List<FalsePositiveCandidate> candidates,
   required bool burst,
+  bool trackReview = false,
   Map<String, String> burstKeys = const {},
   Future<Uint8List> Function(String)? loadThumbnail,
+  Future<Uint8List> Function(String)? loadContext,
+  ReviewFrameLoader? loadFrame,
   EmptyReviewPractice? practice,
 }) {
   return showDialog<List<FalsePositiveCandidate>>(
@@ -31,7 +41,10 @@ Future<List<FalsePositiveCandidate>?> showFalsePositiveReview(
     builder: (_) => _FalsePositiveReviewDialog(
       candidates: candidates,
       burst: burst,
+      trackReview: trackReview,
       loadThumbnail: loadThumbnail,
+      loadContext: loadContext,
+      loadFrame: loadFrame,
       practice: practice,
       burstKeys: {
         for (final e in burstKeys.entries) previewPathKey(e.key): e.value,
@@ -45,6 +58,7 @@ Future<Map<String, dynamic>?> showFalsePositiveSettings(
   required Map<String, dynamic> settings,
   required List<Map<String, dynamic>> rules,
   required String cameraPath,
+  bool practice = false,
 }) {
   return showDialog<Map<String, dynamic>>(
     context: context,
@@ -53,8 +67,43 @@ Future<Map<String, dynamic>?> showFalsePositiveSettings(
       settings: settings,
       rules: rules,
       cameraPath: cameraPath,
+      practice: practice,
     ),
   );
+}
+
+class _TrackView {
+  const _TrackView(this.photo, this.quality);
+  final FalsePositiveCandidate photo;
+  final ReviewQuality quality;
+
+  factory _TrackView.fromMember(
+    FalsePositiveCandidate track,
+    Map<String, dynamic> data,
+  ) {
+    final photo = data['observation_id'] == track.observationId
+        ? track
+        : FalsePositiveCandidate.fromJson({
+            ...data,
+            'score': track.score,
+            'seed': track.seed,
+            'reason': track.reason,
+            'track_id': track.trackId,
+            'linked_count': track.linkedCount,
+            'linked_file_count': track.linkedFileCount,
+          });
+    return _TrackView(
+      photo,
+      ReviewQuality.fromMetrics(
+        photo.bbox,
+        (data['width'] as num?)?.toInt(),
+        (data['height'] as num?)?.toInt(),
+        confidence: data['raw_det_conf'],
+        sharpness: data['review_sharpness'],
+        cosine: data['review_track_cosine'],
+      ),
+    );
+  }
 }
 
 class _CandidateEntry {
@@ -67,6 +116,15 @@ class _CandidateEntry {
   final int index;
   final FalsePositiveCandidate candidate;
   final double score;
+  // The proposal ID remains the only submit key, independent of the cover
+  // picked for this track or the frame currently being inspected.
+  late final views = [
+    for (final row in candidate.linkedViews)
+      _TrackView.fromMember(candidate, row),
+  ];
+  late final cover = views.isEmpty
+      ? _TrackView(candidate, const ReviewQuality())
+      : reviewRepresentative(views, (v) => v.quality);
   late final FalsePositiveKeepSize? discardWhenKeeping = _discardWhenKeeping(
     candidate,
   );
@@ -120,6 +178,30 @@ List<FalsePositiveOtherBox> _validOtherBoxes(FalsePositiveCandidate candidate) {
       .toList(growable: false);
 }
 
+int _linkedCountOf(FalsePositiveCandidate candidate) =>
+    candidate.linkedCount < 1 ? 1 : candidate.linkedCount;
+
+int _linkedFileCountOf(FalsePositiveCandidate candidate) =>
+    candidate.linkedFileCount < 1 ? 1 : candidate.linkedFileCount;
+
+String _linkedScopeLabel(FalsePositiveCandidate candidate) {
+  final boxes = _linkedCountOf(candidate);
+  final files = _linkedFileCountOf(candidate);
+  return files > 1 ? '关联 $boxes 框 · $files 文件' : '关联 $boxes 框';
+}
+
+String _trackLabelText(String? rawTrackId) {
+  final trackId = rawTrackId?.trim() ?? '';
+  if (trackId.isEmpty) return '';
+  if (trackId.length <= 22) return '轨迹 $trackId';
+  final suffix = RegExp(r'track_(\d+)$').firstMatch(trackId);
+  if (suffix != null) return '轨迹 ${suffix.group(1)}';
+  return '轨迹 …${trackId.substring(trackId.length - 8)}';
+}
+
+String _trackLabel(FalsePositiveCandidate candidate) =>
+    _trackLabelText(candidate.trackId);
+
 FalsePositiveKeepSize? _discardWhenKeeping(FalsePositiveCandidate candidate) {
   if (candidate.onlyBox || _bboxArea(candidate.bbox) <= 0) return null;
   return _isCurrentBoxTheLargerOne(candidate)
@@ -139,15 +221,21 @@ class _FalsePositiveReviewDialog extends StatefulWidget {
   const _FalsePositiveReviewDialog({
     required this.candidates,
     required this.burst,
+    required this.trackReview,
     required this.burstKeys,
     required this.loadThumbnail,
+    required this.loadContext,
+    required this.loadFrame,
     required this.practice,
   });
 
   final List<FalsePositiveCandidate> candidates;
   final bool burst;
+  final bool trackReview;
   final Map<String, String> burstKeys;
   final Future<Uint8List> Function(String)? loadThumbnail;
+  final Future<Uint8List> Function(String)? loadContext;
+  final ReviewFrameLoader? loadFrame;
   final EmptyReviewPractice? practice;
 
   @override
@@ -170,6 +258,7 @@ class _FalsePositiveReviewDialogState
   double _thumbnailSize = 140;
   bool _lowFirst = false;
   final _thumbnails = <String, Future<Uint8List>>{};
+  final _contexts = <String, Future<Uint8List>>{};
   int? _activeIndex;
 
   @override
@@ -201,7 +290,9 @@ class _FalsePositiveReviewDialogState
       for (final entry in _entries) {
         if (!entry.candidate.seed) continue;
         _activeIndex ??= entry.index;
-        if (!entry.candidate.onlyBox) _updateSelection(entry, true);
+        if (widget.trackReview || !entry.candidate.onlyBox) {
+          _updateSelection(entry, true);
+        }
       }
       _activeIndex ??= _entries.first.index;
     }
@@ -236,9 +327,14 @@ class _FalsePositiveReviewDialogState
         : _selected.remove(entry.index);
     if (!changed) return;
     final change = selected ? 1 : -1;
-    final burst = widget.burstKeys[entry.pathKey];
-    _updateCount(_selectedPaths, entry.pathKey, change);
-    _updateCount(_selectedBursts, burst == '' ? null : burst, change);
+    for (final key in {
+      entry.pathKey,
+      ...entry.candidate.linkedPaths.map(previewPathKey),
+    }) {
+      final burst = widget.burstKeys[key];
+      _updateCount(_selectedPaths, key, change);
+      _updateCount(_selectedBursts, burst == '' ? null : burst, change);
+    }
     final keepSize = entry.discardWhenKeeping;
     if (keepSize != null) _updateCount(_discardCounts, keepSize, change);
   }
@@ -261,6 +357,14 @@ class _FalsePositiveReviewDialogState
 
   Iterable<_CandidateEntry> get _selectedEntries =>
       _entries.where((entry) => _selected.contains(entry.index));
+
+  int _impactBoxCountFor(Iterable<_CandidateEntry> entries) {
+    var total = 0;
+    for (final entry in entries) {
+      total += _linkedCountOf(entry.candidate);
+    }
+    return total;
+  }
 
   void _keepSize(FalsePositiveKeepSize keepSize) {
     final discard = [
@@ -322,7 +426,7 @@ class _FalsePositiveReviewDialogState
     });
   }
 
-  int get _practiceSteps => widget.burst ? 4 : 5;
+  int get _practiceSteps => widget.burst || widget.trackReview ? 4 : 5;
 
   ReviewGuideStep? _guideFor(int visible, int unique, int? groupCount) {
     if (widget.practice == null) return null;
@@ -339,8 +443,23 @@ class _FalsePositiveReviewDialogState
         1,
         _practiceSteps,
         'fp-threshold-slider',
-        '把相似度阈值调低，显示更多候选框。',
+        widget.trackReview ? '调低相似度阈值，查看另一条轨迹。' : '把相似度阈值调低，显示更多候选框。',
       );
+    }
+    if (widget.trackReview) {
+      return _selected.length < 2
+          ? const ReviewGuideStep(
+              1,
+              4,
+              'fp-select-all',
+              '只预选了指定的样本。逐条核对两张代表图，确认都是树干后点「全选」。',
+            )
+          : ReviewGuideStep(
+              2,
+              4,
+              'fp-batch-submit',
+              '每张代表图可能关联多个框。这两条轨迹共影响 ${_impactBoxCountFor(_selectedEntries)} 个框，点「批量标空」核对范围。',
+            );
     }
     if (_selected.length < 2) {
       return ReviewGuideStep(
@@ -378,7 +497,18 @@ class _FalsePositiveReviewDialogState
     setState(() => _updateSelection(entry, value == true));
   }
 
-  void _openOriginal(FalsePositiveCandidate candidate) {
+  void _openOriginal(_CandidateEntry entry, FalsePositiveCandidate candidate) {
+    final load = widget.loadFrame;
+    if (candidate != entry.candidate && load != null) {
+      unawaited(
+        showReviewFrameDialog(
+          context,
+          title: candidate.filename,
+          load: () => load(candidate.observationId),
+        ),
+      );
+      return;
+    }
     unawaited(
       showDialog<void>(
         context: context,
@@ -390,7 +520,17 @@ class _FalsePositiveReviewDialogState
   // Null means we cannot establish the burst for every selected file.
   int? get _groupCount {
     if (_selected.isEmpty) return 0;
-    if (widget.burst || _selected.length == 1) return 1;
+    if (widget.burst || (!widget.trackReview && _selected.length == 1)) {
+      return 1;
+    }
+    if (widget.trackReview &&
+        _selectedEntries.any(
+          (e) =>
+              e.candidate.linkedFileCount > 1 &&
+              e.candidate.linkedPaths.length < e.candidate.linkedFileCount,
+        )) {
+      return null;
+    }
     if (_selectedPaths.length == 1 && _selectedPaths.keys.single.isNotEmpty) {
       return 1;
     }
@@ -401,12 +541,16 @@ class _FalsePositiveReviewDialogState
     final chosen = _selectedEntries.toList(growable: false);
     if (chosen.isEmpty) return;
     final groupCount = _groupCount;
+    final impactBoxes = _impactBoxCountFor(chosen);
     final summaries = <_BatchCandidateSummary>[
       for (final entry in chosen)
         _BatchCandidateSummary(
-          filename: _displayFilename(entry.candidate),
+          filename: _displayFilename(entry.cover.photo),
           scoreText: _scoreText(entry),
           onlyBox: entry.candidate.onlyBox,
+          linkedCount: _linkedCountOf(entry.candidate),
+          linkedFileCount: _linkedFileCountOf(entry.candidate),
+          trackId: entry.candidate.trackId,
         ),
     ];
     final accepted = await showDialog<bool>(
@@ -416,6 +560,9 @@ class _FalsePositiveReviewDialogState
         candidates: summaries,
         groupCount: groupCount,
         practice: widget.practice != null,
+        trackReview: widget.trackReview,
+        impactBoxes: impactBoxes,
+        fileCount: _selectedPaths.length,
       ),
     );
     if (!mounted || accepted != true) return;
@@ -432,6 +579,12 @@ class _FalsePositiveReviewDialogState
     final unique = _visibleUnique;
     final count = _groupCount;
     final guide = _guideFor(visible.length, unique, count);
+    final impactBoxes = widget.trackReview
+        ? _impactBoxCountFor(_selectedEntries)
+        : _selected.length;
+    // Each representative is already one distinct server-side track. IDs
+    // such as "1" can be reused independently by several clips.
+    final impactTracks = _selected.length;
     final originalDecodeWidth =
         (MediaQuery.sizeOf(context).width *
                 MediaQuery.devicePixelRatioOf(context))
@@ -441,10 +594,18 @@ class _FalsePositiveReviewDialogState
     final narrow = MediaQuery.sizeOf(context).width < 640;
     return BatchReviewLayout(
       dialogKey: const ValueKey('fp-review-dialog'),
-      title: widget.burst ? '连拍相似框复核' : '机位相似框复核',
+      title: widget.trackReview
+          ? widget.burst
+                ? '连拍组联动标空复核'
+                : '同机位联动标空复核'
+          : widget.burst
+          ? '连拍相似框复核'
+          : '机位相似框复核',
       guide: guide,
       subtitle: guide == null
-          ? '显示 ${visible.length} / ${_entries.length} 个目标框 · 黄色为当前框，青色为同帧其他框'
+          ? widget.trackReview
+                ? '显示 ${visible.length} / ${_entries.length} 条轨迹 · 勾选代表图将联动整条轨迹'
+                : '显示 ${visible.length} / ${_entries.length} 个目标框 · 黄色为当前框，青色为同帧其他框'
           : '练习 · 不会修改真实标注',
       closeTooltip: '关闭复核',
       controls: BatchReviewControls(
@@ -491,11 +652,21 @@ class _FalsePositiveReviewDialogState
             ? () => _invertSelection(visible)
             : null,
         onClear: _selected.isEmpty ? null : _clearSelection,
-        selectedCount: _selected.length,
+        selectedCount: impactBoxes,
         badges: [
+          if (widget.trackReview)
+            ReviewChip(
+              key: const ValueKey('fp-track-impact'),
+              label: '总影响 $impactBoxes 框 / $impactTracks 轨迹',
+              emphasized: true,
+            ),
           if (unique > 0) ReviewChip(label: '唯一有效框 $unique', warning: true),
         ],
-        description: unique > 0
+        description: widget.trackReview
+            ? unique > 0
+                  ? '含唯一有效框，标空后对应画面可能不再有目标。'
+                  : '勾选要一并标空的相似目标。同一轨迹只显示一张代表图。'
+            : unique > 0
             ? '全选时可选择是否包含唯一有效框，反选仍会跳过。'
             : '按相似度排序 · 点击缩略图查看原图，勾选要标空的框。',
       ),
@@ -504,17 +675,29 @@ class _FalsePositiveReviewDialogState
           : _buildCandidateGrid(visible),
       preview: active == null
           ? null
-          : _ReviewPreviewPane(
-              key: ValueKey(
-                MediaQuery.sizeOf(context).width >= 888
-                    ? 'fp-wide-preview'
-                    : 'fp-stacked-preview',
+          : TrackPhotoPager<_TrackView>(
+              key: ValueKey(active.candidate.observationId),
+              members: active.views,
+              representative: active.cover,
+              id: (view) => view.photo.observationId,
+              builder: (view, controls) => _buildReviewPreview(
+                key: ValueKey(
+                  MediaQuery.sizeOf(context).width >= 888
+                      ? 'fp-wide-preview'
+                      : 'fp-stacked-preview',
+                ),
+                candidate: view.photo,
+                trackControls: controls,
+                contextImage: view.photo == active.candidate
+                    ? null
+                    : _contextImage(view.photo),
+                scoreText: _scoreText(active),
+                selected: _selected.contains(active.index),
+                cacheWidth: originalDecodeWidth,
+                detailThumbnail: _crop(active, 100, view.photo),
+                trackReview: widget.trackReview,
+                onOpenOriginal: () => _openOriginal(active, view.photo),
               ),
-              candidate: active.candidate,
-              scoreText: _scoreText(active),
-              selected: _selected.contains(active.index),
-              cacheWidth: originalDecodeWidth,
-              onOpenOriginal: () => _openOriginal(active.candidate),
             ),
       footer: _buildFooter(
         context,
@@ -522,6 +705,8 @@ class _FalsePositiveReviewDialogState
         _selectedPaths.length,
         count,
         guide,
+        impactBoxes: impactBoxes,
+        impactTracks: impactTracks,
         canKeepLarger: _discardCounts.containsKey(FalsePositiveKeepSize.larger),
         canKeepSmaller: _discardCounts.containsKey(
           FalsePositiveKeepSize.smaller,
@@ -530,8 +715,38 @@ class _FalsePositiveReviewDialogState
     );
   }
 
-  Widget _crop(_CandidateEntry entry, double height) {
-    final candidate = entry.candidate;
+  Widget? _contextImage(FalsePositiveCandidate photo) {
+    final load = widget.loadContext;
+    if (load == null) return null;
+    final id = photo.observationId;
+    final future = _contexts.putIfAbsent(id, () => load(id));
+    if (_contexts.length > 8) _contexts.remove(_contexts.keys.first);
+    return FutureBuilder<Uint8List>(
+      key: ValueKey('fp-view-$id'),
+      future: future,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(
+            child: TextButton(
+              onPressed: () => setState(() => _contexts.remove(id)),
+              child: const Text('重新加载图片'),
+            ),
+          );
+        }
+        if (!snapshot.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        return Image.memory(snapshot.data!, fit: BoxFit.contain);
+      },
+    );
+  }
+
+  Widget _crop(
+    _CandidateEntry entry,
+    double height, [
+    FalsePositiveCandidate? view,
+  ]) {
+    final candidate = view ?? entry.cover.photo;
     final load = widget.loadThumbnail;
     final id = candidate.observationId;
     final fallback = _ImageBoxCrop(
@@ -547,7 +762,10 @@ class _FalsePositiveReviewDialogState
     );
     // Decode the saved crop at thumbnail resolution, not an enlarged region
     // of a tiny full-frame image. Older candidates still have a local preview.
-    if (load == null || !id.startsWith('dinov3:')) return fallback;
+    if (load == null ||
+        (!id.startsWith('dinov3:') && candidate == entry.candidate)) {
+      return fallback;
+    }
     final future = _thumbnails.putIfAbsent(id, () => load(id));
     if (_thumbnails.length > 256) _thumbnails.remove(_thumbnails.keys.first);
     return FutureBuilder<Uint8List>(
@@ -597,10 +815,12 @@ class _FalsePositiveReviewDialogState
         final scheme = Theme.of(context).colorScheme;
         final theme = Theme.of(context).textTheme;
         final others = _validOtherBoxes(candidate).length;
-        final filename = _displayFilename(candidate);
+        final filename = _displayFilename(entry.cover.photo);
         final height = reviewImageHeight(_thumbnailSize);
         final reason = _reason(candidate);
         final score = _scoreText(entry);
+        final linkedScope = _linkedScopeLabel(candidate);
+        final trackLabel = _trackLabel(candidate);
         return ReviewTile(
           key: entry.cardKey,
           active: _activeIndex == entry.index,
@@ -643,7 +863,8 @@ class _FalsePositiveReviewDialogState
                         child: IconButton(
                           key: ValueKey('fp-candidate-original-${entry.index}'),
                           tooltip: '查看原图位置',
-                          onPressed: () => _openOriginal(candidate),
+                          onPressed: () =>
+                              _openOriginal(entry, entry.cover.photo),
                           visualDensity: VisualDensity.compact,
                           icon: const Icon(
                             Icons.open_in_full_rounded,
@@ -699,13 +920,39 @@ class _FalsePositiveReviewDialogState
                       const SizedBox(height: 3),
                       if (candidate.onlyBox)
                         const ReviewChip(label: '唯一有效框', warning: true)
+                      else if (widget.trackReview && candidate.seed)
+                        const ReviewChip(label: '代表', emphasized: true)
                       else if (others > 0)
                         ReviewChip(label: '同帧其它框 $others')
                       else if (candidate.seed)
                         const ReviewChip(label: '当前选中框', emphasized: true)
                       else if (candidate.species.isNotEmpty)
                         ReviewChip(label: candidate.species),
-                      if (candidate.seed && (candidate.onlyBox || others > 0))
+                      if (widget.trackReview)
+                        Tooltip(
+                          message: <String>[
+                            '关联 ${_linkedCountOf(candidate)} 框 · '
+                                '${_linkedFileCountOf(candidate)} 文件',
+                            if (candidate.trackId?.trim().isNotEmpty == true)
+                              '轨迹 ${candidate.trackId!.trim()}',
+                            if (candidate.onlyBox) '所在画面唯一有效框',
+                          ].join('\n'),
+                          child: Text(
+                            <String>[
+                              linkedScope,
+                              if (trackLabel.isNotEmpty) trackLabel,
+                            ].join(' · '),
+                            key: ValueKey('fp-track-links-${entry.index}'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.labelSmall?.copyWith(
+                              color: scheme.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        )
+                      else if (candidate.seed &&
+                          (candidate.onlyBox || others > 0))
                         Text(
                           '当前选中框',
                           style: theme.labelSmall?.copyWith(
@@ -731,13 +978,19 @@ class _FalsePositiveReviewDialogState
     int fileCount,
     int? groupCount,
     ReviewGuideStep? guide, {
+    required int impactBoxes,
+    required int impactTracks,
     required bool canKeepLarger,
     required bool canKeepSmaller,
   }) {
     final scheme = Theme.of(context).colorScheme;
+    final trackReview = widget.trackReview;
+    final submitBoxes = trackReview ? impactBoxes : selectedCount;
     final selectedText = Text(
       selectedCount == 0
           ? '尚未选择目标'
+          : trackReview
+          ? '已选 $selectedCount 项 · 总影响 $impactBoxes 框 / $impactTracks 轨迹'
           : '已选 $selectedCount 框 · $fileCount 文件 · ${groupCount == null
                 ? "分组待核对"
                 : groupCount == 1
@@ -813,7 +1066,7 @@ class _FalsePositiveReviewDialogState
           visualDensity: compact ? VisualDensity.compact : null,
         ),
         icon: const Icon(Icons.block_rounded, size: 18),
-        label: Text('批量标空（$selectedCount 框）'),
+        label: Text('批量标空（$submitBoxes 框）'),
       ),
     );
     return Padding(
@@ -825,10 +1078,12 @@ class _FalsePositiveReviewDialogState
               children: [
                 Expanded(child: selectedText),
                 cancelButton,
-                const SizedBox(width: 8),
-                keepLarger,
-                const SizedBox(width: 8),
-                keepSmaller,
+                if (!trackReview) ...[
+                  const SizedBox(width: 8),
+                  keepLarger,
+                  const SizedBox(width: 8),
+                  keepSmaller,
+                ],
                 const SizedBox(width: 8),
                 submitButton(),
               ],
@@ -846,14 +1101,16 @@ class _FalsePositiveReviewDialogState
                   Expanded(child: submitButton(compact: true)),
                 ],
               ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(child: keepLarger),
-                  const SizedBox(width: 8),
-                  Expanded(child: keepSmaller),
-                ],
-              ),
+              if (!trackReview) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(child: keepLarger),
+                    const SizedBox(width: 8),
+                    Expanded(child: keepSmaller),
+                  ],
+                ),
+              ],
             ],
           );
         },
@@ -900,155 +1157,95 @@ String _reason(FalsePositiveCandidate candidate) {
   return reason.isEmpty ? '未提供说明' : reason.replaceFirst('跨事件同位置', '同机位同位置');
 }
 
-class _ReviewPreviewPane extends StatelessWidget {
-  const _ReviewPreviewPane({
-    super.key,
-    required this.candidate,
-    required this.scoreText,
-    required this.selected,
-    required this.cacheWidth,
-    required this.onOpenOriginal,
-  });
-
-  final FalsePositiveCandidate candidate;
-  final String scoreText;
-  final bool selected;
-  final int cacheWidth;
-  final VoidCallback onOpenOriginal;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final current = candidate;
-    final reason = _reason(current);
-    final file = _displayFilename(current);
-    final meta = [
-      if (current.species.isNotEmpty) current.species,
-      if (current.frameIndex != null) '帧 ${current.frameIndex}',
-      scoreText,
-    ].join(' · ');
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final compact = constraints.maxHeight < 330;
-        return Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: compact ? 4 : 10,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Tooltip(
-                      message: '$file · $meta\n$reason',
-                      child: Text(
-                        compact ? '当前目标 · $file' : '原图位置',
-                        style: theme.textTheme.titleMedium,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ),
-                  if (selected && constraints.maxWidth > 370) ...[
-                    const ReviewChip(label: '已选', emphasized: true),
-                    const SizedBox(width: 6),
-                  ],
-                  OutlinedButton.icon(
-                    onPressed: onOpenOriginal,
-                    style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      minimumSize: const Size(0, 32),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    icon: const Icon(Icons.open_in_full_rounded, size: 17),
-                    label: const Text('放大查看'),
-                  ),
-                ],
-              ),
-              SizedBox(height: compact ? 3 : 8),
-              Expanded(
-                flex: 5,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: ColoredBox(
-                    color: Colors.black,
-                    child: _OriginalImageWithBox(
-                      candidate: current,
-                      cacheWidth: cacheWidth,
-                    ),
-                  ),
-                ),
-              ),
-              if (!compact) ...[
-                const SizedBox(height: 8),
-                Expanded(
-                  flex: 2,
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _ImageBoxCrop(
-                        path: current.previewPath ?? current.path,
-                        previewBytes: current.previewBytes,
-                        bbox: current.bbox,
-                        width: math.min(128.0, constraints.maxWidth * .3),
-                        height: 100,
-                        decodeWidth: 260,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                              file,
-                              style: theme.textTheme.titleSmall,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              meta,
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                color: scheme.primary,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            const SizedBox(height: 3),
-                            Flexible(
-                              child: Tooltip(
-                                message: reason,
-                                child: Text(
-                                  reason,
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ),
-        );
-      },
-    );
-  }
+Widget _buildReviewPreview({
+  required Key key,
+  required Widget? trackControls,
+  required Widget? contextImage,
+  required FalsePositiveCandidate candidate,
+  required String scoreText,
+  required bool selected,
+  required int cacheWidth,
+  required Widget detailThumbnail,
+  required bool trackReview,
+  required VoidCallback onOpenOriginal,
+}) {
+  final filename = _displayFilename(candidate);
+  final species = candidate.species.trim();
+  final reason = _reason(candidate);
+  final otherBoxes = _validOtherBoxes(candidate);
+  final isVideo = _isVideoCandidate(candidate);
+  final frameLabel = candidate.frameIndex != null
+      ? '帧 ${candidate.frameIndex}'
+      : isVideo
+      ? '视频帧'
+      : '整图';
+  final similarity = '相似度 $scoreText';
+  final trackId = candidate.trackId?.trim() ?? '';
+  final subtitle = [
+    selected ? '已选' : '未选',
+    if (species.isNotEmpty) species,
+    if (trackReview) '关联 ${_linkedCountOf(candidate)} 框',
+    frameLabel,
+    similarity,
+  ].join(' · ');
+  final fileDetails = <String>[
+    '完整路径：${candidate.path.trim().isEmpty ? '未知' : candidate.path}',
+    '机位：${_cameraPathFor(candidate.path)}',
+    '类型：${isVideo ? '视频' : '照片'}',
+    '帧：${candidate.frameIndex ?? (isVideo ? '未提供' : '整图')}',
+    '物种：${species.isEmpty ? '未标注' : species}',
+    '相似度：$scoreText',
+    '匹配原因：$reason',
+    if (trackReview) '关联框数：${_linkedCountOf(candidate)}',
+    if (trackReview) '关联文件数：${_linkedFileCountOf(candidate)}',
+    if (trackReview) '轨迹：${trackId.isEmpty ? '未记录' : trackId}',
+    if (candidate.onlyBox) '唯一有效框：是',
+    if (contextImage == null) '同帧其他有效框：${otherBoxes.length}',
+  ].join('\n');
+  final legendNote = contextImage != null
+      ? '同轨迹'
+      : candidate.onlyBox
+      ? '唯一有效框'
+      : otherBoxes.isEmpty
+      ? '未发现同帧其他有效框'
+      : '另有 ${otherBoxes.length} 个有效框';
+  return ReviewPreviewPane(
+    key: key,
+    filename: filename,
+    subtitle: subtitle,
+    fileDetails: fileDetails,
+    isVideo: isVideo,
+    infoKey: const ValueKey('fp-file-info'),
+    expandKey: const ValueKey('fp-expand-preview'),
+    expandLabel: '放大查看',
+    onExpand: onOpenOriginal,
+    trackControls: trackControls,
+    photo:
+        contextImage ??
+        _OriginalImageWithBox(
+          candidate: candidate,
+          cacheWidth: cacheWidth,
+          showBoxLabels: false,
+          showLegend: false,
+        ),
+    legendNote: legendNote,
+    currentLabel: '当前框',
+    otherLabel: otherBoxes.isEmpty && contextImage == null ? null : '同帧其他框',
+    currentColor: _candidateBoxColor,
+    otherColor: _otherValidBoxColor,
+    detailsBuilder: (context, width, height, scale) => ReviewPreviewDetail(
+      width: width,
+      height: height,
+      scale: scale,
+      thumbnail: KeyedSubtree(
+        key: const ValueKey('fp-preview-detail-thumbnail'),
+        child: detailThumbnail,
+      ),
+      title: '匹配原因',
+      description: reason,
+      onExpand: onOpenOriginal,
+    ),
+  );
 }
 
 class _SelectAllDialog extends StatelessWidget {
@@ -1132,11 +1329,27 @@ class _BatchCandidateSummary {
     required this.filename,
     required this.scoreText,
     this.onlyBox = false,
+    this.linkedCount = 1,
+    this.linkedFileCount = 1,
+    this.trackId,
   });
 
   final String filename;
   final String scoreText;
   final bool onlyBox;
+  final int linkedCount;
+  final int linkedFileCount;
+  final String? trackId;
+
+  int get effectiveLinkedCount => linkedCount < 1 ? 1 : linkedCount;
+
+  int get effectiveLinkedFileCount => linkedFileCount < 1 ? 1 : linkedFileCount;
+
+  String get linkedLabel => effectiveLinkedFileCount > 1
+      ? '关联 $effectiveLinkedCount 框 · $effectiveLinkedFileCount 文件'
+      : '关联 $effectiveLinkedCount 框';
+
+  String get trackLabel => _trackLabelText(trackId);
 }
 
 class _BatchFalsePositiveConfirmDialog extends StatefulWidget {
@@ -1144,11 +1357,17 @@ class _BatchFalsePositiveConfirmDialog extends StatefulWidget {
     required this.candidates,
     required this.groupCount,
     required this.practice,
+    this.trackReview = false,
+    this.impactBoxes = 0,
+    this.fileCount = 0,
   });
 
   final List<_BatchCandidateSummary> candidates;
   final int? groupCount;
   final bool practice;
+  final bool trackReview;
+  final int impactBoxes;
+  final int fileCount;
 
   @override
   State<_BatchFalsePositiveConfirmDialog> createState() =>
@@ -1164,31 +1383,39 @@ class _BatchFalsePositiveConfirmDialogState
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final count = widget.candidates.length;
+    final trackReview = widget.trackReview;
+    final affectedBoxes = trackReview && widget.impactBoxes > 0
+        ? widget.impactBoxes
+        : count;
     final needsCheck = widget.groupCount != 1;
     final unknown = widget.groupCount == null;
     final previewCount = math.min(4, count);
     final uniqueCount = widget.candidates
         .where((candidate) => candidate.onlyBox)
         .length;
-    final total = needsCheck ? 5 : 4;
+    final total = (needsCheck ? 5 : 4) - (trackReview ? 1 : 0);
     final guide = !widget.practice
         ? null
         : needsCheck && !_crossConfirmed
-        ? const ReviewGuideStep(
-            4,
-            5,
+        ? ReviewGuideStep(
+            total - 1,
+            total,
             'fp-confirm-cross-group',
-            '所选框跨越连拍组。核对每组后，勾选下方确认项。',
+            trackReview
+                ? '这两条轨迹来自不同分组。核对各组的关联框和文件后，勾选下方确认项。'
+                : '所选框跨越连拍组。核对每组后，勾选下方确认项。',
           )
         : ReviewGuideStep(
             total,
             total,
             'fp-confirm-batch',
-            '检查文件和数量，点「确认标空」完成这项练习。',
+            trackReview
+                ? '点「确认联动标空」，只标空所选轨迹的关联框，保留鹿框。'
+                : '检查文件和数量，点「确认标空」完成这项练习。',
           );
     return AlertDialog(
       key: const ValueKey('fp-confirm-dialog'),
-      title: Text('确认标空（$count 框）'),
+      title: Text(trackReview ? '确认联动标空（$affectedBoxes 框）' : '确认标空（$count 框）'),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 440),
         child: RoundedScrollViewport.singleChild(
@@ -1205,7 +1432,11 @@ class _BatchFalsePositiveConfirmDialogState
                 ReviewGuideBar(guide),
                 const SizedBox(height: 12),
               ],
-              Text('将把 $count 个框标记为空 / 误检。请确认名单：'),
+              Text(
+                trackReview
+                    ? '将联动标空 ${widget.fileCount} 个文件中 $count 条轨迹的 $affectedBoxes 个框。请核对以下目标。'
+                    : '将把 $count 个框标记为空 / 误检。请确认名单：',
+              ),
               const SizedBox(height: 10),
               for (final candidate in widget.candidates.take(previewCount))
                 Padding(
@@ -1220,8 +1451,12 @@ class _BatchFalsePositiveConfirmDialogState
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          '${candidate.filename} · 相似度 ${candidate.scoreText}'
-                          '${candidate.onlyBox ? ' · 唯一有效框' : ''}',
+                          trackReview
+                              ? '${candidate.filename} · ${candidate.linkedLabel}'
+                                    '${candidate.onlyBox ? ' · 唯一有效框' : ''}'
+                                    '${candidate.trackLabel.isEmpty ? '' : ' · ${candidate.trackLabel}'}'
+                              : '${candidate.filename} · 相似度 ${candidate.scoreText}'
+                                    '${candidate.onlyBox ? ' · 唯一有效框' : ''}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -1231,7 +1466,9 @@ class _BatchFalsePositiveConfirmDialogState
                 ),
               if (count > previewCount)
                 Text(
-                  '另有 ${count - previewCount} 个框',
+                  trackReview
+                      ? '另有 ${count - previewCount} 条代表'
+                      : '另有 ${count - previewCount} 个框',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -1252,7 +1489,9 @@ class _BatchFalsePositiveConfirmDialogState
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          '所选包含 $uniqueCount 个唯一有效框，继续标空后对应画面将没有其它有效框。',
+                          trackReview
+                              ? '所选代表包含 $uniqueCount 个唯一有效框，继续标空后对应画面将没有其它有效框。'
+                              : '所选包含 $uniqueCount 个唯一有效框，继续标空后对应画面将没有其它有效框。',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: scheme.onErrorContainer,
                           ),
@@ -1278,7 +1517,11 @@ class _BatchFalsePositiveConfirmDialogState
                       Expanded(
                         child: Text(
                           unknown
-                              ? '部分文件缺少分组信息，无法确认是否属于同一连拍组，请核对后继续。'
+                              ? trackReview
+                                    ? '部分代表缺少分组信息，无法确认是否属于同一分组，请核对后继续。'
+                                    : '部分文件缺少分组信息，无法确认是否属于同一连拍组，请核对后继续。'
+                              : trackReview
+                              ? '所选 $count 条代表分属 ${widget.groupCount} 个分组。请核对各组后再联动标空。'
                               : '所选 $count 个框分属 ${widget.groupCount} 个连拍组。请核对各组后再批量标空。',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: scheme.onErrorContainer,
@@ -1298,7 +1541,15 @@ class _BatchFalsePositiveConfirmDialogState
                         setState(() => _crossConfirmed = value == true),
                     contentPadding: EdgeInsets.zero,
                     controlAffinity: ListTileControlAffinity.leading,
-                    title: Text(unknown ? '已核对所选文件，确认标空' : '我确认跨组标空'),
+                    title: Text(
+                      trackReview
+                          ? unknown
+                                ? '已核对所选代表，确认联动标空'
+                                : '我确认跨组联动标空'
+                          : unknown
+                          ? '已核对所选文件，确认标空'
+                          : '我确认跨组标空',
+                    ),
                   ),
                   radius: 14,
                 ),
@@ -1327,7 +1578,9 @@ class _BatchFalsePositiveConfirmDialogState
               disabledBackgroundColor: scheme.onSurface.withValues(alpha: 0.12),
               disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
             ),
-            child: Text('确认标空（$count 框）'),
+            child: Text(
+              trackReview ? '确认联动标空（$affectedBoxes 框）' : '确认标空（$count 框）',
+            ),
           ),
         ),
       ],
@@ -1345,9 +1598,9 @@ class _OriginalLocationDialog extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final screen = MediaQuery.sizeOf(context);
-    final inset = screen.width < 360 ? 12.0 : 20.0;
-    final width = math.min(math.max(240.0, screen.width - inset * 2), 960.0);
-    final height = math.min(math.max(260.0, screen.height - inset * 2), 720.0);
+    final inset = screen.width < 360 || screen.height < 480 ? 12.0 : 20.0;
+    final width = math.max(0.0, screen.width - inset * 2);
+    final height = math.max(0.0, screen.height - inset * 2);
     final cacheWidth = (screen.width * MediaQuery.devicePixelRatioOf(context))
         .ceil()
         .clamp(480, 1600)
@@ -1361,79 +1614,74 @@ class _OriginalLocationDialog extends StatelessWidget {
     return Dialog(
       key: const ValueKey('fp-original-location-dialog'),
       insetPadding: EdgeInsets.all(inset),
+      constraints: BoxConstraints.tightFor(width: width, height: height),
       clipBehavior: Clip.antiAlias,
-      child: SizedBox(
-        width: width,
-        height: height,
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
-              child: Row(
-                children: [
-                  Icon(Icons.crop_free_rounded, color: scheme.primary),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('原图位置', style: theme.textTheme.titleMedium),
-                        Text(
-                          _displayFilename(candidate),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+            child: Row(
+              children: [
+                Icon(Icons.crop_free_rounded, color: scheme.primary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('原图位置', style: theme.textTheme.titleMedium),
+                      Text(
+                        _displayFilename(candidate),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
                         ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '关闭原图位置',
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close_rounded),
-                  ),
-                ],
-              ),
-            ),
-            const Divider(height: 1),
-            Expanded(
-              child: ColoredBox(
-                color: Colors.black,
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: _OriginalImageWithBox(
-                    candidate: candidate,
-                    cacheWidth: cacheWidth,
+                      ),
+                    ],
                   ),
                 ),
+                IconButton(
+                  tooltip: '关闭原图位置',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: ReviewZoomViewport(
+              builder: (context, showBoxes, scale) => _OriginalImageWithBox(
+                candidate: candidate,
+                cacheWidth: cacheWidth,
+                showBoxes: showBoxes,
+                zoomScale: scale,
               ),
             ),
-            const Divider(height: 1),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      notice,
-                      key: const ValueKey('fp-original-location-notice'),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    notice,
+                    key: const ValueKey('fp-original-location-notice'),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('关闭'),
-                  ),
-                ],
-              ),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('关闭'),
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -1443,15 +1691,24 @@ class _OriginalImageWithBox extends StatelessWidget {
   const _OriginalImageWithBox({
     required this.candidate,
     required this.cacheWidth,
+    this.showBoxes = true,
+    this.showBoxLabels = true,
+    this.showLegend = true,
+    this.zoomScale = 1.0,
   });
 
   final FalsePositiveCandidate candidate;
   final int cacheWidth;
+  final bool showBoxes;
+  final bool showBoxLabels;
+  final bool showLegend;
+  final double zoomScale;
 
   @override
   Widget build(BuildContext context) {
     final safeCacheWidth = math.max(64, cacheWidth);
     final filename = _displayFilename(candidate);
+    final effectiveZoom = math.max(1.0, zoomScale);
     return _OriginalImageInfo(
       path: candidate.previewPath ?? candidate.path,
       previewBytes: candidate.previewBytes,
@@ -1471,26 +1728,27 @@ class _OriginalImageWithBox extends StatelessWidget {
             ),
           );
         }
-        final box = _normalizedBoundingBox(
-          candidate.bbox,
-          imageSize: originalSize,
-        );
+        final box = showBoxes
+            ? _normalizedBoundingBox(candidate.bbox, imageSize: originalSize)
+            : null;
         final otherBoxes = <_OverlayBox>[];
-        for (var index = 0; index < candidate.otherBoxes.length; index++) {
-          final other = candidate.otherBoxes[index];
-          if (other.autoExcluded) continue;
-          final normalized = _normalizedBoundingBox(
-            other.bbox,
-            imageSize: originalSize,
-          );
-          if (normalized == null) continue;
-          otherBoxes.add(
-            _OverlayBox(
-              index: index,
-              normalizedBox: normalized,
-              species: other.species,
-            ),
-          );
+        if (showBoxes) {
+          for (var index = 0; index < candidate.otherBoxes.length; index++) {
+            final other = candidate.otherBoxes[index];
+            if (other.autoExcluded) continue;
+            final normalized = _normalizedBoundingBox(
+              other.bbox,
+              imageSize: originalSize,
+            );
+            if (normalized == null) continue;
+            otherBoxes.add(
+              _OverlayBox(
+                index: index,
+                normalizedBox: normalized,
+                species: other.species,
+              ),
+            );
+          }
         }
         return LayoutBuilder(
           builder: (context, constraints) {
@@ -1505,19 +1763,24 @@ class _OriginalImageWithBox extends StatelessWidget {
             if (maxWidth <= 0 || maxHeight <= 0) {
               return const SizedBox.shrink();
             }
-            final scale = math.min(
+            final fitScale = math.min(
               maxWidth / originalSize.width,
               maxHeight / originalSize.height,
             );
             final fitted = Size(
-              originalSize.width * scale,
-              originalSize.height * scale,
+              originalSize.width * fitScale,
+              originalSize.height * fitScale,
             );
             final labelMaxWidth = math.min(
               160.0,
               math.max(0.0, fitted.width - 8),
             );
-            final showLabels = fitted.width >= 48 && fitted.height >= 28;
+            final showLabels =
+                showBoxes &&
+                showBoxLabels &&
+                fitted.width >= 48 &&
+                fitted.height >= 28;
+            final colorScale = 1 / effectiveZoom;
             final otherLabels = <Widget>[
               if (showLabels)
                 for (final other in otherBoxes)
@@ -1528,8 +1791,10 @@ class _OriginalImageWithBox extends StatelessWidget {
                     maxWidth: labelMaxWidth,
                     label: _otherSpeciesLabel(other.species),
                     color: _otherValidBoxColor,
+                    compensationScale: colorScale,
                   ),
             ];
+            final hasOverlay = box != null || otherBoxes.isNotEmpty;
             return Center(
               child: SizedBox(
                 width: fitted.width,
@@ -1549,12 +1814,13 @@ class _OriginalImageWithBox extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (box != null || otherBoxes.isNotEmpty)
+                    if (showBoxes && hasOverlay)
                       CustomPaint(
                         key: const ValueKey('fp-original-box-overlay'),
                         painter: _BoundingBoxPainter(
                           candidateBox: box,
                           otherBoxes: otherBoxes,
+                          zoomScale: effectiveZoom,
                         ),
                       ),
                     ...otherLabels,
@@ -1566,20 +1832,27 @@ class _OriginalImageWithBox extends StatelessWidget {
                         maxWidth: labelMaxWidth,
                         label: _candidateSpeciesLabel(candidate.species),
                         color: _candidateBoxColor,
+                        compensationScale: colorScale,
                       ),
-                    if (fitted.width >= 48 &&
-                        (box != null || otherBoxes.isNotEmpty))
+                    if (showBoxes &&
+                        showLegend &&
+                        fitted.width >= 48 &&
+                        hasOverlay)
                       Positioned(
                         left: 8,
                         bottom: 8,
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxWidth: math.max(0.0, fitted.width - 16),
-                          ),
-                          child: _OriginalBoxLegend(
-                            key: const ValueKey('fp-original-box-legend'),
-                            otherBoxCount: otherBoxes.length,
-                            onlyBox: candidate.onlyBox,
+                        child: Transform.scale(
+                          scale: colorScale,
+                          alignment: Alignment.bottomLeft,
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: math.max(0.0, fitted.width - 16),
+                            ),
+                            child: _OriginalBoxLegend(
+                              key: const ValueKey('fp-original-box-legend'),
+                              otherBoxCount: otherBoxes.length,
+                              onlyBox: candidate.onlyBox,
+                            ),
                           ),
                         ),
                       ),
@@ -1613,6 +1886,7 @@ Widget _buildOverlayBoxLabel({
   required double maxWidth,
   required String label,
   required Color color,
+  required double compensationScale,
 }) {
   final maxLeft = math.max(2.0, fittedSize.width - maxWidth - 2.0);
   final left = (normalizedBox.left * fittedSize.width)
@@ -1625,9 +1899,13 @@ Widget _buildOverlayBoxLabel({
   return Positioned(
     left: left,
     top: top,
-    child: ConstrainedBox(
-      constraints: BoxConstraints(maxWidth: maxWidth),
-      child: _BoxOverlayLabel(key: key, label: label, color: color),
+    child: Transform.scale(
+      scale: compensationScale,
+      alignment: Alignment.topLeft,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: _BoxOverlayLabel(key: key, label: label, color: color),
+      ),
     ),
   );
 }
@@ -2147,10 +2425,12 @@ class _BoundingBoxPainter extends CustomPainter {
   const _BoundingBoxPainter({
     required this.candidateBox,
     required this.otherBoxes,
+    this.zoomScale = 1.0,
   });
 
   final Rect? candidateBox;
   final List<_OverlayBox> otherBoxes;
+  final double zoomScale;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -2178,6 +2458,10 @@ class _BoundingBoxPainter extends CustomPainter {
     required bool emphasized,
   }) {
     final rect = _pixelRectForBox(normalizedBox, size);
+    // Keep adjacent boxes readable in the small preview without losing
+    // the thicker outline in the full-size viewer.
+    final strokeScale =
+        (size.shortestSide / 460).clamp(.5, 1.0) / math.max(1.0, zoomScale);
     canvas.drawRect(
       rect,
       Paint()
@@ -2188,14 +2472,14 @@ class _BoundingBoxPainter extends CustomPainter {
       rect,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = emphasized ? 6.0 : 4.5
+        ..strokeWidth = (emphasized ? 6.0 : 4.5) * strokeScale
         ..color = const Color(0xCC000000),
     );
     canvas.drawRect(
       rect,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = emphasized ? 3.0 : 2.2
+        ..strokeWidth = (emphasized ? 3.0 : 2.2) * strokeScale
         ..color = color,
     );
   }
@@ -2203,6 +2487,7 @@ class _BoundingBoxPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _BoundingBoxPainter oldDelegate) {
     if (oldDelegate.candidateBox != candidateBox) return true;
+    if (oldDelegate.zoomScale != zoomScale) return true;
     if (oldDelegate.otherBoxes.length != otherBoxes.length) return true;
     for (var index = 0; index < otherBoxes.length; index++) {
       if (oldDelegate.otherBoxes[index].normalizedBox !=
@@ -2238,11 +2523,13 @@ class _FalsePositiveSettingsDialog extends StatefulWidget {
     required this.settings,
     required this.rules,
     required this.cameraPath,
+    required this.practice,
   });
 
   final Map<String, dynamic> settings;
   final List<Map<String, dynamic>> rules;
   final String cameraPath;
+  final bool practice;
 
   @override
   State<_FalsePositiveSettingsDialog> createState() =>
@@ -2290,6 +2577,23 @@ class _FalsePositiveSettingsDialogState
   late bool _showBoxes;
   late final List<_FalsePositiveRule> _rules;
   final Set<String> _forgottenRuleIds = <String>{};
+
+  ReviewGuideStep? get _guide {
+    if (!widget.practice) return null;
+    return _forgottenRuleIds.isEmpty
+        ? const ReviewGuideStep(
+            1,
+            2,
+            'fp-forget-rule-0',
+            '历史线索仅在当前机位目录生效。「固化所需事件数」针对另一类规则，只有高可信规则才可能自动排除。点「忘记」试试。',
+          )
+        : const ReviewGuideStep(
+            2,
+            2,
+            'fp-settings-save',
+            '保存前可点「取消忘记」。点「保存」完成练习，不会写入真实设置。',
+          );
+  }
 
   @override
   void initState() {
@@ -2372,6 +2676,11 @@ class _FalsePositiveSettingsDialogState
         child: Column(
           children: [
             _buildHeader(context),
+            if (_guide case final guide?)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+                child: ReviewGuideBar(guide),
+              ),
             const Divider(height: 1),
             Expanded(child: _buildBody(context, wide)),
             const Divider(height: 1),
@@ -2730,21 +3039,30 @@ class _FalsePositiveSettingsDialogState
               ),
             ),
             const SizedBox(width: 6),
-            TextButton.icon(
-              key: ValueKey('fp-forget-rule-$index'),
-              onPressed: rule.ruleId.isEmpty ? null : () => _toggleForget(rule),
-              style: TextButton.styleFrom(
-                foregroundColor: forgotten ? scheme.primary : scheme.error,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                minimumSize: const Size(0, 32),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            guideAction(
+              _guide,
+              'fp-forget-rule-$index',
+              TextButton.icon(
+                key: ValueKey('fp-forget-rule-$index'),
+                onPressed: rule.ruleId.isEmpty
+                    ? null
+                    : () => _toggleForget(rule),
+                style: TextButton.styleFrom(
+                  foregroundColor: forgotten ? scheme.primary : scheme.error,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: Icon(
+                  forgotten ? Icons.undo_rounded : Icons.delete_outline_rounded,
+                  size: 16,
+                ),
+                label: Text(forgotten ? '取消忘记' : '忘记'),
               ),
-              icon: Icon(
-                forgotten ? Icons.undo_rounded : Icons.delete_outline_rounded,
-                size: 16,
-              ),
-              label: Text(forgotten ? '取消忘记' : '忘记'),
             ),
           ],
         ),
@@ -2780,11 +3098,17 @@ class _FalsePositiveSettingsDialogState
             child: const Text('取消'),
           ),
           const SizedBox(width: 8),
-          FilledButton.icon(
-            key: const ValueKey('fp-settings-save'),
-            onPressed: _save,
-            icon: const Icon(Icons.save_outlined, size: 18),
-            label: const Text('保存'),
+          guideAction(
+            _guide,
+            'fp-settings-save',
+            FilledButton.icon(
+              key: const ValueKey('fp-settings-save'),
+              onPressed: widget.practice && _forgottenRuleIds.isEmpty
+                  ? null
+                  : _save,
+              icon: const Icon(Icons.save_outlined, size: 18),
+              label: const Text('保存'),
+            ),
           ),
         ],
       ),
@@ -2991,6 +3315,19 @@ String _filenameFromPath(String path) {
   final trimmed = normalized.replaceFirst(RegExp(r'/+$'), '');
   final index = trimmed.lastIndexOf('/');
   return index >= 0 ? trimmed.substring(index + 1) : trimmed;
+}
+
+String _cameraPathFor(String path) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) return '未知';
+  final parent = File(trimmed).parent.path;
+  return parent.isEmpty ? '当前目录' : parent;
+}
+
+bool _isVideoCandidate(FalsePositiveCandidate candidate) {
+  final filename = _filenameFromPath(candidate.path);
+  final dot = filename.lastIndexOf('.');
+  return dot >= 0 && isVideoFileType(filename.substring(dot + 1));
 }
 
 Rect? _normalizedBoundingBox(List<double> bbox, {Size? imageSize}) {

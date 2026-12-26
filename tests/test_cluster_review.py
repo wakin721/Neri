@@ -41,7 +41,9 @@ def api(tmp_path, monkeypatch):
         yield client
 
 
-def _write_model(path: Path, *, checkpoint: str = "b" * 64, partzoom: bool = False) -> str:
+def _write_model(
+    path: Path, *, checkpoint: str = "b" * 64, partzoom: bool = False, local_tgef: bool = False,
+) -> str:
     payload: dict[str, object] = {
         "backend": "dinov3",
         "encoder_sha256": "a" * 64,
@@ -65,6 +67,8 @@ def _write_model(path: Path, *, checkpoint: str = "b" * 64, partzoom: bool = Fal
         )
     else:
         payload.update(inference_recipe="tgef", head_type="tgef")
+        if local_tgef:
+            payload["local_learning_mode"] = "candidate_memory_v1"
         fingerprint = f"{payload['encoder_sha256']}:{checkpoint}"
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     return fingerprint
@@ -1394,10 +1398,63 @@ def test_model_less_cluster_review_keeps_cluster_and_annotation_guards(
     assert _snapshot(db_path) == before
     assert loaded_models == [str(wrong_model)]
 
+    # Different snapshots can be reviewed individually, never as one cluster.
+    local_model = tmp_path / "local.neri.json"
+    base = _write_model(local_model, local_tgef=True)
+    db_path = write_boxes(
+        _reject_box(oid, [10, 10, 30, 30], cluster_one),
+        _reject_box(other_oid, [40, 10, 60, 30], _cluster("run:1", base + ":local:" + "e" * 64)),
+    )
+    before = _snapshot(db_path)
+    with pytest.raises(ValueError, match="同一聚类运行"):
+        apply_without_model(
+            classification_model_path=str(local_model), observation_ids=[oid, other_oid],
+        )
+    assert _snapshot(db_path) == before
 
-def test_model_less_revert_restores_model_bound_batch(api, tmp_path):
+
+def test_local_snapshot_requires_matching_tgef_base_and_valid_digest(tmp_path):
+    path = tmp_path / "model.neri.json"
+    base = _write_model(path, local_tgef=True)
+    model = review._load_model(path)
+    suffix = ":local:" + "c" * 64
+    for invalid in (
+        "d" * 64 + ":" + "b" * 64 + suffix,
+        "a" * 64 + ":" + "d" * 64 + suffix,
+        base + ":local:" + "z" * 64,
+        base + suffix[:-1],
+        base + suffix + suffix,
+    ):
+        with pytest.raises(ValueError, match="不属于所选分类模型"):
+            review._model_matches_cluster(model, {"model_fingerprint": invalid}, {})
+
+    for partzoom in (False, True):
+        base = _write_model(path, partzoom=partzoom)
+        with pytest.raises(ValueError, match="不属于所选分类模型"):
+            review._model_matches_cluster(
+                review._load_model(path), {"model_fingerprint": base + suffix}, {},
+            )
+
+
+@pytest.mark.parametrize(
+    ("saved_digest", "active_digest"),
+    [("", ""), ("", "c" * 64), ("d" * 64, "c" * 64), ("d" * 64, "")],
+    ids=["base", "enabled", "refitted", "disabled"],
+)
+def test_model_less_revert_restores_model_bound_batch(api, tmp_path, saved_digest, active_digest):
+    from system.backend import tgef_adaptation
+
     model = tmp_path / "tgef.neri.json"
-    fingerprint = _write_model(model)
+    fingerprint = _write_model(model, local_tgef=True)
+    if active_digest:
+        payload = json.loads(model.read_text(encoding="utf-8"))
+        with closing(learning._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO tgef_adaptations VALUES(?,?,?,?)",
+                (tgef_adaptation._key(payload), '{"mode":"manual"}', active_digest, b""),
+            )
+    if saved_digest:
+        fingerprint += ":local:" + saved_digest
     root = tmp_path / "gallery"
     camera = root / "camera"
     camera.mkdir(parents=True)

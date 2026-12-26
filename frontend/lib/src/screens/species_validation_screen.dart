@@ -18,6 +18,8 @@ import '../utils/species_search.dart';
 import '../utils/validation_status.dart';
 import '../widgets/species_autocomplete.dart';
 import '../utils/dino_rejection.dart';
+import '../utils/review_quality.dart';
+import '../utils/review_quality_backfill.dart';
 import '../utils/media_file_types.dart';
 import '../utils/quick_mark_sort.dart';
 import '../utils/media_display_order.dart';
@@ -27,6 +29,7 @@ import '../utils/startup_timing.dart';
 import '../utils/validation_selection_path_set.dart';
 import '../utils/validation_selection_modifiers.dart';
 import '../widgets/cluster_batch_review_dialog.dart';
+import '../widgets/bucket_review_menu.dart';
 import '../widgets/partzoom_review_dialog.dart';
 import '../widgets/similar_rejection_search_dialog.dart';
 import '../widgets/annotation_review.dart';
@@ -35,6 +38,8 @@ import '../widgets/detection_media_viewer.dart';
 import '../widgets/dino_feature_scatter.dart';
 import '../widgets/expressive_dialog.dart';
 import '../widgets/quick_mark_panel.dart';
+import '../widgets/review_thumbnail_strip.dart';
+import '../widgets/review_frame_dialog.dart';
 import '../widgets/rounded_scroll_viewport.dart';
 import '../widgets/selectable_list_card.dart';
 import '../widgets/validation_group_menu.dart';
@@ -47,6 +52,10 @@ part 'species_validation_support_part.dart';
 part 'species_validation_preparation_part.dart';
 part 'species_validation_layout_part.dart';
 part 'species_validation_review_part.dart';
+part 'species_validation_search_part.dart';
+part 'species_validation_scope_part.dart';
+part 'species_validation_manual_review_part.dart';
+part 'species_validation_anomalies_part.dart';
 part 'species_validation_panels_part.dart';
 part 'species_validation_selection_part.dart';
 part 'species_validation_grouping_part.dart';
@@ -56,7 +65,6 @@ part 'species_validation_widgets_part.dart';
 String? _selectedPath;
 String? _selectedBucketKey;
 String _selectedQuantity = '1';
-String _selectedSpeciesFilter = 'global';
 bool _showDetections = true;
 _ValidationListFocus? _activeList;
 
@@ -76,9 +84,15 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   ];
   // 使用静态变量持久化保存跨界面的状态
   static String? _savedInputPath;
-  static final Map<String, double> _savedConfidenceSettings = <String, double>{
-    _globalSpecies: 0.25,
+  late String _selectedSpeciesFilter = widget.boxFilters.selected;
+  late Map<String, double> _savedConfidenceSettings = {
+    ...widget.boxFilters.thresholds,
   };
+
+  void _publishBoxFilters() => widget.onBoxFiltersChanged?.call((
+    selected: _selectedSpeciesFilter,
+    thresholds: Map.unmodifiable(_savedConfidenceSettings),
+  ));
 
   double _confidenceFor(String species) {
     return _savedConfidenceSettings[species] ??
@@ -98,7 +112,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
 
   // 临时状态（标记中、导出中不需要跨界面保存）
   bool _marking = false;
-  bool _openingSimilarSearch = false;
+  _SimilarSearchRun? _similarSearch;
   bool? _pageActive;
   int _pageActivationEpoch = 0;
   bool _pauseVideoForDialog = false;
@@ -107,6 +121,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   final Set<String> _pendingBoxRefreshPaths = <String>{};
   String? _reviewProgress;
   bool _reviewSearchActive = false;
+  VoidCallback? _refreshManualReview;
   FalsePositiveSearchJob? _reviewSearchJob;
   NeriApiClient? _reviewSearchClient;
   bool _reviewSearchPhotosRequested = false;
@@ -120,13 +135,19 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   _snackBarController;
   bool _exporting = false;
   String? _selectedObservationId;
+  // Only an explicit click may narrow the scope of a quick mark. Automatic
+  // cluster highlighting and score navigation are independent of selection.
+  ({String path, DetectionBox box})? _quickBox;
   DetectionBoxFocus? _scoreFocus;
   // Selection, score focus and the display switch affect only the viewer
-  // and score strip. Do not rebuild the directory and menus on each click.
+  // and quick controls. Do not rebuild the directory on each click.
   final _boxViewRevision = ValueNotifier<int>(0);
   int _feedbackOperationSequence = 0;
   final List<_MarkHistoryEntry> _markHistory = <_MarkHistoryEntry>[];
   final List<String> _pendingSpeciesNames = <String>[];
+  bool _useBoxCount = true;
+  String? _quickScope;
+  bool _skipSingleGroupConfirmation = false;
   final List<String> _pendingQuantities = <String>[];
   String? _pendingItemPath;
   final List<String> _sessionQuickMarkHistory = <String>[];
@@ -206,6 +227,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       !_interactionBlocked &&
       !_marking &&
       !_reviewSearchActive &&
+      _similarSearch == null &&
       !_exporting &&
       _pendingItemPath == null;
 
@@ -241,6 +263,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     final pageActive = TickerMode.valuesOf(context).enabled;
     if (_pageActive == true && !pageActive) {
       _pageActivationEpoch++;
+      _similarSearch?.cancel();
     }
     _pageActive = pageActive;
     if (!pageActive && _reviewSearchActive) {
@@ -250,6 +273,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
 
   @override
   void dispose() {
+    _similarSearch?.cancel();
     _boxViewRevision.dispose();
     _snackBarCloseTimer?.cancel();
     _preparationGeneration++;
@@ -303,6 +327,17 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   @override
   void didUpdateWidget(covariant SpeciesValidationScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.inputPath != widget.inputPath ||
+        oldWidget.rootInputPath != widget.rootInputPath ||
+        oldWidget.classificationModelPath != widget.classificationModelPath ||
+        (!oldWidget.interactionBlocked && widget.interactionBlocked)) {
+      _similarSearch?.cancel();
+      _clearQuickBox();
+    }
+    if (oldWidget.boxFilters != widget.boxFilters) {
+      _selectedSpeciesFilter = widget.boxFilters.selected;
+      _savedConfidenceSettings = {...widget.boxFilters.thresholds};
+    }
     if ((oldWidget.inputPath != widget.inputPath ||
             oldWidget.rootInputPath != widget.rootInputPath ||
             (!oldWidget.interactionBlocked && widget.interactionBlocked)) &&
@@ -364,6 +399,8 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       _preparationError = null;
     }
     if (oldWidget.inputPath != widget.inputPath) {
+      _quickScope = null;
+      _skipSingleGroupConfirmation = false;
       _savedInputPath = widget.inputPath;
       _selectionModifiers.clear();
       _selectedPaths.clear();
@@ -518,36 +555,103 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
                 fit: StackFit.expand,
                 children: [
                   _lastReadyContent ?? const SizedBox.expand(),
-                  if (_reviewSearchActive || _reviewProgress != null) ...[
-                    const ModalBarrier(
-                      dismissible: false,
-                      color: Colors.black26,
-                    ),
-                    Center(
-                      child: _reviewSearchActive
-                          ? _buildReviewSearchCard(Theme.of(context))
-                          : Card(
-                              child: Padding(
-                                padding: const EdgeInsets.all(20),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const SizedBox.square(
-                                      dimension: 22,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 16),
-                                    Text(_reviewProgress!),
-                                  ],
-                                ),
-                              ),
-                            ),
-                    ),
-                  ],
+                  if (_refreshManualReview == null &&
+                      (_reviewSearchActive || _reviewProgress != null))
+                    ..._reviewProgressOverlay(context),
                 ],
               ),
+      ),
+    );
+  }
+
+  List<Widget> _reviewProgressOverlay(BuildContext context) => [
+    const ModalBarrier(dismissible: false, color: Colors.black26),
+    Center(
+      child: _reviewSearchActive
+          ? _buildReviewSearchCard(Theme.of(context))
+          : Card(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const SizedBox.square(
+                      dimension: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 16),
+                    Text(_reviewProgress!),
+                  ],
+                ),
+              ),
+            ),
+    ),
+  ];
+}
+
+/// The selected photo may arrive before the full, editable camera snapshot.
+class ValidationReadOnlyPreview extends StatelessWidget {
+  const ValidationReadOnlyPreview({required this.item, super.key});
+
+  final DetectionItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    if (item.isCachedPreview ||
+        item.path.trim().isEmpty ||
+        !isImageFileType(item.fileType)) {
+      return const SizedBox.shrink();
+    }
+    final theme = Theme.of(context);
+    final filename = item.filename.trim();
+    final photo = ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: Image.file(
+        File(item.path),
+        fit: BoxFit.contain,
+        cacheWidth: 384,
+        errorBuilder: (_, _, _) =>
+            const Icon(Icons.image_not_supported_outlined, size: 36),
+      ),
+    );
+    final panel = Card.filled(
+      key: const ValueKey('validation-read-only-preview'),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('只读预览', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 12),
+            SizedBox(
+              key: const ValueKey('validation-read-only-preview-frame'),
+              width: 320,
+              height: 180,
+              child: photo,
+            ),
+            if (filename.isNotEmpty)
+              Text(filename, maxLines: 1, overflow: TextOverflow.ellipsis),
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(),
+            const SizedBox(height: 8),
+            const Text('正在加载待校验列表…'),
+          ],
+        ),
+      ),
+    );
+    return AbsorbPointer(
+      child: ExcludeFocus(
+        child: BlockSemantics(
+          child: ColoredBox(
+            color: theme.colorScheme.surface,
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: SizedBox(width: 360, child: panel),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

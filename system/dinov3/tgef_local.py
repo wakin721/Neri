@@ -81,7 +81,7 @@ def fit_delta(base, positives, labels, cameras, negatives):
     return output.getvalue()
 
 
-def restore(base, blob, profile):
+def restore(base, blob, profile, *, use_local_gate=True):
     with np.load(BytesIO(blob), allow_pickle=False) as data:
         names, labels = data["classes"], data["labels"]
         x, neg = data["positives"], data["negatives"]
@@ -96,7 +96,12 @@ def restore(base, blob, profile):
                       threshold=base.threshold, bank_sharp_median=base.bank_sharp_median,
                       tgef_scales=base.scales)
         model = TGEFModel(arrays)
-        model.local_gate = LocalGate(x, labels, neg, profile)
+        if use_local_gate:
+            model.local_gate = LocalGate(x, labels, neg, profile)
+        else:
+            # Keep suggestions tied to this exact fit without applying a veto.
+            model.local_suggestions = [(str(label), i, vector)
+                                       for i, (label, vector) in enumerate(zip(labels, x))]
         if base.screened_policy is not None:
             model.screened_policy = base.screened_policy
             model.screened = base.screened_policy.bind(model, data["cameras"].tolist())

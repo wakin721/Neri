@@ -533,7 +533,7 @@ void main() {
               )
               .map((tile) => (tile.title! as Text).data!.replaceAll('、', ','))
               .toList();
-          expect(titles(), ['斑羚', '豹猫,拒识（未分簇）', '拒识（未分簇）', '空', '空', '野猪']);
+          expect(titles(), ['斑羚', '豹猫（需人工校验）', '拒识（未分簇）', '空', '空', '野猪']);
           await tester.tap(
             find.descendant(of: speciesList, matching: find.text('斑羚')),
           );
@@ -541,7 +541,7 @@ void main() {
           await tester.tap(find.text('正确').first);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 150));
-          expect(titles(), ['豹猫,拒识（未分簇）', '拒识（未分簇）', '空', '斑羚', '空', '野猪']);
+          expect(titles(), ['豹猫（需人工校验）', '拒识（未分簇）', '空', '斑羚', '空', '野猪']);
           expect(tester.takeException(), isNull);
           await tester.pump(const Duration(seconds: 5));
         },
@@ -786,8 +786,9 @@ void main() {
           tiles().map((tile) => (tile.title! as Text).data!).toList();
       expect(titles(), [
         '斑羚',
-        '家羊、拒识簇 #2',
+        '家羊（需人工校验）',
         '拒识簇 #2',
+        '拒识簇 #2、拒识簇 #10',
         '拒识簇 #10',
         '噪声',
         '拒识（未分簇）',
@@ -798,9 +799,10 @@ void main() {
           (tiles().firstWhere((t) => (t.title! as Text).data == label).subtitle!
                   as Text)
               .data!;
-      expect(subtitle('家羊、拒识簇 #2'), endsWith('2 个文件'));
-      expect(subtitle('拒识簇 #2'), endsWith('3 个文件'));
-      expect(subtitle('拒识簇 #10'), endsWith('2 个文件'));
+      expect(subtitle('家羊（需人工校验）'), endsWith('2 个文件'));
+      expect(subtitle('拒识簇 #2'), endsWith('2 个文件'));
+      expect(subtitle('拒识簇 #2、拒识簇 #10'), endsWith('1 个文件'));
+      expect(subtitle('拒识簇 #10'), endsWith('1 个文件'));
       expect(subtitle('拒识（未分簇）'), endsWith('2 个文件'));
       expect(subtitle('噪声'), autoGroup ? '2 组 / 5 个文件' : '5 个文件');
       expect(requests, 1);
@@ -827,7 +829,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect(learningRequests, 1);
       expect(titles(), isNot(contains('拒识簇 #2')));
-      expect(titles(), contains('岩羊、拒识簇 #10'));
+      expect(titles(), contains('岩羊（需人工校验）'));
       expect(subtitle('拒识簇 #10'), endsWith('1 个文件'));
       expect(find.textContaining('已更新分类头增量记忆'), findsOneWidget);
       await tester.tap(find.byTooltip('撤回上一步校验'));
@@ -835,12 +837,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect(undoRequests, 1);
       expect(titles(), contains('拒识簇 #2'));
-      expect(subtitle('拒识簇 #2'), endsWith('3 个文件'));
-      expect(subtitle('拒识簇 #10'), endsWith('2 个文件'));
+      expect(subtitle('拒识簇 #2'), endsWith('2 个文件'));
+      expect(subtitle('拒识簇 #2、拒识簇 #10'), endsWith('1 个文件'));
+      expect(subtitle('拒识簇 #10'), endsWith('1 个文件'));
       harness.currentState!._replaceSpecies(fixtures[5], '岩羊');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(subtitle('拒识簇 #2'), endsWith('2 个文件'));
+      expect(titles(), isNot(contains('拒识簇 #2、拒识簇 #10')));
       expect(subtitle('拒识簇 #10'), endsWith('1 个文件'));
       expect(titles().indexOf('岩羊'), greaterThan(titles().indexOf('空')));
       expect(

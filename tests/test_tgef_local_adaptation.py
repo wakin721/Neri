@@ -162,3 +162,145 @@ def test_actual_photo_learning_and_revert(manifest,tmp_path,monkeypatch):
     learning.update_model(manifest)
     assert learning.learning_status(manifest)['tgef_adaptation']['stale']
     assert apply(manifest,enabled=False)['learned_count']==0
+
+
+def test_auto_full_trains_every_crop_and_preserves_screened_without_local_veto(manifest):
+    from tests.test_tgef_screened import screened_arrays
+    from system.dinov3.tgef_local import fit_delta, restore
+    head = manifest.parent / 'tgef.npz'
+    np.savez(head, **screened_arrays(), encoder_sha256="a"*64)
+    payload = read_manifest(manifest)
+    payload["checkpoint_sha256"] = sha256(head)
+    manifest.write_text(json.dumps(payload), encoding="utf8")
+    before = load(manifest)
+    e = np.eye(7, 768)
+    add(manifest, '1', '甲', e[0]*3, event='same')
+    add(manifest, '2', '丙', e[4], event='same')
+    add(manifest, '3', '丙', e[5], event='same')
+    add(manifest, '4', '丙', e[6], source='another-camera')
+    for i, name in enumerate(('人员', '车辆', '空', 'Unknown', '未定', 'animal', '拒识/Unknown', '人')):
+        add(manifest, 'excluded-' + str(i), name, e[1])
+    status = apply(manifest, mode='auto_full')
+    info = status['tgef_adaptation']
+    assert info['active'] and not info['stale'] and info['mode'] == 'auto_full'
+    assert info['positive_count'] == info['eligible_count'] == 4
+    assert info['negative_count'] == 0 and status['current_species'] == ['甲', '乙', '丙']
+    active = load(manifest)
+    assert active.model.screened is not None and active.model.local_gate is None
+    assert active.model.bank_x.shape == (8, 768)
+    assert len(active.classifier.local_sample_provider()) == 4
+    expected = restore(before.model, fit_delta(before.model, e[[0,4,5,6]],
+                       ['甲','丙','丙','丙'], ['cam']*4, np.empty((0,768))), 'standard')
+    np.testing.assert_allclose(active.model.coef, expected.coef, atol=1e-8)
+    assert active.classifier.model_fingerprint != before.classifier.model_fingerprint
+    assert sha256(head) == payload['checkpoint_sha256']
+    assert apply(manifest, enabled=False, mode='auto_full')['tgef_adaptation']['mode'] == 'off'
+    assert load(manifest).classifier.model_fingerprint == before.classifier.model_fingerprint
+    assert learning.learning_status(manifest)['tgef_adaptation']['eligible_count'] == 4
+    learning.update_model(manifest)
+    assert load(manifest).classifier.classes == ('甲', '乙')
+
+
+def test_auto_full_empty_add_correct_and_undo_last_sample(manifest, tmp_path, monkeypatch):
+    from tests.test_dinov3_learning import stage, _write_image
+    from system.dinov3 import runtime
+    calls = []
+    class Encoder:
+        def encode(self, images, **kwargs):
+            calls.append(len(images))
+            return np.eye(len(images), 768, k=4)
+    monkeypatch.setattr(runtime, 'load_manifest_encoder', lambda *a, **kw: Encoder())
+    first = apply(manifest, mode='auto_full')['tgef_adaptation']
+    assert first['mode'] == 'auto_full' and not first['active']
+    photo = tmp_path/'test.jpg'
+    _write_image(photo, 42)
+    stage(manifest, photo, '丙', 'initial')
+    learning.update_model(manifest)
+    assert load(manifest).classifier.classes == ('甲','乙','丙')
+    stage(manifest, photo, '丁', 'correction')
+    assert learning.learning_status(manifest)['tgef_adaptation']['stale']
+    learning.update_model(manifest)
+    assert load(manifest).classifier.classes == ('甲','乙','丁')
+    learning.revert_staged_feedback(manifest,'correction')
+    learning.update_model(manifest)
+    assert load(manifest).classifier.classes == ('甲','乙','丙')
+    learning.revert_staged_feedback(manifest,'initial')
+    learning.update_model(manifest)
+    info = learning.learning_status(manifest)['tgef_adaptation']
+    assert info['mode'] == 'auto_full' and not info['active'] and not info['stale']
+    assert load(manifest).classifier.classes == ('甲','乙')
+    assert calls == [1]
+
+
+def test_auto_full_never_reenables_after_rollback_during_fit(manifest, monkeypatch):
+    from system.dinov3 import tgef_local
+    from system.backend import tgef_adaptation
+    x = np.eye(3,768)
+    add(manifest, '1', '甲', x[0])
+    apply(manifest, mode='auto_full')
+    add(manifest, '2', '丙', x[1])
+    payload = read_manifest(manifest)
+    assert not tgef_adaptation.snapshot_id(payload)
+    real = tgef_local.fit_delta
+    def rollback(*args):
+        delta = real(*args)
+        apply(manifest, mode='auto_full', enabled=False)
+        return delta
+    monkeypatch.setattr(tgef_local,'fit_delta',rollback)
+    learning.update_model(manifest)
+    assert learning.learning_status(manifest)['tgef_adaptation']['mode'] == 'off'
+    assert not tgef_adaptation.snapshot_id(payload)
+
+
+def test_auto_full_rejects_manual_filters_and_stale_configuration(manifest):
+    start = learning.learning_status(manifest)['tgef_adaptation']['revision']
+    add(manifest, '1', '甲', np.eye(1,768)[0])
+    with pytest.raises(HTTPException) as ex:
+        apply(manifest, mode='auto_full', source='survey')
+    assert ex.value.status_code == 400
+    with pytest.raises(HTTPException) as ex:
+        apply(manifest, mode='auto_full', revision=start)
+    assert ex.value.status_code == 409
+    assert not learning.learning_status(manifest)['tgef_adaptation']['active']
+
+
+def test_auto_full_background_worker_and_restart(manifest, tmp_path, monkeypatch):
+    from system.dinov3 import runtime
+    from tests.test_dinov3_learning import stage, _write_image
+    class Encoder:
+        def encode(self, images, **kwargs):
+            return np.eye(len(images), 768, k=5)
+    monkeypatch.setattr(runtime, 'load_manifest_encoder', lambda *args, **kwargs: Encoder())
+    apply(manifest, mode='auto_full')
+    photo = tmp_path/'auto.jpg'
+    _write_image(photo, 88)
+    stage(manifest, photo, '新种', 'op-auto')
+    key = (learning._key(manifest), str(learning.default_state_root()))
+    learning.schedule_learning(manifest)
+    assert learning._WORKERS[key]['idle'].wait(30)
+    assert load(manifest).classifier.classes == ('甲', '乙', '新种')
+    learning.revert_staged_feedback(manifest,'op-auto')
+    learning.schedule_learning(manifest)
+    assert learning._WORKERS[key]['idle'].wait(30)
+    assert load(manifest).classifier.classes == ('甲', '乙')
+    # Crash between admitting a feature and publishing the refit.
+    add(manifest, 'extra', '丙', np.eye(1, 768, k=6)[0])
+    learning.resume_learning()
+    assert learning._WORKERS[key]['idle'].wait(30)
+    assert learning.learning_status(manifest)['tgef_adaptation']['active']
+    assert load(manifest).classifier.classes == ('甲', '乙', '丙')
+
+
+def test_auto_full_is_scoped_to_release_and_refreshes_from_shared_encoder(manifest, tmp_path):
+    peer = tmp_path / 'peer.neri.json'
+    payload = read_manifest(manifest)
+    head = tmp_path/'other.npz'
+    np.savez(head, **dict(fixture_arrays(), threshold=-8., encoder_sha256="a"*64))
+    peer.write_text(json.dumps(dict(payload, checkpoint=head.name, checkpoint_sha256=sha256(head))))
+    add(manifest, 'a', '丙', np.eye(1,768,k=3)[0])
+    apply(manifest, mode='auto_full')
+    assert learning.learning_status(peer)['tgef_adaptation']['mode'] == 'off'
+    add(peer, 'b', '丁', np.eye(1,768,k=4)[0])
+    learning.update_model(peer)
+    assert load(peer).classifier.classes == ('甲','乙')
+    assert set(load(manifest).classifier.classes) == {'甲','乙','丙','丁'}

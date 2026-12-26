@@ -9,6 +9,9 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
         : 0.0;
     final completed = job?.completed ?? 0;
     final total = job?.total ?? 0;
+    final photos = job?.cameraPhotoTotal;
+    final videos = job?.cameraVideoTotal;
+    final hasProgress = total > 0;
     final rawPhase = job?.phase.trim() ?? '';
     final phase = rawPhase.isEmpty ? '正在准备同机位相似框…' : rawPhase;
     final percent = (progress * 100).round();
@@ -39,22 +42,31 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                  const SizedBox(width: 12),
-                  Text('$percent%', style: theme.textTheme.titleSmall),
+                  if (hasProgress) ...[
+                    const SizedBox(width: 12),
+                    Text('$percent%', style: theme.textTheme.titleSmall),
+                  ],
                 ],
               ),
               const SizedBox(height: 12),
               LinearProgressIndicator(
                 key: const ValueKey('fp-review-progress-bar'),
-                value: progress,
+                value: hasProgress ? progress : null,
                 minHeight: 7,
               ),
+              if (photos != null && videos != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  '本机位 $photos 张照片 · $videos 个视频',
+                  style: theme.textTheme.bodyMedium,
+                ),
+              ],
               const SizedBox(height: 10),
               Row(
                 children: [
                   Expanded(
                     child: Text(
-                      '已检查 $completed/$total',
+                      hasProgress ? '已检查 $completed/$total' : '正在统计…',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
@@ -173,6 +185,24 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
       }
     }
     final visibleRows = _visibleRows(buckets);
+    // A refresh can add photos to a burst that initially only had a video.
+    // Keep the active item in sync with the collapsed row, but never override
+    // an explicit member selection in an expanded group or a pending edit.
+    if (_useCollapsedGroups &&
+        _selectedPath != null &&
+        _selectedPaths.length <= 1 &&
+        _pendingItemPath == null &&
+        identical(visibleRows, _visibleRowsCache)) {
+      final signature = _bucketCacheGroupByPath[_selectedPath]?.signature;
+      final header = _visibleGroupHeaderIndexBySignature[signature];
+      if (header != null) {
+        final row = visibleRows[header];
+        if (!row.groupExpanded && row.item.path != _selectedPath) {
+          _applyRowSelection(row);
+          unawaited(widget.onLoadMetadata(row.item));
+        }
+      }
+    }
     if (visibleRows.isNotEmpty && !_hasVisibleSelection(visibleRows)) {
       _applyRowSelection(visibleRows.first);
       unawaited(widget.onLoadMetadata(visibleRows.first.item));
@@ -182,6 +212,9 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
       _setSelectedGroupFromPath(_selectedPath, buckets: buckets);
     }
     final selectedItem = _selectedItemFromRows(visibleRows);
+    if (_quickBox != null && _quickBox!.path != selectedItem.path) {
+      _clearQuickBox();
+    }
     if (!(_scoreFocus?.matches(selectedItem) ?? false)) _scoreFocus = null;
 
     return Theme(
@@ -229,7 +262,9 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
   }
 
   KeyEventResult _handleKeyEvent(KeyEvent event) {
-    if (_interactionBlocked) return KeyEventResult.handled;
+    if (_interactionBlocked || _similarSearch != null) {
+      return KeyEventResult.handled;
+    }
     if (event is KeyUpEvent) {
       if (_selectionModifiers.release(event.logicalKey)) {
         return KeyEventResult.ignored;
@@ -360,6 +395,40 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
     return RoundedScrollViewport(radius: 20, child: list);
   }
 
+  List<Widget> _bucketReviewActions(_SpeciesBucket bucket) {
+    final choices = _bucketClusterChoices(bucket);
+    final manual = _canReviewRejections(bucket);
+    final enabled = !_marking && !_interactionBlocked;
+    final combined = manual && bucket.clusterId == null && choices.isNotEmpty;
+    return [
+      if (!manual && choices.isEmpty)
+        const MenuItemButton(onPressed: null, child: Text('当前分组没有可批量标注的簇')),
+      if (manual)
+        MenuItemButton(
+          leadingIcon: Icon(
+            combined ? Icons.fact_check_rounded : Icons.photo_library_outlined,
+          ),
+          onPressed: enabled
+              ? () => unawaited(_openBucketReview(bucket))
+              : null,
+          child: Text(combined ? '异常审核与按簇标注' : '异常目标人工审核'),
+        ),
+      if (!combined)
+        for (final choice in choices)
+          MenuItemButton(
+            leadingIcon: const Icon(Icons.fact_check_rounded),
+            onPressed: enabled
+                ? () => unawaited(_reviewClusterBatch(choice.$2))
+                : null,
+            child: Text(
+              choices.length == 1
+                  ? '按簇批量标注（簇${choice.$1}）'
+                  : '批量标注簇${choice.$1}',
+            ),
+          ),
+    ];
+  }
+
   Widget _buildLeftLists(
     List<_SpeciesBucket> buckets,
     List<_ValidationFileRow> visibleRows,
@@ -377,6 +446,13 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
 
     final visibleItems = _itemsFromRows(visibleRows);
 
+    // Keep the check, review action and group arrow on one trailing axis.
+    const trailingExtent = 48.0;
+    Widget trailingSlot(Widget child) => SizedBox(
+      width: trailingExtent,
+      child: Center(heightFactor: 1, child: child),
+    );
+
     return LayoutBuilder(
       builder: (context, constraints) {
         const gap = 10.0;
@@ -387,32 +463,11 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
         final speciesList = RepaintBoundary(
           child: SelectableListCard<_SpeciesBucket>(
             key: const ValueKey('validation-species-list'),
+            wrapTitles: true,
             items: buckets,
             selectedIndex: selectedBucketIndex,
             padding: const EdgeInsets.symmetric(vertical: 6),
-            menuChildrenBuilder: (context, index, bucket) {
-              final choices = _bucketClusterChoices(bucket);
-              if (choices.isEmpty) {
-                return const <Widget>[
-                  MenuItemButton(onPressed: null, child: Text('当前分组没有可批量标注的簇')),
-                ];
-              }
-              final enabled = !_marking && !_interactionBlocked;
-              return <Widget>[
-                for (final choice in choices)
-                  MenuItemButton(
-                    leadingIcon: const Icon(Icons.fact_check_rounded),
-                    onPressed: enabled
-                        ? () => unawaited(_reviewClusterBatch(choice.$2))
-                        : null,
-                    child: Text(
-                      choices.length == 1
-                          ? '按簇批量标注（簇${choice.$1}）'
-                          : '批量标注簇${choice.$1}',
-                    ),
-                  ),
-              ];
-            },
+            menuChildrenBuilder: (_, _, bucket) => _bucketReviewActions(bucket),
             // 使用 Icon 区分已校验和未校验状态
             leadingBuilder: (bucket) {
               final selected = bucket.key == _selectedBucketKey;
@@ -446,17 +501,54 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
               }
               return Tooltip(
                 message: bucket.clusterId == null
-                    ? bucket.species
-                    : '${bucket.species}\n${bucket.clusterId}',
+                    ? bucket.displayTitle
+                    : '${bucket.displayTitle}\n${bucket.clusterId}',
                 child: Icon(icon, semanticLabel: semanticLabel, color: color),
               );
             },
-            titleBuilder: (bucket) => bucket.species,
+            titleBuilder: (bucket) => bucket.displayTitle,
             subtitleBuilder: (bucket) => widget.autoGroup
                 ? '${bucket.groups.length} 组 / ${bucket.items.length} 个文件'
                 : '${bucket.items.length} 个文件',
             trailingBuilder: (bucket) {
               if (bucket.key != _selectedBucketKey) return null;
+              if (_canReviewRejections(bucket) && bucket.clusterId == null) {
+                final enabled = !_marking && !_interactionBlocked;
+                // Use the labels computed during grouping. Resolve the full
+                // cluster IDs only when opening the review or its menu.
+                final hasCluster =
+                    bucket.key.contains('hdbscan::') ||
+                    (bucket.needsManualReview &&
+                        bucket.groups.any(
+                          (group) => group.rejections.any(
+                            (label) => label.key.startsWith('hdbscan::'),
+                          ),
+                        ));
+                if (hasCluster) {
+                  return trailingSlot(
+                    BucketReviewButton(
+                      onPressed: enabled
+                          ? () => unawaited(_openBucketReview(bucket))
+                          : null,
+                    ),
+                  );
+                }
+                return trailingSlot(
+                  IconButton(
+                    key: const ValueKey('manual-rejection-review'),
+                    tooltip: '异常目标人工审核',
+                    icon: const Icon(Icons.photo_library_outlined),
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 36,
+                      minHeight: 36,
+                    ),
+                    onPressed: enabled
+                        ? () => unawaited(_openBucketReview(bucket))
+                        : null,
+                  ),
+                );
+              }
               if (bucket.clusterNumber != null &&
                   bucket.key.contains('hdbscan::')) {
                 final targets = _reviewTargets(bucket);
@@ -525,21 +617,25 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
                 );
               }
               if (bucket.isAnnotationConflict || bucket.isAnnotationRisk) {
-                return Icon(
-                  bucket.isAnnotationConflict
-                      ? Icons.error_outline_rounded
-                      : Icons.report_problem_rounded,
-                  color: bucket.isAnnotationConflict
-                      ? colorScheme.error
-                      : Colors.deepOrange,
-                  size: 20,
+                return trailingSlot(
+                  Icon(
+                    bucket.isAnnotationConflict
+                        ? Icons.error_outline_rounded
+                        : Icons.report_problem_rounded,
+                    color: bucket.isAnnotationConflict
+                        ? colorScheme.error
+                        : Colors.deepOrange,
+                    size: 20,
+                  ),
                 );
               }
-              return Icon(
-                Icons.check_circle_rounded,
-                key: const ValueKey('selected-bucket-selection-mark'),
-                color: colorScheme.primary,
-                size: 20,
+              return trailingSlot(
+                Icon(
+                  Icons.check_circle_rounded,
+                  key: const ValueKey('selected-bucket-selection-mark'),
+                  color: colorScheme.primary,
+                  size: 20,
+                ),
               );
             },
             onSelected: (index, bucket) {
@@ -547,7 +643,14 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
                 _setState(() => _activeList = _ValidationListFocus.species);
                 return;
               }
-              final first = bucket.isAnnotationReview
+              final firstGroup = bucket.groups.first;
+              final collapsed =
+                  _useCollapsedGroups &&
+                  firstGroup.items.length > 1 &&
+                  !_expandedGroupSignatures.contains(firstGroup.signature);
+              final first = collapsed
+                  ? _preferredGroupItem(firstGroup, bucketKey: bucket.key)
+                  : bucket.isAnnotationReview
                   ? bucket.items.firstWhere(
                       (item) =>
                           annotationReviewFor(item)?.kindValue ==
@@ -634,8 +737,8 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
                 tooltip: tooltip,
                 visualDensity: VisualDensity.standard,
                 constraints: const BoxConstraints.tightFor(
-                  width: 48,
-                  height: 48,
+                  width: trailingExtent,
+                  height: trailingExtent,
                 ),
                 padding: EdgeInsets.zero,
                 onPressed: () => _toggleGroupExpansionForRow(row),
@@ -676,17 +779,19 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
                   ),
                 ],
                 if (showSelectedCheck) ...[
-                  if (hasError || row.isGroupHeader) const SizedBox(width: 6),
+                  if (hasError) const SizedBox(width: 6),
                   row.isGroupHeader
                       ? groupToggleButton(
                           icon: Icons.check_circle_rounded,
                           color: colorScheme.onSecondaryContainer,
                           tooltip: row.groupExpanded ? '折叠分组' : '展开分组',
                         )
-                      : Icon(
-                          Icons.check_circle_rounded,
-                          color: colorScheme.onSecondaryContainer,
-                          size: 20,
+                      : trailingSlot(
+                          Icon(
+                            Icons.check_circle_rounded,
+                            color: colorScheme.onSecondaryContainer,
+                            size: 20,
+                          ),
                         ),
                 ],
               ],
@@ -765,9 +870,16 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
               ? _clusterObservationForItem(item, visibleBoxes)
               : _selectedObservationId,
           onDetectionBoxSelected: (box) {
+            if (_selectedPath != item.path || _marking || _interactionBlocked) {
+              return;
+            }
             final id = box?.observationId;
             final clear = target != null && id != target.observationId;
-            if (_selectedObservationId == id && !clear) return;
+            if (box != null && _pendingItemPath != null) {
+              _setState(_resetPendingMark);
+            }
+            _quickScope = null;
+            _quickBox = box == null ? null : (path: item.path, box: box);
             _selectedObservationId = id;
             if (clear) _scoreFocus = null;
             _boxViewRevision.value++;

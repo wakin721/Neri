@@ -34,6 +34,8 @@ Map<String, dynamic> tgefStatus({
   String revision = 'rev-1',
   String source = '',
   List<Map<String, dynamic>>? sources,
+  String? mode,
+  int eligibleCount = 0,
 }) {
   return {
     'state': 'ready',
@@ -59,6 +61,8 @@ Map<String, dynamic> tgefStatus({
     },
     if (includeAdaptation)
       'tgef_adaptation': {
+        if (mode != null) 'mode': mode,
+        if (mode != null) 'eligible_count': eligibleCount,
         'active': active,
         'stale': stale,
         'positive_species': positiveSpecies,
@@ -179,6 +183,103 @@ void main() {
         'revision': 'rev-1',
         'source': r'C:\surveys\A',
       });
+    },
+  );
+
+  test(
+    'TGEF auto-full API uses the mode protocol for enable and rollback',
+    () async {
+      final requests = <Map<String, dynamic>>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          requests.add(
+            Map<String, dynamic>.from(
+              jsonDecode(request.body) as Map<String, dynamic>,
+            ),
+          );
+          return jsonResponse({'state': 'ready'});
+        }),
+      );
+      addTearDown(api.close);
+
+      await api.applyDinoTgefAdaptation(
+        classificationModelPath: 'tgef.neri.json',
+        mode: 'auto_full',
+        enabled: true,
+        revision: 'rev-1',
+      );
+      await api.applyDinoTgefAdaptation(
+        classificationModelPath: 'tgef.neri.json',
+        mode: 'auto_full',
+        enabled: false,
+        revision: 'rev-2',
+        positiveSpecies: const [],
+        negativeSpecies: const [],
+      );
+
+      expect(requests, [
+        {
+          'classification_model_path': 'tgef.neri.json',
+          'mode': 'auto_full',
+          'enabled': true,
+          'positive_species': <String>[],
+          'negative_species': <String>[],
+          'revision': 'rev-1',
+        },
+        {
+          'classification_model_path': 'tgef.neri.json',
+          'mode': 'auto_full',
+          'enabled': false,
+          'positive_species': <String>[],
+          'negative_species': <String>[],
+          'revision': 'rev-2',
+        },
+      ]);
+    },
+  );
+
+  test(
+    'TGEF snapshot exposes new mode counts and preserves legacy fallback',
+    () {
+      final current = TgefAdaptationSnapshot.fromJson({
+        'mode': 'AUTO_FULL',
+        'active': true,
+        'stale': true,
+        'eligible_count': 9,
+        'positive_count': 7,
+        'negative_count': 0,
+        'positive_species': ['马', '赤狐'],
+        'negative_species': <String>[],
+        'revision': 'rev-2',
+        'sources': [
+          {
+            'path': r'C:\surveys\A',
+            'species_counts': {'马': 2, '赤狐': 1},
+          },
+        ],
+      });
+      expect(current.hasMode, isTrue);
+      expect(current.isAutoFull, isTrue);
+      expect(current.eligibleCount, 9);
+      expect(current.positiveCount, 7);
+      expect(current.negativeCount, 0);
+      expect(current.stale, isTrue);
+      expect(current.mode, 'auto_full');
+      expect(current.positiveSpecies, ['马', '赤狐']);
+      expect(current.sources.single.path, r'C:\surveys\A');
+
+      final legacy = TgefAdaptationSnapshot.fromJson({
+        'active': false,
+        'stale': false,
+        'positive_species': ['马'],
+        'negative_species': ['豹猫'],
+        'positive_count': 2,
+        'negative_count': 1,
+        'revision': 'rev-1',
+      });
+      expect(legacy.isLegacy, isTrue);
+      expect(legacy.hasMode, isFalse);
+      expect(legacy.hasSavedSelection, isTrue);
     },
   );
 
@@ -553,8 +654,7 @@ void main() {
     final api = NeriApiClient(
       httpClient: MockClient((request) async {
         if (request.url.path == '/api/dino/learning/status') {
-          final detailed =
-              jsonDecode(request.body)['include_species'] == true;
+          final detailed = jsonDecode(request.body)['include_species'] == true;
           return jsonResponse(
             tgefStatus(
               detailed: detailed,
@@ -636,6 +736,367 @@ void main() {
     await tester.pumpWidget(host(api));
     await openLearningDetails(tester);
     expect(find.text('当前已启用 TGEF 本地增量，自动放行还须通过本地近邻检查。'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'TGEF auto-full panel enables automatically, rolls back, and re-enables',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const learned = {'马': 2, '赤狐': 3};
+      const eligibleCount = 5;
+      var mode = 'off';
+      var active = false;
+      var positiveCount = 0;
+      var revision = 'rev-1';
+      final requests = <Map<String, dynamic>>[];
+
+      Map<String, dynamic> currentStatus({required bool detailed}) =>
+          tgefStatus(
+            detailed: detailed,
+            learnedCounts: learned,
+            originalSpecies: const ['马', '赤狐'],
+            active: active,
+            positiveSpecies: active ? const ['马', '赤狐'] : const [],
+            positiveCount: positiveCount,
+            negativeCount: 0,
+            revision: revision,
+            mode: mode,
+            eligibleCount: eligibleCount,
+          );
+
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/api/dino/learning/status') {
+            final detailed =
+                jsonDecode(request.body)['include_species'] == true;
+            return jsonResponse(currentStatus(detailed: detailed));
+          }
+          if (request.url.path == '/api/dino/learning/tgef-adaptation') {
+            final body = Map<String, dynamic>.from(
+              jsonDecode(request.body) as Map<String, dynamic>,
+            );
+            requests.add(body);
+            revision = 'rev-${requests.length + 1}';
+            if (body['enabled'] == true) {
+              mode = 'auto_full';
+              active = true;
+              positiveCount = eligibleCount;
+            } else {
+              mode = 'off';
+              active = false;
+              positiveCount = 0;
+            }
+            return jsonResponse(currentStatus(detailed: true));
+          }
+          return jsonResponse({});
+        }),
+      );
+      addTearDown(api.close);
+
+      await tester.pumpWidget(host(api));
+      await openTgefTab(tester);
+
+      expect(find.text('自动全量拟合未开启'), findsOneWidget);
+      expect(find.byKey(const ValueKey('tgef-source-dropdown')), findsNothing);
+      expect(find.byKey(const ValueKey('tgef-profile')), findsNothing);
+      expect(find.byKey(const ValueKey('tgef-species-马')), findsNothing);
+      expect(find.byKey(const ValueKey('tgef-role-马')), findsNothing);
+
+      final candidateSummary = find.text('候选 5 个 · 拟合样本 0 个');
+      await revealBelow(tester, candidateSummary);
+      expect(candidateSummary, findsOneWidget);
+      final rollbackCopy = find.textContaining('不会删除确认记录');
+      await revealBelow(tester, rollbackCopy);
+      expect(rollbackCopy, findsOneWidget);
+      expect(find.textContaining('正例'), findsNothing);
+
+      final apply = find.byKey(const ValueKey('tgef-apply-adaptation'));
+      expect(tester.widget<FilledButton>(apply).onPressed, isNotNull);
+      await tester.tap(apply);
+      await tester.pumpAndSettle();
+
+      expect(requests, hasLength(1));
+      expect(requests.single, {
+        'classification_model_path': 'tgef.neri.json',
+        'mode': 'auto_full',
+        'enabled': true,
+        'positive_species': <String>[],
+        'negative_species': <String>[],
+        'revision': 'rev-1',
+      });
+      var panel = tester.widget<DinoTgefAdaptationPanel>(
+        find.byType(DinoTgefAdaptationPanel),
+      );
+      expect(panel.snapshot.mode, 'auto_full');
+      expect(panel.snapshot.active, isTrue);
+      expect(panel.snapshot.eligibleCount, eligibleCount);
+      expect(panel.snapshot.positiveCount, eligibleCount);
+      expect(panel.snapshot.negativeCount, 0);
+      expect(panel.snapshot.revision, 'rev-2');
+      expect(find.text('自动全量拟合'), findsOneWidget);
+      expect(find.byKey(const ValueKey('tgef-apply-adaptation')), findsNothing);
+      expect(find.textContaining('只有在本页'), findsNothing);
+      expect(find.textContaining('正例'), findsNothing);
+      final rollback = find.byKey(const ValueKey('tgef-disable-adaptation'));
+      expect(tester.widget<OutlinedButton>(rollback).onPressed, isNotNull);
+
+      await tester.tap(rollback);
+      await tester.pumpAndSettle();
+
+      expect(requests, hasLength(2));
+      expect(requests.last, {
+        'classification_model_path': 'tgef.neri.json',
+        'mode': 'auto_full',
+        'enabled': false,
+        'positive_species': <String>[],
+        'negative_species': <String>[],
+        'revision': 'rev-2',
+      });
+      panel = tester.widget<DinoTgefAdaptationPanel>(
+        find.byType(DinoTgefAdaptationPanel),
+      );
+      expect(panel.snapshot.mode, 'off');
+      expect(panel.snapshot.active, isFalse);
+      expect(panel.snapshot.positiveCount, 0);
+      expect(panel.snapshot.eligibleCount, eligibleCount);
+      expect(
+        find.byKey(const ValueKey('tgef-disable-adaptation')),
+        findsNothing,
+      );
+      expect(tester.widget<FilledButton>(apply).onPressed, isNotNull);
+      expect(find.text('开启自动全量'), findsOneWidget);
+
+      await tester.tap(apply);
+      await tester.pumpAndSettle();
+      expect(requests, hasLength(3));
+      expect(requests.last['enabled'], isTrue);
+      expect(requests.last['revision'], 'rev-3');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'TGEF new mode keeps legacy manual configuration switchable and reversible',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final requests = <Map<String, dynamic>>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/api/dino/learning/status') {
+            final detailed =
+                jsonDecode(request.body)['include_species'] == true;
+            final enabled =
+                requests.isNotEmpty && requests.last['enabled'] == true;
+            return jsonResponse(
+              tgefStatus(
+                detailed: detailed,
+                learnedCounts: const {'马': 3, '豹猫': 2},
+                originalSpecies: const ['马'],
+                active: true,
+                positiveSpecies: const ['马'],
+                negativeSpecies: enabled ? const [] : const ['豹猫'],
+                positiveCount: 3,
+                negativeCount: enabled ? 0 : 2,
+                revision: enabled ? 'rev-2' : 'rev-1',
+                mode: enabled ? 'auto_full' : 'manual',
+                eligibleCount: 5,
+              ),
+            );
+          }
+          if (request.url.path == '/api/dino/learning/tgef-adaptation') {
+            requests.add(
+              Map<String, dynamic>.from(
+                jsonDecode(request.body) as Map<String, dynamic>,
+              ),
+            );
+            return jsonResponse(
+              tgefStatus(
+                detailed: true,
+                learnedCounts: const {'马': 3, '豹猫': 2},
+                originalSpecies: const ['马'],
+                active: true,
+                positiveSpecies: const ['马'],
+                positiveCount: 3,
+                revision: 'rev-2',
+                mode: 'auto_full',
+                eligibleCount: 5,
+              ),
+            );
+          }
+          return jsonResponse({});
+        }),
+      );
+      addTearDown(api.close);
+
+      await tester.pumpWidget(host(api));
+      await openTgefTab(tester);
+
+      expect(find.text('旧版手动拟合'), findsOneWidget);
+      expect(find.byKey(const ValueKey('tgef-source-dropdown')), findsNothing);
+      expect(find.byKey(const ValueKey('tgef-profile')), findsNothing);
+      expect(find.byKey(const ValueKey('tgef-species-马')), findsNothing);
+      expect(find.byKey(const ValueKey('tgef-role-negative')), findsNothing);
+      expect(find.textContaining('当前加载旧版手动拟合'), findsOneWidget);
+
+      final apply = find.byKey(const ValueKey('tgef-apply-adaptation'));
+      final rollback = find.byKey(const ValueKey('tgef-disable-adaptation'));
+      expect(tester.widget<FilledButton>(apply).onPressed, isNotNull);
+      expect(tester.widget<OutlinedButton>(rollback).onPressed, isNotNull);
+      expect(find.text('改用自动全量'), findsOneWidget);
+
+      await tester.tap(apply);
+      await tester.pumpAndSettle();
+      expect(requests.single, {
+        'classification_model_path': 'tgef.neri.json',
+        'mode': 'auto_full',
+        'enabled': true,
+        'positive_species': <String>[],
+        'negative_species': <String>[],
+        'revision': 'rev-1',
+      });
+      final panel = tester.widget<DinoTgefAdaptationPanel>(
+        find.byType(DinoTgefAdaptationPanel),
+      );
+      expect(panel.snapshot.mode, 'auto_full');
+      expect(panel.snapshot.active, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'TGEF enabled auto-full while inactive shows fitting and rollback',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/api/dino/learning/status') {
+            final detailed =
+                jsonDecode(request.body)['include_species'] == true;
+            return jsonResponse(
+              tgefStatus(
+                detailed: detailed,
+                learnedCounts: const {'马': 4, '赤狐': 3},
+                originalSpecies: const ['马', '赤狐'],
+                active: false,
+                stale: true,
+                positiveSpecies: const ['马'],
+                positiveCount: 4,
+                revision: 'rev-3',
+                mode: 'auto_full',
+                eligibleCount: 7,
+              ),
+            );
+          }
+          return jsonResponse({});
+        }),
+      );
+      addTearDown(api.close);
+
+      await tester.pumpWidget(host(api));
+      await openTgefTab(tester);
+
+      expect(find.text('正在自动拟合'), findsOneWidget);
+      expect(find.textContaining('正在后台更新'), findsOneWidget);
+      expect(find.text('原模型'), findsOneWidget);
+      expect(find.byKey(const ValueKey('tgef-apply-adaptation')), findsNothing);
+      expect(find.textContaining('只有在本页'), findsNothing);
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.byKey(const ValueKey('tgef-disable-adaptation')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('TGEF auto-full can be enabled without candidates and waits', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var mode = 'off';
+    var active = false;
+    var stale = false;
+    var revision = 'rev-1';
+    final requests = <Map<String, dynamic>>[];
+    Map<String, dynamic> currentStatus({required bool detailed}) => tgefStatus(
+      detailed: detailed,
+      learnedCounts: const {},
+      originalSpecies: const ['马'],
+      active: active,
+      stale: stale,
+      revision: revision,
+      mode: mode,
+      eligibleCount: 0,
+    );
+    final api = NeriApiClient(
+      httpClient: MockClient((request) async {
+        if (request.url.path == '/api/dino/learning/status') {
+          final detailed = jsonDecode(request.body)['include_species'] == true;
+          return jsonResponse(currentStatus(detailed: detailed));
+        }
+        if (request.url.path == '/api/dino/learning/tgef-adaptation') {
+          final body = Map<String, dynamic>.from(
+            jsonDecode(request.body) as Map<String, dynamic>,
+          );
+          requests.add(body);
+          mode = body['enabled'] == true ? 'auto_full' : 'off';
+          active = false;
+          stale = false;
+          revision = 'rev-2';
+          return jsonResponse(currentStatus(detailed: true));
+        }
+        return jsonResponse({});
+      }),
+    );
+    addTearDown(api.close);
+
+    await tester.pumpWidget(host(api));
+    await openTgefTab(tester);
+
+    expect(find.text('自动全量拟合未开启'), findsOneWidget);
+    final apply = find.byKey(const ValueKey('tgef-apply-adaptation'));
+    expect(tester.widget<FilledButton>(apply).onPressed, isNotNull);
+    final offNotice = find.textContaining('仍可先开启');
+    await revealBelow(tester, offNotice);
+    expect(offNotice, findsOneWidget);
+
+    await tester.tap(apply);
+    await tester.pumpAndSettle();
+
+    expect(requests.single, {
+      'classification_model_path': 'tgef.neri.json',
+      'mode': 'auto_full',
+      'enabled': true,
+      'positive_species': <String>[],
+      'negative_species': <String>[],
+      'revision': 'rev-1',
+    });
+    final panel = tester.widget<DinoTgefAdaptationPanel>(
+      find.byType(DinoTgefAdaptationPanel),
+    );
+    expect(panel.snapshot.mode, 'auto_full');
+    expect(panel.snapshot.active, isFalse);
+    expect(find.text('等待动物样本'), findsOneWidget);
+    expect(find.byKey(const ValueKey('tgef-apply-adaptation')), findsNothing);
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.byKey(const ValueKey('tgef-disable-adaptation')),
+          )
+          .onPressed,
+      isNotNull,
+    );
+    final waitingNotice = find.textContaining('会自动开始拟合');
+    await revealBelow(tester, waitingNotice);
+    expect(waitingNotice, findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

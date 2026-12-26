@@ -535,10 +535,14 @@ def _import(job,selected):
             imported+=1
             reused+=int(sid in features)
         job.check()
+    if imported:
+        with closing(learning._connect()) as conn:
+            if any(tgef_adaptation.automatic_paths(conn, key)):
+                learning.schedule_learning(job.manifest)
     with _LOCK:
         job.stats['imported']=imported
         job.stats['reused']=reused
-        job.message=('导入完成。请在本地增量中选择样本角色并应用配置。' if imported else
+        job.message=('导入完成。已开启自动全量拟合的模型将更新有效动物样本。' if imported else
                      '没有新增样本，请检查重复、冲突或读取失败的数量。')
         job.state='done'
 

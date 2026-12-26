@@ -134,25 +134,55 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     ];
   }
 
+  void _setReviewState(VoidCallback change) {
+    final refresh = _refreshManualReview;
+    if (refresh == null) {
+      _setState(change);
+    } else {
+      change();
+      refresh();
+    }
+  }
+
   Future<void> _reviewEmptyBoxes(
     DetectionItem item,
     DetectionBox box,
-    List<DetectionItem>? burst,
-  ) async {
-    if (!_canEditBox(box) || _selectedPath != item.path) return;
+    List<DetectionItem>? burst, {
+    List<_ReviewTarget>? fixedSeeds,
+    void Function(Set<String> ids, Set<String> paths)? onApplied,
+    ValueChanged<String>? notify,
+  }) async {
+    final report = notify ?? _showSnackBar;
+    final fixed = fixedSeeds != null;
+    if (!_canEditBox(box) || (!fixed && _selectedPath != item.path)) return;
     final input = widget.inputPath;
-    final model = _feedbackModelFor(box);
+    final epoch = _pageActivationEpoch;
+    final model = fixed ? null : _feedbackModelFor(box);
     final client = widget.apiClient;
     final cameraSearch = burst == null;
     final searchGeneration = cameraSearch ? ++_reviewSearchGeneration : null;
     final body = <String, dynamic>{
       'input_path': input,
-      'file_path': item.path,
-      if (model != null) 'classification_model_path': model,
-      'observation_id': box.observationId,
-      'bbox': box.bbox,
-      'scope': cameraSearch ? 'camera' : 'burst',
-      if (burst != null) 'burst_paths': burst.map((e) => e.path).toList(),
+      if (fixedSeeds != null) ...{
+        'scope': 'fixed',
+        'seeds': [
+          for (final t in fixedSeeds)
+            {
+              'observation_id': t.box.observationId,
+              'bbox': t.box.bbox,
+              'species': t.box.species,
+              if (t.box.trackId != null) 'track_id': t.box.trackId,
+            },
+        ],
+      } else ...{
+        'file_path': item.path,
+        if (model != null) 'classification_model_path': model,
+        'observation_id': box.observationId,
+        'bbox': box.bbox,
+        'scope': cameraSearch ? 'camera' : 'burst',
+        'track_review': true,
+        if (burst != null) 'burst_paths': burst.map((e) => e.path).toList(),
+      },
     };
     String? pendingReview;
     if (cameraSearch) {
@@ -164,7 +194,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       _reviewSearchClient = client;
       _reviewSearchPhotosRequested = false;
       _reviewProgress = null;
-      if (mounted) _setState(() => _marking = true);
+      if (mounted) _setReviewState(() => _marking = true);
     } else {
       _reviewProgress = '正在查找连拍组对应框…';
       _setMarking(true);
@@ -179,7 +209,10 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
           : await client.falsePositiveRequest('review', body);
       if (response == null) return;
       pendingReview = response['review_id'] as String;
-      if (!mounted || widget.inputPath != input || _selectedPath != item.path) {
+      if (!mounted ||
+          widget.inputPath != input ||
+          epoch != _pageActivationEpoch ||
+          (!fixed && _selectedPath != item.path)) {
         return;
       }
       if (!cameraSearch) _setState(() => _reviewProgress = null);
@@ -187,13 +220,21 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
           .cast<Map<String, dynamic>>()
           .map(_reviewCandidate)
           .toList();
-      if (matches.length < 2) {
-        _showSnackBar('未找到其他可联动的检测框，未修改标注');
+      final trackReview = fixed || response['track_review'] == true;
+      if (matches.isEmpty ||
+          (!fixed &&
+              matches.length == 1 &&
+              (!trackReview || matches.single.linkedCount < 2))) {
+        report('未找到其他可联动的检测框，未修改标注');
         return;
       }
       final selected = await showFalsePositiveReview(
         context,
         candidates: matches,
+        trackReview: trackReview,
+        loadContext: (id) =>
+            client.fetchDinoObservationReviewImage(id, context: true),
+        loadFrame: client.fetchReviewFrame,
         burst: burst != null,
         burstKeys: burst == null ? _reviewBurstKeys(matches) : const {},
         loadThumbnail: (id) =>
@@ -201,11 +242,13 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       );
       if (!mounted ||
           widget.inputPath != input ||
+          epoch != _pageActivationEpoch ||
           selected == null ||
           selected.isEmpty) {
         return;
       }
-      _setState(() => _reviewProgress = '正在保存选中的 ${selected.length} 个框…');
+      final count = selected.fold<int>(0, (sum, c) => sum + c.linkedCount);
+      _setReviewState(() => _reviewProgress = '正在保存选中的 $count 个框…');
       final keepSize = falsePositiveKeepSizeOf(selected);
       final result = await client.falsePositiveRequest('apply', {
         'review_id': response['review_id'],
@@ -237,7 +280,11 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       final learningText = feedbackCount is num && feedbackCount > 0
           ? '，已加入自学习样本 $feedbackCount 条'
           : '';
-      _showSnackBar(
+      onApplied?.call({
+        for (final c in selected) c.observationId,
+        ...?(result['applied_observation_ids'] as List?)?.whereType<String>(),
+      }, paths);
+      report(
         '已将 ${paths.length} 个文件中的 ${result['count']} 个框标为空，可整批撤销$learningText',
       );
       _publishBatchFeedback(saved, paths);
@@ -249,10 +296,10 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
             (message.contains('目标已人工标注') ||
                 message.contains('标注已改变') ||
                 message.contains('目标位置已改变'))) {
-          _showSnackBar('标注已更新，正在读取最新结果，未重复标空');
+          report('标注已更新，正在读取最新结果，未重复标空');
           _refreshAfterBoxEdit([item.path]);
         } else {
-          _showSnackBar('联动标空失败：$error');
+          report('联动标空失败：$error');
         }
       }
     } finally {
@@ -269,6 +316,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
             rebuild: false,
           );
           _setMarking(false);
+          _refreshManualReview?.call();
         }
       } else {
         _reviewProgress = null;
@@ -278,7 +326,12 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
   }
 
   Map<String, String> _reviewBurstKeys(List<FalsePositiveCandidate> matches) {
-    final pending = {for (final c in matches) previewPathKey(c.path)};
+    final pending = {
+      for (final c in matches) ...[
+        previewPathKey(c.path),
+        ...c.linkedPaths.map(previewPathKey),
+      ],
+    };
     final keys = <String, String>{};
     if (widget.autoGroup) {
       // Use the same group identities as the validation list, even when
@@ -316,6 +369,17 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
   }
 
   FalsePositiveCandidate _reviewCandidate(Map<String, dynamic> json) {
+    final backfill = widget.reviewQuality;
+    final views = json['linked_views'];
+    if (backfill != null && views is List) {
+      json = {
+        ...json,
+        'linked_views': views
+            .whereType<Map<String, dynamic>>()
+            .map(backfill.supplementView)
+            .toList(growable: false),
+      };
+    }
     // Automatic exclusions are projected in the live preview, not written to
     // the source detections DB. Do not count them as other surviving targets.
     final item = _bucketCacheItemByPath[json['path']];
@@ -342,7 +406,9 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     return FalsePositiveCandidate.fromJson({
       ...json,
       'other_boxes': companions,
-      'only_box': companions.every((other) => other['auto_excluded'] == true),
+      'only_box':
+          json['only_box'] == true ||
+          companions.every((other) => other['auto_excluded'] == true),
     });
   }
 
@@ -368,7 +434,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     if (started.jobId.isEmpty) {
       throw const _FalsePositiveSearchException('后台搜索未返回任务标识');
     }
-    _setState(() => _reviewSearchJob = started);
+    _setReviewState(() => _reviewSearchJob = started);
     final completer = Completer<FalsePositiveSearchJob?>();
     _reviewSearchCompleter = completer;
     _reviewSearchTimer = Timer.periodic(const Duration(milliseconds: 300), (_) {
@@ -424,7 +490,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         (_reviewSearchJob?.isTerminal ?? false)) {
       return;
     }
-    _setState(() {
+    _setReviewState(() {
       _reviewSearchJob = job;
       if (job.isTerminal) _reviewSearchPhotosRequested = false;
     });
@@ -475,7 +541,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     }
     final generation = _reviewSearchGeneration;
     final client = _reviewSearchClient ?? widget.apiClient;
-    _setState(() => _reviewSearchPhotosRequested = true);
+    _setReviewState(() => _reviewSearchPhotosRequested = true);
     try {
       final updated = await client.prioritizeFalsePositiveSearchPhotos(
         job.jobId,
@@ -488,7 +554,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
           (_reviewSearchJob?.isTerminal ?? false)) {
         return;
       }
-      _setState(() => _reviewSearchPhotosRequested = false);
+      _setReviewState(() => _reviewSearchPhotosRequested = false);
       _showSnackBar('优先查看照片失败：$error');
     }
   }
@@ -517,7 +583,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       completer.complete(null);
     }
     _marking = false;
-    if (updateUi && mounted) _setState(() {});
+    if (updateUi && mounted) _setReviewState(() {});
     if (cancelRemote) {
       unawaited(client.cancelFalsePositiveSearch(jobId).catchError((_) {}));
     }
@@ -540,7 +606,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     if (completer != null && !completer.isCompleted) {
       completer.complete(null);
     }
-    if (rebuild && mounted) _setState(() {});
+    if (rebuild && mounted) _setReviewState(() {});
   }
 
   Future<void> _showMatchReason(DetectionItem item, DetectionBox box) async {
@@ -698,6 +764,8 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
             cluster == null ||
             !cluster.isClustered ||
             (bucket.clusterId != null && cluster.id != bucket.clusterId) ||
+            (bucket.targets.clusters.isNotEmpty &&
+                !bucket.targets.clusters.contains(cluster.number)) ||
             cluster.reviewUnit.isEmpty ||
             !_isRejectedSpeciesName(box.species) ||
             box.feedbackStatus == 'confirmed') {
@@ -725,7 +793,11 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       if (item.isSequencePending) continue;
       for (final box in item.detectionBoxes) {
         final cluster = persistedRejectionCluster(item, box);
-        if (cluster == null || !cluster.isClustered || !seen.add(cluster.id)) {
+        if (cluster == null ||
+            !cluster.isClustered ||
+            (bucket.targets.clusters.isNotEmpty &&
+                !bucket.targets.clusters.contains(cluster.number)) ||
+            !seen.add(cluster.id)) {
           continue;
         }
         choices.add((cluster.number, cluster.id));
@@ -848,6 +920,40 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
   }
 
   String _clusterTrackId(DetectionBox box, Map<dynamic, dynamic>? raw) {
+    for (final source in [raw, primaryDinoCandidate(box)]) {
+      if (source == null) continue;
+      if (const [
+        'track_reliable',
+        'tracking_reliable',
+        'track_confirmed',
+        'tracking_confirmed',
+      ].any((key) => source[key] == false)) {
+        return '';
+      }
+      final status =
+          (source['tracking_status'] ??
+                  source['track_status'] ??
+                  source['track_quality'] ??
+                  source['轨迹状态'])
+              ?.toString()
+              .trim()
+              .toLowerCase();
+      if (const {
+        'unconfirmed',
+        'pending',
+        'lost',
+        'unreliable',
+        'failed',
+        'invalid',
+        'broken',
+        'unknown',
+        '未确认',
+        '不可靠',
+        '丢失',
+      }.contains(status)) {
+        return '';
+      }
+    }
     final direct = box.trackId?.trim() ?? '';
     if (direct.isNotEmpty) return direct;
     final sources = <Map<dynamic, dynamic>>[];
@@ -875,6 +981,31 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         'trajectory_id',
         'trajectoryId',
         'track',
+      ]) {
+        final value = source[key]?.toString().trim() ?? '';
+        if (value.isNotEmpty) return value;
+      }
+    }
+    return '';
+  }
+
+  String _clusterEventId(
+    DetectionItem item,
+    DetectionBox box,
+    Map<dynamic, dynamic>? raw,
+  ) {
+    for (final source in [raw, primaryDinoCandidate(box), item.detectionData]) {
+      if (source == null) continue;
+      for (final key in const [
+        'event_id',
+        'eventId',
+        'photo_event_id',
+        'group_event_id',
+        'event_key',
+        'empty_burst_id',
+        'burst_group_id',
+        'group_id',
+        '事件ID',
       ]) {
         final value = source[key]?.toString().trim() ?? '';
         if (value.isNotEmpty) return value;
@@ -928,7 +1059,9 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     return fallback;
   }
 
-  List<ClusterReviewTarget> _collectClusterReviewTargets(String clusterId) {
+  List<ClusterReviewTarget> _collectClusterReviewTargets(
+    Set<String> clusterIds,
+  ) {
     final targets = <ClusterReviewTarget>[];
     final seenObservationIds = <String>{};
     _currentBuckets();
@@ -941,7 +1074,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         final cluster = persistedRejectionCluster(item, box);
         if (cluster == null ||
             !cluster.isClustered ||
-            cluster.id != clusterId) {
+            !clusterIds.contains(cluster.id)) {
           continue;
         }
         final rawBox = findRawDinoBox(box, index, rawBoxes);
@@ -959,10 +1092,15 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         final rawFeedback =
             rawBox?['feedback_status']?.toString().trim().toLowerCase() ?? '';
         final rawLabelSource =
-            rawBox?['label_source']?.toString().trim().toLowerCase() ?? '';
+            (rawBox?['label_source'] ?? box.labelSource)
+                ?.toString()
+                .trim()
+                .toLowerCase() ??
+            '';
         final rawFalsePositive = rawBox?['false_positive'];
         final hasFalsePositiveProtection =
             box.falsePositive.isNotEmpty ||
+            box.falsePositiveProtected ||
             rawBox?['false_positive_protected'] == true ||
             rawFalsePositive == true ||
             (rawFalsePositive is Map && rawFalsePositive.isNotEmpty) ||
@@ -988,7 +1126,9 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
           '拒识/unknown',
         };
         String? protectionReason;
-        if (item.isSequencePending || rawBox?['sequence_pending'] == true) {
+        if (item.isSequencePending ||
+            rawBox?['sequence_pending'] == true ||
+            box.sequencePending == true) {
           protectionReason = '序贯识别尚未完成';
         } else if (item.validated == true || _isItemValidated(item)) {
           protectionReason = '文件已人工校验';
@@ -1007,6 +1147,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         } else if (hasFalsePositiveProtection) {
           protectionReason = '受误检保护';
         } else if (rawBox?['accepted'] == true ||
+            box.accepted == true ||
             (candidateAccepted && !candidateRejected)) {
           protectionReason = '模型已接纳';
         } else if (!allowedRejectedBoxSpecies.contains(rejectedBoxSpecies)) {
@@ -1015,13 +1156,19 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         targets.add(
           ClusterReviewTarget(
             observationId: observationId,
-            clusterId: clusterId,
+            clusterId: cluster.id,
             clusterNumber: cluster.number,
             item: item,
             box: box,
             reviewUnit: reviewUnit,
+            qualitySupplement: widget.reviewQuality?.lookup(
+              observationId,
+              box.bbox,
+              box.frameIndex,
+            ),
             representativeRank: cluster.representativeRank,
             trackId: _clusterTrackId(box, rawBox),
+            eventId: _clusterEventId(item, box, rawBox),
             burstKey: burstKey,
             centerSimilarity:
                 cluster.centerSimilarity ??
@@ -1120,7 +1267,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     final model = widget.classificationModelPath?.trim();
     if (_marking || _interactionBlocked) return;
     final initialInput = widget.inputPath;
-    final targets = _collectClusterReviewTargets(clusterId);
+    final targets = _collectClusterReviewTargets({clusterId});
     if (targets.isEmpty) {
       _showSnackBar('当前目录未找到属于该簇的检测框');
       return;
@@ -1130,6 +1277,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       context: context,
       barrierDismissible: false,
       builder: (_) => ClusterBatchReviewDialog(
+        loadFrame: widget.apiClient.fetchReviewFrame,
         clusterId: clusterId,
         clusterNumber: clusterNumber,
         targets: targets,
@@ -1146,6 +1294,24 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         selection.observationIds.isEmpty) {
       return;
     }
+    await _commitClusterSelection(
+      clusterId,
+      targets,
+      selection,
+      initialInput,
+      model,
+    );
+  }
+
+  Future<bool> _commitClusterSelection(
+    String clusterId,
+    List<ClusterReviewTarget> targets,
+    ClusterBatchReviewSelection selection,
+    String initialInput,
+    String? model, {
+    ValueChanged<String>? notify,
+  }) async {
+    final report = notify ?? _showSnackBar;
     final observationIds = <String>[];
     final selectedSeen = <String>{};
     for (final id in selection.observationIds) {
@@ -1154,26 +1320,26 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         observationIds.add(normalized);
       }
     }
-    if (observationIds.isEmpty) return;
+    if (observationIds.isEmpty) return false;
     final targetById = <String, ClusterReviewTarget>{
       for (final target in targets) target.observationId: target,
     };
-    final validObservationIds = <String>[];
     final previousBoxes = <String, List<double>>{};
     for (final observationId in observationIds) {
       final target = targetById[observationId];
-      if (target == null) continue;
-      if (target.box.bbox.length < 4) {
-        _showSnackBar('所选检测框坐标无效，无法提交');
-        return;
+      if (target == null) {
+        report('所选检测框不属于当前簇，请重新审核');
+        return false;
       }
-      validObservationIds.add(observationId);
+      if (target.box.bbox.length < 4) {
+        report('所选检测框坐标无效，无法提交');
+        return false;
+      }
       previousBoxes[observationId] = target.box.bbox
           .take(4)
           .map((value) => value.toDouble())
           .toList(growable: false);
     }
-    if (validObservationIds.isEmpty) return;
     final operationId = _newClusterReviewOperationId();
     _setMarking(true);
     try {
@@ -1181,12 +1347,17 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         inputPath: initialInput,
         classificationModelPath: model,
         clusterId: clusterId,
-        observationIds: validObservationIds,
+        observationIds: observationIds,
         previousBoxes: previousBoxes,
         speciesName: selection.speciesName,
         feedbackOperationId: operationId,
       );
-      if (!mounted || widget.inputPath != initialInput) return;
+      if (!mounted || widget.inputPath != initialInput) return false;
+      if (result.count != observationIds.length) {
+        report('保存返回的框数与所选数量不符，请重新打开审核窗口核对');
+        _refreshAfterBoxEdit(targets.map((target) => target.item.path));
+        return false;
+      }
       final paths = result.paths;
       final saved = result.items;
       final fallbackByPath = <String, DetectionItem>{
@@ -1210,24 +1381,26 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         );
       });
       final count = result.count;
-      _showSnackBar(
+      report(
         selection.markEmpty
             ? '已将 $count 个框标为空（${paths.length} 个文件），可整批撤销'
             : '已为 $count 个框赋标为“${selection.speciesName}”（${paths.length} 个文件），可整批撤销',
       );
       _publishBatchFeedback(saved, paths);
+      return true;
     } catch (error) {
-      if (!mounted || widget.inputPath != initialInput) return;
+      if (!mounted || widget.inputPath != initialInput) return false;
       final message = error.toString();
       if (message.contains('已人工标注') ||
           message.contains('不属于当前簇') ||
           message.contains('状态已变更') ||
           message.contains('请刷新')) {
-        _showSnackBar('$message，正在刷新最新结果');
+        report('$message，正在刷新最新结果');
         _refreshAfterBoxEdit(targets.map((target) => target.item.path));
       } else {
-        _showSnackBar('按簇批量标注失败：$message');
+        report('按簇批量标注失败：$message');
       }
+      return false;
     } finally {
       if (mounted) _setMarking(false);
     }
@@ -1241,7 +1414,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     if (seedObsId.isEmpty ||
         _marking ||
         _interactionBlocked ||
-        _openingSimilarSearch) {
+        _similarSearch != null) {
       return;
     }
     final initialDirectory = widget.inputPath;
@@ -1262,25 +1435,30 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     bool canContinue() =>
         pageActive() && !_marking && !_interactionBlocked && contextMatches();
     SimilarRejectionSearchResult initialResult;
-    _openingSimilarSearch = true;
     try {
-      initialResult = await widget.apiClient.searchSimilarRejections(
-        inputPath: initialInput,
-        classificationModelPath: model,
-        positiveObservationIds: <String>[seedObsId],
-        limit: 200,
-        minSimilarity: 0.0,
-        includeNoise: true,
+      final response = await _searchWithProgress(
+        rerank: false,
+        search: (id) => widget.apiClient.searchSimilarRejections(
+          searchId: id,
+          inputPath: initialInput,
+          classificationModelPath: model,
+          positiveObservationIds: <String>[seedObsId],
+          limit: 200,
+          minSimilarity: 0.0,
+          includeNoise: true,
+        ),
       );
+      if (response == null) return;
+      initialResult = response;
     } catch (error) {
       if (mounted && canContinue()) {
         _showSnackBar('搜相似拒识框失败：$error');
       }
       return;
-    } finally {
-      _openingSimilarSearch = false;
     }
     if (!mounted || !canContinue()) return;
+    final expectedFeatureSpace = initialResult.featureSpace;
+    final expectedFeatureDimension = initialResult.featureDimension;
     // A tab switch updates TickerMode and the activation epoch on its next
     // frame. Let that frame apply so a response racing the switch cannot open
     // the dialog on a page the user already left.
@@ -1290,26 +1468,45 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       context: context,
       barrierDismissible: false,
       builder: (_) => SimilarRejectionSearchDialog(
+        loadFrame: widget.apiClient.fetchReviewFrame,
         initialResult: initialResult,
-        initialPositiveId: seedObsId,
+        // The server can upgrade an old camera-local ID to a path-bound ID.
+        initialPositiveId:
+            initialResult.items
+                .where((hit) => hit.isPositive)
+                .firstOrNull
+                ?.observationId ??
+            seedObsId,
         existingSpecies: _speciesOptionsForEdit(includeCatalogCandidates: true),
         rootInputPath: initialInput,
         currentInputPath: initialDirectory,
-        onSearch: (positiveIds, negativeIds, includeNoise) {
+        onSearch: (positiveIds, negativeIds, includeNoise) async {
           if (!pageActive() || !contextMatches()) {
-            return Future<SimilarRejectionSearchResult>.error(
-              StateError('目录上下文已变更，请关闭后重新检索'),
-            );
+            throw StateError('目录上下文已变更，请关闭后重新检索');
           }
-          return widget.apiClient.searchSimilarRejections(
-            inputPath: initialInput,
-            classificationModelPath: model,
-            positiveObservationIds: positiveIds,
-            negativeObservationIds: negativeIds,
-            limit: 200,
-            minSimilarity: 0.0,
-            includeNoise: includeNoise,
+          final result = await _searchWithProgress(
+            rerank: true,
+            search: (id) => widget.apiClient.searchSimilarRejections(
+              searchId: id,
+              inputPath: initialInput,
+              classificationModelPath: model,
+              positiveObservationIds: positiveIds,
+              negativeObservationIds: negativeIds,
+              limit: 200,
+              minSimilarity: 0.0,
+              includeNoise: includeNoise,
+              expectedFeatureSpace: expectedFeatureSpace,
+              expectedFeatureDimension: expectedFeatureDimension,
+            ),
           );
+          if (result == null) {
+            throw const _FalsePositiveSearchException('已取消重排，请重试后再提交');
+          }
+          if (result.featureSpace != expectedFeatureSpace ||
+              result.featureDimension != expectedFeatureDimension) {
+            throw StateError('相似检索特征空间已变更，请关闭后重新检索');
+          }
+          return result;
         },
         loadThumbnail: (observationId) => widget.apiClient
             .fetchDinoObservationReviewImage(observationId, context: false),
@@ -1347,6 +1544,8 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
         previousBoxes: previousBoxes,
         speciesName: selection.speciesName,
         feedbackOperationId: operationId,
+        expectedFeatureSpace: expectedFeatureSpace,
+        expectedFeatureDimension: expectedFeatureDimension,
       );
       if (!mounted || !contextMatches()) return;
       final paths = result.paths;
@@ -1394,6 +1593,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     final choice = await showDialog<ClusterReviewSelection>(
       context: context,
       builder: (_) => PartZoomReviewDialog(
+        loadFrame: widget.apiClient.fetchReviewFrame,
         frames: frames,
         existingSpecies: _speciesOptionsForEdit(),
         loadImage: (id) => model.isEmpty
@@ -1631,12 +1831,68 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     return merged;
   }
 
+  Future<void> _reloadConflictingBox(
+    DetectionItem original,
+    String inputPath,
+    String observationId,
+    String action,
+  ) async {
+    final before = _bucketCacheItemByPath[original.path] ?? original;
+    try {
+      final latest = await widget.apiClient
+          .fetchPreviewItem(filePath: original.path, inputPath: inputPath)
+          .timeout(const Duration(seconds: 15));
+      if (!mounted || widget.inputPath != inputPath) return;
+      if (latest.path != original.path ||
+          latest.isCachedPreview ||
+          latest.error != null) {
+        throw StateError('未取得当前文件的最新记录');
+      }
+      final current = _bucketCacheItemByPath[original.path];
+      // A later edit or a directory switch takes precedence over this read.
+      if (current == null ||
+          !identical(current.detectionBoxes, before.detectionBoxes)) {
+        if (_selectedPath == original.path) {
+          _showSnackBar('检测框已变化，本次修改未保存，请核对后重试');
+        }
+        return;
+      }
+      late DetectionItem refreshed;
+      _setState(() {
+        refreshed = _mergeDinoFeedbackItem(latest);
+        if (_selectedPath != original.path) return;
+        _scoreFocus = null;
+        _selectedObservationId =
+            refreshed.detectionBoxes.any(
+              (box) => box.observationId == observationId,
+            )
+            ? observationId
+            : null;
+      });
+      _publishBoxChange(refreshed, refreshCamera: false);
+      if (_selectedPath == original.path) {
+        _showSnackBar(
+          action == 'geometry'
+              ? '检测框位置已变化，已加载最新位置。本次拖动未保存，请重新调整。'
+              : '检测框位置已变化，已加载最新位置。请核对后重新恢复。',
+        );
+      }
+    } catch (_) {
+      if (mounted &&
+          widget.inputPath == inputPath &&
+          _selectedPath == original.path) {
+        _showSnackBar('检测框位置已变化，本次修改未保存。自动刷新失败，请刷新后重试。');
+      }
+    }
+  }
+
   Future<void> _submitDinoBoxFeedback(
     DetectionBox box,
     String action, {
     String? speciesName,
     List<double>? bbox,
     List<double>? previousBbox,
+    bool quickMark = false,
   }) async {
     if (_marking || _interactionBlocked || widget.items.isEmpty) return;
     final item = widget.items.firstWhere(
@@ -1663,16 +1919,28 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       }
     }
     final operationId = _newFeedbackOperationId();
+    final inputPath = widget.inputPath;
+    // A background refresh may have moved the box since pointer-down. The
+    // edit is relative to the original drag target, not the refreshed box.
     final requestPreviousBbox = action == 'restore'
         ? List<double>.from(previousBbox ?? restoreCoords!)
         : bbox == null
         ? null
-        : List<double>.from(feedbackBox.bbox);
+        : List<double>.from(box.bbox);
 
     _setMarking(true);
     try {
+      if (action == 'geometry' && !listEquals(box.bbox, feedbackBox.bbox)) {
+        await _reloadConflictingBox(
+          currentItem,
+          inputPath,
+          observationId,
+          action,
+        );
+        return;
+      }
       final result = await widget.apiClient.markDinoBoxFeedback(
-        inputPath: widget.inputPath,
+        inputPath: inputPath,
         filePath: item.path,
         classificationModelPath: classificationModelPath,
         observationId: observationId,
@@ -1686,6 +1954,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       late DetectionItem merged;
       _setState(() {
         merged = _mergeDinoFeedbackItem(result.item);
+        if (action == 'empty' && _quickBox?.path == item.path) _clearQuickBox();
         final focus = _scoreFocus;
         if (action == 'geometry' &&
             focus?.path == merged.path &&
@@ -1702,10 +1971,18 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
           : result.operationId.trim();
       _recordMarkHistory(
         <DetectionItem>[merged],
+        quickMarkSpeciesName: quickMark ? speciesName : null,
         feedbackOperationId: recordedOperationId,
         feedbackModel: classificationModelPath,
         boxFeedback: true,
       );
+      if (quickMark && speciesName != null) {
+        _sessionQuickMarkHistory.add(speciesName);
+        if (_sessionQuickMarkHistory.length > 200) {
+          _sessionQuickMarkHistory.removeAt(0);
+        }
+        _notifyQuickMarkUsed(speciesName);
+      }
       _publishBoxChange(merged);
       final videoLearningMessage = result.videoLearningMessage?.trim() ?? '';
       if (videoLearningMessage.isNotEmpty) {
@@ -1725,18 +2002,31 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
       }
     } catch (error) {
       if (!mounted) return;
+      if ((action == 'geometry' || action == 'restore') &&
+          error is ApiException &&
+          error.message.contains('previous_bbox is stale')) {
+        if (widget.inputPath == inputPath) {
+          await _reloadConflictingBox(
+            currentItem,
+            inputPath,
+            observationId,
+            action,
+          );
+        }
+        return;
+      }
       _showSnackBar('检测框反馈失败：$error');
     } finally {
       _setMarking(false);
     }
   }
 
-  void _publishBoxChange(DetectionItem item) {
+  void _publishBoxChange(DetectionItem item, {bool refreshCamera = true}) {
     if (widget.onItemUpdated != null) {
       _pendingValidationEchoPaths.add(item.path);
       widget.onItemUpdated!(item);
     }
-    _refreshAfterBoxEdit(<String>[item.path]);
+    if (refreshCamera) _refreshAfterBoxEdit(<String>[item.path]);
   }
 
   Future<void> _refreshChangedPaths(Iterable<String> paths) async {
@@ -1826,6 +2116,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
 
   Future<void> _showDinoBoxSpeciesDialog(DetectionBox box) async {
     if (_marking) return;
+    final path = _selectedPath;
     final initialSpecies = _feedbackSpecies(box);
     if (mounted) _setState(() => _pauseVideoForDialog = true);
     _OtherSpeciesDraft? draft;
@@ -1848,7 +2139,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
     } finally {
       if (mounted) _setState(() => _pauseVideoForDialog = false);
     }
-    if (!mounted || draft == null) return;
+    if (!mounted || draft == null || _selectedPath != path) return;
     final speciesName = draft.speciesName.trim();
     if (speciesName.isEmpty) return;
     await _submitDinoBoxFeedback(box, 'update', speciesName: speciesName);
@@ -1869,7 +2160,7 @@ extension _SpeciesValidationReview on SpeciesValidationScreenState {
   void _locateDinoScore(DetectionItem item, int index) {
     if (index < 0 || index >= item.detectionBoxes.length) return;
     _showDetections = true;
-    _selectedObservationId = null;
+    _clearQuickBox();
     _scoreFocus = _boxFocus(item, index);
     _boxViewRevision.value++;
   }

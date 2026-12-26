@@ -119,18 +119,23 @@ mixin _CoreApiRequests {
 
   Future<SimilarRejectionSearchResult> searchSimilarRejections({
     required String inputPath,
+    String? searchId,
     String? classificationModelPath,
     required List<String> positiveObservationIds,
     List<String> negativeObservationIds = const <String>[],
     int limit = 200,
     double minSimilarity = 0.0,
     bool includeNoise = true,
+    String? expectedFeatureSpace,
+    int? expectedFeatureDimension,
   }) async {
+    final featureSpace = expectedFeatureSpace?.trim();
     final response = await _httpClient
         .post(
           _uri('/api/dino/feedback/similar-search'),
           headers: const {'content-type': 'application/json'},
           body: jsonEncode({
+            if (searchId != null) 'search_id': searchId,
             'input_path': inputPath,
             if (classificationModelPath != null &&
                 classificationModelPath.trim().isNotEmpty)
@@ -140,11 +145,168 @@ mixin _CoreApiRequests {
             'limit': limit,
             'min_similarity': minSimilarity,
             'include_noise': includeNoise,
+            if (featureSpace != null && featureSpace.isNotEmpty)
+              'expected_feature_space': featureSpace,
+            if (expectedFeatureDimension != null &&
+                expectedFeatureDimension > 0)
+              'expected_feature_dimension': expectedFeatureDimension,
+          }),
+        )
+        .timeout(Duration(minutes: searchId == null ? 2 : 15));
+    _ensureSuccess(response);
+    return decodeSimilarRejectionSearch(response.bodyBytes);
+  }
+
+  Uri _similarSearchUri(String id) =>
+      _uri('/api/dino/feedback/similar-search/${Uri.encodeComponent(id)}');
+
+  Future<SimilarSearchProgress?> similarSearchProgress(String id) async {
+    final response = await _httpClient
+        .get(_similarSearchUri(id))
+        .timeout(const Duration(seconds: 4));
+    // Registration and completion can race a poll.
+    if (response.statusCode == 404) return null;
+    _ensureSuccess(response);
+    return SimilarSearchProgress.fromJson(
+      await decodeJsonObject(response.bodyBytes),
+    );
+  }
+
+  Future<void> cancelSimilarSearch(String id) async {
+    final response = await _httpClient
+        .delete(_similarSearchUri(id))
+        .timeout(const Duration(seconds: 4));
+    if (response.statusCode != 404) _ensureSuccess(response);
+  }
+
+  Future<Map<String, dynamic>> reviewQualityBatch(
+    String inputPath,
+    List<List<String>> tracks,
+    Future<void> abort,
+  ) async {
+    final request =
+        http.AbortableRequest(
+            'POST',
+            _uri('/api/dino/feedback/review-quality'),
+            abortTrigger: abort,
+          )
+          ..headers['content-type'] = 'application/json'
+          ..body = jsonEncode({'input_path': inputPath, 'tracks': tracks});
+    final response = await http.Response.fromStream(
+      await _httpClient.send(request),
+    );
+    _ensureSuccess(response);
+    return decodeJsonObject(response.bodyBytes);
+  }
+
+  Future<Map<String, String>> emptyPhotoPriority(
+    String inputPath,
+    List<List<String>> tracks,
+    Future<void> abort,
+  ) async {
+    if (tracks.isEmpty) return {};
+    final payload = {'input_path': inputPath, 'tracks': tracks};
+    final count = tracks.fold<int>(0, (n, t) => n + t.length);
+    final body = count > 100
+        ? await Isolate.run(() => utf8.encode(jsonEncode(payload)))
+        : utf8.encode(jsonEncode(payload));
+    final request =
+        http.AbortableRequest(
+            'POST',
+            _uri('/api/dino/feedback/empty-priority'),
+            abortTrigger: abort,
+          )
+          ..headers['content-type'] = 'application/json'
+          ..bodyBytes = body;
+    final response = await http.Response.fromStream(
+      await _httpClient.send(request),
+    );
+    _ensureSuccess(response);
+    final data = await decodeJsonObject(response.bodyBytes);
+    if (data['priority'] is! List) throw const FormatException('空片排序暂不可用');
+    final results = <String, String>{};
+    for (final entry in data['priority'] as List) {
+      if (entry case {'id': String id, 'reason': String reason}) {
+        if (reason.isNotEmpty) results.putIfAbsent(id, () => reason);
+      }
+    }
+    return results;
+  }
+
+  Future<Map<String, ({String species, double similarity})>> trackSuggestions({
+    required String inputPath,
+    required Map<String, Map<String, List<String>>> references,
+  }) async {
+    if (references.isEmpty) return {};
+    final response = await _httpClient
+        .post(
+          _uri('/api/dino/feedback/track-suggestions'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({
+            'input_path': inputPath,
+            'queries': [
+              for (final entry in references.entries)
+                {'observation_id': entry.key, 'references': entry.value},
+            ],
+          }),
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureSuccess(response);
+    final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map;
+    final results = <String, ({String species, double similarity})>{};
+    final suggestions = data['suggestions'];
+    if (suggestions is! Map) return results;
+    for (final entry in suggestions.entries) {
+      final id = entry.key;
+      final value = entry.value;
+      if (id is! String || value is! Map) continue;
+      final species = value['species'];
+      final score = value['similarity'];
+      if (species is String &&
+          references[id]?.containsKey(species) == true &&
+          score is num &&
+          score.isFinite &&
+          score.abs() <= 1.000001) {
+        results[id] = (species: species, similarity: score.toDouble());
+      }
+    }
+    return results;
+  }
+
+  Future<DinoClusterReviewResult> reviewScopedBoxes({
+    required String inputPath,
+    required String scope,
+    required String speciesName,
+    required Map<String, DetectionBox> boxes,
+    required String feedbackOperationId,
+    String? classificationModelPath,
+  }) async {
+    final response = await _httpClient
+        .post(
+          _uri('/api/dino/feedback/scoped-review'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({
+            'input_path': inputPath,
+            'scope': scope,
+            'species_name': speciesName,
+            'feedback_operation_id': feedbackOperationId,
+            if (classificationModelPath?.trim().isNotEmpty == true)
+              'classification_model_path': classificationModelPath!.trim(),
+            'observation_ids': boxes.keys.toList(),
+            'previous_boxes': boxes.map((id, box) => MapEntry(id, box.bbox)),
+            'previous_species': boxes.map(
+              (id, box) => MapEntry(id, box.species),
+            ),
+            'previous_tracks': {
+              for (final entry in boxes.entries)
+                if (entry.value.trackId?.trim().isNotEmpty == true)
+                  entry.key: entry.value.trackId!.trim(),
+            },
           }),
         )
         .timeout(const Duration(minutes: 2));
     _ensureSuccess(response);
-    return decodeSimilarRejectionSearch(response.bodyBytes);
+    return decodeDinoClusterReview(response.bodyBytes);
   }
 
   Future<DinoClusterReviewResult> reviewSimilarRejections({
@@ -154,7 +316,10 @@ mixin _CoreApiRequests {
     required Map<String, List<double>> previousBoxes,
     required String speciesName,
     required String feedbackOperationId,
+    String? expectedFeatureSpace,
+    int? expectedFeatureDimension,
   }) async {
+    final featureSpace = expectedFeatureSpace?.trim();
     final response = await _httpClient
         .post(
           _uri('/api/dino/feedback/similar-review'),
@@ -168,6 +333,11 @@ mixin _CoreApiRequests {
             'previous_boxes': previousBoxes,
             'species_name': speciesName,
             'feedback_operation_id': feedbackOperationId,
+            if (featureSpace != null && featureSpace.isNotEmpty)
+              'expected_feature_space': featureSpace,
+            if (expectedFeatureDimension != null &&
+                expectedFeatureDimension > 0)
+              'expected_feature_dimension': expectedFeatureDimension,
           }),
         )
         .timeout(const Duration(minutes: 2));
@@ -195,13 +365,31 @@ mixin _CoreApiRequests {
     return decodeRejectionClusters(response.bodyBytes);
   }
 
+  Future<ReviewFrame> fetchReviewFrame(String observationId) async {
+    final uri = _uri(
+      '/api/dino/feedback/observations/${Uri.encodeComponent(observationId)}/review-frame',
+    );
+    final response = await _httpClient
+        .get(uri)
+        .timeout(const Duration(seconds: 30));
+    _ensureSuccess(response);
+    return decodeReviewFrame(response.bodyBytes);
+  }
+
   Future<Uint8List> fetchDinoObservationReviewImage(
     String observationId, {
     required bool context,
+    bool focus = false,
   }) async {
-    final uri = _uri(
-      '/api/dino/feedback/observations/${Uri.encodeComponent(observationId)}/review-image',
-    ).replace(queryParameters: {'context': context ? 'true' : 'false'});
+    final uri =
+        _uri(
+          '/api/dino/feedback/observations/${Uri.encodeComponent(observationId)}/review-image',
+        ).replace(
+          queryParameters: {
+            'context': context ? 'true' : 'false',
+            if (context && focus) 'focus': 'true',
+          },
+        );
     final response = await _httpClient.get(uri);
     _ensureSuccess(response);
     return response.bodyBytes;

@@ -93,6 +93,8 @@ class _SpeciesBucket {
   final List<DetectionItem> items;
   final List<_ValidationMediaGroup> groups;
   final ValidationTargets targets;
+  bool get needsManualReview => !isValidated && key.startsWith('0::mixed::');
+  String get displayTitle => needsManualReview ? '$species（需人工校验）' : species;
   int? get clusterNumber => targets.clusters.firstOrNull;
   bool get isFalsePositive => key.contains('::fp::');
   bool get isAnnotationConflict =>
@@ -104,8 +106,7 @@ class _SpeciesBucket {
       : isAnnotationRisk
       ? 'risk'
       : null;
-  String? get clusterId =>
-      clusterNumber == null || key.contains('hdbscan::group::')
+  String? get clusterId => clusterNumber == null || key.contains('rejections::')
       ? null
       : key.split('::').last;
 
@@ -120,6 +121,7 @@ class _SpeciesBucket {
     if (isAnnotationRisk) return -1;
     if (isFalsePositive) return 3;
     if (isValidated) return 6;
+    if (needsManualReview) return 1;
     final names = species
         .split(RegExp('[,，、]'))
         .map((name) => name.trim())
@@ -193,6 +195,8 @@ class _ValidationMediaGroup {
 
   final List<DetectionItem> items;
   final String signature;
+  // Kept per burst: two bursts with the same species can hit different clusters.
+  List<_BucketLabel> rejections = const [];
 }
 
 // 新增 _ValidationFileRow 类
@@ -273,12 +277,14 @@ class _OtherSpeciesDraft {
   const _OtherSpeciesDraft({
     required this.speciesName,
     required this.speciesCount,
+    required this.useBoxCount,
     required this.speciesType,
     required this.remark,
   });
 
   final String speciesName;
   final String speciesCount;
+  final bool useBoxCount;
   final String speciesType;
   final String remark;
 }
@@ -447,6 +453,7 @@ class _RestoreDinoBoxDialogState extends State<_RestoreDinoBoxDialog> {
 class _OtherSpeciesDialog extends StatefulWidget {
   const _OtherSpeciesDialog({
     this.boxOnly = false,
+    this.autoCountLabel,
     required this.initialSpecies,
     required this.initialCount,
     required this.initialType,
@@ -458,6 +465,7 @@ class _OtherSpeciesDialog extends StatefulWidget {
 
   final String initialSpecies;
   final bool boxOnly;
+  final String? autoCountLabel;
   final String initialCount;
   final String initialType;
   final String initialRemark;
@@ -472,6 +480,10 @@ class _OtherSpeciesDialog extends StatefulWidget {
 class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
   late final TextEditingController speciesController;
   late final TextEditingController countController;
+  late final TextEditingController _autoCountController;
+  final _countFocusNode = FocusNode();
+  late bool _useBoxCount;
+  String? _countError;
   late final TextEditingController typeController;
   late final TextEditingController remarkController;
 
@@ -488,6 +500,8 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
     super.initState();
     speciesController = TextEditingController(text: widget.initialSpecies);
     countController = TextEditingController(text: widget.initialCount);
+    _autoCountController = TextEditingController(text: widget.autoCountLabel);
+    _useBoxCount = widget.autoCountLabel != null;
     typeController = TextEditingController(text: widget.initialType);
     remarkController = TextEditingController(text: widget.initialRemark);
 
@@ -501,6 +515,8 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
     speciesController.removeListener(_onSpeciesChanged);
     speciesController.dispose();
     countController.dispose();
+    _autoCountController.dispose();
+    _countFocusNode.dispose();
     typeController.dispose();
     remarkController.dispose();
     _speciesFocusNode.dispose();
@@ -518,6 +534,7 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
   }
 
   void _onSpeciesChanged() {
+    _countError = null;
     final text = speciesController.text;
     if (text.isEmpty) {
       setState(() => _suggestions = []);
@@ -639,6 +656,20 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
     );
   }
 
+  void _toggleCountMode() {
+    setState(() {
+      _countError = null;
+      _useBoxCount = !_useBoxCount;
+      if (!_useBoxCount) {
+        _countFocusNode.requestFocus();
+        countController.selection = TextSelection(
+          baseOffset: 0,
+          extentOffset: countController.text.length,
+        );
+      }
+    });
+  }
+
   void _submit() {
     final text = speciesController.text;
     final parts = text.split(RegExp(r'[,，]'));
@@ -663,10 +694,19 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
       finalSpeciesList.add(resolved);
     }
 
+    if (_useBoxCount &&
+        (finalSpeciesList.length != 1 ||
+            _isRejectedSpeciesName(finalSpeciesList.single) ||
+            finalSpeciesList.single == '空')) {
+      setState(() => _countError = '自动计数需要一个明确物种。多物种请手动填写数量。');
+      return;
+    }
+
     Navigator.of(context).pop(
       _OtherSpeciesDraft(
         speciesName: finalSpeciesList.join(','),
         speciesCount: countController.text.trim(),
+        useBoxCount: _useBoxCount,
         speciesType: typeController.text.trim(),
         remark: remarkController.text.trim(),
       ),
@@ -769,8 +809,31 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
               if (!widget.boxOnly) ...[
                 const SizedBox(height: 12),
                 TextField(
-                  controller: countController,
-                  decoration: const InputDecoration(labelText: '物种数量'),
+                  key: const ValueKey('other-species-count'),
+                  focusNode: _countFocusNode,
+                  controller: _useBoxCount
+                      ? _autoCountController
+                      : countController,
+                  readOnly: _useBoxCount,
+                  onTap: _useBoxCount ? _toggleCountMode : null,
+                  decoration: InputDecoration(
+                    labelText: '物种数量',
+                    errorText: _countError,
+                    errorMaxLines: 2,
+                    suffixIcon: widget.autoCountLabel == null
+                        ? null
+                        : IconButton(
+                            tooltip: _useBoxCount
+                                ? '手动填写数量'
+                                : '恢复${widget.autoCountLabel}',
+                            onPressed: _toggleCountMode,
+                            icon: Icon(
+                              _useBoxCount
+                                  ? Icons.edit_outlined
+                                  : Icons.restore_rounded,
+                            ),
+                          ),
+                  ),
                 ),
                 const SizedBox(height: 12),
                 TextField(

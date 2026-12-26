@@ -1,7 +1,7 @@
 """Atomic, reversible cluster labeling for rejected DINOv3 detection boxes."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cached_property
@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 import logging
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any, Mapping
@@ -20,6 +21,7 @@ from system.dinov3.observation_support import (
     _index_requested_boxes,
     _locate_raw_box_index,
     _same_observation_bbox,
+    decode_saved_box_id,
     parse_dinov3_observation_id,
 )
 from . import dinov3_learning as learning
@@ -45,8 +47,10 @@ _INVALID_LABELS = {
     "待确认",
     "待核实",
     "无",
+    "保留原识别",
 }
 _OFFLINE_CAMERA_MESSAGE = "当前机位没有可写的本地识别记录"
+_NO_SCOPED_REVIEW = object()
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +62,7 @@ class _ModelInfo:
     fingerprints: frozenset[str]
     has_partzoom: bool
     declared_recipe: str
+    supports_local_tgef: bool = False
 
 
 @dataclass(frozen=True)
@@ -219,7 +224,15 @@ def _apply_request_fingerprint(
     observation_ids: list[str],
     previous_boxes: Mapping[str, list[Any]],
     label: str,
+    expected_feature_space: str | None = None,
+    expected_feature_dimension: int | None = None,
 ) -> str:
+    # Preserve pre-upgrade receipt identities for clients without a search snapshot.
+    scope = {}
+    if expected_feature_space is not None:
+        scope["expected_feature_space"] = expected_feature_space
+    if expected_feature_dimension is not None:
+        scope["expected_feature_dimension"] = expected_feature_dimension
     return _request_fingerprint(
         kind,
         cluster_id=cluster_id,
@@ -232,6 +245,7 @@ def _apply_request_fingerprint(
             for identifier in sorted(previous_boxes)
         ],
         species_name=label,
+        **scope,
     )
 
 
@@ -423,11 +437,11 @@ def _load_model(model_path: Any) -> _ModelInfo:
     if not isinstance(payload, Mapping) or payload.get("backend") != "dinov3":
         raise ValueError("该分类模型不是 DINOv3 联合模型")
     direct_fingerprints = _model_fingerprints(payload)
+    supports_local_tgef = False
     if payload.get("inference_recipe") == "tgef":
-        from .tgef_adaptation import snapshot_id
-        digest = snapshot_id(payload)
-        if digest:
-            direct_fingerprints = {fp + ":local:" + digest for fp in direct_fingerprints}
+        from .tgef_adaptation import supported
+
+        supports_local_tgef = supported(payload)
     family_fingerprints: set[str] = set()
     try:
         from system.dino.state import default_state_root
@@ -452,6 +466,7 @@ def _load_model(model_path: Any) -> _ModelInfo:
             or payload.get("head_type") == "partzoom_hybrid_with_history"
         ),
         declared_recipe=str(payload.get("inference_recipe") or "").strip(),
+        supports_local_tgef=supports_local_tgef,
     )
 
 
@@ -485,8 +500,16 @@ def _model_matches_cluster(
     if model is None:
         return fingerprint
     if model.fingerprints:
+        # Local TGEF fitting can change after inference. Compare the base model
+        # for ownership, but keep the exact snapshot for batch checks and undo.
         if fingerprint not in model.fingerprints:
-            raise ValueError("拒识簇不属于所选分类模型，请刷新后重试")
+            base, _, digest = fingerprint.partition(":local:")
+            if not (
+                model.supports_local_tgef
+                and base in model.fingerprints
+                and re.fullmatch(r"[0-9a-f]{64}", digest)
+            ):
+                raise ValueError("拒识簇不属于所选分类模型，请刷新后重试")
         return fingerprint
     # Lightweight manifests in tests may omit checksums. They can still be
     # checked for an explicit Part-Zoom/recipe mismatch.
@@ -1473,11 +1496,30 @@ def apply_similar_review(request: Any) -> dict[str, Any]:
     return _apply_review_batch(request, cluster_id=None)
 
 
-def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, Any]:
+def apply_scoped_review(request: Any) -> dict[str, Any]:
+    """Atomically apply one explicit manual-review scope."""
+    return _apply_review_batch(
+        request,
+        cluster_id=None,
+        scoped_scope=getattr(request, "scope", None),
+    )
+
+
+def _apply_review_batch(
+    request: Any,
+    *,
+    cluster_id: str | None,
+    scoped_scope: Any = _NO_SCOPED_REVIEW,
+) -> dict[str, Any]:
     from . import job_manager
 
     operation_id = _operation_id(getattr(request, "feedback_operation_id", None))
-    label = _normalize_label(getattr(request, "species_name", None))
+    scoped_requested = scoped_scope is not _NO_SCOPED_REVIEW
+    label = (
+        ""
+        if scoped_requested
+        else _normalize_label(getattr(request, "species_name", None))
+    )
     root_text = str(getattr(request, "input_path", "") or "").strip()
     model_path = str(
         getattr(request, "classification_model_path", None) or ""
@@ -1513,17 +1555,65 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
         seen_ids.add(identifier)
         ordered_ids.append(identifier)
 
-    kind = "cluster_review" if cluster_id is not None else "similar_review"
-    request_fingerprint = _apply_request_fingerprint(
-        kind=kind,
-        cluster_id=cluster_id,
-        operation_id=operation_id,
-        input_path=root_text,
-        model_path=model_path,
-        observation_ids=ordered_ids,
-        previous_boxes=previous_boxes,
-        label=label,
-    )
+    scoped = None
+    scoped_policy = None
+    if scoped_requested:
+        from . import scoped_review as scoped_policy
+
+        scoped = scoped_policy.parse_request(
+            request,
+            ordered_ids,
+            previous_boxes=previous_boxes,
+        )
+        previous_boxes = scoped.previous_boxes
+        label = scoped.label
+
+    if cluster_id is not None:
+        kind = "cluster_review"
+        label_source = "cluster_review"
+    elif scoped is not None:
+        kind = "scoped_review"
+        label_source = "scoped_review"
+    else:
+        kind = "similar_review"
+        label_source = "similar_review"
+
+    if scoped is not None:
+        request_fingerprint = _request_fingerprint(
+            "scoped_review",
+            cluster_id=None,
+            operation_id=operation_id,
+            input_path=_path_identity(root_text),
+            model_path=_path_identity(model_path) if model_path else "",
+            observation_ids=ordered_ids,
+            previous_boxes=[
+                [identifier, previous_boxes[identifier]]
+                for identifier in sorted(previous_boxes)
+            ],
+            previous_species=[
+                [identifier, scoped.previous_species[identifier]]
+                for identifier in sorted(scoped.previous_species)
+            ],
+            previous_tracks=[
+                [identifier, scoped.previous_tracks[identifier]]
+                for identifier in sorted(scoped.previous_tracks)
+            ],
+            species_name=label,
+            scope=scoped.scope,
+        )
+    else:
+        request_fingerprint = _apply_request_fingerprint(
+            kind=kind,
+            cluster_id=cluster_id,
+            operation_id=operation_id,
+            input_path=root_text,
+            model_path=model_path,
+            observation_ids=ordered_ids,
+            previous_boxes=previous_boxes,
+            label=label,
+            expected_feature_space=getattr(request, "expected_feature_space", None),
+            expected_feature_dimension=getattr(request, "expected_feature_dimension", None),
+        )
 
     journal = _recovery_journal()
     intent_ref: RecoveryIntentRef | None = None
@@ -1549,7 +1639,10 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
         resolved_paths: dict[str, Path] = {}
         for identifier in ordered_ids:
             try:
-                decoded = parse_dinov3_observation_id(identifier, resolved_paths=resolved_paths)
+                decode = decode_saved_box_id if cluster_id is None else parse_dinov3_observation_id
+                decoded = decode(identifier, resolved_paths=resolved_paths)
+                if decoded is None:
+                    raise KeyError(identifier)
             except KeyError as exc:
                 raise ValueError("检测框标识无效，请刷新后重试") from exc
             decoded_targets.append((identifier, decoded))
@@ -1587,15 +1680,29 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
             targets_by_file.setdefault(path, []).append((identifier, decoded))
 
         model = _load_model(model_path) if model_path else None
-        from .camera_records import insert_review_copy, prepare_review_rows
+        from .camera_records import (
+            insert_review_copy, prepare_review_rows, review_snapshot_rows, upgrade_review_schema,
+        )
 
-        copies = prepare_review_rows(targets_by_file)
+        upgrades: set[Path] = set()
+        copies = prepare_review_rows(targets_by_file, upgrades=upgrades)
         directories = [path.parent for path in targets_by_file]
         history = review_snapshot()
-        with _open_camera_handles(conn, directories) as (handles, attached):
+        snapshot = review_snapshot_rows(targets_by_file, copies) if upgrades else None
+
+        def open_for_write(stack):
+            handles, attached = stack.enter_context(_open_camera_handles(conn, directories))
+            for directory in upgrades:
+                handle = handles[directory]
+                upgrade_review_schema(handle.connection, handle.prefix)
             for path, raw in copies.items():
                 handle = handles[path.parent]
                 insert_review_copy(handle.connection, handle.prefix, path, raw)
+            return handles, attached
+
+        with ExitStack() as stack:
+            if snapshot is None:
+                handles, attached = open_for_write(stack)
             mutations: list[_Mutation] = []
             notifications: list[tuple[Path, Mapping[str, Any], int | None]] = []
             seen_model_fingerprints: set[str] = set()
@@ -1611,10 +1718,14 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
                 ]
             ] = []
             selected_boxes: dict[str, dict[str, Any]] = {}
+            selected_records: dict[str, tuple[dict[str, Any], int]] = {}
+            scoped_targets: dict[str, str] = {}
+            scoped_track_paths: set[Path] = set()
+            scoped_tracks: set[str] = set()
 
             for path, targets in sorted(targets_by_file.items(), key=lambda item: str(item[0])):
-                handle = handles[path.parent]
-                raw, validated = _read_detection_row(handle, path)
+                raw, validated = (snapshot[path] if snapshot is not None
+                                  else _read_detection_row(handles[path.parent], path))
                 if validated:
                     raise ValueError("该文件已人工校验，不能批量标注")
                 try:
@@ -1648,45 +1759,61 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
                 positions = _index_requested_boxes(boxes, {identifier for identifier, _ in targets})
                 for identifier, decoded in targets:
                     try:
-                        index = _locate_raw_box_index(boxes, identifier, decoded, positions)
+                        index = _locate_raw_box_index(
+                            boxes, identifier, decoded, positions, allow_opaque_legacy=cluster_id is None,
+                        )
                     except (KeyError, ValueError) as exc:
                         raise ValueError("检测框不存在或已过期，请刷新") from exc
                     if index in targeted_indexes:
                         raise ValueError("检测框列表包含重复或无效目标，请刷新")
                     box = boxes[index]
                     targeted_indexes.add(index)
-                    _, _decoded_index, decoded_bbox = decoded
-                    current_bbox = _box_bbox(box)
-                    if identifier in previous_boxes:
-                        previous_bbox = previous_boxes[identifier]
-                        if (
-                            not current_bbox
-                            or not _same_observation_bbox(
-                                previous_bbox,
-                                current_bbox,
-                            )
-                        ):
-                            raise ValueError("检测框位置已改变，请刷新")
-                    elif decoded_bbox:
-                        if not current_bbox or not _same_observation_bbox(decoded_bbox, current_bbox):
-                            raise ValueError("检测框位置已改变，请刷新")
-                    elif not current_bbox:
-                        raise ValueError("检测框位置无效，请刷新")
-                    if cluster_id is not None:
-                        fingerprint, run_id = _validate_cluster_box(box, cluster_id, model)
-                        seen_model_fingerprints.add(fingerprint)
-                        if run_id:
-                            seen_run_ids.add(run_id)
+                    if scoped is not None:
+                        scoped_targets[identifier] = scoped_policy.validate_box(
+                            scoped,
+                            identifier,
+                            box,
+                            path=path,
+                        )
+                        if scoped.scope == "track":
+                            scoped_track_paths.add(path)
+                            scoped_tracks.add(scoped_policy.box_track_id(box))
                     else:
-                        _validate_rejected_box(box)
-                        cluster_meta = box.get("rejection_cluster")
-                        cluster_fp = cluster_meta.get("model_fingerprint") if isinstance(cluster_meta, Mapping) else None
-                        fp = str(cluster_fp or box.get("model_fingerprint") or "").strip()
-                        if fp:
-                            seen_model_fingerprints.add(fp)
-                    selected_boxes[identifier] = box
+                        _, _decoded_index, decoded_bbox = decoded
+                        current_bbox = _box_bbox(box)
+                        if identifier in previous_boxes:
+                            previous_bbox = previous_boxes[identifier]
+                            if (
+                                not current_bbox
+                                or not _same_observation_bbox(
+                                    previous_bbox,
+                                    current_bbox,
+                                )
+                            ):
+                                raise ValueError("检测框位置已改变，请刷新")
+                        elif decoded_bbox:
+                            if not current_bbox or not _same_observation_bbox(decoded_bbox, current_bbox):
+                                raise ValueError("检测框位置已改变，请刷新")
+                        elif not current_bbox:
+                            raise ValueError("检测框位置无效，请刷新")
+                        if cluster_id is not None:
+                            fingerprint, run_id = _validate_cluster_box(box, cluster_id, model)
+                            seen_model_fingerprints.add(fingerprint)
+                            if run_id:
+                                seen_run_ids.add(run_id)
+                        else:
+                            _validate_rejected_box(box)
+                            cluster_meta = box.get("rejection_cluster")
+                            cluster_fp = cluster_meta.get("model_fingerprint") if isinstance(cluster_meta, Mapping) else None
+                            fp = str(cluster_fp or box.get("model_fingerprint") or "").strip()
+                            if fp:
+                                seen_model_fingerprints.add(fp)
+                            selected_boxes[identifier] = box
+                            selected_records[identifier] = (data, index)
                     selected_for_file.append((identifier, box))
 
+                if scoped is not None and scoped.scope == "complete":
+                    scoped_policy.validate_complete_file(data, targeted_indexes)
                 prepared_files.append(
                     (path, raw, data, validated, selected_for_file, _file_stamp(path))
                 )
@@ -1695,17 +1822,34 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
                 len(seen_model_fingerprints) > 1 or len(seen_run_ids) > 1
             ):
                 raise ValueError("所选检测框不属于同一聚类运行，请刷新")
-            if cluster_id is None:
+            if scoped is not None and scoped.scope == "track":
+                scoped_policy.validate_track_selection(scoped_track_paths, scoped_tracks)
+            if cluster_id is None and scoped is None:
                 from . import rejection_search
 
                 rejection_search.validate_similar_selection(
                     request,
                     [selected_boxes[identifier] for identifier in ordered_ids],
+                    records=selected_records,
                 )
+
+            if snapshot is not None:
+                # Only a fully validated request may create a canonical DB.
+                # Recheck its rows under the same locks used for mutation.
+                from system.detection_db import init_db
+                for directory in upgrades:
+                    db = Path(get_db_path(str(directory)))
+                    if not db.is_file():
+                        init_db(str(db))
+                handles, attached = open_for_write(stack)
+                for path, before in snapshot.items():
+                    if _read_detection_row(handles[path.parent], path) != before:
+                        raise ValueError("检测结果已变更，请刷新")
 
             for path, raw, data, validated, selected_for_file, stamp in prepared_files:
                 for identifier, box in selected_for_file:
-                    if label == "空":
+                    target_species = scoped_targets[identifier] if scoped is not None else label
+                    if target_species == "空":
                         from .box_restore import (
                             EMPTY_REVIEW_VERSION,
                             EMPTY_REVIEW_VERSION_KEY,
@@ -1718,11 +1862,9 @@ def _apply_review_batch(request: Any, *, cluster_id: str | None) -> dict[str, An
                             observation_id=identifier,
                         )
                         box[EMPTY_REVIEW_VERSION_KEY] = EMPTY_REVIEW_VERSION
-                    box["物种"] = label
+                    box["物种"] = target_species
                     box["feedback_status"] = "confirmed"
-                    box["label_source"] = (
-                        "cluster_review" if cluster_id is not None else "similar_review"
-                    )
+                    box["label_source"] = label_source
                     box["cluster_review_operation"] = operation_id
                     box["learning_eligible"] = False
                 _recompute_detection_summary(data)

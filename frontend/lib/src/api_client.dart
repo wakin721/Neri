@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HttpClient;
+import 'dart:isolate' show Isolate;
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -13,6 +14,7 @@ import 'models/job.dart';
 import 'models/model_acceleration.dart';
 import 'models/model_sync_status.dart';
 import 'models/rejection_cluster.dart';
+import 'models/review_frame.dart';
 import 'models/settings.dart';
 import 'models/video_processing_mode.dart';
 import 'privacy/privacy_status.dart';
@@ -156,20 +158,24 @@ class NeriApiClient with _CoreApiRequests {
   Future<Map<String, dynamic>> applyDinoTgefAdaptation({
     required String classificationModelPath,
     required bool enabled,
-    required List<String> positiveSpecies,
-    required List<String> negativeSpecies,
-    required String profile,
+    List<String> positiveSpecies = const <String>[],
+    List<String> negativeSpecies = const <String>[],
+    String? profile,
     required String revision,
-    required String source,
+    String? source,
+    String? mode,
   }) {
+    final normalizedMode = mode?.trim();
+    final useMode = normalizedMode != null && normalizedMode.isNotEmpty;
     final body = <String, dynamic>{
       'classification_model_path': classificationModelPath,
+      if (useMode) 'mode': normalizedMode,
       'enabled': enabled,
       'positive_species': positiveSpecies,
       'negative_species': negativeSpecies,
-      'profile': profile,
       'revision': revision,
-      'source': source,
+      if (!useMode) 'profile': profile ?? 'standard',
+      if (!useMode) 'source': source ?? '',
     };
     final requestKey = jsonEncode(body);
     final pending = _tgefAdaptationRequest;
@@ -540,6 +546,8 @@ class FalsePositiveSearchJob {
     required this.progress,
     required this.photosReady,
     required this.photoCount,
+    this.cameraPhotoTotal,
+    this.cameraVideoTotal,
     this.error,
     this.result,
   });
@@ -578,6 +586,8 @@ class FalsePositiveSearchJob {
       progress: progress,
       photosReady: json['photos_ready'] == true,
       photoCount: rawPhotoCount is num ? rawPhotoCount.toInt() : 0,
+      cameraPhotoTotal: (json['camera_photo_total'] as num?)?.toInt(),
+      cameraVideoTotal: (json['camera_video_total'] as num?)?.toInt(),
       error: error,
       result: result,
     );
@@ -591,6 +601,8 @@ class FalsePositiveSearchJob {
   final double progress;
   final bool photosReady;
   final int photoCount;
+  final int? cameraPhotoTotal;
+  final int? cameraVideoTotal;
   final String? error;
   final Map<String, dynamic>? result;
 

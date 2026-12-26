@@ -5,10 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/rejection_cluster.dart';
+import '../models/review_frame.dart';
+import '../utils/media_file_types.dart';
 import '../utils/species_search.dart';
 import 'batch_review_layout.dart';
 import 'cluster_batch_review_dialog.dart';
 import 'expressive_dialog.dart';
+import 'review_frame_dialog.dart';
+import 'review_preview_pane.dart';
 import 'rounded_scroll_viewport.dart';
 import 'species_autocomplete.dart';
 
@@ -34,6 +38,7 @@ class SimilarRejectionSearchDialog extends StatefulWidget {
     required this.onSearch,
     required this.loadThumbnail,
     required this.loadContext,
+    this.loadFrame,
     this.existingSpecies = const <String>[],
     this.rootInputPath = '',
     this.currentInputPath = '',
@@ -49,6 +54,7 @@ class SimilarRejectionSearchDialog extends StatefulWidget {
   onSearch;
   final Future<Uint8List> Function(String observationId) loadThumbnail;
   final Future<Uint8List> Function(String observationId) loadContext;
+  final ReviewFrameLoader? loadFrame;
   final List<String> existingSpecies;
   final String rootInputPath;
   final String currentInputPath;
@@ -61,6 +67,7 @@ class SimilarRejectionSearchDialog extends StatefulWidget {
 class _SimilarRejectionSearchDialogState
     extends State<SimilarRejectionSearchDialog> {
   static const _maxExampleCount = 64;
+  static const _rerankDebounceDuration = Duration(milliseconds: 300);
   static const _reservedSpeciesNames = <String>{
     '',
     '空',
@@ -96,12 +103,17 @@ class _SimilarRejectionSearchDialogState
 
   double _threshold = 0.30;
   bool _includeNoise = true;
-  bool _searching = false;
   bool _confirming = false;
   String? _error;
-  String? _limitMessage;
   String? _activeId;
   int _searchEpoch = 0;
+  int? _inFlightEpoch;
+  Timer? _rerankTimer;
+
+  bool get _searching => _inFlightEpoch != null;
+  bool get _rerankPending => _rerankTimer != null;
+  bool get _submitBlocked => _searching || _rerankPending || _error != null;
+  bool get _hasManualExamples => _positives.length > 1 || _negatives.isNotEmpty;
 
   @override
   void initState() {
@@ -121,6 +133,9 @@ class _SimilarRejectionSearchDialogState
 
   @override
   void dispose() {
+    _rerankTimer?.cancel();
+    _rerankTimer = null;
+    _searchEpoch++;
     _thumbnails.dispose();
     _contexts.dispose();
     _speciesController.removeListener(_onSpeciesChanged);
@@ -145,138 +160,199 @@ class _SimilarRejectionSearchDialogState
   }
 
   void _selectByThreshold() {
+    if (!_negatives.contains(widget.initialPositiveId)) {
+      _selectedIds.add(widget.initialPositiveId);
+    }
     for (final hit in _result.items) {
       final id = hit.observationId;
-      if (hit.isPositive || hit.similarity >= _threshold) {
-        _selectedIds.add(id);
-        _thresholdSelections.add(id);
-      } else {
+      if (_negatives.contains(id)) {
         _selectedIds.remove(id);
         _thresholdSelections.remove(id);
+        continue;
+      }
+      if (id == widget.initialPositiveId || hit.similarity >= _threshold) {
+        _selectedIds.add(id);
+        if (id != widget.initialPositiveId && !_positives.contains(id)) {
+          _thresholdSelections.add(id);
+        }
+      } else if (_thresholdSelections.remove(id)) {
+        _selectedIds.remove(id);
       }
     }
   }
 
-  Future<void> _rerunSearch() async {
+  void _scheduleRerank() {
+    _rerankTimer?.cancel();
+    final epoch = ++_searchEpoch;
+    _rerankTimer = Timer(_rerankDebounceDuration, () {
+      _rerankTimer = null;
+      unawaited(_runRerank(epoch));
+    });
+  }
+
+  void _retryRerank() {
+    if (_searching || _rerankPending) return;
+    _rerankTimer?.cancel();
+    _rerankTimer = null;
     final epoch = ++_searchEpoch;
     setState(() {
-      _searching = true;
       _error = null;
-      _limitMessage = null;
     });
-    if (_positives.length > _maxExampleCount ||
-        _negatives.length > _maxExampleCount) {
-      setState(() {
-        _searching = false;
-        _error = '正例和负例各最多 64 个，请先移除多余样例。';
-      });
-      return;
-    }
+    unawaited(_runRerank(epoch));
+  }
+
+  Future<void> _runRerank(int epoch) async {
+    if (!mounted || epoch != _searchEpoch) return;
+    final positiveTail = _positives
+        .where((id) => id != widget.initialPositiveId)
+        .toList(growable: false);
+    final recentPositiveCount = _maxExampleCount - 1;
+    final recentPositives = positiveTail.length > recentPositiveCount
+        ? positiveTail.sublist(positiveTail.length - recentPositiveCount)
+        : positiveTail;
+    final positives = List<String>.unmodifiable(<String>[
+      widget.initialPositiveId,
+      ...recentPositives,
+    ]);
+    final negatives = List<String>.unmodifiable(
+      _negatives.length > _maxExampleCount
+          ? _negatives.sublist(_negatives.length - _maxExampleCount)
+          : _negatives,
+    );
+    final includeNoise = _includeNoise;
+    setState(() {
+      _inFlightEpoch = epoch;
+      _error = null;
+    });
     try {
-      final next = await widget.onSearch(
-        List<String>.unmodifiable(_positives),
-        List<String>.unmodifiable(_negatives),
-        _includeNoise,
-      );
-      if (!mounted || epoch != _searchEpoch) return;
+      final next = await widget.onSearch(positives, negatives, includeNoise);
+      if (!mounted) return;
+      final currentRequest = _inFlightEpoch == epoch;
+      final currentFeedback = epoch == _searchEpoch;
+      if (!currentRequest && !currentFeedback) return;
       setState(() {
-        _result = next;
-        for (final hit in next.items) {
-          _knownHits[hit.observationId] = hit;
-          // Reranking may shrink automatic selection, never expand it.
-          if (!hit.isPositive &&
-              hit.similarity < _threshold &&
-              _thresholdSelections.remove(hit.observationId)) {
-            _selectedIds.remove(hit.observationId);
-          }
-        }
-        if (_activeId == null ||
-            !next.items.any((h) => h.observationId == _activeId)) {
-          _activeId = next.items.firstOrNull?.observationId;
-        }
-        _error = null;
-        _searching = false;
+        if (currentRequest) _inFlightEpoch = null;
+        if (currentFeedback) _applySearchResult(next);
       });
     } catch (error) {
-      if (!mounted || epoch != _searchEpoch) return;
+      if (!mounted) return;
+      final currentRequest = _inFlightEpoch == epoch;
+      final currentFeedback = epoch == _searchEpoch;
+      if (!currentRequest && !currentFeedback) return;
       setState(() {
-        _error = error.toString();
-        _searching = false;
+        if (currentRequest) _inFlightEpoch = null;
+        if (currentFeedback) _error = error.toString();
       });
     }
   }
 
-  void _addPositive(String id) {
-    if (_positives.contains(id)) return;
-    if (_positives.length >= _maxExampleCount) {
+  void _applySearchResult(SimilarRejectionSearchResult next) {
+    _result = next;
+    final nextById = <String, SimilarRejectionHit>{};
+    for (final hit in next.items) {
+      nextById[hit.observationId] = hit;
+      _knownHits[hit.observationId] = hit;
+    }
+    // A rerank may shrink automatic selection, never expand it. Manual
+    // per-box choices stay untouched unless the item itself was excluded.
+    for (final id in _thresholdSelections.toList(growable: false)) {
+      final hit = nextById[id];
+      if (hit == null ||
+          _negatives.contains(id) ||
+          hit.similarity < _threshold) {
+        _thresholdSelections.remove(id);
+        _selectedIds.remove(id);
+      }
+    }
+    _selectedIds.removeAll(_negatives);
+    final retainedIds = <String>{
+      ...nextById.keys,
+      ..._positives,
+      ..._negatives,
+    };
+    final retainedHits = <String, SimilarRejectionHit>{};
+    for (final id in retainedIds) {
+      final hit = _knownHits[id];
+      if (hit != null) retainedHits[id] = hit;
+    }
+    _knownHits
+      ..clear()
+      ..addAll(retainedHits);
+    final visible = _visibleItems;
+    if (_activeId == null ||
+        !visible.any((hit) => hit.observationId == _activeId)) {
+      _activeId = visible.firstOrNull?.observationId;
+    }
+    _error = null;
+  }
+
+  void _toggleFeedback(SimilarRejectionHit hit) {
+    final id = hit.observationId;
+    final isSeed = id == widget.initialPositiveId;
+    final selected = _selectedIds.contains(id);
+    if (selected) {
+      if (isSeed) return;
       setState(() {
-        _limitMessage = '正例最多 $_maxExampleCount 个，请先移除一个正例后再添加。';
+        _selectedIds.remove(id);
+        _thresholdSelections.remove(id);
+        _positives.remove(id);
+        if (!_negatives.contains(id)) _negatives.add(id);
+        _error = null;
       });
+      _scheduleRerank();
       return;
     }
     setState(() {
-      _limitMessage = null;
-      _negatives.remove(id);
-      _positives.add(id);
-    });
-    unawaited(_rerunSearch());
-  }
-
-  void _removePositive(String id) {
-    if (_positives.length <= 1) return;
-    setState(() {
-      _limitMessage = null;
-      _positives.remove(id);
-    });
-    unawaited(_rerunSearch());
-  }
-
-  void _addNegative(String id) {
-    if (_negatives.contains(id) || _positives.contains(id)) return;
-    if (_negatives.length >= _maxExampleCount) {
-      setState(() {
-        _limitMessage = '负例最多 $_maxExampleCount 个，请先移除一个负例后再添加。';
-      });
-      return;
-    }
-    setState(() {
-      _limitMessage = null;
-      _selectedIds.remove(id);
+      _selectedIds.add(id);
       _thresholdSelections.remove(id);
-      _negatives.add(id);
+      _negatives.remove(id);
+      if (!_positives.contains(id)) _positives.add(id);
+      _error = null;
     });
-    unawaited(_rerunSearch());
+    _scheduleRerank();
   }
 
-  void _removeNegative(String id) {
+  void _resetExamples() {
+    if (_searching || _rerankPending || !_hasManualExamples) return;
     setState(() {
-      _limitMessage = null;
-      _negatives.remove(id);
+      _positives
+        ..clear()
+        ..add(widget.initialPositiveId);
+      _negatives.clear();
+      _error = null;
     });
-    unawaited(_rerunSearch());
+    _scheduleRerank();
+  }
+
+  List<SimilarRejectionHit> get _visibleItems {
+    final seen = <String>{};
+    final items = <SimilarRejectionHit>[];
+    for (final hit in _result.items) {
+      if (seen.add(hit.observationId)) items.add(hit);
+    }
+    // The backend omits excluded examples from its ranked response. Keep them
+    // (and manually selected items missing from a response) visible so users
+    // can restore or verify their explicit choices.
+    for (final id in <String>[..._negatives, ..._positives]) {
+      if (!seen.add(id)) continue;
+      final hit = _knownHits[id];
+      if (hit != null) items.add(hit);
+    }
+    return items;
   }
 
   SimilarRejectionHit? get _activeHit =>
-      _result.items.where((hit) => hit.observationId == _activeId).firstOrNull;
+      _visibleItems.where((hit) => hit.observationId == _activeId).firstOrNull;
 
   List<SimilarRejectionHit> get _selectedHits {
     final seen = <String>{};
-    return _result.items
+    return _visibleItems
         .where(
           (hit) =>
               _selectedIds.contains(hit.observationId) &&
               seen.add(hit.observationId),
         )
         .toList(growable: false);
-  }
-
-  String _shortName(String id) {
-    final hit = _knownHits[id];
-    if (hit != null && hit.filename.isNotEmpty) {
-      final directory = _directoryLabel(hit);
-      return directory.isEmpty ? hit.filename : '${hit.filename} · $directory';
-    }
-    return id.split(RegExp(r'[\\/]')).last.split('#').first;
   }
 
   String _normalizePath(String path) {
@@ -333,7 +409,7 @@ class _SimilarRejectionSearchDialogState
   }
 
   Future<void> _confirmSubmit(ClusterBatchReviewAction action) async {
-    if (_searching || _error != null || _confirming) return;
+    if (_submitBlocked || _confirming) return;
     final hits = _selectedHits;
     if (hits.isEmpty) return;
     final markEmpty = action == ClusterBatchReviewAction.markEmpty;
@@ -445,7 +521,7 @@ class _SimilarRejectionSearchDialogState
       ),
     );
     _confirming = false;
-    if (!mounted || accepted != true || _searching || _error != null) return;
+    if (!mounted || accepted != true || _submitBlocked) return;
     Navigator.of(context).pop(
       SimilarRejectionReviewSelection(
         action: action,
@@ -466,7 +542,7 @@ class _SimilarRejectionSearchDialogState
         : _speciesSearch.resolve(speciesInput);
     final assignableSpecies =
         resolvedSpecies != null && !_isReservedSpeciesName(resolvedSpecies);
-    final submitBlocked = _searching || _error != null;
+    final submitBlocked = _submitBlocked;
     final canMarkEmpty = selectedCount > 0 && !submitBlocked;
     final canAssign = selectedCount > 0 && assignableSpecies && !submitBlocked;
     final scopeSummary = _scopeSummary();
@@ -513,8 +589,11 @@ class _SimilarRejectionSearchDialogState
         onSelected: _searching
             ? null
             : (value) {
-                setState(() => _includeNoise = value);
-                unawaited(_rerunSearch());
+                setState(() {
+                  _includeNoise = value;
+                  _error = null;
+                });
+                _scheduleRerank();
               },
       ),
       controls: Column(
@@ -549,10 +628,14 @@ class _SimilarRejectionSearchDialogState
                     child: const Text('按阈值勾选'),
                   ),
                   TextButton(
-                    onPressed: _result.items.isEmpty
+                    key: const ValueKey('similar-select-all'),
+                    onPressed: _visibleItems.isEmpty
                         ? null
                         : () => setState(() {
-                            for (final hit in _result.items) {
+                            for (final hit in _visibleItems) {
+                              if (_negatives.contains(hit.observationId)) {
+                                continue;
+                              }
                               _selectedIds.add(hit.observationId);
                               _thresholdSelections.remove(hit.observationId);
                             }
@@ -560,6 +643,7 @@ class _SimilarRejectionSearchDialogState
                     child: const Text('全选'),
                   ),
                   TextButton(
+                    key: const ValueKey('similar-clear-selection'),
                     onPressed: _selectedIds.isEmpty
                         ? null
                         : () => setState(() {
@@ -568,8 +652,9 @@ class _SimilarRejectionSearchDialogState
                           }),
                     child: const Text('清空'),
                   ),
-                  if (_searching)
+                  if (_searching || _rerankPending)
                     const SizedBox(
+                      key: ValueKey('similar-rerank-indicator'),
                       width: 16,
                       height: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
@@ -586,17 +671,37 @@ class _SimilarRejectionSearchDialogState
             ),
           ),
           const SizedBox(height: 6),
-          Row(
+          Wrap(
             key: const ValueKey('similar-example-counts'),
+            spacing: 12,
+            runSpacing: 2,
             children: [
               Text(
-                '正例 ${_positives.length}/$_maxExampleCount',
+                '检索样例 ${_positives.length} 项',
                 style: theme.textTheme.labelSmall,
               ),
-              const SizedBox(width: 12),
               Text(
-                '负例 ${_negatives.length}/$_maxExampleCount',
+                '已排除 ${_negatives.length} 项',
                 style: theme.textTheme.labelSmall,
+              ),
+              Text(
+                '单框勾选或取消会自动重排',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              TextButton(
+                key: const ValueKey('similar-reset-samples'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(0, 28),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: !_searching && !_rerankPending && _hasManualExamples
+                    ? _resetExamples
+                    : null,
+                child: const Text('重置样例'),
               ),
             ],
           ),
@@ -632,80 +737,6 @@ class _SimilarRejectionSearchDialogState
               ),
             ),
           ],
-          if (_limitMessage != null) ...[
-            const SizedBox(height: 6),
-            Material(
-              key: const ValueKey('similar-example-limit-message'),
-              color: colors.errorContainer.withValues(alpha: 0.45),
-              borderRadius: BorderRadius.circular(12),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 7,
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.warning_amber_rounded,
-                      size: 18,
-                      color: colors.error,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _limitMessage!,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.onErrorContainer,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-          const SizedBox(height: 6),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                for (final id in _positives)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: InputChip(
-                      avatar: Icon(
-                        Icons.add_circle_rounded,
-                        size: 16,
-                        color: colors.primary,
-                      ),
-                      label: Text('正例 ${_shortName(id)}'),
-                      backgroundColor: colors.primaryContainer.withValues(
-                        alpha: 0.65,
-                      ),
-                      onDeleted: _positives.length > 1 && !_searching
-                          ? () => _removePositive(id)
-                          : null,
-                    ),
-                  ),
-                for (final id in _negatives)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: InputChip(
-                      avatar: Icon(
-                        Icons.remove_circle_rounded,
-                        size: 16,
-                        color: colors.error,
-                      ),
-                      label: Text('排雷 ${_shortName(id)}'),
-                      backgroundColor: colors.errorContainer.withValues(
-                        alpha: 0.65,
-                      ),
-                      onDeleted: !_searching ? () => _removeNegative(id) : null,
-                    ),
-                  ),
-              ],
-            ),
-          ),
           if (_error != null) ...[
             const SizedBox(height: 6),
             Material(
@@ -734,9 +765,9 @@ class _SimilarRejectionSearchDialogState
                     const SizedBox(width: 8),
                     OutlinedButton.icon(
                       key: const ValueKey('similar-retry-search'),
-                      onPressed: _searching
+                      onPressed: _searching || _rerankPending
                           ? null
-                          : () => unawaited(_rerunSearch()),
+                          : _retryRerank,
                       icon: const Icon(Icons.refresh_rounded, size: 18),
                       label: const Text('重试检索'),
                     ),
@@ -827,7 +858,7 @@ class _SimilarRejectionSearchDialogState
   }
 
   Widget _buildGrid(BuildContext context, ThemeData theme) {
-    final items = _result.items;
+    final items = _visibleItems;
     if (items.isEmpty) {
       return const Center(child: Text('未找到符合条件的拒识框'));
     }
@@ -850,12 +881,31 @@ class _SimilarRejectionSearchDialogState
     SimilarRejectionHit hit,
   ) {
     final colors = theme.colorScheme;
-    final selected = _selectedIds.contains(hit.observationId);
-    final active = _activeId == hit.observationId;
+    final id = hit.observationId;
+    final selected = _selectedIds.contains(id);
+    final active = _activeId == id;
+    final isSeed = id == widget.initialPositiveId;
+    final excluded = _negatives.contains(id);
+    final positive = _positives.contains(id);
+    final canToggle = !(isSeed && selected);
+    final statusText = isSeed
+        ? '初始种子'
+        : excluded
+        ? '已排除 · 点击恢复'
+        : positive
+        ? '检索样例'
+        : '相似度 ${hit.similarity.toStringAsFixed(3)}';
+    final statusColor = isSeed || positive
+        ? colors.primary
+        : excluded
+        ? colors.error
+        : colors.onSurfaceVariant;
     return Material(
-      key: ValueKey('similar-hit-${hit.observationId}'),
-      color: hit.isPositive
+      key: ValueKey('similar-hit-$id'),
+      color: isSeed
           ? colors.primaryContainer.withValues(alpha: 0.45)
+          : excluded
+          ? colors.errorContainer.withValues(alpha: 0.22)
           : selected
           ? colors.secondaryContainer.withValues(alpha: 0.55)
           : colors.surface,
@@ -864,15 +914,17 @@ class _SimilarRejectionSearchDialogState
         side: BorderSide(
           color: active
               ? colors.primary
-              : hit.isPositive
+              : isSeed || positive
               ? colors.primary.withValues(alpha: 0.6)
+              : excluded
+              ? colors.outlineVariant
               : Colors.transparent,
           width: active ? 2 : 1,
         ),
       ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: () => setState(() => _activeId = hit.observationId),
+        onTap: () => setState(() => _activeId = id),
         child: Padding(
           padding: const EdgeInsets.all(6),
           child: Column(
@@ -928,27 +980,30 @@ class _SimilarRejectionSearchDialogState
                       left: 4,
                       top: 4,
                       child: InkWell(
-                        onTap: () => setState(() {
-                          _thresholdSelections.remove(hit.observationId);
-                          if (selected) {
-                            _selectedIds.remove(hit.observationId);
-                          } else {
-                            _selectedIds.add(hit.observationId);
-                          }
-                        }),
-                        child: CircleAvatar(
-                          radius: 12,
-                          backgroundColor: selected
-                              ? colors.primary
-                              : colors.surface.withValues(alpha: 0.85),
-                          child: Icon(
-                            selected
-                                ? Icons.check_rounded
-                                : Icons.circle_outlined,
-                            size: 15,
-                            color: selected
-                                ? colors.onPrimary
-                                : colors.onSurfaceVariant,
+                        key: ValueKey('similar-toggle-$id'),
+                        onTap: canToggle ? () => _toggleFeedback(hit) : null,
+                        child: Tooltip(
+                          message: isSeed && selected
+                              ? '初始种子保持选中'
+                              : selected
+                              ? '取消勾选并排除'
+                              : excluded
+                              ? '恢复勾选并加入检索样例'
+                              : '勾选并加入检索样例',
+                          child: CircleAvatar(
+                            radius: 12,
+                            backgroundColor: selected
+                                ? colors.primary
+                                : colors.surface.withValues(alpha: 0.85),
+                            child: Icon(
+                              selected
+                                  ? Icons.check_rounded
+                                  : Icons.circle_outlined,
+                              size: 15,
+                              color: selected
+                                  ? colors.onPrimary
+                                  : colors.onSurfaceVariant,
+                            ),
                           ),
                         ),
                       ),
@@ -990,60 +1045,24 @@ class _SimilarRejectionSearchDialogState
               if (_directoryLabel(hit).isNotEmpty)
                 Text(
                   _directoryLabel(hit),
-                  key: ValueKey('similar-hit-dir-${hit.observationId}'),
+                  key: ValueKey('similar-hit-dir-$id'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: colors.onSurfaceVariant,
                   ),
                 ),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      hit.isPositive
-                          ? '正例种子'
-                          : '相似度 ${hit.similarity.toStringAsFixed(3)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: hit.isPositive
-                            ? colors.primary
-                            : colors.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  if (!hit.isPositive) ...[
-                    IconButton(
-                      key: ValueKey('similar-add-pos-${hit.observationId}'),
-                      tooltip: '加入正例重排',
-                      icon: const Icon(Icons.add_circle_outline_rounded),
-                      iconSize: 18,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 26,
-                        minHeight: 26,
-                      ),
-                      onPressed: _searching
-                          ? null
-                          : () => _addPositive(hit.observationId),
-                    ),
-                    IconButton(
-                      key: ValueKey('similar-add-neg-${hit.observationId}'),
-                      tooltip: '设为负例排雷',
-                      icon: const Icon(Icons.remove_circle_outline_rounded),
-                      iconSize: 18,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 26,
-                        minHeight: 26,
-                      ),
-                      onPressed: _searching
-                          ? null
-                          : () => _addNegative(hit.observationId),
-                    ),
-                  ],
-                ],
+              Text(
+                statusText,
+                key: ValueKey('similar-hit-state-$id'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: statusColor,
+                  fontWeight: isSeed || positive || excluded
+                      ? FontWeight.w600
+                      : null,
+                ),
               ),
             ],
           ),
@@ -1057,84 +1076,199 @@ class _SimilarRejectionSearchDialogState
     ThemeData theme,
     SimilarRejectionHit? hit,
   ) {
-    final colors = theme.colorScheme;
     if (hit == null) {
       return const Center(child: Text('点击左侧卡片查看上下文预览'));
     }
-    return Padding(
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            hit.filename,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: FutureBuilder<Uint8List>(
-                key: ValueKey(hit.observationId),
-                future: _contexts.load(hit.observationId, widget.loadContext),
-                builder: (context, snapshot) {
-                  if (snapshot.hasData) {
-                    return Image.memory(
-                      snapshot.data!,
-                      fit: BoxFit.contain,
-                      gaplessPlayback: true,
-                    );
-                  }
-                  final failed =
-                      snapshot.hasError &&
-                      snapshot.connectionState == ConnectionState.done;
-                  return ColoredBox(
-                    color: colors.surfaceContainerHighest,
-                    child: Center(
-                      child: failed
-                          ? OutlinedButton.icon(
-                              onPressed: () => setState(
-                                () => _contexts.evict(hit.observationId),
-                              ),
-                              icon: const Icon(Icons.refresh_rounded),
-                              label: const Text('重试上下文预览'),
-                            )
-                          : const CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            children: [
-              if (_directoryLabel(hit).isNotEmpty)
-                Chip(
-                  key: const ValueKey('similar-preview-directory'),
-                  label: Text('目录 ${_directoryLabel(hit)}'),
-                ),
-              if (hit.camera.isNotEmpty) Chip(label: Text('机位 ${hit.camera}')),
-              Chip(label: Text(hit.badgeLabel)),
-              if (hit.bestKnownSpecies.isNotEmpty)
-                Chip(label: Text('候选 ${hit.bestKnownSpecies}')),
-              Chip(
-                label: Text(
-                  hit.isPositive
-                      ? '正例种子'
-                      : '中心化相似度 ${hit.similarity.toStringAsFixed(3)}',
-                ),
-              ),
-            ],
-          ),
-        ],
+    final id = hit.observationId;
+    final directory = _directoryLabel(hit);
+    final filename = hit.filename.trim().isNotEmpty
+        ? hit.filename.trim()
+        : _previewPath(hit).split(RegExp(r'[/\\]')).last;
+    void expand() => unawaited(_openPreviewFrame(context, hit));
+    return ReviewPreviewPane(
+      key: const ValueKey('similar-preview-pane'),
+      filename: filename,
+      subtitle: _previewSubtitle(hit),
+      fileDetails: _previewFileDetails(hit),
+      isVideo: _isVideoHit(hit),
+      infoKey: const ValueKey('similar-file-info'),
+      expandKey: const ValueKey('similar-expand-preview'),
+      onExpand: expand,
+      photo: _buildPreviewPhoto(theme, hit),
+      legendNote: hit.badgeLabel,
+      detailsBuilder: (context, width, height, scale) => ReviewPreviewDetail(
+        key: ValueKey('similar-preview-detail-$id'),
+        width: width,
+        height: height,
+        scale: scale,
+        thumbnail: _buildPreviewThumbnail(theme, hit),
+        title: directory.isEmpty ? '当前目标' : '目录 $directory',
+        titleKey: const ValueKey('similar-preview-directory'),
+        description: _previewDescription(hit, directory),
+        descriptionKey: ValueKey('similar-preview-description-$id'),
+        onExpand: expand,
       ),
+    );
+  }
+
+  String _previewPath(SimilarRejectionHit hit) {
+    final filePath = hit.filePath.trim();
+    return filePath.isNotEmpty ? filePath : hit.filename.trim();
+  }
+
+  bool _isVideoHit(SimilarRejectionHit hit) {
+    if (hit.frameIndex != null) return true;
+    final path = _previewPath(hit);
+    final separator = path.lastIndexOf('.');
+    if (separator < 0 || separator == path.length - 1) return false;
+    return isVideoFileType(path.substring(separator + 1));
+  }
+
+  String? _previewRoleLabel(SimilarRejectionHit hit) {
+    final id = hit.observationId;
+    if (id == widget.initialPositiveId) return '初始种子';
+    if (_negatives.contains(id)) return '已排除';
+    if (_positives.contains(id)) return '检索样例';
+    return null;
+  }
+
+  String _previewSubtitle(SimilarRejectionHit hit) {
+    final roleLabel = _previewRoleLabel(hit);
+    return [
+      if (roleLabel != null) roleLabel,
+      '中心化相似度 ${hit.similarity.toStringAsFixed(3)}',
+    ].join(' · ');
+  }
+
+  String _previewDescription(SimilarRejectionHit hit, String directory) {
+    final camera = hit.camera.trim();
+    final candidate = hit.bestKnownSpecies.trim();
+    return [
+      if (camera.isNotEmpty && !_samePreviewLocation(directory, camera))
+        '机位 $camera',
+      if (candidate.isNotEmpty) '候选 $candidate',
+    ].join(' · ');
+  }
+
+  bool _samePreviewLocation(String directory, String camera) {
+    final normalizedDirectory = _normalizePath(directory).toLowerCase();
+    final normalizedCamera = _normalizePath(camera).toLowerCase();
+    return normalizedDirectory.isNotEmpty &&
+        normalizedDirectory == normalizedCamera;
+  }
+
+  String _previewFileDetails(SimilarRejectionHit hit) {
+    final path = _previewPath(hit);
+    final camera = hit.camera.trim();
+    final directory = _directoryLabel(hit);
+    final candidate = hit.bestKnownSpecies.trim();
+    final trackId = hit.trackId.trim();
+    final sameLocation = _samePreviewLocation(directory, camera);
+    return [
+      if (path.isNotEmpty) '完整路径：$path',
+      if (camera.isNotEmpty) '机位：$camera',
+      if (directory.isNotEmpty && !sameLocation) '目录：$directory',
+      if (hit.frameIndex != null) '帧：${hit.frameIndex}',
+      '状态：${_previewRoleLabel(hit) ?? '候选目标'}',
+      '聚类：${hit.badgeLabel}',
+      if (candidate.isNotEmpty) '候选：$candidate',
+      '中心化相似度：${hit.similarity.toStringAsFixed(3)}',
+      if ((hit.rawSimilarity - hit.similarity).abs() > 0.0005)
+        '原始相似度：${hit.rawSimilarity.toStringAsFixed(3)}',
+      if (trackId.isNotEmpty) '轨迹：$trackId',
+    ].join('\n');
+  }
+
+  Widget _buildPreviewPhoto(ThemeData theme, SimilarRejectionHit hit) {
+    final colors = theme.colorScheme;
+    final id = hit.observationId;
+    return FutureBuilder<Uint8List>(
+      key: ValueKey('similar-preview-photo-$id'),
+      future: _contexts.load(id, widget.loadContext),
+      builder: (context, snapshot) {
+        if (snapshot.hasData) {
+          return Image.memory(
+            snapshot.data!,
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+          );
+        }
+        final failed =
+            snapshot.hasError &&
+            snapshot.connectionState == ConnectionState.done;
+        return ColoredBox(
+          color: colors.surfaceContainerHighest,
+          child: Center(
+            child: failed
+                ? OutlinedButton.icon(
+                    key: ValueKey('similar-preview-context-retry-$id'),
+                    onPressed: () => setState(() => _contexts.evict(id)),
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('重试上下文预览'),
+                  )
+                : const CircularProgressIndicator(strokeWidth: 2),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildPreviewThumbnail(ThemeData theme, SimilarRejectionHit hit) {
+    final colors = theme.colorScheme;
+    final id = hit.observationId;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: ColoredBox(
+        color: colors.surfaceContainerHighest,
+        child: FutureBuilder<Uint8List>(
+          key: ValueKey('similar-preview-thumbnail-$id'),
+          future: _thumbnails.load(id, widget.loadThumbnail),
+          builder: (context, snapshot) {
+            if (snapshot.hasData) {
+              return Image.memory(
+                snapshot.data!,
+                fit: BoxFit.contain,
+                gaplessPlayback: true,
+              );
+            }
+            final failed =
+                snapshot.hasError &&
+                snapshot.connectionState == ConnectionState.done;
+            if (failed) {
+              return Center(
+                child: IconButton(
+                  key: ValueKey('similar-preview-thumb-retry-$id'),
+                  tooltip: '重试缩略图',
+                  onPressed: () => setState(() => _thumbnails.evict(id)),
+                  icon: const Icon(Icons.broken_image_outlined),
+                ),
+              );
+            }
+            return const Center(
+              child: SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openPreviewFrame(
+    BuildContext context,
+    SimilarRejectionHit hit,
+  ) {
+    final id = hit.observationId;
+    return showReviewFrameDialog(
+      context,
+      title: '相似拒识框 · ${hit.filename}',
+      subtitle: _previewSubtitle(hit),
+      load: () async => widget.loadFrame == null
+          ? ReviewFrame(await _contexts.load(id, widget.loadContext))
+          : await widget.loadFrame!(id),
     );
   }
 }

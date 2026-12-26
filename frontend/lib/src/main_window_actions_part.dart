@@ -908,6 +908,7 @@ extension _MainWindowActions on _MainWindowState {
   }
 
   Future<void> _detectCurrentPreviewImage(DetectionItem item) async {
+    if (item.isCachedPreview) return;
     if (!await _ensureDetectionModelSelected()) return;
     _setState(() => _previewDetecting = true);
     try {
@@ -948,7 +949,7 @@ extension _MainWindowActions on _MainWindowState {
     List<DetectionItem> items, {
     required double confidence,
   }) async {
-    if (items.isEmpty) return;
+    if (items.isEmpty || items.any((item) => item.isCachedPreview)) return;
     if (!await _ensureDetectionModelSelected()) return;
     _setState(() => _submitting = true);
     try {
@@ -999,6 +1000,9 @@ extension _MainWindowActions on _MainWindowState {
     double? minFrameRatio,
   }) async {
     return _runValidationBusy(() async {
+      if (item.isCachedPreview) {
+        throw StateError('预览快照尚未刷新，不能修改识别结果。');
+      }
       final inputPath = _inputController.text.trim();
       if (inputPath.isEmpty) {
         throw StateError('请先在开始界面设置输入文件夹。');
@@ -1023,7 +1027,7 @@ extension _MainWindowActions on _MainWindowState {
       _previewChangeVersions.recordItemUpdate(merged);
       _setState(() {
         _cacheMarkedSpeciesTypes(speciesName, speciesType);
-        _previewMetadataCache[merged.path] = merged;
+        _putPreviewMetadataCache(merged.path, merged);
         _previewItems = _replacePreviewItems(_previewItems, [merged]);
         _updateScopedPreviewSnapshots([merged]);
         _patchPreviewCache([merged]);
@@ -1045,6 +1049,9 @@ extension _MainWindowActions on _MainWindowState {
     double? minFrameRatio,
   }) async {
     return _runValidationBusy(() async {
+      if (items.any((item) => item.isCachedPreview)) {
+        throw StateError('预览快照尚未刷新，不能修改识别结果。');
+      }
       final inputPath = _inputController.text.trim();
       if (inputPath.isEmpty) {
         throw StateError('请先在开始界面设置输入文件夹。');
@@ -1089,7 +1096,7 @@ extension _MainWindowActions on _MainWindowState {
       _setState(() {
         _cacheMarkedSpeciesTypes(speciesName, speciesType);
         for (final item in updatedItems) {
-          _previewMetadataCache[item.path] = item;
+          _putPreviewMetadataCache(item.path, item);
         }
         _previewItems = _replacePreviewItems(_previewItems, updatedItems);
         _updateScopedPreviewSnapshots(updatedItems);
@@ -1113,6 +1120,7 @@ extension _MainWindowActions on _MainWindowState {
           };
     final merged = <DetectionItem>[];
     for (final update in updates) {
+      if (update.isCachedPreview) continue;
       final index = indexes?[previewPathKey(update.path)];
       if (indexes != null && index == null) continue;
       final item = index == null
@@ -1124,7 +1132,7 @@ extension _MainWindowActions on _MainWindowState {
     if (merged.isEmpty) return;
     _setState(() {
       for (final item in merged) {
-        _previewMetadataCache[item.path] = item;
+        _putPreviewMetadataCache(item.path, item);
       }
       _previewItems = _replacePreviewItemsLocally(
         _previewItems,

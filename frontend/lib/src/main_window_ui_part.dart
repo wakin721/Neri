@@ -411,6 +411,7 @@ extension _MainWindowUi on _MainWindowState {
       _previewContentVersion++;
     });
     unawaited(_saveBrowseDirectory(_inputController.text.trim(), path));
+    _reviewQuality.schedule(_directoryScope.inputPath, _directoryScope.items);
     if (_directoryScope.items.isNotEmpty) {
       unawaited(_loadPreviewMetadata(_directoryScope.items.first));
     }
@@ -424,6 +425,7 @@ extension _MainWindowUi on _MainWindowState {
     final messenger = ScaffoldMessenger.maybeOf(context);
     _snackBarCloseTimer?.cancel();
     _previewWork.changeScope();
+    _reviewQuality.cancel();
     _previewRefreshRequestId++;
     _setState(() => _directorySwitching = true);
     messenger?.clearSnackBars();
@@ -466,7 +468,10 @@ extension _MainWindowUi on _MainWindowState {
         return;
       }
       _applyDirectorySelection(path);
-      if (_previewLoading || _previewLoadedScopePath != root) {
+      if (_previewLoading ||
+          _previewReadFailed ||
+          _currentPreviewScopeHasCachedItems ||
+          _previewLoadedScopePath != root) {
         final refresh = _refreshPreviewItems(force: true);
         if (path == null) {
           // Cached child items can render before the root scan is complete.
@@ -652,6 +657,9 @@ extension _MainWindowUi on _MainWindowState {
       items: items,
       selectedIndex: selectedIndex,
       selectedItem: selectedItem,
+      readOnlyDetail: identical(selectedItem, _readOnlyPreviewDetail?.source)
+          ? _readOnlyPreviewDetail?.detail
+          : null,
       speciesTypes: _settings?.speciesTypes ?? const <String, String>{},
       useCombinedConfidence:
           _selectedModelPath?.trim().isNotEmpty == true &&
@@ -668,6 +676,7 @@ extension _MainWindowUi on _MainWindowState {
       ),
       detecting: _previewDetecting,
       loading: _previewLoading,
+      loadFailed: _previewReadFailed,
       onDetectCurrentImage: _detectCurrentPreviewImage,
       onSelected: (index, item) {
         _setState(() => _selectedPreviewIndex = index);
@@ -682,18 +691,60 @@ extension _MainWindowUi on _MainWindowState {
   void _changeValidationGroupView(ValidationGroupView view) {
     if (_validationGroupView != view) {
       _setState(() => _validationGroupView = view);
+      unawaited(_saveValidationFilters());
+    }
+  }
+
+  Future<void> _saveValidationFilters() async {
+    try {
+      await _saveSilentSettingsPatch({
+        validationFiltersKey: encodeValidationFilters(
+          _validationGroupView,
+          _validationBoxFilters,
+        ),
+      });
+    } catch (error) {
+      if (mounted) _showSnackBar('保存校验筛选设置失败：$error');
     }
   }
 
   Widget _buildValidationPage() {
     final inputPath = _directoryScope.inputPath;
     final hasDinoFilter = _dinoValidationPaths.isNotEmpty;
-    final items = _validationItemsCache.itemsFor(
-      _directoryScope.items,
-      inputPath,
-      _dinoValidationPaths,
-      alreadyScoped: true,
-    );
+    final hasCachedPreview = _currentPreviewScopeHasCachedItems;
+    final selectedPreviewItem = _directoryScope.items.isEmpty
+        ? null
+        : _directoryScope.items[_safePreviewIndex(_directoryScope.items)];
+    final readOnlyDetail = _readOnlyPreviewDetail;
+    final DetectionItem? readOnlyPreview =
+        hasCachedPreview &&
+            selectedPreviewItem != null &&
+            selectedPreviewItem.isCachedPreview &&
+            readOnlyDetail != null &&
+            readOnlyDetail.source.isCachedPreview &&
+            identical(selectedPreviewItem, readOnlyDetail.source) &&
+            selectedPreviewItem.path.trim().isNotEmpty &&
+            readOnlyDetail.detail.path.trim().isNotEmpty &&
+            isImageFileType(readOnlyDetail.detail.fileType) &&
+            previewPathKey(selectedPreviewItem.path) ==
+                previewPathKey(readOnlyDetail.detail.path)
+        ? readOnlyDetail.detail
+        : null;
+    if (hasCachedPreview && _previewReadFailed) {
+      return WorkspaceEmptyState(
+        icon: Icons.cloud_off_rounded,
+        message: '临时快照刷新失败，当前仅可浏览预览，暂不可校验；请重试刷新。',
+        onRefresh: () => unawaited(_refreshPreviewItems(force: true)),
+      );
+    }
+    final items = hasCachedPreview
+        ? const <DetectionItem>[]
+        : _validationItemsCache.itemsFor(
+            _directoryScope.items,
+            inputPath,
+            _dinoValidationPaths,
+            alreadyScoped: true,
+          );
     final settings = _settingsOrEmpty();
     final quickMarkSpecies = _stringListSetting(
       settings,
@@ -703,18 +754,24 @@ extension _MainWindowUi on _MainWindowState {
 
     final validationScreen = SpeciesValidationScreen(
       key: _validationScreenKey,
+      reviewQuality: _reviewQuality,
       groupView: _validationGroupView,
+      boxFilters: _validationBoxFilters,
+      onBoxFiltersChanged: (filters) {
+        _validationBoxFilters = filters;
+        unawaited(_saveValidationFilters());
+      },
       onTargetsChanged: (targets) => _availableGroupTargets.value = targets,
       onShowAllGroups: () => _changeValidationGroupView((
         status: GroupValidationStatus.all,
         order: _validationGroupView.order,
         targets: const ValidationTargets(),
       )),
-      interactionBlocked: _directorySwitching,
+      interactionBlocked: _directorySwitching || hasCachedPreview,
       apiClient: widget.apiClient,
       inputPath: inputPath,
       rootInputPath: _inputController.text.trim(),
-      rootItems: _previewItems,
+      rootItems: _authoritativePreviewItems,
       exportFormatMode: normalizeExportFormatMode(
         _stringSetting(settings, 'export_format_mode', 'csv'),
       ),
@@ -722,7 +779,7 @@ extension _MainWindowUi on _MainWindowState {
       detectionConfidence: _doubleSetting(settings, 'confidence', 0.25),
       videoMode: _effectiveVideoMode(),
       items: items,
-      loading: _previewLoading,
+      loading: _previewLoading || hasCachedPreview,
       refreshVersion: _previewContentVersion,
       speciesTypes: _settings?.speciesTypes ?? const <String, String>{},
       useCombinedConfidence:
@@ -793,7 +850,19 @@ extension _MainWindowUi on _MainWindowState {
       onAutoGroupInferredBurstSizeChanged:
           _handleAutoGroupInferredBurstSizeChanged,
     );
-    if (!hasDinoFilter) return validationScreen;
+    final validationContent =
+        hasCachedPreview && readOnlyPreview != null && !_previewReadFailed
+        ? Stack(
+            fit: StackFit.expand,
+            children: [
+              validationScreen,
+              Positioned.fill(
+                child: ValidationReadOnlyPreview(item: readOnlyPreview),
+              ),
+            ],
+          )
+        : validationScreen;
+    if (!hasDinoFilter) return validationContent;
 
     final requested = _dinoValidationRequestedCount;
     final missing = (requested - items.length).clamp(0, requested).toInt();
@@ -817,7 +886,7 @@ extension _MainWindowUi on _MainWindowState {
             ),
           ),
         ),
-        Expanded(child: validationScreen),
+        Expanded(child: validationContent),
       ],
     );
   }

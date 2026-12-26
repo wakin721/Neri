@@ -48,6 +48,22 @@ bool hasPreviewReview(DetectionItem item) =>
       (box) => box.hasHumanLabel || box.falsePositive.isNotEmpty,
     );
 
+/// A geometry-only edit keeps the original observation ID and can still be
+/// pending classification. Never reset its bounds from a worker snapshot.
+bool canApplyPreviewJobResult(DetectionItem current, DetectionItem result) {
+  if (hasPreviewReview(current)) return false;
+  if (current.detectionBoxes.isEmpty) return true;
+  final saved = <String, List<double>>{
+    for (final box in current.detectionBoxes)
+      if (box.observationId?.isNotEmpty == true) box.observationId!: box.bbox,
+  };
+  for (final box in result.detectionBoxes) {
+    final previous = saved[box.observationId];
+    if (previous != null && !_deepEquals(previous, box.bbox)) return false;
+  }
+  return true;
+}
+
 /// Collect existing markers from the exact parent directories of changed files.
 /// Somewhere else in the same-named folder is a different camera.
 List<String> previewMarkedPathsForChangedFiles(
@@ -358,6 +374,7 @@ DetectionItem mergePreviewMemory(
     validated: current.validated,
     reviewStatus: current.reviewStatus,
     previewGroupingTime: current.previewGroupingTime,
+    isCachedPreview: current.isCachedPreview,
   );
 }
 
@@ -494,6 +511,11 @@ bool sameDetectionItemContent(DetectionItem left, DetectionItem right) {
         before.predictedSpecies != after.predictedSpecies ||
         before.feedbackStatus != after.feedbackStatus ||
         before.photoBoxNumber != after.photoBoxNumber ||
+        before.falsePositiveProtected != after.falsePositiveProtected ||
+        before.labelSource != after.labelSource ||
+        before.sequencePending != after.sequencePending ||
+        before.accepted != after.accepted ||
+        before.source != after.source ||
         !_deepEquals(before.bbox, after.bbox) ||
         !_deepEquals(before.falsePositive, after.falsePositive) ||
         !_deepEquals(before.rejectionCluster, after.rejectionCluster) ||

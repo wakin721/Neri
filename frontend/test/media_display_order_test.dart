@@ -192,11 +192,26 @@ void main() {
   test(
     'large snapshot async ordering preserves the same natural results',
     () async {
-      final source = [for (var i = 3000; i > 0; i--) photo('$i.jpg')];
+      final source = [
+        for (var i = 3000; i > 0; i--)
+          DetectionItem(
+            filename: '$i.jpg',
+            path: 'camera/$i.jpg',
+            fileType: 'jpg',
+            detectionBoxes: const [
+              DetectionBox(species: 'fox', bbox: [1, 2, 3, 4]),
+            ],
+            detectionData: const {'物种名称': 'fox'},
+          ),
+      ];
       final ordered = await sortMediaItemsForDisplayAsync(source);
       expect(ordered.map((x) => x.filename), [
         for (var i = 1; i <= 3000; i++) '$i.jpg',
       ]);
+      expect(identical(ordered.first, source.last), isTrue);
+      expect(identical(ordered.last, source.first), isTrue);
+      expect(ordered.first.detectionBoxes.single.species, 'fox');
+      expect(ordered.first.detectionData['物种名称'], 'fox');
       expect(source.first.filename, '3000.jpg');
     },
   );

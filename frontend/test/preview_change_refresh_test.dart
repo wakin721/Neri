@@ -45,6 +45,69 @@ void main() {
     );
   }
 
+  test('saved annotations stay compact in preview without changing detail', () {
+    final previous = item('01/photo.jpg');
+    final detail = DetectionItem(
+      filename: previous.filename,
+      path: previous.path,
+      fileType: previous.fileType,
+      detectionBoxes: previous.detectionBoxes,
+      reviewStatus: 'partial',
+      detectionData: const {
+        '检测框': [
+          {'物种': '豹猫'},
+        ],
+        'all_classes': [1],
+        'all_confidences': [0.9],
+        'names_map': {'1': '豹猫'},
+        'tracks': [1],
+        'video_reference': {'fps': 30},
+        'objects': [1],
+        'detect_results': [1],
+        'image_annotation': {'species': '豹猫'},
+        'annotation_review': {'kind': 'risk'},
+      },
+    );
+    final merged = previous.mergeValidationUpdate(detail);
+    expect(merged.detectionData.keys, unorderedEquals(['image_annotation', 'annotation_review']));
+    expect(merged.detectionBoxes, same(previous.detectionBoxes));
+    expect(merged.reviewStatus, 'partial');
+    expect(detail.detectionData['检测框'], isNotEmpty);
+    expect(mergePreviewChangeItem(previous, merged).detectionData, same(merged.detectionData));
+  });
+
+  test('preview keeps legacy raw-only boxes and sampling evidence', () {
+    final previous = item('01/clip.mov');
+    const raw = {
+      '检测框': [
+        {'物种': '豹猫', 'feedback_status': 'confirmed'},
+      ],
+    };
+    final legacy = DetectionItem(
+      filename: previous.filename,
+      path: previous.path,
+      fileType: 'mov',
+      detectionData: raw,
+    );
+    expect(previous.mergeValidationUpdate(legacy).detectionData, raw);
+    final sampled = DetectionItem(
+      filename: previous.filename,
+      path: previous.path,
+      fileType: 'mov',
+      reviewStatus: 'pending',
+      detectionData: const {
+        '检测框': [],
+        'tracks': [],
+        'all_classes': ['empty'],
+        'all_confidences': [0.1],
+      },
+    );
+    expect(previous.mergeValidationUpdate(sampled).detectionData, {
+      'all_classes': ['empty'],
+      'all_confidences': [0.1],
+    });
+  });
+
   test('marked paths stay in the exact changed camera directory', () {
     final changed = path('camera-a/photo.jpg');
     final cameraMarked = item('camera-a/same.jpg', marked: true);

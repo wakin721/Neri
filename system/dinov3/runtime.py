@@ -202,9 +202,31 @@ class DinoV3Runtime:
         return self.model
 
     def close(self):
-        self.classifier.encoder = None
-        if self.classifier.uses_partzoom:
-            self.classifier.partzoom.encoder = None
+        classifier = self.classifier
+        if classifier is not None:
+            encoder = getattr(classifier, "encoder", None)
+            if encoder is not None and callable(getattr(encoder, "close", None)):
+                encoder.close()
+            classifier.encoder = None
+            if getattr(classifier, "uses_partzoom", False):
+                partzoom = getattr(classifier, "partzoom", None)
+                if partzoom is not None:
+                    pz_encoder = getattr(partzoom, "encoder", None)
+                    if pz_encoder is not None and callable(getattr(pz_encoder, "close", None)):
+                        pz_encoder.close()
+                    partzoom.encoder = None
+                    if hasattr(partzoom, "model"):
+                        partzoom.model = None
+                    if hasattr(partzoom, "local_sample_provider"):
+                        partzoom.local_sample_provider = None
+            if hasattr(classifier, "model"):
+                classifier.model = None
+            if hasattr(classifier, "local_sample_provider"):
+                classifier.local_sample_provider = None
+        self.model = None
+        self.classifier = None
+        self.registry = None
+        self.feedback = None
 
 
 def load_manifest_checkpoint(manifest_path, payload):
@@ -313,11 +335,12 @@ def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shar
         from functools import partial
         from system.backend.dinov3_learning import local_candidate_samples, register_candidate_manifest
         register_candidate_manifest(path, payload)
-        local_sample_provider = (
-            model.local_gate.suggestions
-            if adaptation_id
-            else partial(local_candidate_samples, payload)
-        )
+        if adaptation_id and model.local_gate is not None:
+            local_sample_provider = model.local_gate.suggestions
+        elif adaptation_id:
+            local_sample_provider = lambda: model.local_suggestions
+        else:
+            local_sample_provider = partial(local_candidate_samples, payload)
     classifier = DinoV3Classifier(model, encoder=encoder, local_sample_provider=local_sample_provider)
     classifier.display_name = model_display_name(payload)
     if payload.get("encoder_backend", "pytorch") == "litert":

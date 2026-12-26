@@ -1,34 +1,66 @@
 part of 'species_validation_screen.dart';
 
+final _groupCompletionBlockedCache = Expando<bool>();
+
 extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
   List<_SpeciesBucket> _matchingBuckets(
     List<_SpeciesBucket> source,
     ValidationGroupView view,
   ) {
-    final status = view.status.validated;
     final species = view.targets.species;
     final clusters = view.targets.clusters;
-    // With burst grouping disabled, a single image may occur in separate
-    // species and cluster buckets. Intersect their groups, not whole buckets.
-    final speciesGroups = species.isNotEmpty && clusters.isNotEmpty
-        ? <_ValidationMediaGroup>{
-            for (final bucket in source)
-              if (bucket.targets.species.any(species.contains))
-                ...bucket.groups,
-          }
-        : null;
     final result = <_SpeciesBucket>[];
+    final projected = <String, _SpeciesBucket>{};
     for (final bucket in source) {
-      if (status != null && bucket.isValidated != status) continue;
-      if (clusters.isNotEmpty &&
-          !bucket.targets.clusters.any(clusters.contains)) {
+      // Match the original category before projecting groups onto selected clusters.
+      final matchesStatus = switch (view.status) {
+        GroupValidationStatus.all => true,
+        GroupValidationStatus.pending => !bucket.isValidated,
+        GroupValidationStatus.manualReview => bucket.needsManualReview,
+        GroupValidationStatus.complete => bucket.isValidated,
+      };
+      if (!matchesStatus) continue;
+      final matchesSpecies =
+          species.isEmpty || bucket.targets.species.any(species.contains);
+      if (clusters.isEmpty && matchesSpecies) {
+        result.add(bucket);
         continue;
       }
-      if (species.isEmpty || bucket.targets.species.any(species.contains)) {
-        result.add(bucket);
-      } else if (speciesGroups != null) {
-        final groups = bucket.groups.where(speciesGroups.contains).toList();
-        if (groups.isEmpty) continue;
+      if (bucket.isAnnotationReview || bucket.isFalsePositive) continue;
+      final groups = <_ValidationMediaGroup>[];
+      for (final group in bucket.groups) {
+        if (!matchesSpecies &&
+            !group.rejections.any(
+              (label) => label.targets.species.any(species.contains),
+            )) {
+          continue;
+        }
+        if (clusters.isEmpty) {
+          groups.add(group);
+          continue;
+        }
+        // Only materialize cluster rows on explicit request. Multiple matching
+        // clusters still share a single row for this burst.
+        final hits = group.rejections
+            .where((label) => label.targets.clusters.any(clusters.contains))
+            .toList();
+        if (hits.isEmpty) continue;
+        final label = _combinedRejections(hits);
+        final key = '${bucket.isValidated ? 1 : 0}::${label.key}';
+        final target = projected.putIfAbsent(
+          key,
+          () => _SpeciesBucket(
+            key: key,
+            species: label.title,
+            isValidated: bucket.isValidated,
+            targets: label.targets,
+            items: [],
+            groups: [],
+          ),
+        );
+        target.groups.add(group);
+      }
+      if (groups.isNotEmpty) {
         result.add(
           _SpeciesBucket(
             key: bucket.key,
@@ -41,6 +73,16 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
         );
       }
     }
+    for (final bucket in projected.values) {
+      bucket.groups.sort(
+        (a, b) => _globalGroupIndexForSignature(
+          a.signature,
+        ).compareTo(_globalGroupIndexForSignature(b.signature)),
+      );
+      bucket.items.addAll(bucket.groups.expand((group) => group.items));
+      result.add(bucket);
+    }
+    if (projected.isNotEmpty) result.sort(_SpeciesBucket.compare);
     return result;
   }
 
@@ -594,6 +636,8 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
             item.groupingTime.modifiedAt ?? '',
             item.fileType,
             _primarySpeciesAfterConfidenceFilter(item),
+            _hasHiddenRejection(item),
+            _anomalySignature(item),
             item.effectiveReview,
             item.sampledWithoutTarget,
             _rejectionGroupingSignature(item),
@@ -697,8 +741,8 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     _bucketCacheItemsIdentity = widget.items;
     if (changes.isEmpty) return;
     _bucketCacheItemByPath.addAll(changes);
-    // A group can appear in several rejection buckets. Keep both the shared
-    // group and each flattened item list current without sorting either.
+    // Keep both the shared group and flattened item lists current.
+    _viewSource = null;
     for (final path in changes.keys) {
       final members = _bucketCacheGroupByPath[path]?.group.items;
       if (members == null) continue;
@@ -811,6 +855,8 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     }
 
     final memberships = <String, List<_BucketLabel>>{};
+    final rejections = <String, List<_BucketLabel>>{};
+    final categoryTitles = <String, String>{};
     final validatedLabels = <String, Map<String, bool>>{};
     for (final entry in affectedGroups.entries) {
       final group = entry.value;
@@ -822,18 +868,20 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
           ? _primarySpeciesForGroup(nextGroup)
           : _bucketSpeciesForItem(nextGroup.items.first);
       // Keep a reviewer's place only while the old label still applies.
-      // An unreviewed empty video affects completion, not the species name.
+      // An unreviewed file without a target does not change the species name.
       final original = _deferredGroupSpecies[entry.key];
       if (original != null &&
           !isComplete &&
           _splitGroupSpeciesNames(species).toSet().containsAll(original) &&
-          !_usesDinoClusterGrouping(nextGroup)) {
+          !_splitGroupSpeciesNames(species).any(_isRejectedSpeciesName) &&
+          !nextGroup.items.any(_hasHiddenRejection) &&
+          !_hasAdditionalAnomalies(nextGroup)) {
         continue;
       }
-      final groupLabels = _withReviewLabels(
-        nextGroup,
-        _clusterBucketLabels(nextGroup, species),
-      ).toList();
+      final category = _categoryForGroup(nextGroup, species);
+      rejections[entry.key] = nextGroup.rejections;
+      categoryTitles[entry.key] = _categoryTitle(category);
+      final groupLabels = _withReviewLabels(nextGroup, category).toList();
       memberships[entry.key] = groupLabels;
       validatedLabels[entry.key] = {
         for (final label in groupLabels)
@@ -851,7 +899,10 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
         group.items[index] =
             replacements[group.items[index].path] ?? group.items[index];
       }
-      _groupSpeciesLabelCache.remove(entry.key);
+      if (rejections.containsKey(entry.key)) {
+        group.rejections = rejections[entry.key]!;
+        _groupSpeciesLabelCache[entry.key] = categoryTitles[entry.key]!;
+      }
     }
     final bucketMap = {for (final bucket in _bucketCache) bucket.key: bucket};
     final touched = <_SpeciesBucket>{};
@@ -981,7 +1032,7 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
       if (entry != null &&
           !_deferredGroupSpecies.containsKey(entry.signature) &&
           !_groupComplete(entry.group) &&
-          !_usesDinoClusterGrouping(entry.group)) {
+          entry.group.rejections.isEmpty) {
         _deferredGroupSpecies[entry.signature] = _splitGroupSpeciesNames(
           _groupSpeciesLabel(entry.group),
         ).toSet();
@@ -999,171 +1050,50 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     return false;
   }
 
-  bool _groupComplete(_ValidationMediaGroup group) {
-    var reviewedPhoto = false;
-    var reviewedFile = false;
-    var sampledVideo = false;
-    for (final item in group.items) {
-      if (_isSkippedUnrecognizedVideo(item)) continue;
-      if (_isItemValidated(item)) {
-        reviewedFile = true;
-        if (_isImage(item)) reviewedPhoto = true;
-      } else if (_isVideo(item) && item.sampledWithoutTarget) {
-        sampledVideo = true;
-      } else {
-        return false;
-      }
-    }
-    return sampledVideo ? reviewedPhoto : reviewedFile;
+  bool _groupItemBlocksCompletion(DetectionItem item) {
+    final cached = _groupCompletionBlockedCache[item];
+    if (cached != null) return cached;
+    final data = item.detectionData;
+    final blocked =
+        item.error != null ||
+        (data.containsKey('error') && data['error'] != null) ||
+        item.effectiveReview == ReviewState.review;
+    _groupCompletionBlockedCache[item] = blocked;
+    return blocked;
   }
 
-  /// A bucket can contain only some targets from a file or burst. Count it as
-  /// confirmed when every target represented by the bucket is human-confirmed;
-  /// unresolved targets in other species or clusters must not block it, and
-  /// unresolved targets inside the bucket must not be hidden.
+  // A burst has one species category. Count the original valid targets,
+  // independent of display filters, without changing any file's own status.
+  bool _groupComplete(_ValidationMediaGroup group) {
+    var hasTarget = false;
+    var hasActiveItem = false;
+    var allFilesReviewed = true;
+    for (final item in group.items) {
+      if (_isSkippedUnrecognizedVideo(item)) continue;
+      if (_groupItemBlocksCompletion(item)) return false;
+      hasActiveItem = true;
+      final reviewed = _isItemValidated(item);
+      if (!reviewed) allFilesReviewed = false;
+      for (final box in item.detectionBoxes) {
+        // A malformed, unresolved detection cannot be used for preview,
+        // but it is not evidence that the file was empty either.
+        if (!reviewed && !box.hasHumanLabel && !box.autoExcluded) return false;
+        if (_isCountableBox(box)) hasTarget = true;
+      }
+    }
+    // For entirely boxless groups there must still be an explicit decision.
+    return hasActiveItem && (hasTarget || allFilesReviewed);
+  }
+
   bool _groupCompleteForBucket(
     _ValidationMediaGroup group,
     _BucketLabel label,
   ) {
-    final targetSpecies = label.targets.species
-        .map((name) => name.trim())
-        .where((name) => name.isNotEmpty)
-        .toSet();
-    final targetClusters = label.targets.clusters;
-    if (targetSpecies.isEmpty && targetClusters.isEmpty) {
-      return _groupComplete(group);
-    }
-    // Auto-grouped DINO buckets combine every label from the burst into one
-    // bucket (for example "中亚兔、噪声、簇1"). Their bucket owns all visible
-    // targets, including rejected boxes whose species is still Unknown/TGEF.
-    final isCombinedDinoBucket = label.key.startsWith('hdbscan::group::');
-
-    var relevantBoxCount = 0;
-    var hasRelevantItemAnnotation = false;
-    for (final item in group.items) {
-      if (_isSkippedUnrecognizedVideo(item)) continue;
-      // Whole-image/manual validation and legacy `validated=true` snapshots
-      // may not carry per-box feedback statuses. Trust a completed item for
-      // this bucket when its resolved species matches the bucket's targets.
-      if (_isItemValidated(item)) {
-        final itemSpecies = _splitGroupSpeciesNames(
-          _primarySpeciesAfterConfidenceFilter(item),
-        );
-        if (isCombinedDinoBucket || itemSpecies.any(targetSpecies.contains)) {
-          hasRelevantItemAnnotation = true;
-          continue;
-        }
-      }
-      // Match _groupComplete: a fast-sampled video without targets is covered
-      // by the burst's reviewed photo instead of needing its own review.
-      if (item.sampledWithoutTarget) continue;
-      final visibleBoxes = _confidenceFilteredBoxes(item);
-      final relevantBoxes = isCombinedDinoBucket
-          ? visibleBoxes
-          : visibleBoxes
-                .where(
-                  (box) => _boxBelongsToBucket(
-                    item,
-                    box,
-                    targetSpecies,
-                    targetClusters,
-                    label.key,
-                  ),
-                )
-                .toList();
-      if (relevantBoxes.isNotEmpty) {
-        relevantBoxCount += relevantBoxes.length;
-        if (relevantBoxes.any((box) => !box.hasHumanLabel)) return false;
-        continue;
-      }
-      // A file without boxes still belongs to the burst bucket. It must be
-      // explicitly reviewed (for example as empty) before the bucket can be
-      // complete; otherwise a pending empty video would be hidden by photos
-      // that happen to have their own labels confirmed.
-      if (item.detectionBoxes.isEmpty) {
-        if (!item.effectiveReview.completed) return false;
-        if (isCombinedDinoBucket) continue;
-        // A whole-image confirmation has no per-box target to inspect. Keep it
-        // eligible when its resolved species matches this bucket.
-        final itemSpecies = _splitGroupSpeciesNames(
-          _primarySpeciesAfterConfidenceFilter(item),
-        );
-        if (itemSpecies.any(targetSpecies.contains)) {
-          hasRelevantItemAnnotation = true;
-        }
-        continue;
-      }
-
-      if (isCombinedDinoBucket) {
-        // All visible targets in a combined DINO bucket belong to the bucket.
-        // If filtering removed every box, the file still needs its own review.
-        if (!item.effectiveReview.completed) return false;
-        continue;
-      }
-    }
-    if (relevantBoxCount == 0 && !hasRelevantItemAnnotation) {
-      return _groupComplete(group);
-    }
-    return true;
-  }
-
-  /// Whether [box] is a concrete target represented by [label].
-  ///
-  /// Rejected DINO boxes keep `Unknown/TGEF` as their species while bucket
-  /// titles use labels such as `噪声` or cluster numbers. Comparing species
-  /// names alone would either ignore the rejected target or include every
-  /// unrelated rejected target in the same file.
-  bool _boxBelongsToBucket(
-    DetectionItem item,
-    DetectionBox box,
-    Set<String> targetSpecies,
-    Set<int> targetClusters,
-    String labelKey,
-  ) {
-    final species = box.species.trim();
-    if (!_isRejectedSpeciesName(species)) {
-      return targetSpecies.contains(species);
-    }
-    if (labelKey.startsWith('hdbscan::')) {
-      final cluster = persistedRejectionCluster(item, box);
-      if (targetClusters.isNotEmpty) {
-        return cluster != null &&
-            cluster.isClustered &&
-            targetClusters.contains(cluster.number);
-      }
-      final title = item.isSequencePending
-          ? '拒识（待聚类）'
-          : cluster == null
-          ? '拒识（未聚类）'
-          : cluster.isFailed
-          ? '拒识（聚类失败）'
-          : cluster.isClustered
-          ? '拒识（簇${cluster.number}）'
-          : '噪声';
-      return targetSpecies.contains(title);
-    }
-    if (targetClusters.isEmpty &&
-        !targetSpecies.any(_isRejectedSpeciesName) &&
-        !labelKey.endsWith('::noise') &&
-        !labelKey.endsWith('::unassigned')) {
+    // A suspect still needs its own decision in the dedicated review queue.
+    if (label.key.startsWith('fp::') || label.key.startsWith('mixed::')) {
       return false;
     }
-    final observationId = box.observationId?.trim() ?? '';
-    final cluster = observationId.isEmpty
-        ? null
-        : _rejectionClusters[observationId];
-    if (targetClusters.isNotEmpty) {
-      return cluster != null &&
-          !cluster.isNoise &&
-          targetClusters.contains(cluster.number);
-    }
-    if (targetSpecies.contains('噪声') || labelKey.endsWith('::noise')) {
-      return cluster != null && cluster.isNoise;
-    }
-    if (labelKey.endsWith('::unassigned')) return cluster == null;
-    // Keep unknown legacy rejection buckets conservative: an unconfirmed
-    // rejected target must never make the bucket look complete.
-    return targetSpecies.any(_isRejectedSpeciesName);
+    return _groupComplete(group);
   }
 
   List<_ValidationMediaGroup> _buildAutoGroups(List<DetectionItem> items) {
@@ -1335,20 +1265,18 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     return '未检测';
   }
 
+  String _categoryTitle(_BucketLabel category) =>
+      category.key.startsWith('mixed::')
+      ? '${category.title}（需人工校验）'
+      : category.title;
+
   String _groupSpeciesLabel(_ValidationMediaGroup group) {
-    final signature = _groupSignature(group);
-    return _groupSpeciesLabelCache.putIfAbsent(signature, () {
-      final raw = _primarySpeciesForGroup(group);
-      if (widget.autoGroup && _usesDinoClusterGrouping(group)) {
-        final titles = _clusterBucketLabels(
-          group,
-          raw,
-        ).map((e) => e.title).toList(growable: false);
-        if (titles.length <= 3) return titles.join('、');
-        return '${titles.take(3).join('、')} 等 ${titles.length} 项';
-      }
-      return raw;
-    });
+    return _groupSpeciesLabelCache.putIfAbsent(
+      group.signature,
+      () => _categoryTitle(
+        _categoryForGroup(group, _primarySpeciesForGroup(group)),
+      ),
+    );
   }
 
   String _topVotedSpecies(Map<String, _SpeciesVote> votes) {
@@ -1388,8 +1316,19 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     ).any((species) => !_isFallbackSpecies(species));
   }
 
-  DetectionItem _preferredGroupItem(_ValidationMediaGroup group) {
-    final key = _selectedBucketKey;
+  Iterable<DetectionBox> _groupPreviewBoxes(DetectionItem item) {
+    if (item.detectionBoxes.isEmpty ||
+        item.effectiveReview == ReviewState.empty) {
+      return const [];
+    }
+    return _confidenceFilteredBoxes(item).where(_isCountableBox);
+  }
+
+  DetectionItem _preferredGroupItem(
+    _ValidationMediaGroup group, {
+    String? bucketKey,
+  }) {
+    final key = bucketKey ?? _selectedBucketKey;
     final annotationKind =
         key != null && key.endsWith('::annotation_review::conflict')
         ? 'conflict'
@@ -1414,16 +1353,40 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
         }
       }
     }
+    // A species summary can outlive its boxes. Prefer an actual target and
+    // only inspect video frames when no photo in this burst has one.
     DetectionItem? firstImage;
-    DetectionItem? firstValid;
+    DetectionItem? firstPartialImage;
+    DetectionItem? firstBoxedImage;
     for (final item in group.items) {
-      final isImage = _isImage(item);
-      final hasValidSpecies = _hasValidSpecies(item);
-      if (isImage && hasValidSpecies) return item;
-      firstImage ??= isImage ? item : null;
-      firstValid ??= hasValidSpecies ? item : null;
+      if (!_isImage(item)) continue;
+      firstImage ??= item;
+      final boxes = _groupPreviewBoxes(item);
+      if (boxes.isEmpty) continue;
+      final review = item.effectiveReview;
+      if (!review.completed &&
+          boxes.any(
+            (box) =>
+                box.species == '需人工校验' || _isRejectedSpeciesName(box.species),
+          )) {
+        return item;
+      }
+      if (review == ReviewState.partial) firstPartialImage ??= item;
+      firstBoxedImage ??= item;
     }
-    return firstValid ?? firstImage ?? group.items.first;
+    if (firstPartialImage != null) return firstPartialImage;
+    if (firstBoxedImage != null) return firstBoxedImage;
+    for (final item in group.items) {
+      if (_isVideo(item) && _groupPreviewBoxes(item).isNotEmpty) return item;
+    }
+    if (firstImage != null) {
+      return group.items.where(_isImage).where(_hasValidSpecies).firstOrNull ??
+          firstImage;
+    }
+    return group.items.firstWhere(
+      _hasValidSpecies,
+      orElse: () => group.items.first,
+    );
   }
 
   bool _isItemValidated(DetectionItem item) {
@@ -1488,13 +1451,26 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
     return timestamp;
   }
 
-  double _thresholdForSpecies(String species) {
-    return SpeciesValidationScreenState._savedConfidenceSettings[species] ??
-        SpeciesValidationScreenState
-            ._savedConfidenceSettings[SpeciesValidationScreenState
-            ._globalSpecies] ??
-        0.25;
+  // A low-confidence rejection can disappear from the overlay, but a quick
+  // mark will still affect that box. Keep the warning on its species group.
+  bool _hasHiddenRejection(DetectionItem item) {
+    if (item.detectionBoxes.isEmpty) return false;
+    if (_isManualDetection(item) ||
+        _isItemValidated(item) ||
+        isDinoItem(item)) {
+      return false;
+    }
+    return item.detectionBoxes.any(
+      (box) =>
+          !box.hasHumanLabel &&
+          !box.autoExcluded &&
+          box.bbox.length >= 4 &&
+          _isRejectedSpeciesName(box.species) &&
+          _boxAfterConfidenceFilter(box, dino: false) == null,
+    );
   }
+
+  double _thresholdForSpecies(String species) => _confidenceFor(species);
 
   String _speciesFilterFor(DetectionItem item, {required bool dino}) {
     if (dino ||
@@ -1536,6 +1512,11 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
           registryId: box.registryId,
           predictedSpecies: box.predictedSpecies,
           feedbackStatus: box.feedbackStatus,
+          falsePositiveProtected: box.falsePositiveProtected,
+          labelSource: box.labelSource,
+          sequencePending: box.sequencePending,
+          accepted: box.accepted,
+          source: box.source,
           rejectionCluster: box.rejectionCluster,
         );
       }

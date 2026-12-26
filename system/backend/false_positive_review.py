@@ -24,7 +24,13 @@ from system.dinov3.observation_support import (
 from . import dinov3_learning as learning
 from .dino_feedback_service import _path_identity, _recompute_detection_summary
 from .false_positive import _is_manual, _load
-from .false_positive_match import _MatchContext, _is_video, find_candidates
+from .false_positive_match import (
+    _MatchContext,
+    _is_video,
+    _manual_box,
+    _manual_whole_image,
+    find_candidates,
+)
 from . import false_positive_index as index_storage
 from .false_positive_index import camera_index, media_stamps
 from . import duplicate_recommender
@@ -42,6 +48,10 @@ class Proposal:
     # The client can select proposed IDs, never submit arbitrary paths or boxes.
     entries: dict[str, tuple[Path, int, str]]
     frames: TemporaryDirectory | None
+    # Fixed-background review exposes only representatives to the client.
+    # Expansion always uses this immutable server-side snapshot.
+    linked: dict[str, tuple[str, ...]] | None = None
+    track_review: bool = False
 
 
 _proposals: dict[str, Proposal] = {}
@@ -69,7 +79,10 @@ def _fingerprint(path, raw, validated, stamp=None):
     return sha256(f"{stamp[0]}/{stamp[1]}/{validated}/{raw}".encode()).hexdigest()
 
 
-def _read_camera(directory, allowed, *, stamps=None, check=None, progress=None, project=None):
+def _read_camera(directory, allowed, *, stamps=None, check=None, progress=None, project=None,
+                 projection_cache=None,
+                 keep_revisions=False,
+                 phase="读取机位标注", start=.02, end=.08):
     records, revisions, validated = {}, {}, set()
     db = _camera_db(directory)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
@@ -86,12 +99,8 @@ def _read_camera(directory, allowed, *, stamps=None, check=None, progress=None, 
                 yield from conn.execute(sql, chunk)
 
         count = len(allowed) if allowed else conn.execute("SELECT count(*) FROM detections").fetchone()[0]
-        for i, (name, raw, flag) in enumerate(rows()):
-            if i % 32 == 0:
-                if check:
-                    check()
-                if progress:
-                    progress("读取机位标注", i, count, .02 + .06 * i / max(1, count))
+        for name, raw, flag in index_storage._with_progress(
+                rows(), count, check, progress, phase, start, end):
             if not name or Path(name).name != name:
                 continue
             path = directory / name
@@ -102,16 +111,30 @@ def _read_camera(directory, allowed, *, stamps=None, check=None, progress=None, 
                     continue
             elif not path.is_file() or path.is_symlink():
                 continue
+            if projection_cache is not None:
+                # The revision covers the entire source JSON, validation flag
+                # and media stamp. Even hot reads must verify it before reuse.
+                revision = _fingerprint(path, raw, flag, stamps[path])
+                cached = projection_cache.get(path, revision)
+                if cached is not None:
+                    records[path], manual = cached
+                    revisions[path] = revision
+                    if flag or manual:
+                        validated.add(path)
+                    continue
             data = json.loads(raw)
             if not isinstance(data, dict) or not data.get("检测框"):
                 continue
-            if project is None:
-                records[path] = data
+            if projection_cache is not None:
+                revisions[path] = revision
+            elif project is None or keep_revisions:
                 revisions[path] = _fingerprint(path, raw, flag, stamps[path] if stamps is not None else None)
-            else:
-                records[path] = project(path, data)
-            if flag or _is_manual(data):
+            records[path] = data if project is None else project(path, data)
+            manual = bool(flag or _is_manual(data))
+            if manual:
                 validated.add(path)
+            if projection_cache is not None:
+                projection_cache.put(path, revision, records[path], manual)
     return records, revisions, validated
 
 
@@ -153,13 +176,13 @@ def _changed_file_names(directory, changed_paths):
     return names
 
 
-def _capture_source_rows(index, directory, db, check, stamps=None):
+def _capture_source_rows(index, directory, db, check, stamps=None, report=None):
     if stamps is None:
         stamps = media_stamps(directory, check)
     for _ in range(4):
         check()
         before = index_storage._database_stamp(db)
-        rows = index_storage.read_db_rows(db)
+        rows = index_storage.read_db_rows(db, check=check, report=report)
         after = index_storage._database_stamp(db)
         if before != after:
             continue
@@ -182,12 +205,10 @@ def _verify_source(index, directory, db, signature, check):
 
 def _full_index_rebuild(index, directory, rows, signature, check, report, prepare, verify):
     current_names = {name for name in rows if directory / name in index.stamps}
-    if report:
-        report("读取机位标注", 0, len(current_names), .02)
     check()
-    records, validated = index_storage.project_database_rows(directory, rows, current_names)
-    if report:
-        report("读取机位标注", len(current_names), len(current_names), .08)
+    records, validated = index_storage.project_database_rows(
+        directory, rows, current_names, check=check, report=report,
+    )
     check()
     manifest = {}
     for name in current_names:
@@ -208,7 +229,8 @@ def _full_index_rebuild(index, directory, rows, signature, check, report, prepar
 
 
 def _sync_camera_index(index, directory, db, *, check, report=None, changed_names=None,
-                       prepare=None, attempts=4, rows=None, stamps=None, db_stamp=None):
+                       prepare=None, attempts=4, rows=None, stamps=None, db_stamp=None,
+                       inventory=None):
     changed_names = set(changed_names or ())
     report_fn = report or (lambda *_: None)
     using_snapshot = rows is not None and stamps is not None and db_stamp is not None
@@ -230,13 +252,13 @@ def _sync_camera_index(index, directory, db, *, check, report=None, changed_name
                 if index_storage.database_stamp(db) != db_stamp:
                     raise index_storage.IndexConflict("机位标注已变化，预读快照已过期")
         else:
-            index.stamps = media_stamps(directory, check)
+            index.stamps = media_stamps(directory, check, report=report, inventory=inventory)
             signature = index.signature(db)
             ready = index.load(signature)
             if ready and not changed_names:
                 return signature, False
             source_rows, snapshot_signature = _capture_source_rows(
-                index, directory, db, check, index.stamps,
+                index, directory, db, check, index.stamps, report=report,
             )
             if snapshot_signature != signature:
                 signature = snapshot_signature
@@ -282,7 +304,9 @@ def _sync_camera_index(index, directory, db, *, check, report=None, changed_name
                 continue
 
         dirty_paths = {directory / name for name in dirty_names}
-        records, validated = index_storage.project_database_rows(directory, source_rows, dirty_names)
+        records, validated = index_storage.project_database_rows(
+            directory, source_rows, dirty_names, check=check, report=report,
+        )
         max_x = max_y = 1.0
         entries = {}
         for name in current_names:
@@ -326,11 +350,12 @@ def _sync_camera_index(index, directory, db, *, check, report=None, changed_name
     raise last_conflict or index_storage.IndexConflict("Camera index could not be synchronized")
 
 
-def _indexed_camera(index, directory, seed_path, request, check, report):
+def _indexed_camera(index, directory, seed_path, request, check, report, inventory=None):
     db = _camera_db(directory)
-    report("检查机位文件", 0, 0, .01)
     for _ in range(3):
-        signature, changed = _sync_camera_index(index, directory, db, check=check, report=report)
+        signature, changed = _sync_camera_index(
+            index, directory, db, check=check, report=report, inventory=inventory,
+        )
         index.conn.execute("BEGIN")
         try:
             row = index.conn.execute(
@@ -349,15 +374,14 @@ def _indexed_camera(index, directory, seed_path, request, check, report):
             context = _MatchContext(records)
             index.configure(context)
             seed_geom = context.geometry(context.ref(seed_path, records[seed_path], seed[1]))
-            hits = index.overlapping(seed_geom)
+            hits = index.camera_candidates(seed_geom, check)
             index.conn.commit()
         except Exception:
             index.conn.rollback()
             raise
-        if not changed:
-            report("查询空间索引", 0, len(hits), .10)
         records, revisions, validated = _read_camera(
-            directory, set(hits) | {seed_path}, stamps=index.stamps, check=check,
+            directory, set(hits) | {seed_path}, stamps=index.stamps, check=check, progress=report,
+            phase="读取候选文件", start=.40 if changed else .10, end=.45,
         )
         context = _MatchContext(records)
         index.configure(context)
@@ -443,17 +467,358 @@ def _companion_boxes(record, index):
     return others
 
 
-def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
+def _observation_identifier(path, index, box, record, *, seed, seed_id):
+    if (path, index) == seed:
+        return seed_id
+    identifiers = _box_observation_ids(box)
+    if identifiers:
+        return identifiers[0]
+    coordinates = _box_bbox(box)
+    make_identifier = (
+        make_dinov3_observation_id
+        if is_dinov3_box_mapping(box, record)
+        else make_local_box_id
+    )
+    return make_identifier(path, index, coordinates)
+
+
+def _track_only_box(records, members):
+    for path, index in members:
+        others = _companion_boxes(records[path], index)
+        if not any(not other["auto_excluded"] for other in others):
+            return True
+    return False
+
+
+def _matched_track_items(matches, seed, records, validated, photos_only):
+    from .fixed_background import group_key
+
+    items = []
+    for match in matches:
+        path = Path(match["path"])
+        index = int(match["index"])
+        record = records.get(path)
+        if not isinstance(record, dict):
+            continue
+        boxes = record.get("检测框")
+        if not isinstance(boxes, list) or not 0 <= index < len(boxes):
+            continue
+        box = boxes[index]
+        if not isinstance(box, dict):
+            continue
+        is_seed = (path, index) == seed
+        if not is_seed and photos_only and photos_only() and _is_video(path, record):
+            continue
+        if not is_seed and (
+            path in validated
+            or box.get("false_positive_protected")
+            or box.get("feedback_status") in {"confirmed", "image_label"}
+        ):
+            continue
+        if len(_box_bbox(box)) != 4 or box.get("物种") == "空":
+            continue
+        key = group_key(path, index, box, record=record)
+        if not isinstance(key, tuple) or not key:
+            continue
+        items.append(
+            {
+                "path": path,
+                "index": index,
+                "match": match,
+                "key": key,
+                "seed": is_seed,
+            }
+        )
+    return items
+
+
+def _wanted_track_keys(matched_items):
+    return {
+        item["key"]
+        for item in matched_items
+        if item["key"][0] != "single"
+    }
+
+
+def _indexed_track_names(index, matched_items, wanted_keys):
+    if index is None or not getattr(index, "fixed_ready", False):
+        raise index_storage.IndexConflict("Fixed track index is not ready")
+    encode = getattr(index_storage, "_fixed_group_text", None)
+    if encode is None:
+        raise index_storage.IndexConflict("Fixed track index encoder is unavailable")
+    text_by_key = {key: encode(key) for key in wanted_keys}
+
+    matched_names = sorted(
+        {
+            item["path"].name
+            for item in matched_items
+            if item["key"] in wanted_keys
+        }
+    )
+    known_rows = {}
+    for start in range(0, len(matched_names), 400):
+        chunk = matched_names[start:start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        for name, index_value, text, single in index.conn.execute(
+            "SELECT name,idx,group_key,single FROM fixed_boxes "
+            f"WHERE name IN ({placeholders})",
+            chunk,
+        ):
+            known_rows[(str(name), int(index_value))] = (str(text), int(single))
+    for item in matched_items:
+        key = item["key"]
+        if key not in wanted_keys:
+            continue
+        actual = known_rows.get((item["path"].name, int(item["index"])))
+        if actual is None or actual[0] != text_by_key[key] or actual[1]:
+            raise index_storage.IndexConflict("Fixed track index is stale")
+
+    encoded = sorted(set(text_by_key.values()))
+    found = defaultdict(set)
+    for start in range(0, len(encoded), 400):
+        chunk = encoded[start:start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        for text, name in index.conn.execute(
+            "SELECT DISTINCT group_key,name FROM fixed_boxes "
+            f"WHERE group_key IN ({placeholders})",
+            chunk,
+        ):
+            found[str(text)].add(str(name))
+    expected = {}
+    for key, text in text_by_key.items():
+        names = found.get(text)
+        if not names:
+            raise index_storage.IndexConflict("Fixed track index has no members")
+        expected[key] = frozenset(names)
+    return expected
+
+
+def _overlay_indexed_track_records(
+    directory,
+    index,
+    records,
+    revisions,
+    validated,
+    expected_names,
+    check,
+    report,
+):
+    from .fixed_background import _track_id, group_key
+
+    known_names = {path.name for path in records}
+    expected_all = set().union(*expected_names.values())
+    needed = {name for name in expected_all if name not in known_names}
+    merged_records = dict(records)
+    merged_revisions = dict(revisions)
+    merged_validated = set(validated)
+    if needed:
+        stamps = getattr(index, "stamps", None)
+        if not isinstance(stamps, dict) or not stamps:
+            raise index_storage.IndexConflict("Fixed track index stamps are unavailable")
+        extra_records, extra_revisions, extra_validated = _read_camera(
+            directory,
+            {directory / name for name in needed},
+            stamps=stamps,
+            check=check,
+            progress=report,
+            keep_revisions=True,
+            phase="补读轨迹文件",
+            start=.90,
+            end=.94,
+        )
+        if {path.name for path in extra_records} != needed:
+            raise index_storage.IndexConflict("Track member files are incomplete")
+        for path, revision in extra_revisions.items():
+            existing = merged_revisions.get(path)
+            if existing is not None and existing != revision:
+                raise index_storage.IndexConflict("Track member revision changed")
+        merged_records.update(extra_records)
+        merged_revisions.update(extra_revisions)
+        merged_validated.update(extra_validated)
+
+    observed = defaultdict(set)
+    track_members = defaultdict(list)
+    # Both reliable photo and video keys end in the track id. Reject
+    # unrelated tracks cheaply, but never join on a local id alone.
+    wanted_ids = {key[-1] for key in expected_names}
+    for path, record in merged_records.items():
+        if check:
+            check()
+        boxes = record.get("检测框") if isinstance(record, dict) else None
+        if not isinstance(boxes, list):
+            continue
+        for index_value, box in enumerate(boxes):
+            if not isinstance(box, dict) or _track_id(box) not in wanted_ids:
+                continue
+            key = group_key(path, index_value, box, record=record)
+            if key in expected_names:
+                observed[key].add(path.name)
+                track_members[path].append((index_value, key))
+    for key, expected in expected_names.items():
+        if frozenset(observed.get(key, ())) != expected:
+            raise index_storage.IndexConflict(
+                "Fixed track index group membership does not match camera records"
+            )
+    return merged_records, merged_revisions, merged_validated, track_members
+
+
+def _new_track_box_allowed(path, box, record, photos_only):
+    from . import scoped_review as policy
+
+    if not isinstance(box, dict):
+        return False
+    if photos_only and photos_only() and _is_video(path, record):
+        return False
+    if _manual_box(box) or not policy._is_complete_eligible(box):
+        return False
+    species = policy._box_species(box).strip().casefold()
+    return bool(species) and species not in {"空", "empty", "无"}
+
+
+def _build_track_units(matched_items, seed, records, validated, photos_only, *,
+                       check=None, track_members=None):
+    from .annotation_review import review_issue, review_snapshot
+    from .fixed_background import group_key
+    from . import scoped_review as policy
+
+    wanted = _wanted_track_keys(matched_items)
+    if not wanted:
+        return None
+    matched_refs = {(item["path"], item["index"]) for item in matched_items}
+    history = review_snapshot()
+    record_safe = {}
+
+    def record_allows_new_members(path, record):
+        if path not in record_safe:
+            if not isinstance(record, dict):
+                record_safe[path] = False
+            else:
+                status = str(record.get("feedback_status") or "").strip().casefold()
+                source = str(record.get("label_source") or "").strip().casefold()
+                record_safe[path] = (
+                    isinstance(record.get("检测框"), list)
+                    and path not in validated
+                    and not record.get("annotation_review")
+                    and not record.get("sequence_pending")
+                    and not record.get("error")
+                    and record.get("false_positive_protected") is not True
+                    and record.get("learning_excluded") is not True
+                    and status not in {"confirmed", "image_label"}
+                    and source not in {"image_annotation", "manual", "human"}
+                    and not _manual_whole_image(record)
+                    and review_issue(path, record, False, history=history) is None
+                )
+        return record_safe[path]
+
+    members_by_key = defaultdict(list)
+    # The indexed path has already verified every member against the
+    # original records. Reuse those keys only within this same snapshot.
+    paths = records if track_members is None else track_members
+    for path in paths:
+        record = records[path]
+        if check:
+            check()
+        boxes = record.get("检测框") if isinstance(record, dict) else None
+        if not isinstance(boxes, list):
+            continue
+        keyed = track_members[path] if track_members is not None else (
+            (i, group_key(path, i, box, record=record))
+            for i, box in enumerate(boxes) if isinstance(box, dict)
+        )
+        for index, key in keyed:
+            if key not in wanted:
+                continue
+            box = boxes[index]
+            ref = (path, index)
+            if ref in matched_refs:
+                if not (ref == seed) and photos_only and photos_only() and _is_video(path, record):
+                    continue
+                members_by_key[key].append(ref)
+                continue
+            if not record_allows_new_members(path, record):
+                continue
+            if not _new_track_box_allowed(path, box, record, photos_only):
+                continue
+            members_by_key[key].append(ref)
+
+    for key, members in list(members_by_key.items()):
+        members_by_key[key] = sorted(
+            set(members),
+            key=lambda item: (str(item[0]).casefold(), str(item[0]), item[1]),
+        )
+
+    eligible_items = []
+    for item in matched_items:
+        path = item["path"]
+        ref = (path, item["index"])
+        if not item["seed"] and photos_only and photos_only() and _is_video(path, records[path]):
+            continue
+        key = item["key"]
+        if key[0] != "single" and ref not in members_by_key.get(key, ()):
+            continue
+        eligible_items.append(item)
+
+    items_by_key = defaultdict(list)
+    for item in eligible_items:
+        if item["key"][0] != "single":
+            items_by_key[item["key"]].append(item)
+    active_keys = {
+        key
+        for key, members in members_by_key.items()
+        if len(members) > 1 and items_by_key.get(key)
+    }
+    if not active_keys:
+        return None
+
+    representatives = {
+        key: next((item for item in items_by_key[key] if item["seed"]), items_by_key[key][0])
+        for key in active_keys
+    }
+    units = []
+    emitted = set()
+    for item in eligible_items:
+        key = item["key"]
+        if key in active_keys:
+            if key in emitted or representatives[key] is not item:
+                continue
+            emitted.add(key)
+            members = members_by_key[key]
+        else:
+            members = [(item["path"], item["index"])]
+        box = records[item["path"]]["检测框"][item["index"]]
+        track_id = policy.box_track_id(box) or None
+        units.append(
+            (
+                item["path"],
+                item["index"],
+                item["match"],
+                item["seed"],
+                track_id,
+                tuple(members),
+            )
+        )
+    return units
+
+
+def preview_review(request, *, progress=None, cancelled=None, photos_only=None, inventory=None):
     def check():
         if cancelled and cancelled():
             from .false_positive_jobs import SearchCancelled
             raise SearchCancelled()
 
-    def report(*args):
+    last_fraction = 0.
+
+    def report(phase, done, total, fraction, *extra):
+        nonlocal last_fraction
         if progress:
-            progress(*args)
+            # Index changes may trigger a retry or a fallback to a direct scan.
+            last_fraction = max(last_fraction, fraction)
+            progress(phase, done, total, last_fraction, *extra)
 
     check()
+    if request.scope == "fixed":
+        from .fixed_review import preview_fixed
+        return preview_fixed(request, check, report, photos_only, inventory)
     seed_path = Path(request.file_path).expanduser().resolve()
     directory = seed_path.parent
     root = Path(request.input_path).expanduser().resolve()
@@ -465,16 +830,26 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
         raise ValueError("连拍组需包含当前照片且属于同一机位")
     obs = request.observation_id
     settings = _load(directory)["settings"]
+    track_requested = bool(getattr(request, "track_review", False))
+    track_matches = []
+    track_scope_ready = False
+    track_scope_fallback = False
+    track_members = None
     with (nullcontext(None) if burst else camera_index(directory)) as index:
         indexed = None
         if index is not None:
             try:
-                indexed = _indexed_camera(index, directory, seed_path, request, check, report)
+                indexed = _indexed_camera(index, directory, seed_path, request, check, report, inventory)
             except (sqlite3.Error, index_storage.IndexConflict):
                 index.conn.rollback()
                 log.warning("Index unavailable; retrying direct camera scan", exc_info=True)
         if indexed is None:
-            records, revisions, validated = _read_camera(directory, allowed, check=check, progress=report)
+            stamps = None
+            if not burst and (progress or inventory):
+                stamps = media_stamps(directory, check, report=report, inventory=inventory)
+            records, revisions, validated = _read_camera(
+                directory, allowed, stamps=stamps, check=check, progress=report,
+            )
             context = hits = None
         else:
             records, revisions, validated, context, hits = indexed
@@ -483,49 +858,158 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
         matches = find_candidates(records, seed, burst=burst, settings=settings, validated=validated,
                                   context=context, candidates=hits, progress=report, check=check,
                                   photos_only=photos_only)
+        if track_requested:
+            track_matches = _matched_track_items(matches, seed, records, validated, photos_only)
+            wanted_keys = _wanted_track_keys(track_matches)
+            if wanted_keys:
+                if index is not None and indexed is not None:
+                    try:
+                        expected_names = _indexed_track_names(index, track_matches, wanted_keys)
+                        records, revisions, validated, track_members = _overlay_indexed_track_records(
+                            directory,
+                            index,
+                            records,
+                            revisions,
+                            validated,
+                            expected_names,
+                            check,
+                            report,
+                        )
+                        track_scope_ready = True
+                    except (
+                        sqlite3.Error,
+                        index_storage.IndexConflict,
+                        KeyError,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                    ):
+                        log.debug(
+                            "Track index expansion failed; falling back to full camera read",
+                            exc_info=True,
+                        )
+                        track_scope_fallback = True
+                else:
+                    track_scope_ready = True
     check()
+    if track_requested and track_scope_fallback:
+        full_records, full_revisions, full_validated = _read_camera(
+            directory,
+            set(),
+            check=check,
+            progress=report,
+            keep_revisions=True,
+            phase="扩展可靠轨迹",
+            start=.90,
+            end=.94,
+        )
+        if any(full_revisions.get(path) != revision for path, revision in revisions.items()):
+            raise ValueError("候选文件或标注已改变，请重新查找")
+        records, revisions, validated = full_records, full_revisions, full_validated
+        track_scope_ready = True
+    track_units = None
+    if track_requested and track_scope_ready and _wanted_track_keys(track_matches):
+        track_units = _build_track_units(
+            track_matches,
+            seed,
+            records,
+            validated,
+            photos_only=photos_only,
+            check=check,
+                track_members=track_members,
+        )
+    track_active = track_units is not None
+    units = (
+        track_units
+        if track_active
+        else [
+            (
+                Path(match["path"]),
+                int(match["index"]),
+                match,
+                (Path(match["path"]), int(match["index"])) == seed,
+                None,
+                None,
+            )
+            for match in matches
+        ]
+    )
     candidates, entries = [], {}
+    linked = {} if track_active else None
     frames = None
     with closing(learning._connect()) as recommendation_connection:
         recommendation_booster = duplicate_recommender.load_model(
             recommendation_connection
         )
-        for position, match in enumerate(matches):
+        for position, unit in enumerate(units):
             check()
-            report("准备复核预览", position, len(matches), .95 + .05 * position / len(matches))
-            path, index = Path(match["path"]), match["index"]
-            b = records[path]["检测框"][index]
-            is_seed = (path, index) == seed
-            if not is_seed and photos_only and photos_only() and _is_video(path, records[path]):
+            report("准备复核预览", position, len(units), .95 + .05 * position / len(units))
+            path, index, match, is_seed, track_id, members = unit
+            record = records[path]
+            box = record["检测框"][index]
+            if not is_seed and photos_only and photos_only() and _is_video(path, record):
                 continue
-            if (not is_seed and (path in validated or b.get("false_positive_protected")
-                                or b.get("feedback_status") in {"confirmed", "image_label"})):
+            if (
+                not is_seed
+                and (
+                    path in validated
+                    or box.get("false_positive_protected")
+                    or box.get("feedback_status") in {"confirmed", "image_label"}
+                )
+            ):
                 continue
-            coords = _box_bbox(b)
-            if len(coords) != 4 or b.get("物种") == "空":
+            coords = _box_bbox(box)
+            if len(coords) != 4 or box.get("物种") == "空":
                 continue
-            ids = _box_observation_ids(b)
-            if is_seed:
-                identifier = obs
-            elif ids:
-                identifier = ids[0]
-            elif is_dinov3_box_mapping(b, records[path]):
-                identifier = make_dinov3_observation_id(path, index, coords)
-            else:
-                identifier = make_local_box_id(path, index, coords)
-            if identifier in entries:
-                raise ValueError("存在重复检测框标识，请重新识别后再复核")
             preview_path = None
-            if b.get("frame_index") is not None:
+            if box.get("frame_index") is not None:
                 if frames is None:
                     frames = TemporaryDirectory(prefix="neri-review-", ignore_cleanup_errors=True)
-                preview_path = _video_preview(path, int(b["frame_index"]), frames, len(candidates))
+                preview_path = _video_preview(
+                    path, int(box["frame_index"]), frames, len(candidates)
+                )
                 if preview_path is None:
                     if is_seed:
                         raise ValueError("无法读取待复核的视频帧")
                     continue
-            entries[identifier] = path, index, revisions[path]
-            others = _companion_boxes(records[path], index)
+            if track_active:
+                member_ids = []
+                member_refs = []
+                for member_path, member_index in members:
+                    check()
+                    member_box = records[member_path]["检测框"][member_index]
+                    member_identifier = _observation_identifier(
+                        member_path,
+                        member_index,
+                        member_box,
+                        records[member_path],
+                        seed=seed,
+                        seed_id=obs,
+                    )
+                    if member_identifier in entries:
+                        raise ValueError("存在重复检测框标识，请重新识别后再复核")
+                    entries[member_identifier] = (
+                        member_path,
+                        member_index,
+                        revisions[member_path],
+                    )
+                    member_ids.append(member_identifier)
+                    member_refs.append((member_path, member_index))
+                identifier = member_ids[member_refs.index((path, index))]
+                linked[identifier] = tuple(member_ids)
+            else:
+                identifier = _observation_identifier(
+                    path,
+                    index,
+                    box,
+                    record,
+                    seed=seed,
+                    seed_id=obs,
+                )
+                if identifier in entries:
+                    raise ValueError("存在重复检测框标识，请重新识别后再复核")
+                entries[identifier] = path, index, revisions[path]
+            others = _companion_boxes(record, index)
             recommendation = duplicate_recommender.recommend_keep(
                 coords,
                 others,
@@ -533,23 +1017,152 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
                 connection=recommendation_connection,
                 booster=recommendation_booster,
             )
-            candidates.append(dict(path=str(path), observation_id=identifier, bbox=coords,
-                                   other_boxes=others, only_box=not any(not b["auto_excluded"] for b in others),
-                                   preview_path=preview_path,
-                                   frame_index=b.get("frame_index"), species=b.get("物种") or b.get("species") or "未知",
-                                   score=float(match["score"]), reason=match["reason"], seed=is_seed,
-                                   **({
-                                       "recommended_keep": recommendation["keep"],
-                                       "recommendation_model": recommendation["model"],
-                                       "recommendation_confidence": recommendation["confidence"],
-                                   } if recommendation is not None else {})))
+            only_box = (
+                _track_only_box(records, member_refs)
+                if track_active
+                else not any(not other["auto_excluded"] for other in others)
+            )
+            candidate = dict(
+                path=str(path),
+                observation_id=identifier,
+                bbox=coords,
+                other_boxes=others,
+                only_box=only_box,
+                preview_path=preview_path,
+                frame_index=box.get("frame_index"),
+                species=box.get("物种") or box.get("species") or "未知",
+                score=float(match["score"]),
+                reason=match["reason"],
+                seed=is_seed,
+                **({
+                    "recommended_keep": recommendation["keep"],
+                    "recommendation_model": recommendation["model"],
+                    "recommendation_confidence": recommendation["confidence"],
+                } if recommendation is not None else {}),
+            )
+            if track_active:
+                candidate.update(
+                    track_id=track_id,
+                    linked_count=len(member_ids),
+                    linked_file_count=len({member_path for member_path, _ in member_refs}),
+                    linked_paths=sorted({str(member_path) for member_path, _ in member_refs}),
+                )
+            candidates.append(candidate)
     check()
     if photos_only and photos_only():
         # A request can arrive while video thumbnails are being generated.
-        candidates = [c for c in candidates if c["seed"] or not _is_video(Path(c["path"]), records[Path(c["path"])])]
-        entries = {c["observation_id"]: entries[c["observation_id"]] for c in candidates}
+        if track_active:
+            kept_candidates = []
+            filtered_linked = {}
+            filtered_entries = {}
+            for candidate in candidates:
+                candidate_path = Path(candidate["path"])
+                if not candidate["seed"] and _is_video(candidate_path, records[candidate_path]):
+                    continue
+                identifier = candidate["observation_id"]
+                member_ids = []
+                member_refs = []
+                for member_id in linked[identifier]:
+                    member_path, member_index, _ = entries[member_id]
+                    if member_id != obs and _is_video(member_path, records[member_path]):
+                        continue
+                    member_ids.append(member_id)
+                    member_refs.append((member_path, member_index))
+                if not member_ids:
+                    continue
+                if len(member_ids) != len(linked[identifier]):
+                    candidate = dict(candidate)
+                    candidate.update(
+                        linked_count=len(member_ids),
+                        linked_file_count=len({member_path for member_path, _ in member_refs}),
+                        linked_paths=sorted(
+                            {str(member_path) for member_path, _ in member_refs}
+                        ),
+                        only_box=_track_only_box(records, member_refs),
+                    )
+                filtered_linked[identifier] = tuple(member_ids)
+                for member_id in member_ids:
+                    filtered_entries[member_id] = entries[member_id]
+                kept_candidates.append(candidate)
+            candidates = kept_candidates
+            linked = filtered_linked
+            entries = filtered_entries
+        else:
+            candidates = [
+                candidate
+                for candidate in candidates
+                if candidate["seed"]
+                or not _is_video(
+                    Path(candidate["path"]), records[Path(candidate["path"])]
+                )
+            ]
+            entries = {
+                candidate["observation_id"]: entries[candidate["observation_id"]]
+                for candidate in candidates
+            }
+    if track_active and not any(len(members) > 1 for members in linked.values()):
+        track_active = False
+        entries = {
+            candidate["observation_id"]: entries[candidate["observation_id"]]
+            for candidate in candidates
+        }
+        linked = None
+        for candidate in candidates:
+            for key in ("track_id", "linked_count", "linked_file_count", "linked_paths"):
+                candidate.pop(key, None)
     if not candidates:
         raise ValueError("没有可复核的检测框")
+    burst_id = sha256("\0".join(sorted(path.name for path in allowed)).encode()).hexdigest() if burst else None
+    proposal = Proposal(
+        time.monotonic(),
+        directory,
+        root,
+        _learning_model(getattr(request, "classification_model_path", None)),
+        burst_id,
+        entries,
+        frames,
+        linked=linked if track_active else None,
+        track_review=track_active,
+    )
+    response = _register_proposal(proposal, candidates, records)
+    if track_active:
+        response["track_review"] = True
+    return response
+
+
+def _linked_view(identifier, entries, records):
+    """Return metadata only. Review images remain lazy and use the image cache."""
+    path, index, _ = entries[identifier]
+    record = records[path]
+    box = record["检测框"][index]
+    candidates = box.get("候选项") or box.get("candidates") or []
+    primary = next((c for c in candidates if isinstance(c, dict)), {})
+    view = dict(
+        observation_id=identifier, path=str(path), bbox=_box_bbox(box),
+        frame_index=box.get("frame_index"), species=box.get("物种") or box.get("species"),
+        width=record.get("width"), height=record.get("height"),
+    )
+    for name, aliases in (
+        ("raw_det_conf", ("raw_det_conf", "置信度", "confidence")),
+        ("review_sharpness", ("review_sharpness", "sharpness", "清晰度")),
+        ("review_track_cosine", ("review_track_cosine",)),
+    ):
+        for key in aliases:
+            value = primary.get(key, box.get(key))
+            if isinstance(value, (float, int)) and math.isfinite(value):
+                view[name] = value
+                break
+    return view
+
+
+def _register_proposal(proposal, candidates, records=None):
+    if proposal.linked and records is not None:
+        for candidate in candidates:
+            members = proposal.linked[candidate["observation_id"]]
+            if len(members) > 1:
+                candidate["linked_views"] = [
+                    _linked_view(mid, proposal.entries, records) for mid in members
+                ]
     review_id = uuid4().hex
     with _lock:
         for key, old in list(_proposals.items()):
@@ -557,10 +1170,7 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None):
                 _proposals.pop(key)
         while len(_proposals) >= 32:
             _proposals.pop(next(iter(_proposals)))
-        burst_id = sha256("\0".join(sorted(path.name for path in allowed)).encode()).hexdigest() if burst else None
-        _proposals[review_id] = Proposal(time.monotonic(), directory, root,
-                                         _learning_model(getattr(request, "classification_model_path", None)),
-                                         burst_id, entries, frames)
+        _proposals[review_id] = proposal
     return {"review_id": review_id, "candidates": candidates}
 
 
@@ -612,8 +1222,24 @@ def apply_review(request):
     if not proposal or time.monotonic() - proposal.created > 1800:
         raise ValueError("复核已过期，请重新查找相似框")
     selected = set(request.observation_ids)
-    if not selected or not selected.issubset(proposal.entries):
+    keep_size = getattr(request, "keep_size", None)
+    allowed = proposal.linked if proposal.linked is not None else proposal.entries
+    if not selected or not selected.issubset(allowed):
         raise ValueError("请选择本次复核的候选框")
+    if proposal.linked is not None:
+        if keep_size is not None:
+            mode = "轨迹" if proposal.track_review else "固定背景"
+            raise ValueError(f"{mode}复核不支持按大小自动选择")
+        expanded = {
+            member
+            for representative in selected
+            for member in proposal.linked[representative]
+        }
+        if not expanded.issubset(proposal.entries):
+            raise ValueError("候选框已失效，请重新复核")
+        selected = expanded
+        if len(selected) > 10000:
+            raise ValueError("一次最多标空 10000 个框，请减少勾选的轨迹")
     grouped = defaultdict(list)
     for identifier in selected:
         path, index, revision = proposal.entries[identifier]
@@ -621,7 +1247,6 @@ def apply_review(request):
     op = "fp:" + uuid4().hex
     changes, notifications = [], []
     learning_feedback_count = 0
-    keep_size = getattr(request, "keep_size", None)
     recommendation_scores = getattr(request, "recommendation_scores", {}) or {}
     with learning._write_lock() as conn:
         _journal(conn)
@@ -653,6 +1278,8 @@ def apply_review(request):
                            observation_id=identifier, learning_eligible=False, learning_excluded=False)
                 box[EMPTY_REVIEW_VERSION_KEY] = EMPTY_REVIEW_VERSION
                 box.pop("false_positive_protected", None)
+                if proposal.linked is not None and not proposal.track_review:
+                    box["fixed_background_seed"] = True
                 if proposal.burst_id:
                     box["empty_burst_id"] = proposal.burst_id
                 if proposal.model:
@@ -689,6 +1316,7 @@ def apply_review(request):
         learning.schedule_learning(proposal.model)
     return {"operation_id": op, "paths": [str(path) for path in grouped],
             "count": len(selected), "learning_feedback_count": learning_feedback_count,
+            **({"applied_observation_ids": sorted(selected)} if proposal.linked is not None else {}),
             "items": _saved_items(notifications)}
 
 

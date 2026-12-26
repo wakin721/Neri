@@ -319,6 +319,11 @@ DetectionBox dinoFinalBox(DetectionBox box) {
     feedbackStatus: box.feedbackStatus,
     photoBoxNumber: box.photoBoxNumber,
     falsePositive: box.falsePositive,
+    falsePositiveProtected: box.falsePositiveProtected,
+    labelSource: box.labelSource,
+    sequencePending: box.sequencePending,
+    accepted: box.accepted,
+    source: box.source,
     rejectionCluster: box.rejectionCluster,
     candidates: box.candidates,
   );

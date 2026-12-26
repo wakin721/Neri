@@ -12,6 +12,11 @@ class DetectionBox {
     this.feedbackStatus,
     this.photoBoxNumber,
     this.falsePositive = const {},
+    this.falsePositiveProtected = false,
+    this.labelSource,
+    this.sequencePending,
+    this.accepted,
+    this.source,
     this.rejectionCluster = const <String, dynamic>{},
     this.candidates = const <Map<String, dynamic>>[],
   });
@@ -21,12 +26,19 @@ class DetectionBox {
     int? photoBoxNumber,
   }) {
     final rawBbox = json['bbox'] as List<dynamic>? ?? const <dynamic>[];
+    // Older records can carry the saved track on the primary candidate only.
+    final candidates = json['candidates'];
+    final first = candidates is List ? candidates.firstOrNull : null;
     return DetectionBox(
       species: json['species'] as String? ?? 'Unknown',
       confidence: (json['confidence'] as num?)?.toDouble(),
       frameIndex: _intFromJson(json['frame_index']),
       timestamp: _doubleFromJson(json['timestamp']),
-      trackId: _stringFromJson(json['track_id'] ?? json['trackId']),
+      trackId:
+          _stringFromJson(json['track_id'] ?? json['trackId']) ??
+          (first is Map
+              ? _stringFromJson(first['track_id'] ?? first['trackId'])
+              : null),
       observationId:
           _stringFromJson(json['observation_id']) ??
           _stringFromJson(json['edit_id']),
@@ -35,6 +47,13 @@ class DetectionBox {
       feedbackStatus: _stringFromJson(json['feedback_status']),
       falsePositive:
           json['false_positive'] as Map<String, dynamic>? ?? const {},
+      falsePositiveProtected: json['false_positive_protected'] == true,
+      labelSource: _stringFromJson(json['label_source']),
+      sequencePending: json['sequence_pending'] is bool
+          ? json['sequence_pending'] as bool
+          : null,
+      accepted: json['accepted'] is bool ? json['accepted'] as bool : null,
+      source: _stringFromJson(json['source']),
       photoBoxNumber: json['frame_index'] == null && json['timestamp'] == null
           ? photoBoxNumber
           : null,
@@ -65,6 +84,11 @@ class DetectionBox {
   final String? predictedSpecies;
   final String? feedbackStatus;
   final Map<String, dynamic> falsePositive;
+  final bool falsePositiveProtected;
+  final String? labelSource;
+  final bool? sequencePending;
+  final bool? accepted;
+  final String? source;
   bool get isSuspect => !hasHumanLabel && falsePositive.isNotEmpty;
   bool get autoExcluded =>
       isSuspect &&
@@ -78,23 +102,30 @@ class DetectionBox {
       feedbackStatus == 'confirmed' || feedbackStatus == 'image_label';
   final Map<String, dynamic> rejectionCluster;
 
-  DetectionBox withRejectionCluster(Map<String, dynamic> metadata) =>
-      DetectionBox(
-        species: species,
-        bbox: bbox,
-        confidence: confidence,
-        frameIndex: frameIndex,
-        timestamp: timestamp,
-        trackId: trackId,
-        observationId: observationId,
-        registryId: registryId,
-        predictedSpecies: predictedSpecies,
-        feedbackStatus: feedbackStatus,
-        photoBoxNumber: photoBoxNumber,
-        falsePositive: falsePositive,
-        candidates: candidates,
-        rejectionCluster: metadata,
-      );
+  DetectionBox withRejectionCluster(
+    Map<String, dynamic> metadata, {
+    String? observationId,
+  }) => DetectionBox(
+    species: species,
+    bbox: bbox,
+    confidence: confidence,
+    frameIndex: frameIndex,
+    timestamp: timestamp,
+    trackId: trackId,
+    observationId: observationId ?? this.observationId,
+    registryId: registryId,
+    predictedSpecies: predictedSpecies,
+    feedbackStatus: feedbackStatus,
+    photoBoxNumber: photoBoxNumber,
+    falsePositive: falsePositive,
+    falsePositiveProtected: falsePositiveProtected,
+    labelSource: labelSource,
+    sequencePending: sequencePending,
+    accepted: accepted,
+    source: source,
+    candidates: candidates,
+    rejectionCluster: metadata,
+  );
 
   DetectionBox withFalsePositive(Map<String, dynamic> marker) => DetectionBox(
     species: species,
@@ -109,6 +140,11 @@ class DetectionBox {
     feedbackStatus: feedbackStatus,
     photoBoxNumber: photoBoxNumber,
     falsePositive: marker,
+    falsePositiveProtected: falsePositiveProtected,
+    labelSource: labelSource,
+    sequencePending: sequencePending,
+    accepted: accepted,
+    source: source,
     rejectionCluster: rejectionCluster,
     candidates: candidates,
   );
@@ -157,6 +193,7 @@ class DetectionItem {
     this.validated,
     this.reviewStatus,
     this.previewGroupingTime,
+    this.isCachedPreview = false,
   });
 
   factory DetectionItem.fromJson(Map<String, dynamic> json) {
@@ -215,6 +252,8 @@ class DetectionItem {
   /// snapshot is session-local; a fresh scan can adopt new capture metadata.
   final MediaGroupingTime? previewGroupingTime;
 
+  final bool isCachedPreview;
+
   MediaGroupingTime get groupingTime =>
       previewGroupingTime ??
       (
@@ -235,7 +274,8 @@ class DetectionItem {
         reviewStatus != previous.reviewStatus ||
         confidence != previous.confidence ||
         !identical(species, previous.species) ||
-        !identical(detectionBoxes, previous.detectionBoxes)) {
+        !identical(detectionBoxes, previous.detectionBoxes) ||
+        isCachedPreview != previous.isCachedPreview) {
       return false;
     }
     final before = previous.detectionData;
@@ -279,6 +319,7 @@ class DetectionItem {
       validated: validated,
       reviewStatus: reviewStatus,
       previewGroupingTime: groupingTime,
+      isCachedPreview: isCachedPreview,
     );
   }
 
@@ -312,12 +353,46 @@ class DetectionItem {
       return true;
     }
     return detectionBoxes.any(
-      (box) => box.candidates.any(
-        (candidate) =>
-            candidate['sequence_pending'] == true ||
-            candidate['source'] == 'dinov3_ridge_within',
-      ),
+      (box) =>
+          box.sequencePending == true ||
+          box.source == 'dinov3_ridge_within' ||
+          box.candidates.any(
+            (candidate) =>
+                candidate['sequence_pending'] == true ||
+                candidate['source'] == 'dinov3_ridge_within',
+          ),
     );
+  }
+
+  // Feedback endpoints also serve the detail viewer. Keep their full response
+  // intact, but retain the same fields as a bulk preview in long-lived lists.
+  Map<String, dynamic> _previewDataAfterEdit() {
+    final raw = detectionData['检测框'];
+    // Legacy records can rely on the original boxes for their review state.
+    if (reviewStatus == null ||
+        (raw is List && raw.isNotEmpty && detectionBoxes.isEmpty)) {
+      return detectionData;
+    }
+    Map<String, dynamic>? compact;
+    for (final key in const [
+      '检测框',
+      'tracks',
+      'detect_results',
+      'objects',
+      'names_map',
+      'video_reference',
+      'all_classes',
+      'all_confidences',
+    ]) {
+      if (!detectionData.containsKey(key)) continue;
+      if (detectionBoxes.isEmpty &&
+          (key == 'all_classes' || key == 'all_confidences')) {
+        final samples = detectionData[key];
+        if (samples is List && samples.isNotEmpty) continue;
+      }
+      (compact ??= Map.of(detectionData)).remove(key);
+    }
+    return compact ?? detectionData;
   }
 
   DetectionItem mergeValidationUpdate(DetectionItem update) {
@@ -333,12 +408,13 @@ class DetectionItem {
       species: update.species,
       confidence: update.confidence,
       detectionBoxes: update.detectionBoxes,
-      detectionData: update.detectionData,
+      detectionData: update._previewDataAfterEdit(),
       error: update.error,
       validated: update.validated,
       reviewStatus: update.reviewStatus,
       // Batch targets may not have had their preview loaded yet.
       previewGroupingTime: groupingTime,
+      isCachedPreview: false,
     );
   }
 }

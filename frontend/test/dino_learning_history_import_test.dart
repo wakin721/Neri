@@ -595,7 +595,7 @@ void main() {
       expect(find.text('新增（含复用）'), findsOneWidget);
       expect(find.text('其中复用'), findsOneWidget);
       expect(find.text('6 / 6'), findsOneWidget);
-      expect(find.textContaining('模型适配状态未改变'), findsOneWidget);
+      expect(find.textContaining('历史样本导入任务已完成'), findsOneWidget);
       expect(adaptationRequests, 0);
       expect(
         learningStatusRequests.length,

@@ -7,6 +7,7 @@ import '../models/dino_feedback.dart';
 import '../models/export_result.dart';
 import '../models/job.dart';
 import '../models/rejection_cluster.dart';
+import '../models/review_frame.dart';
 import '../models/settings.dart';
 
 const _backgroundDecodeThreshold = 64 * 1024;
@@ -34,6 +35,12 @@ Future<NeriSettings> decodeSettings(Uint8List body) =>
 
 Future<Map<String, dynamic>> decodeJsonObject(Uint8List body) =>
     _decode(body, _parseObject);
+
+Future<ReviewFrame> decodeReviewFrame(Uint8List body) =>
+    _decode(body, _parseReviewFrame);
+
+ReviewFrame _parseReviewFrame(Uint8List body) =>
+    ReviewFrame.fromJson(_parseObject(body));
 
 Future<dynamic> decodeJsonValue(Uint8List body) => _decode(body, _readJson);
 

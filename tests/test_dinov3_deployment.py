@@ -52,8 +52,11 @@ def test_deployment_loads_joint_model_and_classifies(deployed):
     assert 0 <= candidate["conf"] <= 1
     assert candidate["known_score"] == predictions[0].known_score
     assert candidate["raw_det_conf"] == .8
+    classifier = runtime.classifier
     runtime.close()
-    assert runtime.classifier.encoder is None
+    assert classifier.encoder is None
+    assert runtime.classifier is None
+    assert runtime.model is None
 
 
 def test_rejects_corrupt_checkpoint_before_constructing_encoder(deployed):

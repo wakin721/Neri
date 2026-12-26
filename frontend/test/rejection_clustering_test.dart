@@ -326,8 +326,10 @@ void main() {
           tester
               .widgetList<ListTile>(tiles)
               .map((t) => (t.title! as Text).data),
-          ['拒识（簇1）', '拒识（簇2）'],
+          ['拒识（簇1）、拒识（簇2）'],
         );
+        const second = ValidationTargets(clusters: {2});
+        await show(tester, [a], autoGroup: autoGroup, targets: second);
         await tester.tap(find.text('拒识（簇2）').first);
         await tester.pump();
         await tester.tap(find.byTooltip('按簇审核'));
@@ -359,8 +361,9 @@ void main() {
           tester
               .widgetList<ListTile>(tiles)
               .map((t) => (t.title! as Text).data),
-          ['拒识（簇2）', '豹猫'],
+          ['豹猫（需人工校验）'],
         );
+        await show(tester, [corrected], autoGroup: autoGroup, targets: second);
         await tester.tap(find.text('拒识（簇2）').first);
         await tester.pump();
         await tester.tap(find.byTooltip('按簇审核'));
@@ -379,7 +382,7 @@ void main() {
   }
 
   testWidgets(
-    'without automatic grouping each photo remains in its target cluster buckets',
+    'a multi-cluster photo has one category and is found by either cluster',
     (tester) async {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
@@ -394,6 +397,15 @@ void main() {
       await tester.pump();
       expect(find.text('b.png'), findsNothing);
       expect(find.text('a.png'), findsWidgets);
+      expect(find.text('c.png'), findsNothing);
+      expect(find.text('拒识（簇1）、拒识（簇2）'), findsOneWidget);
+      await show(tester, [
+        a,
+        b,
+        c,
+      ], targets: const ValidationTargets(clusters: {1}));
+      await tester.tap(find.text('拒识（簇1）'));
+      await tester.pump();
       expect(find.text('c.png'), findsWidgets);
       await tester.tap(find.text('c.png').first);
       await tester.pump();
@@ -412,6 +424,11 @@ void main() {
       );
       expect(viewer.item.path, c.path);
       expect(viewer.selectedObservationId, 'dinov3:c1');
+      await show(tester, [
+        a,
+        b,
+        c,
+      ], targets: const ValidationTargets(clusters: {2}));
       await tester.tap(find.text('拒识（簇2）'));
       await tester.pump();
       expect(find.text('a.png'), findsNothing);
@@ -435,7 +452,7 @@ void main() {
   );
 
   testWidgets(
-    'combined filters intersect split memberships and follow corrections',
+    'combined filters intersect species and cluster membership after corrections',
     (tester) async {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
@@ -484,6 +501,11 @@ void main() {
     await tester.tap(find.text('拒识（簇1）'));
     await tester.pump();
     expect(find.text('c.png'), findsNothing);
+    expect(find.text('豹猫（需人工校验）'), findsOneWidget);
+    await show(tester, [
+      a,
+      corrected,
+    ], targets: const ValidationTargets(clusters: {2}));
     await tester.tap(find.text('拒识（簇2）'));
     await tester.pump();
     expect(find.text('c.png'), findsWidgets);
@@ -493,7 +515,7 @@ void main() {
           .selectedObservationId,
       'dinov3:c2',
     );
-    expect(find.text('豹猫'), findsWidgets);
+    expect(corrected.detectionBoxes.first.species, '豹猫');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -514,8 +536,8 @@ void main() {
           )
           .map((tile) => (tile.title! as Text).data)
           .toList();
-      expect(titles, ['拒识（簇2）', '拒识（簇10）']);
-      expect(find.text('1 组 / 3 个文件'), findsNWidgets(2));
+      expect(titles, ['拒识（簇2）、拒识（簇10）']);
+      expect(find.text('1 组 / 3 个文件'), findsOneWidget);
       expect(find.byTooltip('确认簇物种并学习'), findsNothing);
       await tester.tap(find.byTooltip('展开分组'));
       await tester.pump();
@@ -567,7 +589,7 @@ void main() {
       final list = find.byKey(const ValueKey('validation-species-list'));
       for (var i = 0; i < 100; i++) {
         if (find
-            .descendant(of: list, matching: find.text('拒识（簇1）'))
+            .descendant(of: list, matching: find.text('拒识（簇1）、拒识（簇2）'))
             .evaluate()
             .isNotEmpty) {
           break;
@@ -582,12 +604,10 @@ void main() {
             find.descendant(of: list, matching: find.byType(ListTile)),
           )
           .toList();
-      expect(
-        tiles.map((tile) => (tile.title! as Text).data),
-        ['拒识（簇1）', '拒识（簇2）'],
-      );
-      expect((tiles.first.subtitle! as Text).data, '130 组 / 520 个文件');
-      expect((tiles.last.subtitle! as Text).data, '130 组 / 520 个文件');
+      expect(tiles.map((tile) => (tile.title! as Text).data), [
+        '拒识（簇1）、拒识（簇2）',
+      ]);
+      expect((tiles.single.subtitle! as Text).data, '130 组 / 520 个文件');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -601,8 +621,7 @@ void main() {
     final a = await photo('a', [box('a', 1)]);
     final c = await photo('c', [box('c1', 1), box('c2', 2)]);
     await show(tester, [a, c], autoGroup: true);
-    expect(find.text('拒识（簇1）'), findsWidgets);
-    expect(find.text('拒识（簇2）'), findsWidgets);
+    expect(find.text('拒识（簇1）、拒识（簇2）'), findsWidgets);
     final corrected = await photo('c', [
       DetectionBox(
         species: '豹猫',
@@ -621,11 +640,8 @@ void main() {
           find.descendant(of: list, matching: find.byType(ListTile)),
         )
         .toList();
-    expect(
-      tiles.map((tile) => (tile.title! as Text).data),
-      ['拒识（簇1）', '拒识（簇2）', '豹猫'],
-    );
-    expect(find.text('1 组 / 2 个文件'), findsNWidgets(3));
+    expect(tiles.map((tile) => (tile.title! as Text).data), ['豹猫（需人工校验）']);
+    expect(find.text('1 组 / 2 个文件'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -725,7 +741,7 @@ void main() {
   );
 
   testWidgets(
-    'bursts with different cluster combinations emit clean single-label buckets sorted by size',
+    'different cluster combinations share one species category and filter by cluster',
     (tester) async {
       tester.view.physicalSize = const Size(1400, 1200);
       tester.view.devicePixelRatio = 1.0;
@@ -738,7 +754,11 @@ void main() {
           {'name': name, 'confidence': 0.9, 'inference_recipe': 'standard'},
         ],
       );
-      Future<DetectionItem> burst(String name, String time, List<DetectionBox> boxes) async {
+      Future<DetectionItem> burst(
+        String name,
+        String time,
+        List<DetectionBox> boxes,
+      ) async {
         final base = await photo(name, boxes);
         return DetectionItem(
           filename: base.filename,
@@ -753,10 +773,31 @@ void main() {
           detectionData: base.detectionData,
         );
       }
-      final b1 = await burst('b1', '2026-12-21T10:00:00', [known('中亚兔'), known('家羊'), box('b1a', 2), box('b1b', 111)]);
-      final b2 = await burst('b2', '2026-12-21T11:00:00', [known('中亚兔'), known('家羊'), box('b2a', 2), box('b2b', 116)]);
-      final b3 = await burst('b3', '2026-12-21T12:00:00', [known('中亚兔'), known('家羊'), box('b3a', 115), box('b3b', 122)]);
-      await show(tester, [b1, b2, b3], autoGroup: true, size: const Size(1600, 2000));
+
+      final b1 = await burst('b1', '2026-12-21T10:00:00', [
+        known('中亚兔'),
+        known('家羊'),
+        box('b1a', 2),
+        box('b1b', 111),
+      ]);
+      final b2 = await burst('b2', '2026-12-21T11:00:00', [
+        known('中亚兔'),
+        known('家羊'),
+        box('b2a', 2),
+        box('b2b', 116),
+      ]);
+      final b3 = await burst('b3', '2026-12-21T12:00:00', [
+        known('中亚兔'),
+        known('家羊'),
+        box('b3a', 115),
+        box('b3b', 122),
+      ]);
+      await show(
+        tester,
+        [b1, b2, b3],
+        autoGroup: true,
+        size: const Size(1600, 2000),
+      );
       final list = find.byKey(const ValueKey('validation-species-list'));
       final titles = tester
           .widgetList<ListTile>(
@@ -764,10 +805,18 @@ void main() {
           )
           .map((tile) => (tile.title! as Text).data ?? '')
           .toList();
-      expect(titles.any((t) => t.contains('、')), isFalse);
-      expect(titles.take(2), unorderedEquals(['中亚兔', '家羊']));
-      expect(titles[2], '拒识（簇2）');
-      expect(titles.sublist(3), ['拒识（簇111）', '拒识（簇115）', '拒识（簇116）', '拒识（簇122）']);
+      expect(titles, ['中亚兔、家羊（需人工校验）']);
+      expect(find.text('3 组 / 3 个文件'), findsOneWidget);
+      await show(
+        tester,
+        [b1, b2, b3],
+        autoGroup: true,
+        targets: const ValidationTargets(clusters: {2, 111, 115}),
+      );
+      expect(find.text('拒识（簇2）、拒识（簇111）'), findsOneWidget);
+      expect(find.text('拒识（簇2）'), findsOneWidget);
+      expect(find.text('拒识（簇115）'), findsOneWidget);
+      expect(find.text('1 组 / 1 个文件'), findsNWidgets(3));
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

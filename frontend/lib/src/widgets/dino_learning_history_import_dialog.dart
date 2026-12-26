@@ -1104,7 +1104,7 @@ class _DinoLearningHistoryImportDialogState
         ),
         const SizedBox(height: 8),
         Text(
-          '导入完成后不会自动启用模型适配，仍需返回 TGEF 本地增量页手动应用配置。',
+          '已开启自动全量拟合时，导入的有效动物样本将参与下一次拟合。导入不会更改学习开关。',
           style: theme.textTheme.bodySmall?.copyWith(
             color: colors.onSurfaceVariant,
           ),
@@ -1583,7 +1583,7 @@ class _DinoLearningHistoryImportDialogState
           ),
           const SizedBox(height: 4),
           Text(
-            '导入不会启用模型适配；完成后可返回本页手动选择并应用配置。',
+            '导入不会更改学习开关。开启自动全量拟合后，有效动物样本将参与拟合。',
             style: theme.textTheme.bodySmall?.copyWith(
               color: ready
                   ? colors.onPrimaryContainer
@@ -1714,7 +1714,7 @@ class _DinoLearningHistoryImportDialogState
           ),
           const SizedBox(height: 14),
           Text(
-            '历史样本导入任务已完成。模型适配状态未改变，请返回 TGEF 本地增量页后按需手动应用配置。',
+            '历史样本导入任务已完成。可在 TGEF 本地增量页查看最新状态。',
             style: theme.textTheme.bodySmall?.copyWith(
               color: colors.onSurfaceVariant,
             ),

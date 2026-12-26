@@ -20,13 +20,13 @@ class ValidationTargets {
 }
 
 enum GroupValidationStatus {
-  all('全部', null),
-  pending('未校验', false),
-  complete('已校验', true);
+  all('全部'),
+  pending('未校验'),
+  manualReview('需人工校验'),
+  complete('已校验');
 
-  const GroupValidationStatus(this.label, this.validated);
+  const GroupValidationStatus(this.label);
   final String label;
-  final bool? validated;
 }
 
 enum SpeciesGroupOrder {
@@ -51,6 +51,90 @@ const defaultValidationGroupView = (
   order: SpeciesGroupOrder.standard,
   targets: ValidationTargets(),
 );
+
+typedef ValidationBoxFilters = ({
+  String selected,
+  Map<String, double> thresholds,
+});
+
+const defaultValidationBoxFilters = (
+  selected: 'global',
+  thresholds: <String, double>{'global': 0.25},
+);
+
+const validationFiltersKey = 'validation_filters';
+
+Map<String, dynamic> encodeValidationFilters(
+  ValidationGroupView view,
+  ValidationBoxFilters boxes,
+) => {
+  'status': view.status.name,
+  'order': view.order.name,
+  'species': view.targets.species.toList()..sort(),
+  'clusters': view.targets.clusters.toList()..sort(),
+  'selected': boxes.selected,
+  'thresholds': boxes.thresholds,
+};
+
+(ValidationGroupView, ValidationBoxFilters) decodeValidationFilters(
+  Object? raw,
+) {
+  if (raw is! Map) {
+    return (defaultValidationGroupView, defaultValidationBoxFilters);
+  }
+  final names = raw['species'];
+  final numbers = raw['clusters'];
+  final targets = ValidationTargets(
+    species: names is List
+        ? names
+              .whereType<String>()
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toSet()
+        : const {},
+    clusters: numbers is List
+        ? numbers.whereType<int>().where((n) => n > 0).toSet()
+        : const {},
+  );
+  final view = (
+    status:
+        GroupValidationStatus.values
+            .where((v) => v.name == raw['status'])
+            .firstOrNull ??
+        GroupValidationStatus.all,
+    order:
+        SpeciesGroupOrder.values
+            .where((v) => v.name == raw['order'])
+            .firstOrNull ??
+        SpeciesGroupOrder.standard,
+    targets: targets.isEmpty ? const ValidationTargets() : targets,
+  );
+  final thresholds = {...defaultValidationBoxFilters.thresholds};
+  final saved = raw['thresholds'];
+  if (saved is Map) {
+    for (final entry in saved.entries) {
+      final key = entry.key;
+      final value = entry.value;
+      if (key is String &&
+          key.trim().isNotEmpty &&
+          value is num &&
+          value >= 0.05 &&
+          value <= 0.95) {
+        thresholds[key.trim()] = value.toDouble();
+      }
+    }
+  }
+  final selected = raw['selected'];
+  return (
+    view,
+    (
+      selected: selected is String && selected.trim().isNotEmpty
+          ? selected.trim()
+          : 'global',
+      thresholds: thresholds,
+    ),
+  );
+}
 
 class ValidationGroupMenu extends StatelessWidget {
   const ValidationGroupMenu({
@@ -101,10 +185,10 @@ class ValidationGroupMenu extends StatelessWidget {
       final selected = view == next;
       return MenuItemButton(
         closeOnActivate: false,
-        style: appMenuItemStyle(
-          context,
-          selected: selected,
-        ).copyWith(minimumSize: const WidgetStatePropertyAll(Size(200, 40))),
+        style: appMenuItemStyle(context, selected: selected).copyWith(
+          minimumSize: const WidgetStatePropertyAll(Size(200, 40)),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
         leadingIcon: selected
             ? const Icon(Icons.check_rounded, size: 20)
             : const SizedBox(width: 20),
@@ -154,7 +238,7 @@ class ValidationGroupMenu extends StatelessWidget {
             ],
           ),
         ),
-        const Divider(indent: 12, endIndent: 12),
+        const Divider(height: 8, indent: 12, endIndent: 12),
         heading('校验状态'),
         for (final status in GroupValidationStatus.values)
           option(status.label, (
@@ -162,7 +246,7 @@ class ValidationGroupMenu extends StatelessWidget {
             order: view.order,
             targets: targets,
           )),
-        const Divider(indent: 12, endIndent: 12),
+        const Divider(height: 8, indent: 12, endIndent: 12),
         heading('排序方式'),
         for (final order in SpeciesGroupOrder.values)
           option(order.label, (
@@ -170,7 +254,7 @@ class ValidationGroupMenu extends StatelessWidget {
             order: order,
             targets: targets,
           )),
-        const Divider(indent: 12, endIndent: 12),
+        const Divider(height: 8, indent: 12, endIndent: 12),
         MenuItemButton(
           leadingIcon: const Icon(Icons.restart_alt_rounded, size: 20),
           onPressed: active && onChanged != null

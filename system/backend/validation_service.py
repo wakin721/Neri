@@ -95,6 +95,7 @@ def _build_validation_update(
     validation_flags=None,
     metadata_item: DetectionItem | None = None,
     review_history=None,
+    label_all_plans: dict[Path, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bool | None]:
     from system.dinov3.detection_categories import normalize_detector_categories
     repaired = normalize_detector_categories(existing_data)
@@ -119,6 +120,14 @@ def _build_validation_update(
         if request.action == "empty":
             species_name = "空"
             species_count = "空"
+        elif request.action == "label_all_boxes":
+            from .dinov3_image_feedback import prepare_label_all_boxes
+
+            species_name, species_count, plan = prepare_label_all_boxes(
+                detection_data, path, species_name,
+            )
+            if label_all_plans is not None:
+                label_all_plans[path] = plan
         elif request.action == "correct":
             annotation = detection_data.get("image_annotation")
             manual = detection_data.get("最低置信度") == "人工校验" or (

@@ -7,7 +7,8 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
-from threading import Lock
+from threading import Lock, Timer
+import time
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field
 from . import false_positive_index as storage
 from .false_positive import annotate_records
 from .models import DetectionItem
-from .preview_fast import load_media_indexes
+from .preview_fast import _compact_preview_detection_data, load_media_indexes
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -27,6 +28,36 @@ _cache_lock = Lock()
 _decoded = OrderedDict()
 _decoded_chars = 0
 _MAX_CHARS = 16 * 1024 * 1024
+_DECODED_IDLE_SECONDS = 300.0
+_decoded_last_touch = 0.0
+_decoded_timer: Timer | None = None
+
+
+def _prune_decoded() -> None:
+    global _decoded_chars, _decoded_timer
+    with _cache_lock:
+        _decoded_timer = None
+        if not _decoded:
+            return
+        remaining = _DECODED_IDLE_SECONDS - (time.monotonic() - _decoded_last_touch)
+        if remaining > 0:
+            timer = Timer(remaining, _prune_decoded)
+            timer.daemon = True
+            _decoded_timer = timer
+            timer.start()
+            return
+        _decoded.clear()
+        _decoded_chars = 0
+
+
+def _schedule_decoded_locked() -> None:
+    global _decoded_last_touch, _decoded_timer
+    _decoded_last_touch = time.monotonic()
+    if _decoded_timer is None and _decoded:
+        timer = Timer(_DECODED_IDLE_SECONDS, _prune_decoded)
+        timer.daemon = True
+        _decoded_timer = timer
+        timer.start()
 
 
 def _decode(raw, digest):
@@ -37,6 +68,7 @@ def _decode(raw, digest):
         cached = _decoded.get(digest)
         if cached is not None:
             _decoded.move_to_end(digest)
+            _schedule_decoded_locked()
             return cached[1]
     record = json.loads(raw)
     with _cache_lock:
@@ -45,6 +77,7 @@ def _decode(raw, digest):
             _decoded_chars += len(raw)
             while _decoded_chars > _MAX_CHARS or len(_decoded) > 10000:
                 _decoded_chars -= _decoded.popitem(last=False)[1][0]
+        _schedule_decoded_locked()
     return record
 
 
@@ -148,7 +181,9 @@ def _camera_changes(directory, changes, previously_marked):
         item = job_manager._build_fast_metadata_item(path)
         item = job_manager._apply_validation_state(item, str(path), flags)
         record = projected.get(path)
-        yield job_manager._apply_detection_data(item, deepcopy(record)) if record else item
+        if record:
+            item = job_manager._apply_detection_data(item, deepcopy(record))
+        yield _compact_preview_detection_data(item)
 
 
 def _saved_items(paths):
@@ -162,7 +197,8 @@ def _saved_items(paths):
             raise ValueError("未能读取已保存的标注，请手动刷新目录")
         item = job_manager._build_fast_metadata_item(path)
         item = job_manager._apply_validation_state(item, str(path), flags)
-        yield job_manager._apply_detection_data(item, strip_false_positive_markers(data[str(path)]))
+        item = job_manager._apply_detection_data(item, strip_false_positive_markers(data[str(path)]))
+        yield _compact_preview_detection_data(item)
 
 
 def preview_changes(input_path: str, paths: list[str], marked_paths: list[str], *,

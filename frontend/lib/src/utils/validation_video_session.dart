@@ -753,7 +753,10 @@ class ValidationVideoSessionController extends ChangeNotifier {
     _subs.clear();
     positionNotifier.dispose();
     unawaited(
-      backend.dispose().catchError((Object error, StackTrace stackTrace) {
+      Future<void>.sync(backend.dispose).catchError((
+        Object error,
+        StackTrace stackTrace,
+      ) {
         _log(
           'Failed to dispose validation video backend '
           '(requestId=$_openRequestId, path=${_sanitizePathForLog(_currentPath)})',

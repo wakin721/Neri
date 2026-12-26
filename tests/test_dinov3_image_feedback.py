@@ -463,3 +463,334 @@ def test_batch_rules_are_applied_per_photo_not_to_combined_counts(box_deployed, 
         classification_model_path=str(box_deployed), action="update", species_name="C", species_count="1", feedback_operation_id="batch"))
     assert [r.detection_data["learning_feedback"]["status"] for r in results] == ["count_exceeded", "eligible"]
     assert learning.learning_status(box_deployed)["species_counts"] == {"C":1}
+
+
+def _plain_box(species="A", bbox=(10, 10, 80, 80), confidence=0.9, **extra):
+    return {
+        "物种": species,
+        "置信度": confidence,
+        "边界框": list(bbox),
+        **extra,
+    }
+
+
+def _mark_all_boxes(path, *, action="label_all_boxes", species="赤狐", count=None, operation=None):
+    return services.mark_validation_item(ValidationMarkRequest(
+        input_path=str(path.parent),
+        file_path=str(path),
+        classification_model_path=None,
+        action=action,
+        species_name=species,
+        species_count=count,
+        feedback_operation_id=operation,
+    ))
+
+
+def test_photo_label_all_boxes_counts_every_valid_box_and_restores_on_unverify(tmp_path):
+    from system.detection_db import get_detection
+
+    photo = tmp_path / "photo.jpg"
+    _write_image(photo)
+    original = [
+        _plain_box("A"),
+        _plain_box("B", bbox=(90, 10, 150, 80), confidence=0.01),
+        {
+            "物种": "Unknown",
+            "置信度": None,
+            "边界框": [10, 90, 80, 150],
+            "accepted": False,
+            "候选项": [{"name": "Unknown", "accepted": False}],
+        },
+        _plain_box(
+            "空",
+            bbox=(90, 90, 150, 150),
+            feedback_status="confirmed",
+            label_source="box_annotation",
+        ),
+        _plain_box(
+            "A",
+            bbox=(20, 20, 70, 70),
+            false_positive={"level": "high", "exclude": True},
+        ),
+        _plain_box("A", bbox=(10, 10, 10, 20)),
+    ]
+    db_path = _write_detection_db(tmp_path, [(
+        photo,
+        {
+            "物种名称": "A,B,Unknown",
+            "物种数量": "1,1,1",
+            "检测框": deepcopy(original),
+        },
+    )])
+
+    updated = _mark_all_boxes(photo, species="赤狐", count="99", operation="all-photo")
+
+    data = updated.detection_data
+    assert (data["物种名称"], data["物种数量"]) == ("赤狐", "3")
+    assert data["最低置信度"] == "人工校验"
+    assert data["image_annotation"] == {
+        "species": "赤狐",
+        "count": "3",
+        "source": "human",
+        "operation_id": "all-photo",
+    }
+    assert "learning_feedback" not in data
+    boxes = data["检测框"]
+    for index in range(3):
+        assert boxes[index]["物种"] == "赤狐"
+        assert boxes[index]["feedback_status"] == "image_label"
+        assert boxes[index]["label_source"] == "image_annotation"
+        assert boxes[index]["learning_eligible"] is False
+        assert boxes[index]["image_annotation_original"] == original[index]
+        assert "observation_id" not in boxes[index]
+    assert boxes[3:] == original[3:]
+    assert get_detection(str(db_path), photo.stem)["物种数量"] == "3"
+
+    restored = _mark_all_boxes(photo, action="unverified", species=None, operation="undo-photo")
+    assert "image_annotation" not in restored.detection_data
+    assert restored.detection_data["检测框"] == original
+
+
+@pytest.mark.parametrize(
+    "payload,message",
+    [
+        ({"检测框": []}, "没有可标记的有效检测框"),
+        (
+            {"检测框": [_plain_box(
+                "空",
+                feedback_status="confirmed",
+                label_source="box_annotation",
+            )]},
+            "没有可标记的有效检测框",
+        ),
+        ({"物种名称": "A", "物种数量": "1"}, "缺少原始检测数据"),
+    ],
+)
+def test_label_all_boxes_rejects_zero_boxes_or_missing_data_with_manual_hint(
+    tmp_path, payload, message,
+):
+    from system.detection_db import get_detection
+
+    photo = tmp_path / "empty.jpg"
+    _write_image(photo)
+    db_path = _write_detection_db(tmp_path, [(photo, payload)])
+
+    with pytest.raises(ValueError, match=message) as error:
+        _mark_all_boxes(photo, species="赤狐", operation="invalid")
+
+    assert "手动填写" in str(error.value)
+    assert get_detection(str(db_path), photo.stem) == payload
+
+
+@pytest.mark.parametrize("source", ["tracks", "detect_results", "objects"])
+def test_all_boxes_in_legacy_preview_can_be_marked_and_restored(tmp_path, source):
+    media = tmp_path / ("legacy.mp4" if source == "tracks" else "legacy.jpg")
+    media.touch()
+    boxes = [
+        {"bbox": [1, 2, 30, 40], "species": "A", "frame_index": i}
+        for i in (1, 2)
+    ]
+    original = {"1": boxes} if source == "tracks" else boxes
+    _write_detection_db(tmp_path, [(media, {source: original})])
+    marked = _mark_all_boxes(media)
+    assert marked.detection_data["物种数量"] == ("1" if source == "tracks" else "2")
+    assert [box["species"] for box in marked.detection_boxes] == ["赤狐", "赤狐"]
+    restored = _mark_all_boxes(media, action="unverified", species=None)
+    assert restored.detection_data[source] == original
+    assert "检测框" not in restored.detection_data
+    assert [box["species"] for box in restored.detection_boxes] == ["A", "A"]
+
+
+def test_label_all_boxes_rejects_non_single_or_unknown_species(tmp_path):
+    photo = tmp_path / "photo.jpg"
+    _write_image(photo)
+    _write_detection_db(tmp_path, [(photo, {"检测框": [_plain_box("A")]})])
+
+    for species in ("", "赤狐,岩羊", "空", "Unknown", "拒识/Unknown"):
+        with pytest.raises(ValueError, match="单一物种"):
+            _mark_all_boxes(photo, species=species, operation="invalid-species")
+
+
+def test_batch_label_all_boxes_deduplicates_video_tracks_and_restores_each_file(tmp_path):
+    from system.detection_db import get_detection
+
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"video")
+    photo = tmp_path / "one.jpg"
+    _write_image(photo)
+    video_boxes = [
+        _plain_box("Unknown", bbox=(10, 10, 50, 50), confidence=0.2, frame_index=0, track_id="track-0"),
+        _plain_box("Unknown", bbox=(11, 10, 51, 50), confidence=0.8, frame_index=10, track_id="track-0"),
+        _plain_box("Unknown", bbox=(12, 10, 52, 50), confidence=0.4, frame_index=20, track_id="track-0"),
+        _plain_box("Unknown", bbox=(60, 10, 100, 50), confidence=0.1, frame_index=5, track_id="track-1"),
+        _plain_box("A", bbox=(20, 60, 60, 100), confidence=0.7, frame_index=30),
+        _plain_box(
+            "空",
+            bbox=(70, 60, 110, 100),
+            frame_index=40,
+            feedback_status="confirmed",
+            label_source="box_annotation",
+        ),
+        _plain_box(
+            "A",
+            bbox=(80, 60, 120, 100),
+            frame_index=50,
+            track_id="track-fp",
+            false_positive={"level": "high", "exclude": True},
+        ),
+    ]
+    video_payload = {"检测框": deepcopy(video_boxes), "tracks": {}, "total_frames_processed": 6}
+    photo_box = _plain_box("A")
+    photo_payload = {"检测框": [deepcopy(photo_box)]}
+    db_path = _write_detection_db(tmp_path, [(clip, video_payload), (photo, photo_payload)])
+
+    results = services.mark_validation_items(ValidationBatchMarkRequest(
+        input_path=str(tmp_path),
+        file_paths=[str(clip), str(photo)],
+        action="label_all_boxes",
+        species_name="赤狐",
+        feedback_operation_id="batch-all",
+    ))
+
+    clip_data, photo_data = [item.detection_data for item in results]
+    assert (clip_data["物种名称"], clip_data["物种数量"]) == ("赤狐", "3")
+    assert (photo_data["物种名称"], photo_data["物种数量"]) == ("赤狐", "1")
+    for index in range(5):
+        assert clip_data["检测框"][index]["物种"] == "赤狐"
+        assert clip_data["检测框"][index]["label_source"] == "image_annotation"
+    assert clip_data["检测框"][5:] == video_boxes[5:]
+    assert photo_data["检测框"][0]["物种"] == "赤狐"
+
+    undone = services.mark_validation_items(ValidationBatchMarkRequest(
+        input_path=str(tmp_path),
+        file_paths=[str(clip), str(photo)],
+        action="unverified",
+        feedback_operation_id="batch-undo",
+    ))
+    assert [item.detection_data["检测框"][0]["物种"] for item in undone] == [
+        "Unknown", "A",
+    ]
+    assert get_detection(str(db_path), clip.stem) == video_payload
+    assert get_detection(str(db_path), photo.stem) == photo_payload
+
+
+def test_dino_label_all_boxes_stages_one_representative_per_track(tmp_path):
+    data = {
+        "物种名称": "赤狐",
+        "物种数量": "2",
+        "检测框": [
+            _plain_box(
+                "Unknown", bbox=(10, 10, 50, 50), confidence=0.2,
+                frame_index=0, track_id="track-0", within_score=0.3,
+            ),
+            _plain_box(
+                "Unknown", bbox=(11, 10, 51, 50), confidence=0.9,
+                frame_index=10, track_id="track-0", within_score=0.6,
+            ),
+            _plain_box(
+                "A", bbox=(60, 10, 100, 50), confidence=0.8,
+                frame_index=5, track_id="track-1",
+            ),
+            _plain_box(
+                "空", bbox=(10, 60, 50, 100), frame_index=15,
+                feedback_status="confirmed", label_source="box_annotation",
+                within_score=0.5,
+            ),
+            _plain_box(
+                "A", bbox=(60, 60, 100, 100), frame_index=25, within_score=0.5,
+                false_positive={"level": "high", "exclude": True},
+            ),
+        ],
+    }
+    original = deepcopy(data)
+
+    staged = prepare_image_feedback(
+        data, tmp_path / "clip.mp4", "label_all_boxes", "dino-all", allow_learning=True,
+    )
+
+    assert data["learning_feedback"] == {
+        "status": "eligible",
+        "box_count": 2,
+        "manual_count": 2,
+        "learning_count": 1,
+        "message": "已按人工单物种标注更新检测框，符合数量条件的裁图将自动学习。",
+    }
+    assert len(staged) == 1
+    representative, queue_action = staged[0]
+    assert representative["frame_index"] == 10
+    assert queue_action == "update"
+    boxes = data["检测框"]
+    assert boxes[0]["物种"] == boxes[1]["物种"] == boxes[2]["物种"] == "赤狐"
+    assert boxes[0]["feedback_status"] == "image_label"
+    assert boxes[1]["feedback_status"] == "confirmed"
+    assert boxes[1]["learning_eligible"] is True
+    assert boxes[2]["feedback_status"] == "image_label"
+    assert boxes[2]["learning_eligible"] is False
+    assert "observation_id" in boxes[0] and "observation_id" in boxes[1]
+    assert "observation_id" not in boxes[2]
+    assert boxes[3:] == original["检测框"][3:]
+
+    prepare_image_feedback(
+        data, tmp_path / "clip.mp4", "unverified", "dino-undo", allow_learning=False,
+    )
+    restored_boxes = data["检测框"]
+    assert "image_annotation" not in data
+    assert [restored_boxes[0]["物种"], restored_boxes[1]["物种"], restored_boxes[2]["物种"]] == [
+        "Unknown", "Unknown", "A",
+    ]
+    assert all("feedback_status" not in restored_boxes[index] for index in range(3))
+    assert restored_boxes[2] == original["检测框"][2]
+    for restored, excluded in zip(restored_boxes[3:], original["检测框"][3:]):
+        assert restored["物种"] == excluded["物种"]
+        assert restored.get("feedback_status") == excluded.get("feedback_status")
+        assert restored.get("label_source") == excluded.get("label_source")
+
+
+def test_label_all_boxes_dino_feedback_updates_learning_and_unverified_withdraws(
+    box_deployed, tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    source = _photo(tmp_path)
+
+    marked = _mark(
+        box_deployed, source, "C", None, operation="all-dino", action="label_all_boxes",
+    )
+
+    data = marked.detection_data
+    assert (data["物种名称"], data["物种数量"]) == ("C", "2")
+    assert data["learning_feedback"]["status"] == "eligible"
+    assert all(
+        (box["物种"], box["feedback_status"], box["learning_eligible"])
+        == ("C", "confirmed", True)
+        for box in data["检测框"]
+    )
+    assert learning.learning_status(box_deployed)["pending_count"] == 2
+
+    undone = _mark(
+        box_deployed, source, None, None, operation="all-dino-undo", action="unverified",
+    )
+    assert all(
+        (box["物种"], box.get("feedback_status")) == ("Unknown", None)
+        for box in undone.detection_data["检测框"]
+    )
+    assert learning.learning_status(box_deployed)["pending_count"] == 0
+
+
+def test_label_all_boxes_builds_count_and_feedback_plan_once(tmp_path, monkeypatch):
+    from system.backend import dinov3_image_feedback as feedback
+
+    photo = tmp_path / "photo.jpg"
+    _write_image(photo)
+    _write_detection_db(tmp_path, [(photo, {"检测框": [_plain_box("A")]})])
+    original = feedback._label_all_box_plan
+    calls = []
+
+    def traced(data, path):
+        calls.append(path)
+        return original(data, path)
+
+    monkeypatch.setattr(feedback, "_label_all_box_plan", traced)
+    result = _mark_all_boxes(photo, species="赤狐", operation="plan-once")
+
+    assert len(calls) == 1
+    assert result.detection_data["物种数量"] == "1"

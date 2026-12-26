@@ -135,13 +135,15 @@ def local_candidate_samples(payload):
 
 
 def register_candidate_manifest(manifest, payload):
+    from . import tgef_adaptation
     # After an update, unfinished confirmations must resume from the newly
     # installed manifest even when the old component directory was replaced.
     prepare_shared_learning(manifest, payload)
     with closing(_connect()) as conn:
         pending = conn.execute("SELECT 1 FROM samples WHERE model=? AND applied=0 LIMIT 1",
                                (_candidate_key(payload),)).fetchone()
-    if pending:
+        stale = tgef_adaptation.needs_refresh(conn, payload)
+    if pending or stale:
         schedule_learning(manifest)
 
 
@@ -941,7 +943,8 @@ def learning_status(model_path, include_species=False):
             records = candidate_records(conn, payload, by_source=by_source)
             adaptation = tgef_adaptation.status(conn, payload, records, by_source, include_species)
             extra_status["tgef_adaptation"] = adaptation
-            classes = classes + sorted(set(adaptation["positive_species"]) - set(classes))
+            if adaptation["active"]:
+                classes = classes + sorted(set(adaptation["positive_species"]) - set(classes))
     counts = Counter(name for row in rows if (name := json.loads(row["data"])["species"]))
     learned = {}
     if not frozen:
@@ -983,9 +986,17 @@ def learning_status(model_path, include_species=False):
         state = "blocked"
     elif run is not None:
         message = run["message"]
-    if extra_status and adaptation["active"] and state in ("ready", "idle") and not (run and run["last_error"]):
-        message = ("确认样本已变更，重新应用后更新本地模型。" if adaptation["stale"]
-                   else "TGEF 本地适配已启用。新识别任务使用本地模型。")
+    if extra_status and state in ("ready", "idle") and not (run and run["last_error"]):
+        if adaptation["mode"] == tgef_adaptation.AUTO_FULL:
+            if adaptation["stale"]:
+                message = "样本已变化，等待自动重新拟合。更新完成前，新任务使用原模型。"
+            elif adaptation["active"]:
+                message = f"已全量拟合 {adaptation['positive_count']} 个动物样本，所有机位的新任务使用本地分类头。"
+            else:
+                message = "已开启自动全量拟合，尚无有效动物样本，暂用原模型。"
+        elif adaptation["active"]:
+            message = ("确认样本已变更，重新应用后更新本地模型。" if adaptation["stale"]
+                       else "TGEF 本地适配已启用。新识别任务使用本地模型。")
     if state == "queued":
         message = "人工校验已保存，等待后台自动学习。"
     details = {}
@@ -1104,8 +1115,12 @@ def update_model(model_path):
 
     payload = read_manifest(model_path)
     if _candidate_mode(payload):
+        from . import tgef_adaptation
         with _UPDATE_LOCK:
-            return _update_candidate_memory(Path(model_path), payload)
+            path = Path(model_path).expanduser().resolve()
+            result = _update_candidate_memory(path, payload)
+            tgef_adaptation.refresh_for_encoder(path, payload)
+            return result
 
     from system.dinov3.deployment import publish_model
     from system.dinov3.encoder import sha256
@@ -1333,10 +1348,26 @@ def schedule_learning(model_path):
 
 def resume_learning():
     """Resume committed pending confirmations after a backend restart."""
+    from . import tgef_adaptation
+    from system.dinov3.runtime import read_manifest
     with closing(_connect()) as conn:
         paths = [row[0] for row in conn.execute("SELECT DISTINCT model FROM samples WHERE applied=0")]
         migrated={row[0] for row in conn.execute('SELECT alias FROM shared_learning_aliases')}
         candidates = dict(conn.execute("SELECT model,path FROM candidate_manifests"))
+        # A shutdown can occur between committing crop vectors and refitting.
+        for key, manifest in tgef_adaptation.automatic_paths(conn):
+            if not manifest.is_file():
+                continue
+            try:
+                payload = read_manifest(manifest)
+            except (OSError, ValueError):
+                continue
+            if not tgef_adaptation.supported(payload) or tgef_adaptation._key(payload) != key:
+                continue
+            encoder_key = _candidate_key(payload)
+            candidates[encoder_key] = str(manifest)
+            if encoder_key not in paths and tgef_adaptation.needs_refresh(conn, payload):
+                paths.append(encoder_key)
     for path in paths:
         if path in migrated:
             continue

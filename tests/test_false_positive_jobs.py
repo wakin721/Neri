@@ -101,9 +101,10 @@ def test_camera_search_runs_in_background_and_reports_global_progress(
     release = threading.Event()
     calls = {}
 
-    def fake_preview(request, *, progress, cancelled, photos_only):
+    def fake_preview(request, *, progress, cancelled, photos_only, inventory):
         calls["scope"] = request.scope
         calls["thread"] = threading.current_thread().name
+        inventory(2562, 853)
         progress("正在提取照片特征", 2, 6, 0.25)
         progress("照片候选已就绪", 2, 2, 0.5, photos_ready=True, photo_count=3)
         progressed.set()
@@ -144,6 +145,8 @@ def test_camera_search_runs_in_background_and_reports_global_progress(
     assert running_payload["progress"] == 0.5
     assert running_payload["photos_ready"] is True
     assert running_payload["photo_count"] == 3
+    assert running_payload["camera_photo_total"] == 2562
+    assert running_payload["camera_video_total"] == 853
     assert "result" not in running_payload
     assert "error" not in running_payload
 
@@ -156,6 +159,8 @@ def test_camera_search_runs_in_background_and_reports_global_progress(
     assert done["progress"] == 1.0
     assert done["photos_ready"] is True
     assert done["photo_count"] == 3
+    assert done["camera_photo_total"] == 2562
+    assert done["camera_video_total"] == 853
     assert done["result"] == {
         "review_id": "review-bg",
         "candidates": [{"observation_id": "other-box", "seed": False}],
@@ -171,7 +176,7 @@ def test_burst_search_stays_synchronous_and_review_route_is_unchanged(
     make_manager()
     called_threads = []
 
-    def fake_preview(request, *, progress=None, cancelled=None, photos_only=None):
+    def fake_preview(request, *, progress=None, cancelled=None, photos_only=None, inventory=None):
         called_threads.append(threading.current_thread().name)
         if progress is not None:
             progress("处理连拍", 1, 1, 1.0)
@@ -214,7 +219,7 @@ def test_cancel_race_discards_late_review_and_worker_error(
     worker_finished = threading.Event()
     discarded = []
 
-    def fake_preview(request, *, progress, cancelled, photos_only):
+    def fake_preview(request, *, progress, cancelled, photos_only, inventory):
         progress("正在收尾", 9, 10, 0.9, photos_ready=True, photo_count=4)
         entered.set()
         try:
@@ -262,7 +267,7 @@ def test_search_cancelled_exception_completes_as_cancelled(
     entered = threading.Event()
     discarded = []
 
-    def fake_preview(request, *, progress, cancelled, photos_only):
+    def fake_preview(request, *, progress, cancelled, photos_only, inventory):
         entered.set()
         while not cancelled():
             time.sleep(0.005)
@@ -294,7 +299,7 @@ def test_cancelled_search_ignores_late_preview_error(
     entered = threading.Event()
     release = threading.Event()
 
-    def fake_preview(request, *, progress, cancelled, photos_only):
+    def fake_preview(request, *, progress, cancelled, photos_only, inventory):
         entered.set()
         assert release.wait(5)
         raise ValueError("late failure")
@@ -361,7 +366,7 @@ def test_photos_request_only_takes_effect_after_photos_ready(
     allow_ready = threading.Event()
     observed = {}
 
-    def fake_preview(request, *, progress, cancelled, photos_only):
+    def fake_preview(request, *, progress, cancelled, photos_only, inventory):
         progress("正在分析照片", 1, 4, 0.1)
         observed["before_ready"] = photos_only()
         entered.set()
@@ -402,7 +407,7 @@ def test_preview_error_is_reported_without_result(
 ):
     make_manager()
 
-    def fake_preview(request, *, progress, cancelled, photos_only):
+    def fake_preview(request, *, progress, cancelled, photos_only, inventory):
         raise ValueError("目标位置已改变")
 
     monkeypatch.setattr(false_positive_review, "preview_review", fake_preview)
@@ -441,7 +446,7 @@ def test_manager_limits_concurrency_and_reaps_terminal_proposals(
     started = []
     discarded = []
 
-    def fake_preview(request, *, progress, cancelled, photos_only):
+    def fake_preview(request, *, progress, cancelled, photos_only, inventory):
         nonlocal active, max_active
         with guard:
             index = len(started)

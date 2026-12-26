@@ -52,8 +52,12 @@ ENV/
 !/tests/test_false_positive_index.py
 !/tests/test_false_positive_prebuild.py
 !/tests/test_false_positive_jobs.py
+!/tests/test_false_positive_track_review.py
 !/tests/test_annotation_review.py
 !/tests/test_preview_changes.py
+!/tests/test_preview_row_cache.py
+!/tests/test_preview_priority.py
+!/tests/test_memory_leak_fixes.py
 !/tests/test_box_restore.py
 !/tests/test_job_failed_retry_api.py
 !/tests/test_model_display_names.py
@@ -72,6 +76,15 @@ ENV/
 !/tests/test_desktop_acceptance.py
 !/tests/test_frozen_component_summary.py
 !/tests/test_rejection_search.py
+!/tests/test_scoped_review.py
+!/tests/test_track_suggestions.py
+!/tests/test_review_quality.py
+!/tests/test_review_quality_backfill.py
+!/tests/test_suspected_empty.py
+!/tests/test_fixed_review.py
+!/tests/test_fixed_index_reuse.py
+!/tests/test_fixed_background.py
+!/tests/test_fixed_memory.py
 !/tests/test_skip_manual_annotations.py
 
 # Reproducible local DINOv3 deployment artifacts (export from the verified cache).
@@ -166,6 +179,16 @@ frontend/test/*
 !frontend/test/model_selection_test.dart
 !frontend/test/model_acceleration_test.dart
 !frontend/test/species_validation_box_dialog_test.dart
+!frontend/test/species_validation_species_list_wheel_test.dart
+!frontend/test/quick_mark_selected_box_test.dart
+!frontend/test/review_thumbnail_strip_test.dart
+!frontend/test/review_zoom_viewport_test.dart
+!frontend/test/review_frame_dialog_test.dart
+!frontend/test/track_photo_quality_test.dart
+!frontend/test/review_quality_backfill_test.dart
+!frontend/test/suspected_empty_test.dart
+!frontend/test/anomaly_preview_layout_test.dart
+!frontend/test/memory_retention_test.dart
 !frontend/test/package_source_resolution_test.dart
 !frontend/test/privacy_test.dart
 !frontend/test/training_upload_debug_test.dart
@@ -185,6 +208,7 @@ frontend/test/*
 !frontend/test/validation_video_player_test.dart
 !frontend/test/support/
 !frontend/test/support/fake_validation_video_backend.dart
+!frontend/test/support/review_frame_helper.dart
 !frontend/test/rejection_clustering_test.dart
 !frontend/test/sequence_pending_notice_test.dart
 !frontend/pubspec.yaml
@@ -248,6 +272,7 @@ frontend/windows/runner/*
 !/tests/test_cluster_images.py
 !/tests/test_cluster_review.py
 !/tests/test_cluster_review_recovery.py
+!/tests/test_repair_failed_rejection_clusters.py
 !/tests/test_review_status.py
 
 # Local TGEF assets and the tests for merged features

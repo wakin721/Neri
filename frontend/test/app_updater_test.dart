@@ -19,6 +19,94 @@ Future<void> _deleteDirectoryWhenReleased(Directory directory) async {
   }
 }
 
+Future<void> _writeTextFile(String path, String contents) async {
+  final file = File(path);
+  await file.parent.create(recursive: true);
+  await file.writeAsString(contents);
+}
+
+Future<({int exitCode, String log})> _runWindowsUpdaterFixture({
+  required Directory root,
+  required Directory payloadDirectory,
+  required Directory updateDirectory,
+  required Directory installDirectory,
+}) async {
+  await updateDirectory.create(recursive: true);
+  await installDirectory.create(recursive: true);
+  final archive = File('${updateDirectory.path}\\Neri-test.zip');
+  final zipResult = await Process.run('powershell.exe', <String>[
+    '-NoLogo',
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    r'''& { param([string]$Source, [string]$Destination) Compress-Archive -Path (Join-Path $Source '*') -DestinationPath $Destination -Force }''',
+    payloadDirectory.path,
+    archive.path,
+  ]).timeout(const Duration(seconds: 30));
+  expect(zipResult.exitCode, 0, reason: zipResult.stderr.toString());
+
+  final updater = AppUpdater();
+  Process? blocker;
+  Process? installer;
+  var blockerExited = false;
+  var installerExited = false;
+  try {
+    blocker = await Process.start('powershell.exe', const <String>[
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      'Start-Sleep -Seconds 30',
+    ]);
+    final release = AppUpdateRelease(
+      tag: 'v99.0.0-component-test',
+      name: 'component test',
+      notes: '',
+      pageUri: Uri.parse('https://example.test/release'),
+      prerelease: true,
+      asset: AppUpdateAsset(
+        name: archive.uri.pathSegments.last,
+        downloadUri: Uri.parse('https://example.test/Neri-test.zip'),
+        sizeBytes: await archive.length(),
+      ),
+    );
+    installer = await updater.launchInstaller(
+      update: DownloadedAppUpdate(
+        release: release,
+        archive: archive,
+        updateDirectory: updateDirectory,
+      ),
+      installDirectory: installDirectory,
+      restartExecutable: File('${root.path}\\missing.exe'),
+      parentProcessId: blocker.pid,
+      showFailureDialog: false,
+    );
+    blocker.kill();
+    await blocker.exitCode.timeout(const Duration(seconds: 10));
+    blockerExited = true;
+
+    final logFile = File('${installDirectory.path}\\logs\\update.log');
+    final exitCode = await installer.exitCode.timeout(
+      const Duration(seconds: 60),
+      onTimeout: () async => throw TimeoutException(
+        'Updater did not exit. Log:\n${await logFile.readAsString()}',
+      ),
+    );
+    installerExited = true;
+    return (exitCode: exitCode, log: await logFile.readAsString());
+  } finally {
+    if (blocker != null && !blockerExited) {
+      blocker.kill();
+      await blocker.exitCode;
+    }
+    if (installer != null && !installerExited) {
+      installer.kill();
+      await installer.exitCode;
+    }
+    updater.close();
+  }
+}
+
 void main() {
   group('compareNeriVersions', () {
     test('orders stable and preview releases', () {
@@ -366,4 +454,364 @@ void main() {
       timeout: const Timeout(Duration(minutes: 2)),
     );
   }
+
+  group('Windows bundled Python component replacement', () {
+    test(
+      'replaces complete scipy and sklearn bundles without touching user components',
+      () async {
+        if (!Platform.isWindows) return;
+
+        final root = await Directory.systemTemp.createTemp(
+          'neri-updater-components-',
+        );
+        final payloadDirectory = Directory('${root.path}\\payload');
+        final updateDirectory = Directory('${root.path}\\update');
+        final installDirectory = Directory('${root.path}\\install');
+        final payloadPackages =
+            '${payloadDirectory.path}\\toolkit\\Lib\\site-packages';
+        final installPackages =
+            '${installDirectory.path}\\toolkit\\Lib\\site-packages';
+
+        try {
+          await _writeTextFile('${payloadDirectory.path}\\marker.txt', 'update');
+          await _writeTextFile(
+            '$payloadPackages\\scipy\\sparse\\linalg\\_propack\\__init__.py',
+            'new-propack',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\scipy.libs\\new_scipy.dll',
+            'new-scipy-lib',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\scipy-1.16.3.dist-info\\METADATA',
+            'new-scipy-metadata',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\sklearn\\cluster\\__init__.py',
+            'new-sklearn',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\sklearn\\.libs\\new_runtime.dll',
+            'new-sklearn-runtime',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\scikit_learn.libs\\new_bundle.dll',
+            'new-sklearn-bundle',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\scikit_learn-1.9.0.dist-info\\METADATA',
+            'new-sklearn-metadata',
+          );
+
+          await _writeTextFile(
+            '$installPackages\\scipy\\sparse\\linalg\\_propack.cp313-win_amd64.pyd',
+            'old-mixed-propack',
+          );
+          await _writeTextFile(
+            '$installPackages\\scipy.libs\\old_scipy.dll',
+            'old-scipy-lib',
+          );
+          await _writeTextFile(
+            '$installPackages\\scipy-1.18.1.dist-info\\METADATA',
+            'old-scipy-metadata',
+          );
+          await _writeTextFile(
+            '$installPackages\\sklearn\\old_mixed.py',
+            'old-sklearn',
+          );
+          await _writeTextFile(
+            '$installPackages\\sklearn\\.libs\\old_runtime.dll',
+            'old-sklearn-runtime',
+          );
+          await _writeTextFile(
+            '$installPackages\\sklearn.libs\\old_bundle.dll',
+            'old-sklearn-bundle',
+          );
+          await _writeTextFile(
+            '$installPackages\\scikit_learn-1.8.0.dist-info\\METADATA',
+            'old-sklearn-metadata',
+          );
+          await _writeTextFile(
+            '$installPackages\\user_pkg\\custom.py',
+            'user-component',
+          );
+          await _writeTextFile(
+            '$installPackages\\sitecustomize.py',
+            'user-sitecustomize',
+          );
+
+          final result = await _runWindowsUpdaterFixture(
+            root: root,
+            payloadDirectory: payloadDirectory,
+            updateDirectory: updateDirectory,
+            installDirectory: installDirectory,
+          );
+
+          expect(result.exitCode, 0, reason: result.log);
+          expect(result.log, contains('检测到完整随包组件：scipy'));
+          expect(result.log, contains('检测到完整随包组件：sklearn'));
+          expect(
+            await File(
+              '$installPackages\\scipy\\sparse\\linalg\\_propack\\__init__.py',
+            ).exists(),
+            isTrue,
+          );
+          expect(
+            await File(
+              '$installPackages\\scipy\\sparse\\linalg\\_propack.cp313-win_amd64.pyd',
+            ).exists(),
+            isFalse,
+          );
+          expect(
+            await File('$installPackages\\scipy.libs\\new_scipy.dll').exists(),
+            isTrue,
+          );
+          expect(
+            await File('$installPackages\\scipy.libs\\old_scipy.dll').exists(),
+            isFalse,
+          );
+          expect(
+            await File(
+              '$installPackages\\scipy-1.16.3.dist-info\\METADATA',
+            ).exists(),
+            isTrue,
+          );
+          expect(
+            await File(
+              '$installPackages\\scipy-1.18.1.dist-info\\METADATA',
+            ).exists(),
+            isFalse,
+          );
+          expect(
+            await File('$installPackages\\sklearn\\cluster\\__init__.py')
+                .exists(),
+            isTrue,
+          );
+          expect(
+            await File('$installPackages\\sklearn\\old_mixed.py').exists(),
+            isFalse,
+          );
+          expect(
+            await File('$installPackages\\sklearn\\.libs\\new_runtime.dll')
+                .exists(),
+            isTrue,
+          );
+          expect(
+            await File(
+              '$installPackages\\scikit_learn.libs\\new_bundle.dll',
+            ).exists(),
+            isTrue,
+          );
+          expect(
+            await File('$installPackages\\sklearn.libs\\old_bundle.dll').exists(),
+            isFalse,
+          );
+          expect(
+            await File(
+              '$installPackages\\scikit_learn-1.9.0.dist-info\\METADATA',
+            ).exists(),
+            isTrue,
+          );
+          expect(
+            await File(
+              '$installPackages\\scikit_learn-1.8.0.dist-info\\METADATA',
+            ).exists(),
+            isFalse,
+          );
+          expect(
+            await File('$installPackages\\user_pkg\\custom.py').readAsString(),
+            'user-component',
+          );
+          expect(
+            await File('$installPackages\\sitecustomize.py').readAsString(),
+            'user-sitecustomize',
+          );
+        } finally {
+          await _deleteDirectoryWhenReleased(root);
+        }
+      },
+      tags: const ['windows-integration'],
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
+    test(
+      'merges partial dependency updates without replacing components or running the probe',
+      () async {
+        if (!Platform.isWindows) return;
+
+        final root = await Directory.systemTemp.createTemp(
+          'neri-updater-partial-',
+        );
+        final payloadDirectory = Directory('${root.path}\\payload');
+        final updateDirectory = Directory('${root.path}\\update');
+        final installDirectory = Directory('${root.path}\\install');
+        final payloadPackages =
+            '${payloadDirectory.path}\\toolkit\\Lib\\site-packages';
+        final installPackages =
+            '${installDirectory.path}\\toolkit\\Lib\\site-packages';
+
+        try {
+          await _writeTextFile('${payloadDirectory.path}\\marker.txt', 'update');
+          await _writeTextFile(
+            '$payloadPackages\\scipy\\patched_component.py',
+            'patched',
+          );
+          await _writeTextFile(
+            '$installPackages\\scipy\\legacy_component.py',
+            'legacy',
+          );
+          await _writeTextFile(
+            '$installPackages\\scipy-1.18.1.dist-info\\METADATA',
+            'legacy-metadata',
+          );
+          await _writeTextFile(
+            '$installPackages\\user_pkg\\custom.py',
+            'user-component',
+          );
+          await _writeTextFile(
+            '${installDirectory.path}\\toolkit\\python.exe',
+            'not-an-executable',
+          );
+
+          final result = await _runWindowsUpdaterFixture(
+            root: root,
+            payloadDirectory: payloadDirectory,
+            updateDirectory: updateDirectory,
+            installDirectory: installDirectory,
+          );
+
+          expect(result.exitCode, 0, reason: result.log);
+          expect(result.log, isNot(contains('正在验证')));
+          expect(
+            await File('$installPackages\\scipy\\patched_component.py').exists(),
+            isTrue,
+          );
+          expect(
+            await File('$installPackages\\scipy\\legacy_component.py').exists(),
+            isTrue,
+          );
+          expect(
+            await File(
+              '$installPackages\\scipy-1.18.1.dist-info\\METADATA',
+            ).exists(),
+            isTrue,
+          );
+          expect(
+            await File('$installPackages\\user_pkg\\custom.py').readAsString(),
+            'user-component',
+          );
+        } finally {
+          await _deleteDirectoryWhenReleased(root);
+        }
+      },
+      tags: const ['windows-integration'],
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
+    test(
+      'restores backed-up components when the Python probe fails',
+      () async {
+        if (!Platform.isWindows) return;
+
+        final root = await Directory.systemTemp.createTemp(
+          'neri-updater-rollback-',
+        );
+        final payloadDirectory = Directory('${root.path}\\payload');
+        final updateDirectory = Directory('${root.path}\\update');
+        final installDirectory = Directory('${root.path}\\install');
+        final payloadPackages =
+            '${payloadDirectory.path}\\toolkit\\Lib\\site-packages';
+        final installPackages =
+            '${installDirectory.path}\\toolkit\\Lib\\site-packages';
+
+        try {
+          await _writeTextFile('${payloadDirectory.path}\\marker.txt', 'update');
+          await _writeTextFile(
+            '${payloadDirectory.path}\\toolkit\\python.exe',
+            'not-an-executable',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\scipy\\sparse\\linalg\\_propack\\__init__.py',
+            'new-propack',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\scipy.libs\\new_scipy.dll',
+            'new-scipy-lib',
+          );
+          await _writeTextFile(
+            '$payloadPackages\\scipy-1.16.3.dist-info\\METADATA',
+            'new-scipy-metadata',
+          );
+
+          await _writeTextFile(
+            '$installPackages\\scipy\\sparse\\linalg\\_propack.cp313-win_amd64.pyd',
+            'old-mixed-propack',
+          );
+          await _writeTextFile(
+            '$installPackages\\scipy.libs\\old_scipy.dll',
+            'old-scipy-lib',
+          );
+          await _writeTextFile(
+            '$installPackages\\scipy-1.18.1.dist-info\\METADATA',
+            'old-scipy-metadata',
+          );
+          await _writeTextFile(
+            '$installPackages\\user_pkg\\custom.py',
+            'user-component',
+          );
+
+          final result = await _runWindowsUpdaterFixture(
+            root: root,
+            payloadDirectory: payloadDirectory,
+            updateDirectory: updateDirectory,
+            installDirectory: installDirectory,
+          );
+
+          expect(result.exitCode, 1, reason: result.log);
+          expect(result.log, contains('更新失败'));
+          expect(result.log, contains('故障恢复完成'));
+          expect(
+            await File(
+              '$installPackages\\scipy\\sparse\\linalg\\_propack.cp313-win_amd64.pyd',
+            ).exists(),
+            isTrue,
+          );
+          expect(
+            await File(
+              '$installPackages\\scipy\\sparse\\linalg\\_propack\\__init__.py',
+            ).exists(),
+            isFalse,
+          );
+          expect(
+            await File('$installPackages\\scipy.libs\\old_scipy.dll').exists(),
+            isTrue,
+          );
+          expect(
+            await File('$installPackages\\scipy.libs\\new_scipy.dll').exists(),
+            isFalse,
+          );
+          expect(
+            await File(
+              '$installPackages\\scipy-1.18.1.dist-info\\METADATA',
+            ).exists(),
+            isTrue,
+          );
+          expect(
+            await File(
+              '$installPackages\\scipy-1.16.3.dist-info\\METADATA',
+            ).exists(),
+            isFalse,
+          );
+          expect(
+            await File('$installPackages\\user_pkg\\custom.py').readAsString(),
+            'user-component',
+          );
+        } finally {
+          await _deleteDirectoryWhenReleased(root);
+        }
+      },
+      tags: const ['windows-integration'],
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+  });
 }

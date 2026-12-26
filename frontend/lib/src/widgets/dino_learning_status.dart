@@ -212,6 +212,7 @@ class _DinoLearningStatusState extends State<DinoLearningStatus> {
     try {
       final status = await widget.apiClient.applyDinoTgefAdaptation(
         classificationModelPath: model,
+        mode: submission.mode,
         enabled: submission.enabled,
         positiveSpecies: submission.positiveSpecies,
         negativeSpecies: submission.negativeSpecies,

@@ -177,6 +177,7 @@ class _TrackDecisions(dict):
     def __init__(self, predictions):
         super().__init__(predictions)
         self.review_features = {}
+        self.review_metrics = {}
 
 
 def _classify_tracks(
@@ -247,6 +248,17 @@ def _classify_tracks(
     for key, other in predict(uncertain, 1).items():
         if other.accepted and other.best_known_species == decisions[key].best_known_species:
             decisions[key] = other
+    # Reuse the views the classifier actually encoded. Never decode extra frames.
+    from .review_quality import review_quality
+    for key, choices in views.items():
+        points = [p for p in dict.fromkeys((*choices[0], *choices[1])) if p in encoded]
+        if not points:
+            continue
+        metrics = review_quality(
+            np.stack([encoded[p][0] for p in points]),
+            (encoded[p][1] for p in points), [key] * len(points),
+        )
+        decisions.review_metrics.update(zip(points, metrics, strict=True))
     # Only representative frames are encoded. Store one direction per rejected
     # track, so an unencoded frame can serve as a query without another pass.
     for key, decision in decisions.items():
@@ -278,6 +290,7 @@ def _finalize(path, points, decisions, event, fps, *, unconfirmed=(), model_fing
             pred = decisions[point.track]
             name = pred.best_known_species if pred.accepted else "Unknown"
             candidate = pred.as_candidate(detection_confidence=point.confidence)
+            candidate.update(getattr(decisions, "review_metrics", {}).get(point, {}))
             candidate.update(**identity, name=name, sequence_pending=False, sequence_status="complete")
             box = {**candidate, "物种": name, "置信度": pred.confidence,
                    "边界框": list(point.bbox), "候选项": [candidate, *pred.candidates]}

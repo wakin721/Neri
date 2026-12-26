@@ -469,51 +469,6 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
     }
   }
 
-  bool _usesDinoClusterGrouping(_ValidationMediaGroup group) => group.items.any(
-    (item) => _confidenceFilteredBoxes(
-      item,
-    ).any((box) => isDinoDecision(box) && _isRejectedSpeciesName(box.species)),
-  );
-
-  List<(String, String, int?)> _dinoItemBucketLabels(DetectionItem item) {
-    final labels = <String, (String, String, int?)>{};
-    final known = <String>{};
-    for (final box in _confidenceFilteredBoxes(item)) {
-      if (!_isRejectedSpeciesName(box.species)) {
-        if (!_isFallbackSpecies(box.species)) known.add(box.species);
-        continue;
-      }
-      final cluster = persistedRejectionCluster(item, box);
-      final (String, String, int?) label;
-      if (item.isSequencePending) {
-        label = ('hdbscan::pending', '拒识（待聚类）', null);
-      } else if (cluster == null) {
-        label = ('hdbscan::unassigned', '拒识（未聚类）', null);
-      } else if (cluster.isFailed) {
-        label = ('hdbscan::failed', '拒识（聚类失败）', null);
-      } else if (cluster.isClustered) {
-        label = (
-          'hdbscan::${cluster.id}',
-          '拒识（簇${cluster.number}）',
-          cluster.number,
-        );
-      } else {
-        label = ('hdbscan::noise', '噪声', null);
-      }
-      labels[label.$1] = label;
-    }
-    if (known.isNotEmpty) {
-      final names = known.toList()..sort();
-      final name = names.join('、');
-      labels[name] = (name, name, null);
-    }
-    if (labels.isEmpty) {
-      final name = _primarySpeciesAfterConfidenceFilter(item);
-      labels[name] = (name, name, null);
-    }
-    return labels.values.toList();
-  }
-
   String _rejectionGroupingSignature(
     DetectionItem item,
   ) => _confidenceFilteredBoxes(item)
@@ -528,7 +483,8 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
     DetectionItem item,
     List<DetectionBox> boxes,
   ) {
-    final bucket = _bucketCache
+    if (_quickBox?.path == item.path) return _selectedObservationId;
+    final bucket = _currentBuckets()
         .where((b) => b.key == _selectedBucketKey)
         .firstOrNull;
     if (bucket == null ||
@@ -562,121 +518,102 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
     ];
   }
 
-  List<_BucketLabel> _clusterBucketLabels(
+  _BucketLabel _rejectionLabel(DetectionItem item, DetectionBox? box) {
+    final dino = box != null && isDinoDecision(box);
+    final cluster = box == null
+        ? null
+        : dino
+        ? persistedRejectionCluster(item, box)
+        : _rejectionClusters[box.observationId];
+    final prefix = dino ? 'hdbscan' : 'legacy';
+    if (cluster != null &&
+        cluster.isClustered &&
+        !(dino && item.isSequencePending)) {
+      return (
+        key: '$prefix::${cluster.id}',
+        title: dino ? '拒识（簇${cluster.number}）' : '拒识簇 #${cluster.number}',
+        targets: ValidationTargets(clusters: {cluster.number}),
+      );
+    }
+    final title = switch (cluster) {
+      _ when dino && item.isSequencePending => '拒识（待聚类）',
+      null when dino => '拒识（未聚类）',
+      null => _clusterLookupFailed ? '拒识（簇信息未加载）' : '拒识（未分簇）',
+      _ when dino && cluster.isFailed => '拒识（聚类失败）',
+      _ => '噪声',
+    };
+    return (
+      key: 'rejected::$title',
+      title: title,
+      targets: ValidationTargets(species: {title}),
+    );
+  }
+
+  _BucketLabel _combinedRejections(List<_BucketLabel> labels) {
+    if (labels.length == 1) return labels.single;
+    return (
+      key: 'rejections::${jsonEncode(labels.map((l) => l.key).toList())}',
+      title: labels.map((l) => l.title).join('、'),
+      targets: ValidationTargets(
+        species: {for (final label in labels) ...label.targets.species},
+        clusters: {for (final label in labels) ...label.targets.clusters},
+      ),
+    );
+  }
+
+  // One ordinary category per burst. Rejections remain independently
+  // searchable without adding a second copy of the burst to the default list.
+  _BucketLabel _categoryForGroup(
     _ValidationMediaGroup group,
     String rawSpecies,
   ) {
-    if (_usesDinoClusterGrouping(group)) {
-      final labels = <String, (String, String, int?)>{};
+    final names = _splitGroupSpeciesNames(rawSpecies).toSet();
+    final rejected = names.any(_isRejectedSpeciesName);
+    final known =
+        names
+            .where(
+              (name) =>
+                  !_isFallbackSpecies(name) && !_isRejectedSpeciesName(name),
+            )
+            .toList()
+          ..sort();
+    group.rejections = const [];
+    if (rejected) {
+      final byKey = <String, _BucketLabel>{};
       for (final item in group.items) {
         if (_isSkippedUnrecognizedVideo(item)) continue;
-        for (final label in _dinoItemBucketLabels(item)) {
-          if (widget.autoGroup && !label.$1.startsWith('hdbscan::')) {
-            // A photo can contribute "人员" while another contributes
-            // "人员、家羊". Canonicalize individual names before building
-            // both the bucket identity and title.
-            for (final name in _splitGroupSpeciesNames(label.$2)) {
-              labels[name] = (name, name, null);
-            }
-          } else {
-            labels[label.$1] = label;
-          }
+        for (final box in _confidenceFilteredBoxes(item)) {
+          if (!_isRejectedSpeciesName(box.species)) continue;
+          final label = _rejectionLabel(item, box);
+          byKey[label.key] = label;
         }
       }
-      if (labels.length > 1) {
-        labels.removeWhere(
-          (key, value) => value.$2 == '空' || value.$2.toLowerCase() == 'empty',
-        );
+      if (byKey.isEmpty) {
+        final label = _rejectionLabel(group.items.first, null);
+        byKey[label.key] = label;
       }
-      final ordered = labels.values.toList()
+      group.rejections = byKey.values.toList()
         ..sort((a, b) {
-          final aKnown = !a.$1.startsWith('hdbscan::');
-          final bKnown = !b.$1.startsWith('hdbscan::');
-          if (aKnown != bKnown) return aKnown ? -1 : 1;
-          if (a.$3 != null && b.$3 != null) {
-            final number = a.$3!.compareTo(b.$3!);
-            return number != 0 ? number : a.$1.compareTo(b.$1);
-          }
-          if ((a.$3 != null) != (b.$3 != null)) return a.$3 != null ? -1 : 1;
-          return a.$2.compareTo(b.$2);
+          final x = a.targets.clusters.firstOrNull;
+          final y = b.targets.clusters.firstOrNull;
+          if (x != null && y != null && x != y) return x.compareTo(y);
+          if ((x == null) != (y == null)) return x == null ? 1 : -1;
+          return a.key.compareTo(b.key);
         });
-      return [
-        for (final (key, title, number) in ordered)
-          (
-            key: key,
-            title: title,
-            targets: number == null
-                ? ValidationTargets(
-                    species: _splitGroupSpeciesNames(title).toSet(),
-                  )
-                : ValidationTargets(clusters: {number}),
-          ),
-      ];
+      if (known.isEmpty) return _combinedRejections(group.rejections);
     }
-    final names = _splitGroupSpeciesNames(rawSpecies).toSet().toList()..sort();
-    if (!names.any(_isRejectedSpeciesName)) {
-      final label = names.join('、');
-      return [
-        (
-          key: label,
-          title: label,
-          targets: ValidationTargets(species: names.toSet()),
-        ),
-      ];
-    }
-    final known = names
-        .where(
-          (name) => !_isFallbackSpecies(name) && !_isRejectedSpeciesName(name),
-        )
-        .toList();
-    final clusters = <String, RejectionCluster>{};
-    var unassigned = false;
-    var noise = false;
-    for (final item in group.items) {
-      if (!_splitGroupSpeciesNames(
-        _primarySpeciesAfterConfidenceFilter(item),
-      ).any(_isRejectedSpeciesName)) {
-        continue;
-      }
-      final boxes = _confidenceFilteredBoxes(
-        item,
-      ).where((box) => _isRejectedSpeciesName(box.species)).toList();
-      if (boxes.isEmpty) unassigned = true;
-      for (final box in boxes) {
-        final cluster = _rejectionClusters[box.observationId];
-        if (cluster == null) {
-          unassigned = true;
-        } else if (cluster.isNoise) {
-          noise = true;
-        } else {
-          clusters[cluster.id] = cluster;
-        }
-      }
-    }
-    final prefix = known.isEmpty ? '' : '${known.join('、')}、';
-    return [
-      for (final cluster in clusters.values)
-        (
-          key: '${known.join('、')}::${cluster.id}',
-          title: '$prefix拒识簇 #${cluster.number}',
-          targets: ValidationTargets(
-            species: known.toSet(),
-            clusters: {cluster.number},
-          ),
-        ),
-      if (noise)
-        (
-          key: '${known.join('、')}::noise',
-          title: '$prefix噪声',
-          targets: ValidationTargets(species: {...known, '噪声'}),
-        ),
-      if (unassigned || (clusters.isEmpty && !noise))
-        (
-          key: '${known.join('、')}::unassigned',
-          title: '$prefix${_clusterLookupFailed ? '拒识（簇信息未加载）' : '拒识（未分簇）'}',
-          targets: ValidationTargets(species: known.toSet()),
-        ),
-    ];
+    final sorted = rejected ? known : (names.toList()..sort());
+    final title = sorted.join('、');
+    final mixed =
+        !_groupComplete(group) &&
+        ((known.isNotEmpty &&
+                (rejected || group.items.any(_hasHiddenRejection))) ||
+            _hasAdditionalAnomalies(group));
+    return (
+      key: mixed ? 'mixed::$title' : title,
+      title: title,
+      targets: ValidationTargets(species: sorted.toSet()),
+    );
   }
 
   String _reviewKey(DetectionItem item, DetectionBox box) =>
@@ -684,7 +621,7 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
 
   Iterable<_BucketLabel> _withReviewLabels(
     _ValidationMediaGroup group,
-    List<_BucketLabel> ordinary,
+    _BucketLabel ordinary,
   ) sync* {
     final seenAnnotationKinds = <String>{};
     for (final item in group.items) {
@@ -716,10 +653,7 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
         );
       }
     }
-    for (final label in ordinary) {
-      if (seen.isNotEmpty && label.title == '空') continue;
-      yield label;
-    }
+    if (seen.isEmpty || ordinary.title != '空') yield ordinary;
   }
 
   List<_SpeciesBucket> _buildBuckets(List<_ValidationMediaGroup> groups) {
@@ -727,12 +661,11 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
 
     for (final group in groups) {
       final species = widget.autoGroup
-          ? _groupSpeciesLabel(group)
+          ? _primarySpeciesForGroup(group)
           : _bucketSpeciesForItem(group.items.first);
-      for (final label in _withReviewLabels(
-        group,
-        _clusterBucketLabels(group, species),
-      )) {
+      final category = _categoryForGroup(group, species);
+      _groupSpeciesLabelCache[group.signature] = _categoryTitle(category);
+      for (final label in _withReviewLabels(group, category)) {
         final isValidated = _groupCompleteForBucket(group, label);
         final key = '${isValidated ? 1 : 0}::${label.key}';
         map.putIfAbsent(
@@ -776,9 +709,14 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
             : ValidationTargets(
                 species: {
                   for (final bucket in source) ...bucket.targets.species,
+                  for (final group in _bucketCacheGroupBySignature.values)
+                    for (final label in group.rejections)
+                      ...label.targets.species,
                 },
                 clusters: {
-                  for (final bucket in source) ...bucket.targets.clusters,
+                  for (final group in _bucketCacheGroupBySignature.values)
+                    for (final label in group.rejections)
+                      ...label.targets.clusters,
                 },
               ),
       );

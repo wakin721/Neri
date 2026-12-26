@@ -366,6 +366,7 @@ class SimilarRejectionSearchResponse(BaseModel):
     incompatible_feature_count: int = 0
     feature_space: str | None = None
     feature_space_version: int = 0
+    feature_dimension: int = 0
     positive_count: int = 0
     negative_count: int = 0
     query_ms: float = 0.0
@@ -406,7 +407,7 @@ class ValidationMarkRequest(BaseModel):
 
     input_path: str = Field(..., min_length=1)
     file_path: str = Field(..., min_length=1)
-    action: Literal["correct", "empty", "update", "unverified"] = "update"
+    action: Literal["correct", "empty", "update", "unverified", "label_all_boxes"] = "update"
     species_name: str | None = None
     species_count: str | None = None
     species_type: str | None = None
@@ -421,7 +422,7 @@ class ValidationBatchMarkRequest(BaseModel):
 
     input_path: str = Field(..., min_length=1)
     file_paths: list[str] = Field(..., min_length=1)
-    action: Literal["correct", "empty", "update", "unverified"] = "update"
+    action: Literal["correct", "empty", "update", "unverified", "label_all_boxes"] = "update"
     species_name: str | None = None
     species_count: str | None = None
     species_type: str | None = None

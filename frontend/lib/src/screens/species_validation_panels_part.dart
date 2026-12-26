@@ -294,25 +294,221 @@ extension _SpeciesValidationPanels on SpeciesValidationScreenState {
     );
   }
 
-  Widget _buildRightActions(DetectionItem item) {
+  bool _isCountableBox(DetectionBox box) =>
+      box.bbox.length == 4 &&
+      box.bbox.every((v) => v.isFinite) &&
+      box.bbox[2] > box.bbox[0] &&
+      box.bbox[3] > box.bbox[1] &&
+      !box.autoExcluded &&
+      !(box.hasHumanLabel && box.species == '空');
+
+  bool _hasCountableBoxes(DetectionItem item) =>
+      item.detectionBoxes.any(_isCountableBox);
+
+  String? _boxCountLabel(
+    DetectionItem item, {
+    List<DetectionItem>? targetsOverride,
+  }) {
+    final targets =
+        targetsOverride ??
+        (_selectedPaths.length > 1
+            ? _selectedActionTargets(item)
+            : _expandCollapsedGroupTargets([item]));
+    if (!targets.any(_hasCountableBoxes)) return null;
+    if (targets.length > 1) return '逐图计数';
+    final file = targets.single;
+    final boxes = file.detectionBoxes.where(_isCountableBox).toList();
+    if (!_isVideo(file) && !boxes.any((box) => box.frameIndex != null)) {
+      return '全框 ×${boxes.length}';
+    }
+    final count = _trackCountsBySpecies(boxes).values.fold(0, (a, b) => a + b);
+    return '轨迹 ×$count';
+  }
+
+  Future<void> _markTargetBox(
+    DetectionItem item,
+    String action, {
+    String? species,
+  }) async {
+    final selection = _quickBox;
+    if (_marking ||
+        _interactionBlocked ||
+        selection == null ||
+        selection.path != item.path ||
+        _selectedPath != item.path) {
+      return;
+    }
+    final current = _bucketCacheItemByPath[item.path] ?? item;
+    final box = _filteredBoxes(
+      current,
+    ).where((b) => _sameDetectionBoxSelection(b, selection.box)).singleOrNull;
+    if (box == null || !_canEditBox(box)) {
+      _showSnackBar('此框已变化或无法单独标注，请重新选框');
+      return;
+    }
+    if (action == 'other' ||
+        (action == 'correct' && _isRejectedSpeciesName(box.species))) {
+      await _showDinoBoxSpeciesDialog(box);
+      return;
+    }
+    await _submitDinoBoxFeedback(
+      box,
+      action,
+      speciesName: species,
+      quickMark: species != null,
+    );
+  }
+
+  Widget _buildQuickActions(DetectionItem item) {
     final pending = _pendingItemPath == item.path;
+    final selected = _quickBox?.path == item.path ? _quickBox!.box : null;
+    final single = selected != null;
+    final files = single
+        ? [item]
+        : _selectedPaths.length > 1
+        ? _selectedActionTargets(item)
+        : _expandCollapsedGroupTargets([item]);
+    final current = _scopeFor(files);
+    final group = !single && files.length == 1 && _selectedPaths.length <= 1
+        ? _groupContextForItem(item)?.group.items
+        : null;
+    final burst = group != null && group.length > 1
+        ? _scopeFor(group)
+        : current;
+    final countLabel = single
+        ? null
+        : _boxCountLabel(item, targetsOverride: files);
+    final autoCount = countLabel != null && _useBoxCount && !pending;
+    final track =
+        selected != null &&
+        _isVideo(item) &&
+        selected.trackId?.trim().isNotEmpty == true &&
+        !selected.hasHumanLabel &&
+        !_protectedCategory(selected) &&
+        current.editable.any(
+          (t) => _sameDetectionBoxSelection(t.box, selected),
+        );
+    final options = <String, String>{
+      if (track) ...{
+        'box': '仅此框',
+        'track': '仅选中轨迹',
+        'deselect': '取消选框',
+      } else if (!single && current.mixed && countLabel != null) ...{
+        if (current.rejected.isNotEmpty) 'rejected': '仅拒识',
+        'animals': '全部动物',
+        'all': '全部检测框',
+        'manual': '手动数量',
+      },
+    };
+    final scope = single
+        ? (track && _quickScope == 'track' ? 'track' : 'box')
+        : !autoCount
+        ? 'manual'
+        : options.containsKey(_quickScope)
+        ? _quickScope!
+        : _defaultScope(current);
+    final scoped = const {'rejected', 'animals', 'track'}.contains(scope);
+    final completion = !single && !pending && _useBoxCount
+        ? burst.suggested
+        : null;
+    // Do not silently confirm a minority species through the rejection shortcut.
+    final reviewGroups = <String, _ValidationMediaGroup>{};
+    if (!single && !pending && _useBoxCount) {
+      for (final file in burst.items) {
+        final group = _bucketCacheGroupByPath[file.path]?.group;
+        if (group != null) reviewGroups[group.signature] = group;
+      }
+    }
+    final reviewFirst = reviewGroups.values.any(_hasAdditionalAnomalies);
+    final label = switch (scope) {
+      'rejected' => '仅拒识 ×${current.rejected.length}',
+      'animals' => '全部动物',
+      'track' => '仅此轨迹',
+      'box' => '仅此框',
+      'manual' => '手动数量',
+      _ => countLabel,
+    };
+
+    Future<void> other() => scoped
+        ? _pickScopedSpecies(current, scope, selected: selected)
+        : single
+        ? _markTargetBox(item, 'other')
+        : _markOtherSpecies();
+    return QuickMarkPanel(
+      species: _quickMarkSpecies(item),
+      quantities: _quantityOptions,
+      pendingSpecies: pending ? _pendingSpeciesNames : const [],
+      pendingQuantities: pending ? _pendingQuantities : const [],
+      enabled: !_marking && !_interactionBlocked,
+      selectedBoxOnly: single,
+      scopeLabel: label,
+      scopeOptions: options,
+      selectedScope: scope,
+      scopedOnly: scoped,
+      onScopeChanged: (value) => _selectQuickScope(value, current),
+      completionSpecies: completion,
+      onReviewAnomalies: reviewFirst
+          ? () => _reviewGroupAnomalies(reviewGroups.values.map((g) => g.items))
+          : null,
+      onComplete: completion == null
+          ? null
+          : () => _submitScope(burst, 'complete', completion),
+      onCorrect: () async {
+        if (scope == 'track' &&
+            selected != null &&
+            !_unresolvedAnimal(selected)) {
+          return _submitScope(
+            current,
+            scope,
+            selected.species,
+            selected: selected,
+          );
+        }
+        if (scope == 'track' || scope == 'rejected') return other();
+        return single
+            ? _markTargetBox(item, 'correct')
+            : _markSelected('correct');
+      },
+      onEmpty: () => scoped
+          ? _submitScope(current, scope, '空', selected: selected)
+          : single
+          ? _markTargetBox(item, 'empty')
+          : _markSelected('empty'),
+      onOther: other,
+      boxCountLabel: countLabel,
+      autoCount: autoCount,
+      onToggleAutoCount: single
+          ? () {
+              _clearQuickBox();
+              _boxViewRevision.value++;
+            }
+          : () => _setState(() {
+              _useBoxCount = !autoCount;
+              _resetPendingMark();
+            }),
+      onSpecies: (name) {
+        if (scoped) {
+          unawaited(_submitScope(current, scope, name, selected: selected));
+        } else if (single) {
+          unawaited(_markTargetBox(item, 'update', species: name));
+        } else {
+          _markQuickSpecies(name, useBoxCount: autoCount);
+        }
+      },
+      onQuantity: _markQuantity,
+      undoTooltip: _undoTooltip,
+      onUndo: _markHistory.isEmpty ? null : _undoRecentMarks,
+    );
+  }
+
+  Widget _buildRightActions(DetectionItem item) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Expanded(
-          child: QuickMarkPanel(
-            species: _quickMarkSpecies(item),
-            quantities: _quantityOptions,
-            pendingSpecies: pending ? _pendingSpeciesNames : const [],
-            pendingQuantities: pending ? _pendingQuantities : const [],
-            enabled: !_marking,
-            onCorrect: () => _markSelected('correct'),
-            onEmpty: () => _markSelected('empty'),
-            onOther: _markOtherSpecies,
-            onSpecies: _markQuickSpecies,
-            onQuantity: _markQuantity,
-            undoTooltip: _undoTooltip,
-            onUndo: _markHistory.isEmpty ? null : _undoRecentMarks,
+          child: ValueListenableBuilder<int>(
+            valueListenable: _boxViewRevision,
+            builder: (context, _, child) => _buildQuickActions(item),
           ),
         ),
         const SizedBox(height: 10),
@@ -376,7 +572,10 @@ extension _SpeciesValidationPanels on SpeciesValidationScreenState {
             showDetections: _showDetections,
             onShowDetectionsChanged: (value) {
               _showDetections = value;
-              if (!value) _scoreFocus = null;
+              if (!value) {
+                _scoreFocus = null;
+                _clearQuickBox();
+              }
               _boxViewRevision.value++;
             },
             confidence: null,
@@ -412,22 +611,31 @@ extension _SpeciesValidationPanels on SpeciesValidationScreenState {
       summary: summaryText,
       showDetections: _showDetections,
       onShowDetectionsChanged: (value) {
-        _setState(() => _showDetections = value);
+        _setState(() {
+          _showDetections = value;
+          if (!value) _clearQuickBox();
+        });
         _boxViewRevision.value++;
       },
       confidence: WorkspaceConfidenceControls(
         speciesOptions: speciesOptions,
         selectedSpecies: selectedSpecies,
         globalOption: SpeciesValidationScreenState._globalSpecies,
-        onSpeciesChanged: (value) =>
-            _setState(() => _selectedSpeciesFilter = value),
+        onSpeciesChanged: (value) {
+          _setState(() {
+            _clearQuickBox();
+            _selectedSpeciesFilter = value;
+          });
+          _publishBoxFilters();
+        },
         value: _confidenceFor(selectedSpecies),
-        onChanged: (value) => _setState(
-          () =>
-              SpeciesValidationScreenState
-                      ._savedConfidenceSettings[selectedSpecies] =
-                  value,
-        ),
+        onChanged: (value) => _setState(() {
+          _savedConfidenceSettings = {
+            ..._savedConfidenceSettings,
+            selectedSpecies: value,
+          };
+        }),
+        onChangeEnd: (_) => _publishBoxFilters(),
       ),
     );
   }

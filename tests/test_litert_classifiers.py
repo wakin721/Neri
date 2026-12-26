@@ -283,11 +283,16 @@ def test_cpu_multi_model_component_installs_discovers_and_loads(
     with Image.open(photo) as image:
         assert tgef_runtime.classifier.classify_crops([image])[0].best_known_species in {"A", "B"}
         assert part_runtime.classifier.classify_crops([image])[0].best_known_species in {"A", "B"}
+    tgef_classifier = tgef_runtime.classifier
+    part_classifier = part_runtime.classifier
     tgef_runtime.close()
     part_runtime.close()
-    assert tgef_runtime.classifier.encoder is None
-    assert part_runtime.classifier.encoder is None
-    assert part_runtime.classifier.partzoom.encoder is None
+    assert tgef_runtime.classifier is None
+    assert part_runtime.classifier is None
+    assert tgef_classifier.encoder is None
+    assert tgef_classifier.local_sample_provider is None
+    assert part_classifier.encoder is None
+    assert part_classifier.partzoom.encoder is None
 
 
 def test_component_rejects_incomplete_multi_manifest_inventory(tmp_path):

@@ -94,7 +94,7 @@ def _record_time(path: Path, data: dict) -> float:
 
 
 def _project(camera, records, validated, *, index_cache=None, check_current=None,
-             cancelled=None, progress=None):
+             cancelled=None, progress=None, for_export=False):
     _raise_if_cancelled(cancelled)
     total = len(records)
     if progress is not None:
@@ -132,6 +132,18 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
                 if updated is None:
                     updated = list(boxes)
                 updated[index] = dict(box, feedback_status="confirmed", label_source="box_annotation")
+            elif box.get("fixed_background_seed") is True and (
+                    box.get("物种") == "空" and box.get("feedback_status") == "confirmed"):
+                # Fixed-background seeds feed the suspect-only history channel.
+                # Keep this copied old-rule input protected without allowing it
+                # to lower or reconstruct the conservative exclusion rules.
+                if updated is None:
+                    updated = list(boxes)
+                updated[index] = {
+                    key: value for key, value in box.items()
+                    if key != "fixed_background_seed"
+                }
+                updated[index]["label_source"] = "fixed_background_seed"
             elif (box.get("物种") == "空" and box.get("feedback_status") == "confirmed"
                   and box.get("label_source") == "box_annotation"):
                 evidence_files[evidence_id(path, index, box)] = path.name
@@ -161,8 +173,10 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
         _raise_if_cancelled(cancelled)
         if rule.get("modes") == modes:
             reusable.append(rule)
+    evaluated_old_rules = False
     if len(evidence_files) >= settings["min_events"] or reusable:
         _raise_if_cancelled(cancelled)
+        evaluated_old_rules = True
         from .false_positive_match import evaluate_camera
         evaluate_kwargs = {}
         if cancelled is not None:
@@ -251,11 +265,60 @@ def _project(camera, records, validated, *, index_cache=None, check_current=None
         _raise_if_cancelled(cancelled)
         if rule["rule_id"] not in active:
             rules.append({**rule, "high_count": 0, "suspect_count": 0})
-    if rules != state["rules"]:
+    fixed_rules = None
+    try:
+        from . import fixed_memory
+
+        fixed_progress = None
+        if progress is not None and not evaluated_old_rules:
+            last_fixed_progress = 0
+
+            def fixed_progress(phase, done, inner_total, fraction):
+                nonlocal last_fixed_progress
+                _raise_if_cancelled(cancelled)
+                try:
+                    ratio = float(fraction)
+                except (TypeError, ValueError, OverflowError):
+                    ratio = float(done) / float(inner_total) if inner_total else 1.0
+                mapped = min(total, int(max(0.0, min(1.0, ratio)) * total))
+                last_fixed_progress = max(last_fixed_progress, mapped)
+                progress(last_fixed_progress, total)
+
+        fixed_projection = fixed_memory.project(
+            camera,
+            records,
+            protected,
+            {**state, "next_number": number},
+            skip_candidates=set(annotations),
+            allow_compute=not for_export,
+            index_cache=index_cache,
+            cancelled=cancelled,
+            progress=fixed_progress,
+        )
+    except RuntimeError:
+        raise
+    except Exception:
+        log.warning("Fixed background projection unavailable for %s", camera, exc_info=True)
+        fixed_projection = None
+    if fixed_projection is not None:
+        fixed_rules = fixed_projection.rules
+        for fixed_rule in fixed_rules or ():
+            number = max(number, fixed_rule["number"] + 1)
+        for key, marker in fixed_projection.annotations.items():
+            if key not in annotations:
+                annotations[key] = marker
+    rules_changed = rules != state["rules"]
+    fixed_changed = (
+        fixed_rules is not None
+        and fixed_rules != state.get("fixed_rules", [])
+    )
+    if rules_changed or fixed_changed:
         if check_current is not None:
             check_current()
         _raise_if_cancelled(cancelled)
         stored_state = {**state, "rules": rules, "next_number": number}
+        if fixed_rules is not None and (fixed_rules or "fixed_rules" in state):
+            stored_state["fixed_rules"] = fixed_rules
         if cancelled is None:
             stored = _store(camera, stored_state, expected=state)
         else:
@@ -305,6 +368,7 @@ def annotate_records(records: dict[Path, dict], validated: set[Path], *, for_exp
         try:
             markers = _project(camera, local, local_validated,
                                index_cache=index_cache, check_current=check_current,
+                               for_export=for_export,
                                **project_kwargs)
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
             if check_current is not None:
@@ -322,22 +386,44 @@ def annotate_records(records: dict[Path, dict], validated: set[Path], *, for_exp
     return output
 
 
+def _store_fixed_rules(camera: Path, state: dict, rules: list[dict] | None) -> bool:
+    """Persist only the suspect-only history rule metadata after a projection."""
+    if rules is None or rules == state.get("fixed_rules", []):
+        return True
+    stored_state = {**state}
+    for rule in rules:
+        stored_state["next_number"] = max(stored_state["next_number"], rule["number"] + 1)
+    if rules or "fixed_rules" in state:
+        stored_state["fixed_rules"] = rules
+    return _store(camera, stored_state, expected=state)
+
+
 def camera_settings(camera_path, changes=None, forget=()):
     camera = Path(camera_path).expanduser().resolve()
     if not camera.is_dir():
         raise ValueError("机位目录不存在")
     state = _load(camera)
+    stored_rules = list(state.get("rules") or ())
+    fixed_rules = list(state.get("fixed_rules") or ())
     if changes is not None or forget:
         ignored = set(state["ignored"])
-        for rule in state["rules"]:
-            if rule["rule_id"] in forget:
+        forgotten = set(forget or ())
+        for rule in [*stored_rules, *fixed_rules]:
+            if rule["rule_id"] in forgotten:
                 ignored.update(rule["evidence"])
+                ignored.update(rule.get("related_evidence") or ())
         new = {**state, "settings": {**state["settings"], **(changes or {})},
                "ignored": sorted(ignored),
-               "rules": [r for r in state["rules"] if r["rule_id"] not in forget]}
+               "rules": [r for r in stored_rules if r["rule_id"] not in forgotten]}
+        if fixed_rules or "fixed_rules" in state:
+            new["fixed_rules"] = [
+                r for r in fixed_rules if r["rule_id"] not in forgotten
+            ]
         if not _store(camera, new, expected=state):
             raise ValueError("机位规则已更新，请重新打开后再保存")
         state = new
+    visible_rules = [*(state.get("rules") or ()), *(state.get("fixed_rules") or ())]
     return {"settings": state["settings"], "camera_path": str(camera),
             "rules": [{k: v for k, v in r.items()
-                       if k not in {"evidence", "source_names", "prototype"}} for r in state["rules"]]}
+                       if k not in {"evidence", "source_names", "prototype"}}
+                      for r in visible_rules]}

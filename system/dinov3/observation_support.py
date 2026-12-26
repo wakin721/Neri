@@ -8,6 +8,7 @@ encoder.
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from contextlib import closing
 import json
 import logging
@@ -36,7 +37,8 @@ _BOX_METRIC_KEYS = (
 )
 _GEOMETRY_BOX_KEYS = ("边界框", "bbox", "box", "xyxy")
 
-_MODEL_CACHE: dict[tuple[str, tuple[int, ...]], tuple[Any, dict[str, np.ndarray]]] = {}
+_MAX_MODEL_CACHE = 2
+_MODEL_CACHE: OrderedDict[tuple[str, tuple[int, ...]], tuple[Any, dict[str, np.ndarray]]] = OrderedDict()
 _MODEL_CACHE_LOCK = threading.Lock()
 
 
@@ -246,15 +248,20 @@ def _model_and_centroids(checkpoint_path: Path) -> tuple[Any, dict[str, np.ndarr
     key = (str(checkpoint_path.resolve()), asset_version(checkpoint_path))
     with _MODEL_CACHE_LOCK:
         cached = _MODEL_CACHE.get(key)
-        if cached is None:
-            from system.dinov3.model import DinoV3RidgeWithinModel
+        if cached is not None:
+            _MODEL_CACHE.move_to_end(key)
+            return cached
+        from system.dinov3.model import DinoV3RidgeWithinModel
 
-            model = DinoV3RidgeWithinModel.load(checkpoint_path)
-            cached = (model, _build_centroids(model))
-            for previous in tuple(_MODEL_CACHE):
-                if previous[0] == key[0]:
-                    del _MODEL_CACHE[previous]
-            _MODEL_CACHE[key] = cached
+        model = DinoV3RidgeWithinModel.load(checkpoint_path)
+        cached = (model, _build_centroids(model))
+        for previous in tuple(_MODEL_CACHE):
+            if previous[0] == key[0]:
+                del _MODEL_CACHE[previous]
+        _MODEL_CACHE[key] = cached
+        _MODEL_CACHE.move_to_end(key)
+        while len(_MODEL_CACHE) > _MAX_MODEL_CACHE:
+            _MODEL_CACHE.popitem(last=False)
         return cached
 
 
@@ -538,6 +545,8 @@ def _locate_raw_box_index(
     observation_id: str,
     decoded: tuple[Path, int, list[float]] | None,
     positions: Mapping[str, int],
+    *,
+    allow_opaque_legacy: bool = False,
 ) -> int:
     # A video can have thousands of boxes. Resolve paths only for a legacy
     # ID at its encoded index, never once per frame during an exact lookup.
@@ -550,7 +559,10 @@ def _locate_raw_box_index(
             identifiers = _box_observation_ids(candidate)
             if any(_same_dinov3_observation_id(observation_id, value) for value in identifiers):
                 return box_index
-            if not identifiers and bbox and _same_observation_bbox(bbox, _box_bbox(candidate)):
+            opaque = allow_opaque_legacy and not any(
+                value.startswith((_DINOV3_OBSERVATION_PREFIX, _LOCAL_BOX_PREFIX)) for value in identifiers
+            )
+            if (not identifiers or opaque) and bbox and _same_observation_bbox(bbox, _box_bbox(candidate)):
                 return box_index
             raise ValueError("observation_id does not match the current box")
     raise KeyError(observation_id)
@@ -560,9 +572,13 @@ def _locate_raw_box(
     boxes: list[Any],
     observation_id: str,
     decoded: tuple[Path, int, list[float]] | None,
+    *,
+    allow_opaque_legacy: bool = False,
 ) -> dict[str, Any]:
     positions = _index_requested_boxes(boxes, {observation_id})
-    return boxes[_locate_raw_box_index(boxes, observation_id, decoded, positions)]
+    return boxes[_locate_raw_box_index(
+        boxes, observation_id, decoded, positions, allow_opaque_legacy=allow_opaque_legacy,
+    )]
 
 
 def _candidate_entries(raw_box: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:

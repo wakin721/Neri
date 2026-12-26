@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'rounded_scroll_viewport.dart';
 
@@ -8,6 +9,7 @@ class SelectableListCard<T> extends StatefulWidget {
     required this.items,
     required this.selectedIndex,
     required this.titleBuilder,
+    this.wrapTitles = false,
     required this.onSelected,
     this.subtitleBuilder,
     this.leadingBuilder,
@@ -26,6 +28,7 @@ class SelectableListCard<T> extends StatefulWidget {
   final List<T> items;
   final int selectedIndex;
   final String Function(T item) titleBuilder;
+  final bool wrapTitles;
   final String? Function(T item)? subtitleBuilder;
   final Widget Function(T item)? leadingBuilder;
   final Widget? Function(T item)? trailingBuilder;
@@ -95,6 +98,36 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
     });
   }
 
+  double _pointerScrollDelta(PointerScrollEvent event) {
+    final behavior = ScrollConfiguration.of(context);
+    final flipAxes =
+        event.kind == PointerDeviceKind.mouse &&
+        HardwareKeyboard.instance.logicalKeysPressed.any(
+          behavior.pointerAxisModifiers.contains,
+        );
+    return flipAxes ? event.scrollDelta.dx : event.scrollDelta.dy;
+  }
+
+  // The rounded inset is outside ListView's hit area. Let the inner scrollable
+  // win when hit, and leave boundary events for an enclosing scrollable.
+  void _handleCardPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || !_scrollController.hasClients) {
+      return;
+    }
+    final position = _scrollController.position;
+    if (!position.physics.shouldAcceptUserOffset(position)) return;
+    final delta = _pointerScrollDelta(event);
+    if (delta == 0 ||
+        (delta < 0 && position.extentBefore == 0) ||
+        (delta > 0 && position.extentAfter == 0)) {
+      return;
+    }
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      position.pointerScroll(delta);
+      event.respond(allowPlatformDefault: false);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -113,7 +146,7 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
     final rowShape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(12),
     );
-    return RoundedScrollCard(
+    final card = RoundedScrollCard(
       child: ListView.builder(
         controller: _scrollController,
         padding: widget.padding,
@@ -184,7 +217,7 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
                   leading: widget.leadingBuilder?.call(item),
                   title: Text(
                     widget.titleBuilder(item),
-                    maxLines: 1,
+                    maxLines: widget.wrapTitles ? 2 : 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                   subtitle: subtitle == null
@@ -224,6 +257,11 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
           );
         },
       ),
+    );
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerSignal: _handleCardPointerSignal,
+      child: card,
     );
   }
 }

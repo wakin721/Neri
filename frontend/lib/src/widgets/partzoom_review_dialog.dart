@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import '../utils/species_search.dart';
+import '../models/review_frame.dart';
+import 'review_frame_dialog.dart';
 import 'species_autocomplete.dart';
 
 import 'expressive_dialog.dart';
@@ -26,10 +28,12 @@ class PartZoomReviewDialog extends StatefulWidget {
     required this.frames,
     this.existingSpecies = const [],
     required this.loadImage,
+    this.loadFrame,
   });
   final List<ClusterReviewFrame> frames;
   final List<String> existingSpecies;
   final Future<Uint8List> Function(String id) loadImage;
+  final ReviewFrameLoader? loadFrame;
 
   @override
   State<PartZoomReviewDialog> createState() => _PartZoomReviewDialogState();
@@ -55,6 +59,7 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
     }
     return created;
   }
+
   final frameIndex = <String, int>{};
   final groups = <String, List<ClusterReviewFrame>>{};
   final species = TextEditingController();
@@ -244,12 +249,13 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
                                             child: Image.memory(
                                               snapshot.data!,
                                               height: 140,
-                                              cacheHeight: (140 *
-                                                      MediaQuery.devicePixelRatioOf(
-                                                        context,
-                                                      ))
-                                                  .round()
-                                                  .clamp(64, 1024),
+                                              cacheHeight:
+                                                  (140 *
+                                                          MediaQuery.devicePixelRatioOf(
+                                                            context,
+                                                          ))
+                                                      .round()
+                                                      .clamp(64, 1024),
                                               fit: BoxFit.contain,
                                             ),
                                           ),
@@ -274,6 +280,27 @@ class _PartZoomReviewDialogState extends State<PartZoomReviewDialog> {
                                         spacing: 4,
                                         runSpacing: 4,
                                         children: [
+                                          if (widget.loadFrame != null)
+                                            IconButton(
+                                              key: ValueKey(
+                                                'partzoom-expand-${frame.id}',
+                                              ),
+                                              tooltip: '展开代表图',
+                                              icon: const Icon(
+                                                Icons.open_in_full_rounded,
+                                                size: 18,
+                                              ),
+                                              onPressed: () =>
+                                                  showReviewFrameDialog(
+                                                    context,
+                                                    title:
+                                                        '连拍代表图 · ${frame.filename}',
+                                                    load: () =>
+                                                        widget.loadFrame!(
+                                                          frame.id,
+                                                        ),
+                                                  ),
+                                            ),
                                           IconButton(
                                             tooltip: '上一帧',
                                             onPressed: index == 0

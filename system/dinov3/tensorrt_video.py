@@ -179,18 +179,25 @@ class _Engine:
     """Use Ultralytics' tracker, NMS and letterboxing with two TensorRT outputs."""
 
     def __init__(self, path, original, version):
+        import weakref
         import torch
         from ultralytics import YOLO
         from ultralytics.models.yolo.detect.predict import DetectionPredictor
         from ultralytics.utils.torch_utils import scale_img
 
         self.version = version
+        self.augment = True
         self.yolo = YOLO(str(path), task="detect")
-        detector = original.model
-        stride = int(detector.stride.max())
+        self._original_model = original.model
+        engine_ref = weakref.ref(self)
 
         class TrackingPredictor(DetectionPredictor):
             def inference(predictor, im, *args, **kwargs):
+                engine = engine_ref()
+                if engine is None or engine._original_model is None:
+                    raise EngineError("TensorRT video engine is closed")
+                detector = engine._original_model
+                stride = int(detector.stride.max())
                 backend = predictor.model
                 if not backend.fp16 or backend.format != "engine":
                     raise RuntimeError("Expected TensorRT FP16")
@@ -200,7 +207,7 @@ class _Engine:
                 if tracking and (predictor._embed != 1 or features is None or features.ndim != 4
                                  or features.shape[:2] != (len(im), 256)):
                     raise RuntimeError("Missing Larch detection features for ReID")
-                if not self.augment:
+                if not engine.augment:
                     return base
                 # Native exported predictors disable augmentation. Reproduce
                 # the three scales of the pinned Larch detector. TensorRT reuses
@@ -215,6 +222,20 @@ class _Engine:
                 return torch.cat(detector._clip_augmented(outputs), -1)
 
         self.predictor_class = TrackingPredictor
+
+    def close(self):
+        yolo = self.yolo
+        if yolo is not None:
+            predictor = getattr(yolo, "predictor", None)
+            if predictor is not None:
+                predictor.results = []
+                predictor.batch = None
+                predictor.dataset = None
+                predictor.model = None
+            yolo.predictor = None
+        self.yolo = None
+        self._original_model = None
+        self.predictor_class = None
 
     def predict(self, images, **kwargs):
         # The dynamic engine profile accepts at most eight images per invocation.

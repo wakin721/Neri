@@ -302,8 +302,8 @@ void main() {
           await tester.pump(const Duration(milliseconds: 16));
         }
         expect(_blockedValidation(), findsNothing);
-        expect(find.textContaining('拒识簇 #1'), findsWidgets);
-        expect(find.textContaining('拒识簇 #2'), findsWidgets);
+        final category = burstSize == 1 ? '拒识簇 #1、拒识簇 #2' : '豹猫（需人工校验）';
+        expect(find.text(category), findsOneWidget);
         key.currentState!.resetReadCount();
         await tester.tap(find.text('正确').first);
         await tester.pump();
@@ -316,8 +316,7 @@ void main() {
           reason:
               'An unrelated multi-cluster file or a completed group must not rescan 23310 photos',
         );
-        expect(find.textContaining('拒识簇 #1'), findsWidgets);
-        expect(find.textContaining('拒识簇 #2'), findsWidgets);
+        expect(find.text(category), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       },

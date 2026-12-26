@@ -4,8 +4,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import AfterValidator, BaseModel, Field
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from .models import SimilarRejectionSearchResponse
 
@@ -37,6 +37,20 @@ class FalsePositiveReviewRequest(BaseModel):
     bbox: list[float] = Field(min_length=4, max_length=4)
     scope: Literal["burst", "camera"]
     burst_paths: list[str] = Field(default_factory=list, max_length=500)
+    track_review: bool = False
+
+
+class FixedReviewSeed(BaseModel):
+    observation_id: str = Field(min_length=1)
+    bbox: list[float] = Field(min_length=4, max_length=4)
+    species: str = Field(min_length=1)
+    track_id: str | None = None
+
+
+class FixedReviewRequest(BaseModel):
+    input_path: str = Field(min_length=1)
+    scope: Literal["fixed"]
+    seeds: list[FixedReviewSeed] = Field(min_length=1, max_length=10000)
 
 
 class FalsePositiveApplyRequest(BaseModel):
@@ -81,6 +95,7 @@ class TgefAdaptationRequest(BaseModel):
     classification_model_path: str = Field(..., min_length=1)
     enabled: bool
     revision: str = Field(..., min_length=1)
+    mode: Literal["manual", "auto_full"] = "manual"
     positive_species: list[str] = Field(default_factory=list)
     negative_species: list[str] = Field(default_factory=list)
     profile: Literal["standard", "strict"] = "standard"
@@ -125,6 +140,14 @@ class PartZoomClusterReviewRequest(DinoClusterReviewRequest):
 class SimilarRejectionSearchRequest(BaseModel):
     input_path: str = Field(..., min_length=1)
     classification_model_path: OptionalFeedbackModel = None
+    expected_feature_space: str | None = Field(default=None, min_length=1)
+    expected_feature_dimension: int | None = Field(default=None, gt=0)
+    search_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._~:-]+$",
+    )
     positive_observation_ids: list[str] = Field(..., min_length=1, max_length=64)
     negative_observation_ids: list[str] = Field(default_factory=list, max_length=64)
     limit: int = Field(default=200, ge=1, le=1000)
@@ -135,10 +158,122 @@ class SimilarRejectionSearchRequest(BaseModel):
 class SimilarRejectionReviewRequest(BaseModel):
     input_path: str = Field(..., min_length=1)
     classification_model_path: OptionalFeedbackModel = None
+    expected_feature_space: str | None = Field(default=None, min_length=1)
+    expected_feature_dimension: int | None = Field(default=None, gt=0)
     observation_ids: list[str] = Field(..., min_length=1, max_length=10000)
     species_name: str = Field(..., min_length=1)
     feedback_operation_id: str = Field(..., min_length=1)
     previous_boxes: dict[str, list[float]] | None = None
+
+
+class ScopedReviewRequest(BaseModel):
+    input_path: str = Field(..., min_length=1)
+    classification_model_path: OptionalFeedbackModel = None
+    feedback_operation_id: str = Field(..., min_length=1)
+    species_name: str = Field(..., min_length=1)
+    scope: Literal["rejected", "animals", "track", "complete", "keep"]
+    observation_ids: list[str] = Field(..., min_length=1, max_length=10000)
+    previous_boxes: dict[str, list[float]]
+    previous_species: dict[str, str]
+    previous_tracks: dict[str, str]
+
+
+TrackSuggestionReferenceIds = Annotated[
+    list[str],
+    Field(min_length=1, max_length=3),
+]
+
+
+class TrackSuggestionQuery(BaseModel):
+    observation_id: str = Field(..., min_length=1)
+    references: dict[str, TrackSuggestionReferenceIds] = Field(
+        ...,
+        min_length=1,
+        max_length=2,
+    )
+
+    @field_validator("observation_id")
+    @classmethod
+    def _normalize_observation_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("observation_id 不能为空")
+        return cleaned
+
+    @field_validator("references")
+    @classmethod
+    def _normalize_references(
+        cls,
+        value: dict[str, list[str]],
+    ) -> dict[str, list[str]]:
+        normalized: dict[str, list[str]] = {}
+        for raw_species, raw_ids in value.items():
+            species = raw_species.strip()
+            if not species:
+                raise ValueError("参考物种名不能为空")
+            if species in normalized:
+                raise ValueError("参考物种名不能重复")
+            identifiers: list[str] = []
+            for raw_identifier in raw_ids:
+                identifier = raw_identifier.strip()
+                if not identifier:
+                    raise ValueError("参考 observation_id 不能为空")
+                identifiers.append(identifier)
+            normalized[species] = identifiers
+        return normalized
+
+
+class ReviewQualityRequest(BaseModel):
+    input_path: str = Field(min_length=1)
+    tracks: list[list[str]] = Field(min_length=1, max_length=64)
+
+    @field_validator("tracks")
+    @classmethod
+    def _validate_tracks(cls, tracks):
+        if any(len(track) < 2 for track in tracks) or sum(map(len, tracks)) > 10000:
+            raise ValueError("请分批提交含多个框的轨迹")
+        ids = [identifier for track in tracks for identifier in track]
+        if len(ids) != len(set(ids)) or any(not identifier for identifier in ids):
+            raise ValueError("检测框标识缺失或重复")
+        return tracks
+
+
+class EmptyPriorityRequest(BaseModel):
+    input_path: str = Field(min_length=1)
+    # Representative first, followed by other observations in the review track.
+    tracks: list[list[str]] = Field(min_length=1, max_length=20000)
+
+    @field_validator("tracks")
+    @classmethod
+    def _validate_tracks(cls, tracks):
+        if any(not track for track in tracks) or sum(map(len, tracks)) > 50000:
+            raise ValueError("轨迹为空或数量超限")
+        ids = [identifier for track in tracks for identifier in track]
+        if len(ids) != len(set(ids)) or any(not identifier.strip() for identifier in ids):
+            raise ValueError("检测框标识缺失或重复")
+        return tracks
+
+
+class TrackSuggestionsRequest(BaseModel):
+    input_path: str = Field(..., min_length=1)
+    queries: list[TrackSuggestionQuery] = Field(..., min_length=1, max_length=100)
+
+    @field_validator("input_path")
+    @classmethod
+    def _normalize_input_path(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("input_path 不能为空")
+        return cleaned
+
+
+class TrackSuggestion(BaseModel):
+    species: str = Field(..., min_length=1)
+    similarity: float
+
+
+class TrackSuggestionsResponse(BaseModel):
+    suggestions: dict[str, TrackSuggestion]
 
 
 def dino_feedback_router() -> APIRouter:
@@ -225,13 +360,71 @@ def dino_feedback_router() -> APIRouter:
         response_model=SimilarRejectionSearchResponse,
     )
     def similar_search(request: SimilarRejectionSearchRequest):
-        from .rejection_search import search_similar_rejections
-        return learning_call(search_similar_rejections, request)
+        from .rejection_search import (
+            SearchAlreadyActive,
+            SearchCancelled,
+            search_similar_rejections,
+        )
+
+        try:
+            return learning_call(search_similar_rejections, request)
+        except SearchCancelled as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SearchAlreadyActive as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/feedback/similar-search/{search_id}")
+    def similar_search_progress(search_id: str):
+        from .rejection_search import (
+            SimilarSearchNotFound,
+            get_similar_search_progress,
+        )
+
+        try:
+            return get_similar_search_progress(search_id)
+        except SimilarSearchNotFound as exc:
+            raise HTTPException(status_code=404, detail="相似检索任务不存在或已结束") from exc
+
+    @router.delete("/feedback/similar-search/{search_id}")
+    def cancel_similar_search_request(search_id: str):
+        from .rejection_search import (
+            SimilarSearchNotFound,
+            cancel_similar_search,
+        )
+
+        try:
+            return cancel_similar_search(search_id)
+        except SimilarSearchNotFound as exc:
+            raise HTTPException(status_code=404, detail="相似检索任务不存在或已结束") from exc
 
     @router.post("/feedback/similar-review")
     def similar_review(request: SimilarRejectionReviewRequest):
         from .cluster_review import apply_similar_review
         return learning_call(apply_similar_review, request)
+
+    @router.post("/feedback/scoped-review")
+    def scoped_review(request: ScopedReviewRequest):
+        from .cluster_review import apply_scoped_review
+        return learning_call(apply_scoped_review, request)
+
+    @router.post(
+        "/feedback/track-suggestions",
+        response_model=TrackSuggestionsResponse,
+    )
+    def track_suggestions(request: TrackSuggestionsRequest):
+        from .track_suggestions import suggest_tracks
+        return learning_call(suggest_tracks, request)
+
+    @router.post("/feedback/review-quality")
+    async def review_quality(request: Request, inputs: ReviewQualityRequest):
+        from .review_quality_backfill import run_batch
+        return await run_batch(request, inputs)
+
+    @router.post("/feedback/empty-priority")
+    async def empty_priority(request: Request, inputs: EmptyPriorityRequest):
+        from .suspected_empty import rank_tracks, worker
+        from .preview_priority import run_background_review
+        return await run_background_review(request, inputs, worker, rank_tracks, "priority")
 
     @router.post("/feedback/cluster")
     def cluster(_request: DinoClusterFeedbackRequest):
@@ -245,12 +438,12 @@ def dino_feedback_router() -> APIRouter:
         return {}
 
     @router.post("/feedback/false-positives/review")
-    def review_false_positives(request: FalsePositiveReviewRequest):
+    def review_false_positives(request: FalsePositiveReviewRequest | FixedReviewRequest):
         from .false_positive_review import preview_review
         return learning_call(preview_review, request)
 
     @router.post("/feedback/false-positives/search")
-    def search_false_positives(request: FalsePositiveReviewRequest):
+    def search_false_positives(request: FalsePositiveReviewRequest | FixedReviewRequest):
         from .false_positive_jobs import SearchCapacityError, start_search
 
         try:

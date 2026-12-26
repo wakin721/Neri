@@ -21,9 +21,9 @@ import threading
 import time
 import uuid
 from bisect import bisect_left
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -1097,6 +1097,18 @@ def _normalize_detection_boxes(
         false_positive = raw_box.get("false_positive")
         if isinstance(false_positive, dict):
             box_data["false_positive"] = dict(false_positive)
+        false_positive_protected = raw_box.get("false_positive_protected")
+        if isinstance(false_positive_protected, bool):
+            box_data["false_positive_protected"] = false_positive_protected
+        label_source = raw_box.get("label_source")
+        if label_source is not None:
+            box_data["label_source"] = str(label_source)
+        accepted = raw_box.get("accepted")
+        if isinstance(accepted, bool):
+            box_data["accepted"] = accepted
+        source = raw_box.get("source")
+        if source is not None:
+            box_data["source"] = str(source)
         boxes.append(box_data)
     return boxes
 
@@ -1917,6 +1929,23 @@ def _export_job_results(output_dir: str | None, results: list[DetectionItem]):
     return _export_results(output_dir, results)
 
 
+def _fixed_review_results(results: list[DetectionItem], *, cancelled, progress) -> list[DetectionItem]:
+    """Project hints onto the job view only, never into detection rows or export input."""
+    from .fixed_memory import annotate_items
+
+    items = [item for item in results if not item.error and item.detection_data.get("检测框")]
+    if not items or cancelled():
+        return results
+    projected = annotate_items(items, cancelled=cancelled, progress=progress)
+    updates = {}
+    for original, updated in zip(items, projected, strict=True):
+        if updated is original:
+            continue
+        boxes = _normalize_detection_boxes(updated.detection_data, file_path=original.path)
+        updates[original.path] = updated.model_copy(update={"detection_boxes": boxes})
+    return [updates.get(item.path, item) for item in results] if updates else results
+
+
 class _JobCheckpointLock:
     """Run each mutation's checkpoints in order after releasing the job lock."""
 
@@ -1966,10 +1995,14 @@ class _JobCheckpointLock:
 class ProcessingJobManager:
     'Small in-memory job runner for local Neri deployments.'
     _resume_checkpoint_interval_seconds = 1.0
+    _MAX_HYDRATED_INACTIVE_JOBS = 1
+    _HYDRATED_JOB_IDLE_SECONDS = 60.0
 
     def __init__(self, max_workers: int = 1) -> None:
         self._resume_checkpoint_at: dict[str, float] = {}
         self._unloaded_job_ids: set[str] = set()
+        self._hydrated_order: OrderedDict[str, float] = OrderedDict()
+        self._dehydrate_timer: threading.Timer | None = None
         self._checkpoint_lock = _JobCheckpointLock()
         self._history_load_lock = Lock()
         from .job_state_store import JobStateStore
@@ -2033,15 +2066,17 @@ class ProcessingJobManager:
             self._job_requests[job_id] = request.model_copy(deep=True)
             self._cancelled_jobs.discard(job_id)
             self._deleted_jobs.discard(job_id)
+            self._hydrated_order.pop(job_id, None)
+            if not self._hydrated_order:
+                self._cancel_dehydrate_timer_unlocked()
             self._save_state_unlocked()
             snapshot = job.model_copy(update={"results": list(job.results)})
         self._executor.submit(self._run_job, job_id, request, initial_results)
         return snapshot
 
     def cancel_job(self, job_id: str) -> JobSummary:
-        self._hydrate_results(job_id)
         """Request cancellation for a queued or running job."""
-        with self._lock:
+        with self._locked_with_results(job_id):
             job = self._get_job_unlocked(job_id)
             if job.state in {JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED}:
                 return job.model_copy(deep=True)
@@ -2057,9 +2092,8 @@ class ProcessingJobManager:
         return snapshot
 
     def resume_job(self, job_id: str) -> JobSummary:
-        self._hydrate_results(job_id)
         """Continue a cancelled or failed job in-place."""
-        with self._lock:
+        with self._locked_with_results(job_id):
             job = self._get_job_unlocked(job_id)
             if job_id in self._active_job_ids:
                 raise ValueError("任务仍在停止收尾，请稍后继续。")
@@ -2079,6 +2113,9 @@ class ProcessingJobManager:
             })
             self._cancelled_jobs.discard(job_id)
             self._deleted_jobs.discard(job_id)
+            self._hydrated_order.pop(job_id, None)
+            if not self._hydrated_order:
+                self._cancel_dehydrate_timer_unlocked()
             self._save_state_unlocked()
             request = request.model_copy(deep=True)
             snapshot = self._snapshot_unlocked(job_id)
@@ -2086,9 +2123,8 @@ class ProcessingJobManager:
         return snapshot
 
     def retry_failed_job(self, job_id: str) -> JobSummary:
-        self._hydrate_results(job_id)
         """Start a separate, explicitly selected task for failed source files."""
-        with self._lock:
+        with self._locked_with_results(job_id):
             job = self._get_job_unlocked(job_id)
             if (
                 job_id in self._active_job_ids
@@ -2119,6 +2155,10 @@ class ProcessingJobManager:
             self._deleted_jobs.add(job_id)
             self._jobs.pop(job_id, None)
             self._job_requests.pop(job_id, None)
+            self._unloaded_job_ids.discard(job_id)
+            self._hydrated_order.pop(job_id, None)
+            if not self._hydrated_order:
+                self._cancel_dehydrate_timer_unlocked()
             self._save_state_unlocked()
         if not active:
             self._remove_photo_features([job_id])
@@ -2131,13 +2171,14 @@ class ProcessingJobManager:
             self._deleted_jobs.update(self._jobs.keys())
             self._jobs.clear()
             self._job_requests.clear()
+            self._unloaded_job_ids.clear()
+            self._hydrated_order.clear()
+            self._cancel_dehydrate_timer_unlocked()
             self._save_state_unlocked()
         self._remove_photo_features(inactive)
 
     def get_job(self, job_id: str) -> JobSummary:
-        self._hydrate_results(job_id)
-        with self._lock:
-            raw_job, active, raw_results = self._collect_snapshot_unlocked(job_id)
+        raw_job, active, raw_results = self._collect_loaded_snapshot(job_id)
         return self._finalize_job_snapshot(
             raw_job, active, raw_results, include_results=True,
         )
@@ -2145,17 +2186,22 @@ class ProcessingJobManager:
     def list_jobs(self, *, include_results: bool = True) -> list[JobSummary]:
         if include_results:
             with self._lock:
-                unloaded = tuple(self._unloaded_job_ids)
-            for job_id in unloaded:
-                self._hydrate_results(job_id)
-        with self._lock:
-            collected = [
-                self._collect_snapshot_unlocked(
-                    job_id,
-                    include_results=include_results,
-                )
-                for job_id in self._jobs
-            ]
+                job_ids = tuple(self._jobs)
+            collected = []
+            for job_id in job_ids:
+                try:
+                    collected.append(self._collect_loaded_snapshot(job_id))
+                except JobNotFoundError:
+                    continue
+        else:
+            with self._lock:
+                collected = [
+                    self._collect_snapshot_unlocked(
+                        job_id,
+                        include_results=False,
+                    )
+                    for job_id in self._jobs
+                ]
         jobs = [
             self._finalize_job_snapshot(
                 raw_job,
@@ -2182,6 +2228,20 @@ class ProcessingJobManager:
         job = self._get_job_unlocked(job_id, include_results=include_results)
         results = list(job.results) if include_results else []
         return job, job_id in self._active_job_ids, results
+
+    def _collect_loaded_snapshot(
+        self,
+        job_id: str,
+    ) -> tuple[JobSummary, bool, list[DetectionItem]]:
+        with self._locked_with_results(job_id):
+            raw_job, active, raw_results = self._collect_snapshot_unlocked(job_id)
+            if not active and raw_job.state in {
+                JobState.COMPLETED,
+                JobState.CANCELLED,
+                JobState.FAILED,
+            }:
+                self._touch_hydrated_unlocked(job_id)
+            return raw_job, active, raw_results
 
     @staticmethod
     def _finalize_job_snapshot(
@@ -2227,9 +2287,8 @@ class ProcessingJobManager:
         )
 
     def _mutate_job(self, job_id: str, *, persist: bool = True, **changes: object) -> None:
-        if "results" in changes or changes.get("appended_results") is not None:
-            self._hydrate_results(job_id)
-        with self._lock:
+        needs_results = "results" in changes or changes.get("appended_results") is not None
+        with self._locked_with_results(job_id) if needs_results else self._lock:
             current = self._jobs.get(job_id)
             if current is None or job_id in self._deleted_jobs:
                 return
@@ -2409,6 +2468,8 @@ class ProcessingJobManager:
         dinov3_cache = None
         video_feature_cache = None
         video_sequences = {}
+        detection_index = None
+        active_results = None
         joint_media = False
         video_signature = None
         burst_settings = None
@@ -3387,8 +3448,7 @@ class ProcessingJobManager:
                 mark_cancelled_results(results)
                 return
             successful_results = [item for item in results if not item.error]
-            if review_prebuilder is not None and successful_results:
-                self._mutate_job(job_id, persist=False, message="正在准备相似框特征和空间索引")
+            if successful_results and request.options.enable_detection:
                 last_review_update = time.monotonic()
 
                 def review_progress(phase, done, total, _fraction):
@@ -3398,14 +3458,24 @@ class ProcessingJobManager:
                         self._mutate_job(job_id, persist=False, message=f"{phase} {done}/{total}")
                         last_review_update = now
 
-                review_prebuilder.finish(
-                    (
-                        Path(item.path)
-                        for item in successful_results
-                        if _path_key(item.path) not in preserved_manual_keys
-                    ),
-                    review_progress,
-                )
+                if review_prebuilder is not None:
+                    self._mutate_job(job_id, persist=False, message="正在准备相似框特征和空间索引")
+                    review_prebuilder.finish(
+                        (
+                            Path(item.path)
+                            for item in successful_results
+                            if _path_key(item.path) not in preserved_manual_keys
+                        ),
+                        review_progress,
+                    )
+                try:
+                    results = _fixed_review_results(
+                        results, cancelled=lambda: self._is_cancelled(job_id),
+                        progress=review_progress,
+                    )
+                except Exception:
+                    if not self._is_cancelled(job_id):
+                        logger.warning("Fixed-background review unavailable for job %s", job_id, exc_info=True)
                 if self._is_cancelled(job_id):
                     self._mark_cancelled(job_id, results)
                     return
@@ -3474,22 +3544,48 @@ class ProcessingJobManager:
                     results=results, processed=len(results),
                 )
         finally:
-            if review_prebuilder is not None:
+            if restored_collector is not None:
                 restored_collector.review_prebuilder = None
-                restored_collector.release_photo_sources()
+                try:
+                    restored_collector.release_photo_sources()
+                except Exception:
+                    logger.warning("Photo collector cleanup failed", exc_info=True)
+            if review_prebuilder is not None:
                 review_prebuilder.close()
             if detector is not None:
+                engine = getattr(detector, "_neri_video_engine", None)
+                if engine is not None and callable(getattr(engine, "close", None)):
+                    try:
+                        engine.close()
+                    except Exception as exc:  # noqa: BLE001 - cleanup should not mask job status
+                        logger.warning("Video engine cleanup failed: %s", exc)
+                if hasattr(detector, "_neri_video_engine"):
+                    detector._neri_video_engine = None
                 runtime = getattr(detector, "dino_runtime", None)
                 if runtime is not None:
                     try:
                         runtime.close()
                     except Exception as exc:  # noqa: BLE001 - cleanup should not mask job status
                         logger.warning("DINOv3 runtime cleanup failed: %s", exc)
-            if detector is not None and hasattr(detector, "cleanup_runtime_cache"):
-                try:
-                    detector.cleanup_runtime_cache(clear_cuda_cache=self._is_cancelled(job_id))
-                except Exception as exc:  # noqa: BLE001 - cleanup should not mask job status
-                    logger.warning("Detector cleanup failed: %s", exc)
+                if callable(getattr(detector, "close", None)):
+                    try:
+                        detector.close()
+                    except Exception as exc:  # noqa: BLE001 - cleanup should not mask job status
+                        logger.warning("Detector close failed: %s", exc)
+                if hasattr(detector, "cleanup_runtime_cache"):
+                    try:
+                        detector.cleanup_runtime_cache(clear_cuda_cache=False)
+                    except Exception as exc:  # noqa: BLE001 - cleanup should not mask job status
+                        logger.warning("Detector cleanup failed: %s", exc)
+            if isinstance(video_sequences, dict):
+                video_sequences.clear()
+            if isinstance(detection_index, dict):
+                detection_index.clear()
+            detection_index = None
+            restored_collector = None
+            review_prebuilder = None
+            active_results = None
+            detector = None
             with self._lock:
                 cache_job = self._jobs.get(job_id)
                 remove_features = job_id in self._deleted_jobs or (
@@ -3522,20 +3618,101 @@ class ProcessingJobManager:
                     final_job.total,
                     final_job.elapsed_seconds,
                 )
+                with self._lock:
+                    if (
+                        job_id in self._jobs
+                        and job_id not in self._active_job_ids
+                        and job_id not in self._unloaded_job_ids
+                        and self._jobs[job_id].state in {
+                            JobState.COMPLETED,
+                            JobState.CANCELLED,
+                            JobState.FAILED,
+                        }
+                    ):
+                        self._touch_hydrated_unlocked(job_id)
+            results = None
+            initial_results = None
+            final_job = None
+            _clear_torch_runtime_cache()
             if batch_log_session is not None:
                 logger.info("Batch log saved: %s", batch_log_session.path)
                 batch_log_session.close()
 
-    def _hydrate_results(self, job_id: str) -> None:
+    def _cancel_dehydrate_timer_unlocked(self) -> None:
+        timer = self._dehydrate_timer
+        self._dehydrate_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _dehydrate_job_unlocked(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if (
+            job is None
+            or job_id in self._active_job_ids
+            or job_id in self._unloaded_job_ids
+            or job.state not in {JobState.COMPLETED, JobState.CANCELLED, JobState.FAILED}
+        ):
+            self._hydrated_order.pop(job_id, None)
+            return False
+        if not self._state_store.can_dehydrate_results(job_id, job.results):
+            return False
+        self._jobs[job_id] = job.model_copy(update={"results": []})
+        self._unloaded_job_ids.add(job_id)
+        self._hydrated_order.pop(job_id, None)
+        self._state_store.forget_results(job_id)
+        return True
+
+    def _schedule_dehydrate_unlocked(self) -> None:
+        if self._dehydrate_timer is not None or not self._hydrated_order:
+            return
+        oldest_expiry = next(iter(self._hydrated_order.values()))
+        delay = max(0.0, oldest_expiry - time.monotonic())
+        timer = threading.Timer(delay, self._prune_hydrated_jobs)
+        timer.daemon = True
+        self._dehydrate_timer = timer
+        timer.start()
+
+    def _touch_hydrated_unlocked(self, job_id: str) -> None:
+        now = time.monotonic()
+        self._hydrated_order[job_id] = now + self._HYDRATED_JOB_IDLE_SECONDS
+        self._hydrated_order.move_to_end(job_id)
+        if len(self._hydrated_order) > self._MAX_HYDRATED_INACTIVE_JOBS:
+            for candidate in list(self._hydrated_order):
+                if len(self._hydrated_order) <= self._MAX_HYDRATED_INACTIVE_JOBS:
+                    break
+                if candidate == job_id:
+                    continue
+                self._dehydrate_job_unlocked(candidate)
+        self._schedule_dehydrate_unlocked()
+
+    def _prune_hydrated_jobs(self) -> None:
+        dehydrated = False
+        with self._lock:
+            self._dehydrate_timer = None
+            now = time.monotonic()
+            for job_id, expires_at in list(self._hydrated_order.items()):
+                if expires_at > now:
+                    continue
+                if self._dehydrate_job_unlocked(job_id):
+                    dehydrated = True
+            self._schedule_dehydrate_unlocked()
+        if dehydrated:
+            gc.collect()
+
+    @contextmanager
+    def _locked_with_results(self, job_id: str):
+        """Keep a loaded job resident until the caller finishes its snapshot or edit."""
         with self._lock:
             if job_id not in self._unloaded_job_ids:
+                yield
                 return
 
-        # Limit concurrent materialization of historical rows. Live jobs and
-        # summary polling never wait on this lock.
+        # Serialize historical reads, but allow live jobs and summary polling
+        # to proceed during SQLite I/O. Recheck after waiting for another reader.
         with self._history_load_lock:
             with self._lock:
                 if job_id not in self._unloaded_job_ids:
+                    yield
                     return
             try:
                 results = [DetectionItem(**raw) for raw in self._state_store.load_results(job_id)]
@@ -3543,13 +3720,16 @@ class ProcessingJobManager:
                 with self._lock:
                     if job_id in self._unloaded_job_ids:
                         raise
-                return
+                results = None
+
             with self._lock:
                 if job_id in self._unloaded_job_ids:
                     job = self._jobs[job_id]
                     self._jobs[job_id] = job.model_copy(update={"results": results})
                     self._state_store.remember_results(job_id, results)
                     self._unloaded_job_ids.remove(job_id)
+                    self._touch_hydrated_unlocked(job_id)
+                yield
 
     def _should_checkpoint_detection_progress(
         self,

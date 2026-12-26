@@ -34,6 +34,14 @@ def _job(monkeypatch, root, paths, *, boxes=1):
         classifier.encoder.encode(crops, **kw)
     )
     detector = make_detector(classifier, boxes=boxes)
+    # The detector now drops the collector on close. Inspect the prebuilder
+    # at the cleanup boundary instead of dereferencing a released collector.
+    closed = []
+    original_close = detector.close
+    def close_detector():
+        closed.append(detector._dinov3_collector.review_prebuilder)
+        original_close()
+    monkeypatch.setattr(detector, "close", close_detector)
     detector.release_batch_images = lambda: None
     detector.preload_batch_data = lambda files: detector.preload_frame_data(
         [detector._read_image(p) for p in files]
@@ -53,7 +61,8 @@ def _job(monkeypatch, root, paths, *, boxes=1):
         job = manager.get_job("job")
         assert job.state == JobState.COMPLETED, job.error
         assert job.failed_count == 0 and len(job.results) == len(paths)
-        assert detector._dinov3_collector.review_prebuilder is None
+        assert closed == [None]
+        assert detector._dinov3_collector is None
         return job
     finally:
         manager._executor.shutdown()

@@ -15,6 +15,7 @@ class SpeciesAutocomplete extends StatefulWidget {
     this.autofocus = false,
     this.onChanged,
     this.onSubmitted,
+    this.emptyQueryOptions = const [],
     this.direction = OptionsViewOpenDirection.down,
   });
 
@@ -26,6 +27,7 @@ class SpeciesAutocomplete extends StatefulWidget {
   final bool autofocus;
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
+  final List<String> emptyQueryOptions;
   final OptionsViewOpenDirection direction;
 
   @override
@@ -45,7 +47,8 @@ class _SpeciesAutocompleteState extends State<SpeciesAutocomplete> {
 
   Iterable<String> _options(TextEditingValue value) {
     final text = value.text.trim();
-    if (text.isEmpty || !value.composing.isCollapsed) return const [];
+    if (!value.composing.isCollapsed) return const [];
+    if (text.isEmpty) return widget.emptyQueryOptions;
     final matches = widget.index.search(text, limit: 16);
     return matches.isNotEmpty && matches.first == text ? const [] : matches;
   }

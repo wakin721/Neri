@@ -294,6 +294,7 @@ extension _MainWindowRuntime on _MainWindowState {
   Future<void> _restartBackendAndRefresh() async {
     if (_closeFlowBlocksBackendStartup || _backendStarting) return;
     _previewWork.changeScope(cancelRoot: true);
+    _reviewQuality.cancel();
     _deferredMemory = false;
     _stopPolling();
     _previewRefreshTimer?.cancel();

@@ -190,8 +190,10 @@ class _LearningOverview extends StatelessWidget {
     final experiment = rejection['gate_mode'] == 'sequence';
     final screened = rejection['screened'] == true;
     final adaptation = status['tgef_adaptation'];
-    final localAdaptationActive =
-        adaptation is Map && adaptation['active'] == true;
+    final adaptationSnapshot = adaptation is Map
+        ? TgefAdaptationSnapshot.fromJson(Map<String, dynamic>.from(adaptation))
+        : null;
+    final localAdaptationActive = adaptationSnapshot?.active == true;
     String threshold(String key) =>
         (rejection[key] as num?)?.toStringAsFixed(3) ?? '未记录';
 
@@ -321,7 +323,9 @@ class _LearningOverview extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Text(
-                    '当前已启用 TGEF 本地增量，自动放行还须通过本地近邻检查。',
+                    adaptationSnapshot?.isAutoFull == true
+                        ? '当前已启用 TGEF 自动全量拟合，新任务加载本地拟合模型，样本变化后自动更新。'
+                        : '当前已启用 TGEF 本地增量，自动放行还须通过本地近邻检查。',
                     style: text.bodySmall?.copyWith(color: colors.primary),
                   ),
                 ),

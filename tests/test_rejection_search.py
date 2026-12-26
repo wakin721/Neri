@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import base64
 from contextlib import closing
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import os
 import threading
 import json
 from pathlib import Path
 import sqlite3
+import time
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -119,6 +120,54 @@ def _lookup(root: Path, seed: str):
     ))
 
 
+@pytest.mark.parametrize("extension", ["jpg", "mp4"])
+def test_media_removal_and_restore_without_database_writes(tmp_path, extension):
+    camera = tmp_path / "camera"
+    name = f"removed.{extension}"
+    seed, deleted, live = _write_camera_db(camera, [
+        _camera_row("seed.jpg"), _camera_row(name), _camera_row("live.jpg"),
+    ])
+    db = camera / "detections.db"
+    before = db.read_bytes()
+    assert _lookup(tmp_path, seed)["indexed_count"] == 3
+    assert _lookup(tmp_path, seed)["cache_hit"]
+    (camera / name).unlink()
+    for cached in (False, True):
+        result = _lookup(tmp_path, seed)
+        assert result["cache_hit"] is cached
+        assert result["indexed_count"] == 2
+        assert {hit["observation_id"] for hit in result["items"]} == {seed, live}
+    with pytest.raises(ValueError):
+        _lookup(tmp_path, deleted)
+    with pytest.raises(ValueError, match="已失效"):
+        rejection_search.search_similar_rejections(SimpleNamespace(
+            input_path=str(tmp_path), positive_observation_ids=[seed],
+            negative_observation_ids=[deleted],
+        ))
+    rejection_search.clear_search_cache()
+    assert _lookup(tmp_path, seed)["indexed_count"] == 2
+    (camera / name).write_bytes(b"fake-jpg")
+    assert _lookup(tmp_path, deleted)["indexed_count"] == 3
+    assert db.read_bytes() == before
+
+
+def test_missing_archived_media_does_not_affect_counts_or_ranking(tmp_path):
+    camera = tmp_path / "camera"
+    _write_camera_db(camera, [
+        _camera_row("missing.jpg"), ("directory.mp4", _camera_row("x")[1], {}),
+    ])
+    (camera / "detections.db").rename(camera / "archive.db")
+    (camera / "missing.jpg").unlink()
+    (camera / "directory.mp4").unlink()
+    (camera / "directory.mp4").mkdir()
+    (seed,) = _write_camera_db(camera, [_camera_row("seed.jpg")])
+    result = _lookup(tmp_path, seed)
+    assert result["indexed_count"] == 1
+    assert result["missing_feature_count"] == 0
+    assert result["incompatible_feature_count"] == 0
+    assert [hit["observation_id"] for hit in result["items"]] == [seed]
+
+
 def test_full_search_hidden_camera_and_legacy_database_preview_review_undo(tmp_path, monkeypatch):
     from PIL import Image
     from system.backend import cluster_images
@@ -173,6 +222,127 @@ def test_old_camera_without_validation_and_timestamp_is_read_only_until_review(t
     ))["count"] == 1
     assert cluster_review.revert_cluster_review("cr:old-schema")["restored_count"] == 1
     assert _lookup(root, seed)["indexed_count"] == 1
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_invalid_selection_never_creates_or_migrates_a_legacy_db(tmp_path, monkeypatch, archive):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    (oid,) = _write_camera_db(camera, [_camera_row("before.jpg")])
+    canonical = camera / "detections.db"
+    with closing(sqlite3.connect(canonical)) as db, db:
+        db.execute("DROP TABLE validation")
+        db.execute("ALTER TABLE detections DROP COLUMN updated_at")
+    source = canonical.rename(camera / "history.db") if archive else canonical
+    original = source.read_bytes()
+    with pytest.raises(ValueError, match="特征维度"):
+        cluster_review.apply_similar_review(SimpleNamespace(
+            input_path=camera, observation_ids=[oid], species_name="赤狐",
+            expected_feature_dimension=768, feedback_operation_id="cr:old-invalid",
+        ))
+    assert source.read_bytes() == original
+    assert canonical.is_file() == (not archive)
+
+
+@pytest.mark.parametrize("kind", ["opaque", "box", "candidate"])
+def test_legacy_filename_key_and_box_ids_preview_review_undo(tmp_path, monkeypatch, kind):
+    from PIL import Image
+    from system.backend import cluster_images
+    from system.dinov3.observation_support import make_local_box_id
+
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    camera.mkdir()
+    path = camera / "old.jpg"
+    Image.new("RGB", (90, 90), "green").save(path)
+    _, boxes, features = _camera_row(path.name)
+    identifier = make_local_box_id(path, 0, boxes[0]["边界框"]) if kind == "box" else "obs-1"
+    if kind == "candidate":
+        boxes[0]["候选项"] = [{"observation_id": identifier}]
+    else:
+        boxes[0]["observation_id"] = identifier
+    payload = json.dumps({"检测框": boxes, "fp_features": features}, ensure_ascii=False)
+    canonical = camera / "detections.db"
+    with closing(sqlite3.connect(canonical)) as db, db:
+        db.execute("CREATE TABLE detections(image_filename TEXT PRIMARY KEY, detection_json TEXT)")
+        db.execute("INSERT INTO detections VALUES (?,?)", (path.name, payload))
+    original = canonical.read_bytes()
+    result = _lookup(camera, identifier)
+    hit = result["items"][0]["observation_id"]
+    assert cluster_images._render(hit, False).startswith(b"\xff\xd8")
+    assert canonical.read_bytes() == original
+    applied = cluster_review.apply_similar_review(SimpleNamespace(
+        input_path=camera, observation_ids=[hit], species_name="岩羊",
+        expected_feature_space=result["feature_space"], expected_feature_dimension=32,
+        feedback_operation_id="cr:filename-only",
+    ))
+    assert applied["count"] == 1
+    assert cluster_review.revert_cluster_review("cr:filename-only")["restored_count"] == 1
+    with closing(sqlite3.connect(canonical)) as db:
+        assert db.execute("SELECT base_name,detection_json FROM detections").fetchone() == ("old", payload)
+    assert _lookup(camera, identifier)["items"][0]["observation_id"] == hit
+
+
+def test_validation_only_camera_retains_reopen_when_importing_an_archive(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    (oid,) = _write_camera_db(camera, [_camera_row("old.jpg")])
+    canonical = camera / "detections.db"
+    archive = canonical.rename(camera / "old.db")
+    before = archive.read_bytes()
+    with closing(sqlite3.connect(canonical)) as db, db:
+        db.execute("CREATE TABLE validation(image_filename TEXT PRIMARY KEY, is_validated INTEGER)")
+        db.execute("INSERT INTO validation VALUES('old.jpg',0)")
+    assert _lookup(camera, oid)["indexed_count"] == 1
+    assert cluster_review.apply_similar_review(SimpleNamespace(
+        input_path=camera, observation_ids=[oid], species_name="赤狐",
+        feedback_operation_id="cr:flag-only",
+    ))["count"] == 1
+    assert cluster_review.revert_cluster_review("cr:flag-only")["restored_count"] == 1
+    assert archive.read_bytes() == before
+    with closing(sqlite3.connect(canonical)) as db:
+        assert db.execute("SELECT * FROM validation").fetchall() == [("old.jpg", 0)]
+
+
+def test_ambiguous_legacy_stems_roll_back_schema_upgrade(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    (oid,) = _write_camera_db(camera, [_camera_row("same.jpg")])
+    db_path = camera / "detections.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE old AS SELECT image_filename, detection_json FROM detections")
+        db.execute("DROP TABLE detections")
+        db.execute("ALTER TABLE old RENAME TO detections")
+        db.execute("INSERT INTO detections SELECT 'same.mp4', detection_json FROM detections")
+    with pytest.raises(ValueError, match="同名媒体"):
+        cluster_review.apply_similar_review(SimpleNamespace(
+            input_path=camera, observation_ids=[oid], species_name="赤狐",
+            feedback_operation_id="cr:ambiguous",
+        ))
+    with closing(sqlite3.connect(db_path)) as db:
+        assert [row[1] for row in db.execute("PRAGMA table_info(detections)")] == [
+            "image_filename", "detection_json",
+        ]
+
+
+def test_unreadable_archive_cannot_bypass_validation_protection(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    first, second = _write_camera_db(camera, [_camera_row("a.jpg"), _camera_row("b.jpg")])
+    with closing(sqlite3.connect(camera / "detections.db")) as db, db:
+        db.execute("DELETE FROM validation WHERE image_filename='a.jpg'")
+    (camera / "broken.db").write_bytes(b"broken")
+    assert _lookup(camera, first)["skipped_database_count"] == 1
+    with pytest.raises(ValueError, match="无法核实旧数据库"):
+        cluster_review.apply_similar_review(SimpleNamespace(
+            input_path=camera, observation_ids=[first], species_name="赤狐",
+            feedback_operation_id="cr:unknown-flag",
+        ))
+    assert cluster_review.apply_similar_review(SimpleNamespace(
+        input_path=camera, observation_ids=[second], species_name="赤狐",
+        feedback_operation_id="cr:explicit-reopen",
+    ))["count"] == 1
+    assert cluster_review.revert_cluster_review("cr:explicit-reopen")["restored_count"] == 1
 
 
 def test_corrupt_camera_warns_and_is_retried_without_hiding_good_cameras(tmp_path):
@@ -705,6 +875,30 @@ def multi_cam_fixture(tmp_path: Path, monkeypatch):
     return root, cam1_ids, cam2_ids, bb
 
 
+def _wait_for_progress(client: TestClient, search_id: str, phase: str, timeout: float = 8.0):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/dino/feedback/similar-search/{search_id}")
+        if response.status_code == 200:
+            last = response.json()
+            if last.get("phase") == phase:
+                return last
+        elif response.status_code != 404:
+            pytest.fail(f"unexpected progress response {response.status_code}: {response.text}")
+        time.sleep(0.01)
+    pytest.fail(f"progress never reached {phase!r}; last={last!r}")
+
+
+def _wait_until(predicate, timeout: float = 8.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    pytest.fail("condition was not reached before timeout")
+
+
 def test_centered_cosine_search_across_clusters_and_noise(multi_cam_fixture):
     root, cam1_ids, cam2_ids, _ = multi_cam_fixture
     seed, c2_hit, b1 = cam1_ids
@@ -849,6 +1043,360 @@ def test_similar_search_and_review_http_routes(multi_cam_fixture):
     )
     assert r2.status_code == 200, r2.text
     assert r2.json()["count"] == 3
+    assert client.get("/api/dino/feedback/similar-search/missing").status_code == 404
+    assert client.delete("/api/dino/feedback/similar-search/missing").status_code == 404
+
+
+def test_similar_search_progress_reports_real_stages_and_cleans_up(multi_cam_fixture, monkeypatch):
+    root, cam1_ids, _, _ = multi_cam_fixture
+    seed = cam1_ids[0]
+    app = FastAPI()
+    app.include_router(dino_feedback_router())
+
+    original_build = rejection_search._build_index
+    original_score = rejection_search._FeatureSpaceIndex.score
+    original_sort = rejection_search._sorted_indices
+    build_started, build_release = threading.Event(), threading.Event()
+    feature_started, feature_release = threading.Event(), threading.Event()
+    sort_started, sort_release = threading.Event(), threading.Event()
+    calls = {"build": 0, "score": 0, "sort": 0}
+
+    def blocked_build(root_arg, db_paths, progress, check_cancelled, file_counts):
+        calls["build"] += 1
+        build_started.set()
+        assert build_release.wait(timeout=10)
+        return original_build(root_arg, db_paths, progress, check_cancelled, file_counts)
+
+    def blocked_score(self, query, raw_query, *, progress=None, check_cancelled=None):
+        calls["score"] += 1
+        feature_started.set()
+        assert feature_release.wait(timeout=10)
+        return original_score(
+            self,
+            query,
+            raw_query,
+            progress=progress,
+            check_cancelled=check_cancelled,
+        )
+
+    def blocked_sort(scores):
+        calls["sort"] += 1
+        sort_started.set()
+        assert sort_release.wait(timeout=10)
+        return original_sort(scores)
+
+    monkeypatch.setattr(rejection_search, "_build_index", blocked_build)
+    monkeypatch.setattr(rejection_search._FeatureSpaceIndex, "score", blocked_score)
+    monkeypatch.setattr(rejection_search, "_sorted_indices", blocked_sort)
+    payload = {
+        "input_path": str(root),
+        "positive_observation_ids": [seed],
+        "min_similarity": -1.0,
+        "search_id": "progress-stages-1",
+    }
+
+    def post_search():
+        with TestClient(app) as post_client:
+            return post_client.post("/api/dino/feedback/similar-search", json=payload)
+
+    with TestClient(app) as client:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(post_search)
+            try:
+                assert build_started.wait(timeout=10)
+                reading = _wait_for_progress(client, payload["search_id"], "读取标注文件")
+                assert set(reading) == {"phase", "completed", "total", "progress", "unit"}
+                assert reading["completed"] == 0
+                assert reading["total"] == 6
+                assert reading["unit"] == "文件"
+                assert 0.0 <= reading["progress"] <= 1.0
+
+                build_release.set()
+                assert feature_started.wait(timeout=10)
+                scoring = _wait_for_progress(client, payload["search_id"], "特征比对")
+                assert set(scoring) == {"phase", "completed", "total", "progress", "unit"}
+                assert scoring["completed"] == 0
+                assert scoring["total"] == 1
+                assert scoring["unit"] == "批"
+
+                feature_release.set()
+                assert sort_started.wait(timeout=10)
+                ranking = _wait_for_progress(client, payload["search_id"], "排序结果")
+                assert set(ranking) == {"phase", "completed", "total", "progress", "unit"}
+                assert ranking["completed"] == 0
+                assert ranking["total"] == 5
+                assert ranking["unit"] == "候选"
+
+                sort_release.set()
+                response = pending.result(timeout=10)
+            finally:
+                build_release.set()
+                feature_release.set()
+                sort_release.set()
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["indexed_count"] == 5
+        assert body["items"][0]["observation_id"] == seed
+        assert body["cache_hit"] is False
+        assert calls == {"build": 1, "score": 1, "sort": 1}
+        assert client.get(
+            f"/api/dino/feedback/similar-search/{payload['search_id']}"
+        ).status_code == 404
+        assert not rejection_search._BUILDING
+        rejection_search.clear_search_cache()
+
+
+def test_cancelling_search_interrupts_build_without_publishing_partial_cache(
+    multi_cam_fixture, monkeypatch
+):
+    root, cam1_ids, _, _ = multi_cam_fixture
+    app = FastAPI()
+    app.include_router(dino_feedback_router())
+    original_build = rejection_search._build_index
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def blocking_build(root_arg, db_paths, progress, check_cancelled, file_counts):
+        calls.append(1)
+        started.set()
+        while not release.wait(timeout=0.01):
+            if check_cancelled is not None:
+                check_cancelled()
+        if check_cancelled is not None:
+            check_cancelled()
+        return original_build(root_arg, db_paths, progress, check_cancelled, file_counts)
+
+    monkeypatch.setattr(rejection_search, "_build_index", blocking_build)
+    payload = {
+        "input_path": str(root),
+        "positive_observation_ids": [cam1_ids[0]],
+        "min_similarity": -1.0,
+        "search_id": "cancel-build-1",
+    }
+
+    def post_search():
+        with TestClient(app) as post_client:
+            return post_client.post("/api/dino/feedback/similar-search", json=payload)
+
+    with TestClient(app) as client:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(post_search)
+            try:
+                assert started.wait(timeout=10)
+                _wait_for_progress(client, payload["search_id"], "读取标注文件")
+                duplicate = client.post(
+                    "/api/dino/feedback/similar-search", json=payload
+                )
+                assert duplicate.status_code == 409
+
+                cancelled = client.delete(
+                    f"/api/dino/feedback/similar-search/{payload['search_id']}"
+                )
+                assert cancelled.status_code == 200
+                snapshot = cancelled.json()
+                assert set(snapshot) == {"phase", "completed", "total", "progress", "unit"}
+                assert snapshot["phase"] == "已取消"
+                assert snapshot["unit"] == "文件"
+                assert 0.0 <= snapshot["progress"] <= 1.0
+
+                response = pending.result(timeout=10)
+            finally:
+                release.set()
+
+        assert response.status_code == 409
+        assert response.json()["detail"] == "相似检索已取消"
+        assert len(calls) == 1
+        assert not rejection_search._INDEX_CACHE
+        assert not rejection_search._BUILDING
+        assert client.get(
+            f"/api/dino/feedback/similar-search/{payload['search_id']}"
+        ).status_code == 404
+        assert client.delete(
+            f"/api/dino/feedback/similar-search/{payload['search_id']}"
+        ).status_code == 404
+
+
+def test_cancelling_one_search_keeps_shared_build_for_peer(multi_cam_fixture, monkeypatch):
+    root, cam1_ids, _, _ = multi_cam_fixture
+    app = FastAPI()
+    app.include_router(dino_feedback_router())
+    original_build = rejection_search._build_index
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def shared_build(root_arg, db_paths, progress, check_cancelled, file_counts):
+        calls.append(1)
+        started.set()
+        assert release.wait(timeout=10)
+        if check_cancelled is not None:
+            check_cancelled()
+        return original_build(root_arg, db_paths, progress, check_cancelled, file_counts)
+
+    def active_build_waiters():
+        with rejection_search._CACHE_LOCK:
+            builds = list(rejection_search._BUILDING.values())
+            return builds[0].waiter_count if len(builds) == 1 else 0
+
+    monkeypatch.setattr(rejection_search, "_build_index", shared_build)
+
+    def payload(search_id):
+        return {
+            "input_path": str(root),
+            "positive_observation_ids": [cam1_ids[0]],
+            "min_similarity": -1.0,
+            "search_id": search_id,
+        }
+
+    def post_search(body):
+        with TestClient(app) as post_client:
+            return post_client.post("/api/dino/feedback/similar-search", json=body)
+
+    with TestClient(app) as client:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            cancelled_post = workers.submit(post_search, payload("shared-cancel-1"))
+            shared_post = workers.submit(post_search, payload("shared-keep-1"))
+            try:
+                assert started.wait(timeout=10)
+                _wait_until(lambda: active_build_waiters() == 2)
+                cancelled = client.delete(
+                    "/api/dino/feedback/similar-search/shared-cancel-1"
+                )
+                assert cancelled.status_code == 200
+                assert cancelled.json()["phase"] == "已取消"
+                _wait_until(lambda: active_build_waiters() == 1)
+                with rejection_search._CACHE_LOCK:
+                    build = next(iter(rejection_search._BUILDING.values()))
+                    assert not build.cancel_event.is_set()
+
+                release.set()
+                kept_response = shared_post.result(timeout=10)
+                cancelled_response = cancelled_post.result(timeout=10)
+            finally:
+                release.set()
+
+        assert kept_response.status_code == 200, kept_response.text
+        assert kept_response.json()["indexed_count"] == 5
+        assert "shared_build" in kept_response.json()
+        assert cancelled_response.status_code == 409
+        assert cancelled_response.json()["detail"] == "相似检索已取消"
+        assert len(calls) == 1
+        assert rejection_search._INDEX_CACHE
+        assert not rejection_search._BUILDING
+        assert client.get(
+            "/api/dino/feedback/similar-search/shared-cancel-1"
+        ).status_code == 404
+        assert client.get(
+            "/api/dino/feedback/similar-search/shared-keep-1"
+        ).status_code == 404
+        rejection_search.clear_search_cache()
+
+
+def test_registered_wait_propagates_build_timeout(multi_cam_fixture, monkeypatch):
+    root, cam1_ids, _, _ = multi_cam_fixture
+    app = FastAPI()
+    app.include_router(dino_feedback_router())
+
+    def failed_build(*_args):
+        raise TimeoutError("build timed out")
+
+    monkeypatch.setattr(rejection_search, "_build_index", failed_build)
+    payload = {
+        "input_path": str(root),
+        "positive_observation_ids": [cam1_ids[0]],
+        "min_similarity": -1.0,
+        "search_id": "timeout-build-1",
+    }
+
+    def post_search():
+        with TestClient(app) as post_client:
+            return post_client.post("/api/dino/feedback/similar-search", json=payload)
+
+    with TestClient(app) as client:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            response = workers.submit(post_search).result(timeout=5)
+
+        assert response.status_code == 409
+        assert "build timed out" in response.json()["detail"]
+        assert not rejection_search._BUILDING
+        assert client.get(
+            f"/api/dino/feedback/similar-search/{payload['search_id']}"
+        ).status_code == 404
+
+
+def test_new_search_after_last_cancel_does_not_reuse_cancelled_build(
+    multi_cam_fixture, monkeypatch
+):
+    root, cam1_ids, _, _ = multi_cam_fixture
+    app = FastAPI()
+    app.include_router(dino_feedback_router())
+    original_build = rejection_search._build_index
+    first_started, first_release = threading.Event(), threading.Event()
+    second_started, second_release = threading.Event(), threading.Event()
+    call_lock = threading.Lock()
+    calls = 0
+
+    def staged_build(root_arg, db_paths, progress, check_cancelled, file_counts):
+        nonlocal calls
+        with call_lock:
+            calls += 1
+            number = calls
+        if number == 1:
+            first_started.set()
+            assert first_release.wait(timeout=10)
+            if check_cancelled is not None:
+                check_cancelled()
+            return original_build(root_arg, db_paths, progress, check_cancelled, file_counts)
+        second_started.set()
+        assert second_release.wait(timeout=10)
+        return original_build(root_arg, db_paths, progress, check_cancelled, file_counts)
+
+    def active_build_is_cancelled():
+        with rejection_search._CACHE_LOCK:
+            builds = list(rejection_search._BUILDING.values())
+            return len(builds) == 1 and builds[0].cancel_event.is_set()
+
+    monkeypatch.setattr(rejection_search, "_build_index", staged_build)
+
+    def payload(search_id):
+        return {
+            "input_path": str(root),
+            "positive_observation_ids": [cam1_ids[0]],
+            "min_similarity": -1.0,
+            "search_id": search_id,
+        }
+
+    def post_search(body):
+        with TestClient(app) as post_client:
+            return post_client.post("/api/dino/feedback/similar-search", json=body)
+
+    with TestClient(app) as client:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            first_future = workers.submit(post_search, payload("cancel-then-new-1"))
+            try:
+                assert first_started.wait(timeout=10)
+                cancelled = client.delete(
+                    "/api/dino/feedback/similar-search/cancel-then-new-1"
+                )
+                assert cancelled.status_code == 200
+                first_response = first_future.result(timeout=10)
+                assert first_response.status_code == 409
+                _wait_until(active_build_is_cancelled)
+
+                second_future = workers.submit(post_search, payload("cancel-then-new-2"))
+                assert second_started.wait(timeout=10)
+                second_release.set()
+                second_response = second_future.result(timeout=10)
+            finally:
+                first_release.set()
+                second_release.set()
+
+        assert second_response.status_code == 200, second_response.text
+        assert second_response.json()["indexed_count"] == 5
+        assert calls == 2
+        _wait_until(lambda: not rejection_search._BUILDING)
+        assert rejection_search._INDEX_CACHE
+        rejection_search.clear_search_cache()
 
 
 def test_spilled_index_scores_match_memory_and_timings_cover_index(multi_cam_fixture, monkeypatch):
@@ -880,6 +1428,103 @@ def test_spilled_index_scores_match_memory_and_timings_cover_index(multi_cam_fix
         cached[key] for key in ("scan_ms", "build_ms", "score_ms", "rank_ms")
     )
     rejection_search.clear_search_cache()
+
+
+@pytest.mark.parametrize("sentinel", ["unversioned", "None", "null", "UNKNOWN"])
+def test_missing_model_sentinels_never_share_across_media(tmp_path, sentinel):
+    root = tmp_path / "survey"
+    rows = [_camera_row("seed.jpg"), _camera_row("clip.mp4")]
+    for _, boxes, _ in rows:
+        boxes[0]["rejection_cluster"]["model_fingerprint"] = sentinel
+    seed, other = _write_camera_db(root, rows)
+    result = _lookup(root, seed)
+    assert result["indexed_count"] == result["incompatible_feature_count"] == 1
+    assert result["feature_space"].startswith("unidentified-source-v0:")
+    with pytest.raises(ValueError, match="缺少可校验的模型身份"):
+        rejection_search.search_similar_rejections(SimpleNamespace(
+            input_path=root, classification_model_path="selected.neri.json",
+            positive_observation_ids=[seed],
+        ))
+    with pytest.raises(ValueError, match="不同的模型"):
+        rejection_search.validate_similar_selection(
+            SimpleNamespace(observation_ids=[seed, other]), [row[1][0] for row in rows],
+        )
+
+
+def test_conflicting_feature_provenance_is_not_scored_or_applied(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "camera"
+    first, second = ("a" * 64 + ":" + "1" * 64, "b" * 64 + ":" + "2" * 64)
+    rows = [_camera_row(f"box-{n}.jpg") for n in range(4)]
+    for _, boxes, _ in rows:
+        boxes[0]["rejection_cluster"]["model_fingerprint"] = first
+    rows[1][1][0]["model_fingerprint"] = second
+    rows[2][2]["0"]["model_fingerprint"] = second
+    rows[3][1][0]["候选项"] = [{"model_fingerprint": second}]
+    seed, *conflicts = _write_camera_db(root, rows)
+    found = _lookup(root, seed)
+    assert found["indexed_count"] == 1
+    assert found["missing_feature_count"] == 3
+    for n, oid in enumerate(conflicts):
+        with pytest.raises(ValueError, match="模型身份冲突"):
+            cluster_review.apply_similar_review(SimpleNamespace(
+                input_path=root, observation_ids=[seed, oid], species_name="岩羊",
+                feedback_operation_id=f"cr:conflict-{n}",
+            ))
+    assert _lookup(root, seed)["indexed_count"] == 1
+
+
+def test_same_encoder_with_different_dimensions_rejected_before_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "camera"
+    rows = [_camera_row("a.jpg"), _camera_row("b.mp4")]
+    rows[1][2]["0"]["int8"] = _encode_int8(np.ones(768))
+    ids = _write_camera_db(root, rows)
+    with pytest.raises(ValueError, match="维度"):
+        rejection_search.search_similar_rejections(SimpleNamespace(
+            input_path=root, positive_observation_ids=ids,
+        ))
+    with pytest.raises(ValueError, match="维度"):
+        cluster_review.apply_similar_review(SimpleNamespace(
+            input_path=root, observation_ids=ids, species_name="岩羊",
+            feedback_operation_id="cr:dimensions",
+        ))
+    assert [_lookup(root, oid)["feature_dimension"] for oid in ids] == [32, 768]
+
+
+@pytest.mark.parametrize("change", ["encoder", "dimension", "missing"])
+def test_http_rejects_changed_space_on_rerank_and_submit(tmp_path, monkeypatch, change):
+    monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
+    camera = tmp_path / "camera"
+    (oid,) = _write_camera_db(camera, [_camera_row("seed.jpg")])
+    app = FastAPI()
+    app.include_router(dino_feedback_router())
+    client = TestClient(app)
+    query = {"input_path": str(camera), "positive_observation_ids": [oid]}
+    initial = client.post("/api/dino/feedback/similar-search", json=query).json()
+    assert initial["feature_dimension"] == 32
+    guard = {"expected_feature_space": initial["feature_space"],
+             "expected_feature_dimension": initial["feature_dimension"]}
+    db = camera / "detections.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        data = json.loads(conn.execute("SELECT detection_json FROM detections").fetchone()[0])
+        if change == "encoder":
+            data["检测框"][0]["rejection_cluster"]["model_fingerprint"] = "another-model"
+        elif change == "dimension":
+            data["fp_features"]["0"]["int8"] = _encode_int8(np.ones(64))
+        else:
+            data.pop("fp_features")
+        raw = json.dumps(data, ensure_ascii=False)
+        conn.execute("UPDATE detections SET detection_json=?", (raw,))
+    rerank = client.post("/api/dino/feedback/similar-search", json={**query, **guard})
+    assert rerank.status_code == 400
+    apply = client.post("/api/dino/feedback/similar-review", json={
+        "input_path": str(camera), "observation_ids": [oid], "species_name": "岩羊",
+        "feedback_operation_id": "cr:stale-space", **guard,
+    })
+    assert apply.status_code == 400 and "重新检索" in apply.text
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT detection_json FROM detections").fetchone() == (raw,)
 
 
 def test_similar_search_isolates_encoders_but_shares_same_encoder_across_heads(
@@ -1233,6 +1878,7 @@ def test_overlapping_builds_share_work_and_failed_build_can_retry(multi_cam_fixt
         results = [future.result(timeout=10) for future in futures]
     assert len(calls) == 1
     assert all(index is results[0] for index in results)
+    expected_ids = list(results[0].obs_ids)
     rejection_search.clear_search_cache()
 
     def failed(*args):
@@ -1243,4 +1889,159 @@ def test_overlapping_builds_share_work_and_failed_build_can_retry(multi_cam_fixt
         rejection_search._get_index(root)
     assert not rejection_search._BUILDING
     monkeypatch.setattr(rejection_search, "_build_index", original)
-    assert rejection_search._get_index(root).obs_ids == results[0].obs_ids
+    assert rejection_search._get_index(root).obs_ids == expected_ids
+
+
+@pytest.mark.parametrize("retirement", ["ttl", "clear", "capacity", "snapshot"])
+def test_active_search_survives_cache_retirement_and_closes_on_release(
+    multi_cam_fixture, tmp_path, monkeypatch, retirement
+):
+    root, ids, _, _ = multi_cam_fixture
+    seed = ids[0]
+    original_score = rejection_search._FeatureSpaceIndex.score
+    score_started, score_release = threading.Event(), threading.Event()
+    active_spaces = []
+
+    def blocking_score(self, query, raw_query, *, progress=None, check_cancelled=None):
+        active_spaces.append(self)
+        score_started.set()
+        assert score_release.wait(timeout=10)
+        return original_score(
+            self,
+            query,
+            raw_query,
+            progress=progress,
+            check_cancelled=check_cancelled,
+        )
+
+    monkeypatch.setattr(rejection_search._FeatureSpaceIndex, "score", blocking_score)
+    root_key = os.path.normcase(str(root.resolve()))
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        future = workers.submit(_lookup, root, seed)
+        try:
+            assert score_started.wait(timeout=10)
+            assert len(active_spaces) == 1
+            active_space = active_spaces[0]
+            if retirement == "ttl":
+                with rejection_search._CACHE_LOCK:
+                    rejection_search._INDEX_EXPIRES[root_key] = time.monotonic() - 1.0
+                rejection_search._prune_search_cache()
+                with rejection_search._CACHE_LOCK:
+                    assert root_key not in rejection_search._INDEX_CACHE
+            elif retirement == "clear":
+                rejection_search.clear_search_cache()
+                assert not rejection_search._INDEX_CACHE
+            elif retirement == "capacity":
+                monkeypatch.setattr(rejection_search, "_MAX_CACHED_ROOTS", 1)
+                other_root = tmp_path / "other"
+                _write_camera_db(other_root, [_camera_row("other.jpg")])
+                other = rejection_search._get_index(other_root)
+                assert len(other.obs_ids) == 1
+                with rejection_search._CACHE_LOCK:
+                    assert root_key not in rejection_search._INDEX_CACHE
+            else:
+                db = Path(get_db_path(str(root / "cam01")))
+                with sqlite3.connect(db) as conn:
+                    conn.execute(
+                        "UPDATE validation SET is_validated=1 "
+                        "WHERE image_filename='IMG_0001.JPG'"
+                    )
+                conn.close()
+                updated = rejection_search._get_index(root)
+                assert len(updated.obs_ids) == 4
+                with rejection_search._CACHE_LOCK:
+                    assert root_key in rejection_search._INDEX_CACHE
+            assert active_space.e_raw is not None
+        finally:
+            score_release.set()
+        result = future.result(timeout=10)
+    assert result["indexed_count"] == 5
+    assert active_space.e_raw is None
+    rejection_search.clear_search_cache()
+
+
+def test_shared_build_waiters_hold_index_until_last_reader_releases(
+    multi_cam_fixture, monkeypatch
+):
+    root, ids, _, _ = multi_cam_fixture
+    seed = ids[0]
+    original_build = rejection_search._build_index
+    original_score = rejection_search._FeatureSpaceIndex.score
+    build_started, build_release = threading.Event(), threading.Event()
+    score_entered = [threading.Event(), threading.Event()]
+    score_release = [threading.Event(), threading.Event()]
+    spaces = []
+    lock = threading.Lock()
+    build_calls = []
+
+    def delayed_build(*args):
+        build_calls.append(1)
+        build_started.set()
+        assert build_release.wait(timeout=10)
+        return original_build(*args)
+
+    def blocking_score(self, query, raw_query, *, progress=None, check_cancelled=None):
+        with lock:
+            slot = len(spaces)
+            spaces.append(self)
+        score_entered[slot].set()
+        assert score_release[slot].wait(timeout=10)
+        return original_score(
+            self,
+            query,
+            raw_query,
+            progress=progress,
+            check_cancelled=check_cancelled,
+        )
+
+    def active_build_waiters():
+        with rejection_search._CACHE_LOCK:
+            builds = list(rejection_search._BUILDING.values())
+            return builds[0].waiter_count if len(builds) == 1 else 0
+
+    monkeypatch.setattr(rejection_search, "_build_index", delayed_build)
+    monkeypatch.setattr(rejection_search._FeatureSpaceIndex, "score", blocking_score)
+
+    def search():
+        return rejection_search.search_similar_rejections(SimpleNamespace(
+            input_path=str(root),
+            positive_observation_ids=[seed],
+            min_similarity=-1.0,
+        ))
+
+    root_key = os.path.normcase(str(root.resolve()))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(search), workers.submit(search)]
+        try:
+            assert build_started.wait(timeout=10)
+            _wait_until(lambda: active_build_waiters() == 2)
+            build_release.set()
+            assert score_entered[0].wait(timeout=10)
+            assert score_entered[1].wait(timeout=10)
+            assert len(spaces) == 2 and spaces[0] is spaces[1]
+            active_space = spaces[0]
+            with rejection_search._CACHE_LOCK:
+                rejection_search._INDEX_EXPIRES[root_key] = time.monotonic() - 1.0
+            rejection_search._prune_search_cache()
+            assert active_space.e_raw is not None
+
+            score_release[0].set()
+            done, _ = wait(futures, timeout=10, return_when=FIRST_COMPLETED)
+            assert len(done) == 1
+            first_future = next(iter(done))
+            first = first_future.result(timeout=10)
+            assert first["indexed_count"] == 5
+            assert active_space.e_raw is not None
+        finally:
+            build_release.set()
+            for event in score_release:
+                event.set()
+        second = next(
+            future for future in futures if future is not first_future
+        ).result(timeout=10)
+
+    assert second["indexed_count"] == 5
+    assert len(build_calls) == 1
+    assert active_space.e_raw is None
+    assert not rejection_search._BUILDING
+    assert not rejection_search._INDEX_CACHE

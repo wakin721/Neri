@@ -8,9 +8,11 @@ import '../models/job.dart';
 /// precomputed keys instead of reparsing dates and filenames millions of times.
 Future<List<DetectionItem>> sortMediaItemsForDisplayAsync(
   List<DetectionItem> items,
-) async => items.length < 2048
-    ? sortMediaItemsForDisplay(items)
-    : compute(sortMediaItemsForDisplay, items);
+) async {
+  if (items.length < 2048) return sortMediaItemsForDisplay(items);
+  final indices = await mediaDisplayIndicesAsync(items, byDirectory: false);
+  return [for (final index in indices) items[index]];
+}
 
 /// Return indices so the UI can keep the original metadata objects after
 /// sorting in another isolate. Each camera's sequence remains contiguous.

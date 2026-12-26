@@ -1044,9 +1044,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
 
       // Switch to DINO item.
-      // Rejected targets without a saved clustering snapshot have their own
-      // unclustered bucket alongside the shared known-species bucket.
-      await tester.tap(find.textContaining('拒识（未聚类）'));
+      // The known and rejected boxes share one manual-review category.
+      await tester.tap(find.text('岩松鼠（需人工校验）'));
       for (
         var i = 0;
         i < 60 &&
@@ -1072,6 +1071,7 @@ void main() {
         '岩松鼠',
         'Unknown',
       ]);
+      expect(viewer.visibleBoxes.last.bbox, dinoItem.detectionBoxes.last.bbox);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
     },

@@ -9,7 +9,9 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-_PROGRESS_INTERVAL = 400
+from . import preview_row_cache
+
+_PROGRESS_INTERVAL = 64
 logger = logging.getLogger(__name__)
 
 _DETECTION_INDEX_SQL = (
@@ -175,7 +177,8 @@ def load_preview_indexes(
     return _load_targeted_indexes(db_paths, filenames, key_by_filename=False, include_validation=True)
 
 
-def _load_targeted_indexes(db_paths, filenames, *, key_by_filename, include_validation, cancelled=None):
+def _load_targeted_indexes(db_paths, filenames, *, key_by_filename, include_validation,
+                           cancelled=None, on_read=None):
     paths = tuple(Path(path) for path in db_paths)
     if not filenames or not paths:
         return {}, {}
@@ -199,6 +202,8 @@ def _load_targeted_indexes(db_paths, filenames, *, key_by_filename, include_vali
                             continue
                         if isinstance(data, dict):
                             detections[key] = data
+                            if on_read and len(detections) % _PROGRESS_INTERVAL == 0:
+                                on_read(len(detections))
                     elif kind == 1:
                         validations.setdefault(str(image_filename), bool(flag))
         except (OSError, sqlite3.Error):
@@ -213,6 +218,7 @@ def load_media_indexes(
     include_validation: bool = True,
     cancelled=None,
     progress=None,
+    reuse_detections: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, bool]]:
     """Index each camera directory separately and return full-path keys.
 
@@ -239,14 +245,40 @@ def load_media_indexes(
         _raise_if_cancelled(cancelled)
         filenames = {path.name for path in paths}
         parent_total = len(paths)
-        local_detections, local_validations = _load_targeted_indexes(
-            databases, filenames, key_by_filename=True, include_validation=include_validation,
-            cancelled=cancelled,
-        )
+
+        def report_read(count):
+            nonlocal last_reported
+            # Report while decoding the directory, before its validation rows
+            # and full-path mapping have finished. Reserve completion for them.
+            done = completed_files + count
+            if progress is not None and count < parent_total and done > last_reported:
+                last_reported = done
+                progress(done, total_files)
+                _raise_if_cancelled(cancelled)
+
+        result = None
+        if (reuse_detections and preview_row_cache.enabled() and include_validation and len(databases) == 1
+                and len(filenames) >= _PROGRESS_INTERVAL):
+            # Retain the original merge order for legacy multi-DB cameras.
+            # An unavailable reader or incomplete schema uses the normal path.
+            try:
+                result = preview_row_cache.read(
+                    Path(databases[0]), filenames, _filename_payload(filenames),
+                    detection_sql=_DETECTION_INDEX_SQL, validation_sql=_VALIDATION_INDEX_SQL,
+                    check=lambda: _raise_if_cancelled(cancelled),
+                    report=lambda n: report_read(n) if n % _PROGRESS_INTERVAL == 0 else None,
+                )
+            except (OSError, sqlite3.Error):
+                logger.debug("Unable to reuse preview records", exc_info=True)
+        if result is None:
+            result = _load_targeted_indexes(
+                databases, filenames, key_by_filename=True, include_validation=include_validation,
+                cancelled=cancelled, on_read=report_read if progress is not None else None,
+            )
+        local_detections, local_validations = result
         for index, path in enumerate(paths):
             if progress is not None and index and index % _PROGRESS_INTERVAL == 0:
-                last_reported = completed_files + index
-                progress(last_reported, total_files)
+                report_read(index)
             _raise_if_cancelled(cancelled)
             if path.name in local_detections:
                 detections[str(path)] = local_detections[path.name]
@@ -260,6 +292,41 @@ def load_media_indexes(
     return detections, validations
 
 
+_PREVIEW_STRIPPED_DATA_KEYS = frozenset({
+    "检测框",
+    "tracks",
+    "detect_results",
+    "objects",
+    "names_map",
+    "video_reference",
+})
+
+
+def _compact_preview_detection_data(item: Any) -> Any:
+    """Drop raw box/track payloads duplicated in detection_boxes for bulk preview."""
+    data = getattr(item, "detection_data", None)
+    if not isinstance(data, dict) or not data:
+        return item
+    has_boxes = bool(getattr(item, "detection_boxes", None))
+    compact = None
+    for key, value in data.items():
+        drop = key in _PREVIEW_STRIPPED_DATA_KEYS or (
+            key in ("all_confidences", "all_classes") and (has_boxes or not value)
+        )
+        if drop:
+            if compact is None:
+                compact = {}
+                for prev_key, prev_value in data.items():
+                    if prev_key == key:
+                        break
+                    compact[prev_key] = prev_value
+        elif compact is not None:
+            compact[key] = value
+    if compact is None:
+        return item
+    return item.model_copy(update={"detection_data": compact})
+
+
 def make_preview_media_items(services_module: Any):
     """Build a drop-in replacement for services.preview_media_items."""
 
@@ -270,6 +337,7 @@ def make_preview_media_items(services_module: Any):
         include_cached: bool = True,
         cancelled=None,
         defer_false_positives: bool = False,
+        compact_detection_data: bool = False,
         progress=None,
     ):
         input_path = Path(input_dir).expanduser().resolve()
@@ -310,7 +378,7 @@ def make_preview_media_items(services_module: Any):
                 def index_progress(done: int, total: int) -> None:
                     progress('indexing', done, total)
 
-            index_kwargs = {}
+            index_kwargs = {"reuse_detections": True}
             if cancelled is not None:
                 index_kwargs['cancelled'] = cancelled
             if index_progress is not None:
@@ -349,19 +417,24 @@ def make_preview_media_items(services_module: Any):
             item = services_module._build_fast_metadata_item(path)
             if include_cached:
                 item = services_module._apply_validation_state(item, str(path), validation_index)
-                data = detection_index.get(str(path))
+                data = detection_index.pop(str(path), None)
                 if data:
                     if strip_markers is not None:
                         data = strip_markers(data)
                     item = services_module._apply_detection_data(item, data, review_history=review_history)
+            if compact_detection_data:
+                item = _compact_preview_detection_data(item)
             _raise_if_cancelled(cancelled)
             items.append(item)
             if progress is not None:
                 progress('preparing', index, total_files)
+        detection_index.clear()
+        validation_index.clear()
         _raise_if_cancelled(cancelled)
         return items
 
     setattr(preview_media_items, '_neri_filtered_preview_sql', True)
+    setattr(preview_media_items, '_neri_compact_preview_supported', True)
     return preview_media_items
 
 

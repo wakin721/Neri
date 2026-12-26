@@ -202,8 +202,10 @@ def test_delayed_worker_cannot_overwrite_new_task(status_path, monkeypatch):
 def test_delayed_shutdown_rechecks_worker_and_task_ownership(status_path, monkeypatch, event):
     callbacks = []
     exits = []
-    monkeypatch.setattr(maintenance.threading, "Timer", lambda delay, fn: SimpleNamespace(
-        start=lambda: callbacks.append(fn),
+    # Patch this module only. Other managers can schedule cache eviction
+    # concurrently and must keep using the real threading.Timer.
+    monkeypatch.setattr(maintenance, "threading", SimpleNamespace(
+        Timer=lambda delay, fn: SimpleNamespace(start=lambda: callbacks.append(fn)),
     ))
     monkeypatch.setattr(os, "_exit", exits.append)
     task = {"maintenance_id": "first", "maintenance_pid": os.getpid(), "state": "starting"}

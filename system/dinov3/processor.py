@@ -1107,7 +1107,7 @@ def finalize_photo_job(
             rejected_ids = [observation_id(*crop_items[i]) for i in rejected]
             fingerprint = getattr(classifier, "model_fingerprint", None)
             if not isinstance(fingerprint, str):
-                fingerprint = "unversioned"
+                fingerprint = ""
             try:
                 # Directory proxies for clustering must not depend on which
                 # selected input root happened to be listed first. Keep the
@@ -1135,6 +1135,14 @@ def finalize_photo_job(
             if is_cancelled is not None and is_cancelled():
                 return results
 
+        from .review_quality import review_quality
+        review_metrics = review_quality(
+            raw_features,
+            (crop.sharpness for _, crop in crop_items),
+            [(camera_ids[i], history_records[i]["seq_id"], track) if track else None
+             for i, track in enumerate(track_sequence_ids)],
+        )
+
         # Map predictions back by (path_key, box_index)
         final_preds_by_path: dict[str, dict[int, tuple[DinoV3CropRecord, Any, dict[str, Any]]]] = {}
         for crop_idx, ((item, crop), pred) in enumerate(zip(crop_items, predictions)):
@@ -1142,7 +1150,7 @@ def finalize_photo_job(
             final_preds_by_path.setdefault(key, {})[crop.box_index] = (
                 crop,
                 pred,
-                by_crop_idx[crop_idx],
+                {**by_crop_idx[crop_idx], "review_metrics": review_metrics[crop_idx]},
             )
 
         updated_results: list[Any] = []
@@ -1266,6 +1274,7 @@ def finalize_photo_job(
                 obs_id = observation_id(item, crop)
 
                 candidate = pred.as_candidate(detection_confidence=crop.detection_confidence)
+                candidate.update(group_meta["review_metrics"])
                 candidate["observation_id"] = obs_id
                 candidate["sequence_pending"] = not complete_sequence
                 candidate["sequence_status"] = (

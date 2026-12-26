@@ -1,8 +1,13 @@
 part of 'species_validation_screen.dart';
 
 extension _SpeciesValidationActions on SpeciesValidationScreenState {
-  void _markQuickSpecies(String species) {
-    if (_interactionBlocked) return;
+  void _markQuickSpecies(String species, {required bool useBoxCount}) {
+    if (_interactionBlocked || _marking) return;
+    if (useBoxCount && _pendingItemPath == null) {
+      // The backend counts each file independently, including collapsed bursts.
+      unawaited(_markSelected('label_all_boxes', speciesName: species));
+      return;
+    }
     _setState(() {
       _preparePendingMarkForSelectedPath();
       if (_pendingSpeciesNames.contains(species)) {
@@ -45,9 +50,17 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
   }
 
   void _resetPendingMark() {
+    _quickScope = null;
+    _clearQuickBox();
     _pendingSpeciesNames.clear();
     _pendingQuantities.clear();
     _pendingItemPath = null;
+  }
+
+  void _clearQuickBox() {
+    if (_quickScope == 'track') _quickScope = null;
+    _quickBox = null;
+    _selectedObservationId = null;
   }
 
   void _preparePendingMarkForSelectedPath() {
@@ -87,6 +100,9 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
             ? ''
             : summary.species);
     final initialCount = _otherDialogCount(item, visibleBoxes, summary);
+    final autoCountLabel = _useBoxCount && _pendingItemPath != item.path
+        ? _boxCountLabel(item, targetsOverride: batchItems)
+        : null;
     final initialType =
         item.detectionData['物种类型']?.toString() ??
         (summary.type == '待补全' ? '' : summary.type);
@@ -98,6 +114,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
         return _OtherSpeciesDialog(
           initialSpecies: initialSpecies,
           initialCount: initialCount,
+          autoCountLabel: autoCountLabel,
           initialType: initialType,
           initialRemark: initialRemark,
           speciesOptions: _speciesOptionsForEdit(),
@@ -108,12 +125,15 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
     );
 
     if (draft == null || draft.speciesName.isEmpty || !mounted) return;
-    final speciesCount = draft.speciesCount.isEmpty
+    final action = draft.useBoxCount ? 'label_all_boxes' : 'update';
+    final speciesCount = draft.useBoxCount
+        ? null
+        : draft.speciesCount.isEmpty
         ? _selectedQuantity
         : draft.speciesCount;
     if (batchItems == null) {
       await _markSelected(
-        'update',
+        action,
         speciesName: draft.speciesName,
         speciesCount: speciesCount,
         speciesType: draft.speciesType,
@@ -122,7 +142,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
     } else {
       await _markBatch(
         batchItems,
-        'update',
+        action,
         speciesName: draft.speciesName,
         speciesCount: speciesCount,
         speciesType: draft.speciesType,
@@ -158,9 +178,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
         remark: remark,
         feedbackOperationId: feedbackOperationId,
         confidenceSettings: action == 'correct'
-            ? (Map<String, double>.from(
-                SpeciesValidationScreenState._savedConfidenceSettings,
-              )..putIfAbsent(
+            ? (Map<String, double>.from(_savedConfidenceSettings)..putIfAbsent(
                 SpeciesValidationScreenState._globalSpecies,
                 () => 0.25,
               ))
@@ -210,9 +228,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
         remark: remark,
         feedbackOperationId: feedbackOperationId,
         confidenceSettings: action == 'correct'
-            ? (Map<String, double>.from(
-                SpeciesValidationScreenState._savedConfidenceSettings,
-              )..putIfAbsent(
+            ? (Map<String, double>.from(_savedConfidenceSettings)..putIfAbsent(
                 SpeciesValidationScreenState._globalSpecies,
                 () => 0.25,
               ))
@@ -251,18 +267,28 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
     String? remark,
   }) async {
     if (items.isEmpty || _marking || _interactionBlocked) return;
+    // Advance past the whole selection, but submit and record only files
+    // that can be counted. An empty member must never inherit another count.
+    final targets = action == 'label_all_boxes'
+        ? items.where(_hasCountableBoxes).toList()
+        : items;
+    final skipped = items.length - targets.length;
+    if (targets.isEmpty) {
+      _showSnackBar('所选文件没有有效框，请手动填写数量');
+      return;
+    }
     final timing = StartupTiming(logFileName: 'validation_timing.log');
     timing.mark('batch_start items=${widget.items.length}');
     final visibleBefore = _visibleItems(_currentBuckets());
     final nextPath = _nextPathAfterBatch(visibleBefore, items);
-    _deferRegroupForItems(items);
+    _deferRegroupForItems(targets);
     final feedbackOperationId = _newValidationFeedbackOperationId(action);
 
     _setMarking(true);
     try {
       timing.mark('backend_start');
       final updatedItems = await _callMarkItems(
-        items,
+        targets,
         action,
         speciesName: speciesName,
         speciesCount: speciesCount,
@@ -275,7 +301,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
       if (!mounted) return;
       _pendingValidationEchoPaths.addAll(updatedItems.map((item) => item.path));
       final usedQuickSpecies =
-          action == 'update' &&
+          (action == 'update' || action == 'label_all_boxes') &&
               speciesName != null &&
               speciesName.trim().isNotEmpty
           ? speciesName
@@ -320,7 +346,9 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
             feedbackOperationId != null ||
             (widget.classificationModelPath?.trim().isNotEmpty ?? false),
       );
-      final message = '已批量处理 ${items.length} 个文件';
+      final message =
+          '已批量处理 ${targets.length} 个文件'
+          '${skipped > 0 ? '，跳过 $skipped 个无有效框文件' : ''}';
       _showSnackBar(
         learningFeedbackSummary.isEmpty
             ? message
@@ -345,7 +373,17 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
   }) {
     final itemsByPath = <String, DetectionItem>{};
     for (final item in items) {
-      itemsByPath[item.path] = item;
+      itemsByPath[item.path] = clusterFeedback
+          ? item
+          : DetectionItem(
+              filename: item.filename,
+              path: item.path,
+              fileType: item.fileType,
+              dateTaken: item.dateTaken,
+              modifiedAt: item.modifiedAt,
+              previewGroupingTime: item.previewGroupingTime,
+              isCachedPreview: item.isCachedPreview,
+            );
     }
     if (itemsByPath.isEmpty) return;
 
@@ -441,8 +479,12 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
         DetectionItem? merged;
         _setState(() {
           _removeMarkHistoryEntry(undoEntry);
+          _revertSessionQuickMarkHistory(quickMarkSpeciesToUndo);
           if (restored != null) merged = _mergeDinoFeedbackItem(restored);
         });
+        if (quickMarkSpeciesToUndo.isNotEmpty) {
+          _notifyQuickMarkReverted(quickMarkSpeciesToUndo);
+        }
         if (merged != null) {
           _publishBoxChange(merged!);
         } else if (result.paths.isNotEmpty || result.items.isNotEmpty) {
@@ -455,7 +497,9 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
               ? result.restoredCount
               : result.items.length;
           _showSnackBar(
-            feedbackOperationId.startsWith('cr:')
+            feedbackOperationId.startsWith('cr:scope-')
+                ? '已撤销本次标注（恢复 $restoredCount 个框）'
+                : feedbackOperationId.startsWith('cr:')
                 ? '已撤销按簇批量标注（恢复 $restoredCount 个框）'
                 : feedbackOperationId.startsWith('fp:')
                 ? '已撤销整批标空'
@@ -638,7 +682,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
       if (!mounted) return;
       _pendingValidationEchoPaths.add(updated.path);
       final usedQuickSpecies =
-          action == 'update' &&
+          (action == 'update' || action == 'label_all_boxes') &&
               speciesName != null &&
               speciesName.trim().isNotEmpty
           ? speciesName
@@ -1166,17 +1210,17 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
                   onPressed: () => Navigator.of(context).pop(),
                   child: const Text('取消'),
                 ),
-                FilledButton(
-                  onPressed: () => Navigator.of(
-                    context,
-                  ).pop(_ExportFormatChoice(format: 'csv', remember: remember)),
-                  child: const Text('CSV'),
-                ),
                 TextButton(
                   onPressed: () => Navigator.of(context).pop(
                     _ExportFormatChoice(format: 'excel', remember: remember),
                   ),
                   child: const Text('Excel'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(
+                    context,
+                  ).pop(_ExportFormatChoice(format: 'csv', remember: remember)),
+                  child: const Text('CSV'),
                 ),
               ],
             ),
@@ -1224,7 +1268,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
         return;
       }
       final confidenceSettings = Map<String, double>.from(
-        SpeciesValidationScreenState._savedConfidenceSettings,
+        _savedConfidenceSettings,
       );
       confidenceSettings.putIfAbsent(
         SpeciesValidationScreenState._globalSpecies,

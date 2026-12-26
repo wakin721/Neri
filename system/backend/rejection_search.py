@@ -3,23 +3,34 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import ExitStack
+import gc
 import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 from tempfile import SpooledTemporaryFile
-from threading import Lock
+from threading import Event, Lock, Thread, Timer
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
 from .camera_records import discover_databases as _discover_camera_dbs, search_databases, search_records
+from .rejection_search_progress import (
+    SearchAlreadyActive,
+    SearchCancelled,
+    SimilarSearchNotFound,
+    cancel_search as cancel_similar_search,
+    begin_search,
+    finish_search,
+    get_search_progress as get_similar_search_progress,
+)
 from system.dinov3.observation_support import (
     _box_bbox,
+    _box_observation_ids,
     decode_saved_box_id,
     make_dinov3_observation_id,
 )
@@ -28,14 +39,280 @@ _REJECTED_BOX_SPECIES = frozenset({"", "Unknown", "unknown", "拒识/Unknown", "
 _MAX_CACHED_ROOTS = 4
 _MAX_CACHE_BYTES = 256 * 1024**2
 _MAX_MAPPED_BYTES = 1024 * 1024**2
+_CACHE_IDLE_SECONDS = 300.0
 _VECTOR_BUFFER_BYTES = 32 * 1024**2
 _BLOCK_ROWS = 1024
 _FEATURE_SPACE_VERSION = 1
 _LEGACY_FEATURE_SPACE = "legacy-v0:unversioned"
 _UNIDENTIFIED_SOURCE_PREFIX = "unidentified-source-v0:"
+_MISSING_FINGERPRINTS = frozenset({"", "unversioned", "none", "null", "unknown"})
 _CACHE_LOCK = Lock()
 _INDEX_CACHE: OrderedDict[str, tuple[tuple, _SearchIndex]] = OrderedDict()
-_BUILDING: dict[tuple, Future] = {}
+_INDEX_EXPIRES: dict[str, float] = {}
+_CACHE_TIMER: Timer | None = None
+_BUILDING: dict[tuple, _BuildTask] = {}
+
+
+def _cancel_cache_timer_locked() -> Timer | None:
+    global _CACHE_TIMER
+    timer = _CACHE_TIMER
+    _CACHE_TIMER = None
+    return timer
+
+
+def _schedule_cache_timer_locked() -> None:
+    global _CACHE_TIMER
+    if _CACHE_TIMER is not None or not _INDEX_EXPIRES:
+        return
+    delay = max(0.0, min(_INDEX_EXPIRES.values()) - time.monotonic())
+    timer = Timer(delay, _prune_search_cache)
+    timer.daemon = True
+    _CACHE_TIMER = timer
+    timer.start()
+
+
+def _close_indices(indices: list[_SearchIndex]) -> None:
+    if not indices:
+        return
+    for entry in indices:
+        try:
+            entry.close()
+        except Exception:
+            pass
+    gc.collect()
+
+
+def _retire_indices_locked(indices, closing: list[_SearchIndex]) -> None:
+    seen: set[_SearchIndex] = set()
+    for entry in indices:
+        if entry is None or entry in seen:
+            continue
+        seen.add(entry)
+        entry._retired = True
+        if entry._reader_count <= 0 and not entry._closed:
+            closing.append(entry)
+
+
+def _retain_index_locked(index: _SearchIndex) -> bool:
+    if index._closed:
+        return False
+    index._reader_count += 1
+    return True
+
+
+def _release_index(index: _SearchIndex) -> None:
+    closing: list[_SearchIndex] = []
+    with _CACHE_LOCK:
+        if index._reader_count > 0:
+            index._reader_count -= 1
+        if index._retired and index._reader_count <= 0 and not index._closed:
+            closing.append(index)
+    _close_indices(closing)
+
+
+def _prune_search_cache() -> None:
+    global _CACHE_TIMER
+    evicted: list[_SearchIndex] = []
+    with _CACHE_LOCK:
+        _CACHE_TIMER = None
+        now = time.monotonic()
+        for root_key, expires_at in list(_INDEX_EXPIRES.items()):
+            if expires_at > now:
+                continue
+            _INDEX_EXPIRES.pop(root_key, None)
+            cached = _INDEX_CACHE.pop(root_key, None)
+            if cached is not None:
+                _retire_indices_locked([cached[1]], evicted)
+        _schedule_cache_timer_locked()
+    _close_indices(evicted)
+
+
+class _BuildTask:
+    """Run one shared cache build and fan progress out to every waiting search."""
+
+    def __init__(
+        self,
+        key: tuple,
+        root: Path,
+        db_paths: list[Path],
+        tracked: list[Path],
+        db_stamps: tuple,
+        stamps: tuple,
+        skipped_directory_count: int,
+        file_counts: dict[Path, int],
+    ):
+        self.key = key
+        self.root = root
+        self.db_paths = db_paths
+        self.tracked = tracked
+        self.db_stamps = db_stamps
+        self.stamps = stamps
+        self.skipped_directory_count = skipped_directory_count
+        self.file_counts = file_counts
+        self.future: Future = Future()
+        self.cancel_event = Event()
+        self._lock = Lock()
+        self._listeners: dict[object, Callable] = {}
+        self._latest: tuple | None = None
+        self._waiters = 0
+        self._result_index: _SearchIndex | None = None
+        self._result_cached = False
+        self._result_ready = False
+        self._thread = Thread(
+            target=self._run,
+            name=f"rejection-search-build-{id(self):x}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def attach(
+        self,
+        listener: Callable | None,
+        *,
+        require_existing_waiters: bool = False,
+    ) -> object | None:
+        with self._lock:
+            if self.future.done() or self.cancel_event.is_set():
+                return None
+            if require_existing_waiters and self._waiters <= 0:
+                return None
+            token = object()
+            self._waiters += 1
+            if listener is not None:
+                self._listeners[token] = listener
+                latest = self._latest
+            else:
+                latest = None
+        if listener is not None and latest is not None:
+            listener(*latest)
+        return token
+
+    def detach(self, token: object, *, cancel_if_empty: bool = False) -> _SearchIndex | None:
+        released = None
+        with self._lock:
+            self._listeners.pop(token, None)
+            self._waiters = max(0, self._waiters - 1)
+            if cancel_if_empty and self._waiters == 0:
+                self.cancel_event.set()
+            if self._waiters == 0 and self._result_ready:
+                released = self._result_index
+                self._result_index = None
+                self._result_ready = False
+        return released
+
+    @property
+    def waiter_count(self) -> int:
+        with self._lock:
+            return self._waiters
+
+    @property
+    def result_cached(self) -> bool:
+        with self._lock:
+            return self._result_cached
+
+    def emit(self, phase, completed, total, progress, unit) -> None:
+        value = (phase, completed, total, progress, unit)
+        with self._lock:
+            self._latest = value
+            listeners = list(self._listeners.values())
+        for listener in listeners:
+            listener(*value)
+
+    def check_cancelled(self) -> None:
+        if self.cancel_event.is_set():
+            raise SearchCancelled("相似检索已取消")
+
+    def _run(self) -> None:
+        index = None
+        error: BaseException | None = None
+        evicted: list[_SearchIndex] = []
+        try:
+            total_files = (
+                1
+                if self.root.is_file()
+                else sum(
+                    self.file_counts.get(folder, 0)
+                    for folder in {path.parent for path in self.db_paths}
+                )
+            )
+            self.emit("读取标注文件", 0, total_files, 0.10, "文件")
+            index = _build_index(
+                self.root,
+                self.db_paths,
+                self.emit,
+                self.check_cancelled,
+                self.file_counts,
+            )
+            if self.cancel_event.is_set():
+                raise SearchCancelled("相似检索已取消")
+            unavailable = index.skipped_database_count
+            index.skipped_database_count += len(self.tracked) - len(self.db_paths)
+            index.skipped_directory_count = self.skipped_directory_count
+            if self.db_stamps != tuple(_db_stamp(path) for path in self.tracked):
+                raise RuntimeError("检索期间标注已变化，请重试。")
+            with _CACHE_LOCK:
+                if self.cancel_event.is_set() or _BUILDING.get(self.key) is not self:
+                    raise SearchCancelled("相似检索已取消")
+                with self._lock:
+                    if self.cancel_event.is_set() or self._waiters <= 0:
+                        raise SearchCancelled("相似检索已取消")
+                    cacheable = (
+                        _MAX_CACHED_ROOTS > 0
+                        and not unavailable
+                        and not self.skipped_directory_count
+                        and index.cache_bytes <= _MAX_CACHE_BYTES
+                        and index.mapped_bytes <= _MAX_MAPPED_BYTES
+                    )
+                    if cacheable:
+                        root_key = self.key[0]
+                        previous = _INDEX_CACHE.pop(root_key, None)
+                        if previous is not None:
+                            _retire_indices_locked([previous[1]], evicted)
+                        _INDEX_CACHE[root_key] = (self.stamps, index)
+                        _INDEX_EXPIRES[root_key] = time.monotonic() + _CACHE_IDLE_SECONDS
+                        while (
+                            len(_INDEX_CACHE) > _MAX_CACHED_ROOTS
+                            or sum(entry.cache_bytes for _, entry in _INDEX_CACHE.values()) > _MAX_CACHE_BYTES
+                            or sum(entry.mapped_bytes for _, entry in _INDEX_CACHE.values()) > _MAX_MAPPED_BYTES
+                        ):
+                            evicted_key, entry = _INDEX_CACHE.popitem(last=False)
+                            _INDEX_EXPIRES.pop(evicted_key, None)
+                            _retire_indices_locked([entry[1]], evicted)
+                        _schedule_cache_timer_locked()
+                    _retain_index_locked(index)
+                    self._result_index = index
+                    self._result_cached = cacheable
+                    self._result_ready = True
+        except BaseException as exc:
+            error = exc
+        finally:
+            cleanup: list[_SearchIndex] = []
+            with _CACHE_LOCK:
+                if _BUILDING.get(self.key) is self:
+                    del _BUILDING[self.key]
+                if error is not None and index is not None:
+                    root_key = self.key[0]
+                    cached = _INDEX_CACHE.get(root_key)
+                    if cached is not None and cached[1] is index:
+                        _INDEX_CACHE.pop(root_key, None)
+                        _INDEX_EXPIRES.pop(root_key, None)
+                    with self._lock:
+                        if self._result_index is index:
+                            self._result_index = None
+                            self._result_ready = False
+                            if index._reader_count > 0:
+                                index._reader_count -= 1
+                    index._retired = True
+                    if index._reader_count <= 0 and not index._closed:
+                        cleanup.append(index)
+            _close_indices(evicted)
+            _close_indices(cleanup)
+            if error is None:
+                self.future.set_result(index)
+            else:
+                self.future.set_exception(error)
 
 
 class _FeatureSpaceIndex:
@@ -63,6 +340,19 @@ class _FeatureSpaceIndex:
                   + sum(map(sys.getsizeof, row["bbox"])) for row in meta)
         )
 
+    def close(self) -> None:
+        raw = self.e_raw
+        if isinstance(raw, np.memmap):
+            mmap = getattr(raw, "_mmap", None)
+            if mmap is not None:
+                try:
+                    mmap.close()
+                except Exception:
+                    pass
+        self.e_raw = None
+        self.e_centered = None
+        self.center = None
+
     def centered(self, selection):
         if self.center is None:
             return self.e_raw[selection]
@@ -70,15 +360,35 @@ class _FeatureSpaceIndex:
             return self.e_centered[selection]
         return _unit_rows(self.e_raw[selection] - self.center)
 
-    def score(self, query, raw_query):
+    def score(self, query, raw_query, *, progress=None, check_cancelled=None):
         if self.e_centered is not None:
-            return self.e_centered @ query, self.e_raw @ raw_query
+            if check_cancelled is not None:
+                check_cancelled()
+            if progress is not None:
+                progress(0, 1)
+            scores = self.e_centered @ query
+            raw_scores = self.e_raw @ raw_query
+            if check_cancelled is not None:
+                check_cancelled()
+            if progress is not None:
+                progress(1, 1)
+            return scores, raw_scores
         scores = np.empty(len(self.obs_ids), dtype=np.float32)
         raw_scores = np.empty_like(scores)
-        for start in range(0, len(scores), _BLOCK_ROWS):
+        block_total = (
+            (len(scores) + _BLOCK_ROWS - 1) // _BLOCK_ROWS
+            if len(scores) else 0
+        )
+        if progress is not None:
+            progress(0, block_total)
+        for block_number, start in enumerate(range(0, len(scores), _BLOCK_ROWS), 1):
+            if check_cancelled is not None:
+                check_cancelled()
             block = slice(start, start + _BLOCK_ROWS)
             scores[block] = self.centered(block) @ query
             raw_scores[block] = self.e_raw[block] @ raw_query
+            if progress is not None:
+                progress(block_number, block_total)
         return scores, raw_scores
 
 
@@ -99,19 +409,49 @@ class _SearchIndex:
         self.obs_ids = []
         self.meta = []
         self.obs_to_location = {}
+        aliases = {}
         for space_key, group in spaces.items():
             for index, observation_id in enumerate(group.obs_ids):
                 self.obs_ids.append(observation_id)
                 self.meta.append(group.meta[index])
                 self.obs_to_location[observation_id] = (space_key, index)
+                alias = group.meta[index].pop("_legacy_id", None)
+                if alias:
+                    # Legacy counters like "obs-1" may repeat across cameras.
+                    aliases[alias] = None if alias in aliases else observation_id
+        self.legacy_ids = {key: value for key, value in aliases.items() if value is not None}
         self.obs_to_idx = {
             observation_id: index for index, observation_id in enumerate(self.obs_ids)
         }
-        self.cache_bytes = sum(group.cache_bytes for group in spaces.values())
+        self._reader_count = 0
+        self._retired = False
+        self._closed = False
+        self.cache_bytes = (
+            sum(group.cache_bytes for group in spaces.values())
+            + sys.getsizeof(self.obs_ids)
+            + sys.getsizeof(self.meta)
+            + sys.getsizeof(self.obs_to_location)
+            + sys.getsizeof(self.obs_to_idx)
+            + sys.getsizeof(self.legacy_ids)
+            + len(self.obs_ids) * 160
+        )
         self.mapped_bytes = sum(group.mapped_bytes for group in spaces.values())
 
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for group in self.spaces.values():
+            group.close()
+        self.spaces.clear()
+        self.obs_ids.clear()
+        self.meta.clear()
+        self.obs_to_location.clear()
+        self.obs_to_idx.clear()
+        self.legacy_ids.clear()
 
-def _matrix(buffer, count, dim):
+
+def _matrix(buffer, count, dim, *, check_cancelled=None):
     if not count:
         return np.empty((0, 0), dtype=np.float32)
     shape = (count, dim)
@@ -123,8 +463,12 @@ def _matrix(buffer, count, dim):
     buffer.flush()
     raw = np.memmap(buffer, dtype=np.float32, mode="r+", shape=shape)
     for start in range(0, count, _BLOCK_ROWS):
+        if check_cancelled is not None:
+            check_cancelled()
         block = slice(start, start + _BLOCK_ROWS)
         raw[block] = _unit_rows(raw[block])
+    if check_cancelled is not None:
+        check_cancelled()
     raw.flags.writeable = False
     return raw
 
@@ -143,6 +487,13 @@ def _unit_vec(vec: np.ndarray) -> np.ndarray:
     return (arr / norm).astype(np.float32, copy=False)
 
 
+def _scaled_progress(start: float, end: float, completed: int, total: int) -> float:
+    if total <= 0:
+        return start
+    ratio = min(1.0, max(0.0, completed / total))
+    return start + (end - start) * ratio
+
+
 def _db_stamp(db_path: Path) -> tuple:
     st = db_path.stat()
     try:
@@ -151,6 +502,18 @@ def _db_stamp(db_path: Path) -> tuple:
         wal = None
     return (str(db_path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
             (wal.st_ino, wal.st_size, wal.st_mtime_ns) if wal and wal.st_size else None)
+
+
+def _saved_descriptor(box_index: int, box: Mapping[str, Any], record: Mapping[str, Any]):
+    saved = record.get("fp_features")
+    if not isinstance(saved, Mapping):
+        return None
+    descriptor = saved.get(str(box_index))
+    track_id = box.get("track_id")
+    if (descriptor is None and record.get("classification_scope") == "video_track"
+            and track_id is not None and str(track_id).strip()):
+        descriptor = saved.get(f"track:{track_id}")
+    return descriptor if isinstance(descriptor, Mapping) else None
 
 
 def _decode_box_vector(box_index: int, box: Mapping[str, Any], record: Mapping[str, Any]) -> np.ndarray | None:
@@ -164,13 +527,8 @@ def _decode_box_vector(box_index: int, box: Mapping[str, Any], record: Mapping[s
                 return _unit_vec(vec)
         except (TypeError, ValueError):
             pass
-    saved = record.get("fp_features")
-    if not isinstance(saved, Mapping):
-        return None
-    descriptor = saved.get(str(box_index))
-    if descriptor is None and record.get("classification_scope") == "video_track" and box.get("track_id"):
-        descriptor = saved.get(f"track:{box['track_id']}")
-    if not isinstance(descriptor, Mapping):
+    descriptor = _saved_descriptor(box_index, box, record)
+    if descriptor is None:
         return None
     box_bb = _box_bbox(box)
     desc_bb = descriptor.get("bbox")
@@ -216,19 +574,15 @@ def _is_eligible_rejected_box(box: Mapping[str, Any]) -> bool:
     return species in _REJECTED_BOX_SPECIES
 
 
-def _box_observation_id(file_path: Path, box_index: int, box: Mapping[str, Any]) -> str:
-    explicit = str(box.get("observation_id") or "").strip()
-    if explicit:
-        return explicit
-    candidates = box.get("候选项") or box.get("candidates")
-    if isinstance(candidates, list):
-        for entry in candidates:
-            if isinstance(entry, Mapping):
-                cid = str(entry.get("observation_id") or "").strip()
-                if cid:
-                    return cid
-    bbox = _box_bbox(box) or [0.0, 0.0, 0.0, 0.0]
-    return make_dinov3_observation_id(file_path, box_index, bbox)
+def _search_identifiers(file_path: Path, box_index: int, box: Mapping[str, Any]):
+    identifiers = _box_observation_ids(box)
+    alias = None
+    for identifier in identifiers:
+        if identifier.startswith(("dinov3:", "box:")):
+            return identifier, alias
+        alias = alias or identifier
+    # An opaque legacy ID alone cannot locate a crop for preview or review.
+    return make_dinov3_observation_id(file_path, box_index, _box_bbox(box)), alias
 
 
 def _is_sha256_token(value: str) -> bool:
@@ -244,9 +598,9 @@ def _encoder_space_identity(encoder_sha256: str, backend: str, encoder_weight_sh
 
 def _feature_space_from_fingerprint(fingerprint: Any) -> tuple[int, str]:
     text = str(fingerprint or "").strip()
-    if not text:
+    if text.casefold() in _MISSING_FINGERPRINTS:
         return 0, _LEGACY_FEATURE_SPACE
-    parts = [part for part in text.split(":") if part]
+    parts = text.split(":")
     if (
         len(parts) >= 4
         and parts[0] == "litert"
@@ -283,16 +637,20 @@ def _is_unidentified_feature_space(identity: str) -> bool:
     )
 
 
-def _box_fingerprint(box: Mapping[str, Any]) -> str:
-    cluster = box.get("rejection_cluster")
-    fingerprint = (
-        cluster.get("model_fingerprint")
-        if isinstance(cluster, Mapping)
-        else None
-    )
-    if not fingerprint:
-        fingerprint = box.get("model_fingerprint")
-    return str(fingerprint or "").strip()
+def _box_fingerprint(box: Mapping[str, Any], record=None, box_index=None) -> str:
+    """A cluster cannot silently override conflicting evidence on the actual crop."""
+    candidates = box.get("候选项") or box.get("candidates")
+    primary = candidates[0] if isinstance(candidates, list) and candidates else None
+    descriptor = _saved_descriptor(box_index, box, record) if record is not None else None
+    fingerprints = []
+    for source in (box, box.get("rejection_cluster"), primary, descriptor, record):
+        if isinstance(source, Mapping):
+            value = str(source.get("model_fingerprint") or "").strip()
+            if value.casefold() not in _MISSING_FINGERPRINTS and value not in fingerprints:
+                fingerprints.append(value)
+    if len(fingerprints) > 1 and len({_feature_space_from_fingerprint(fp) for fp in fingerprints}) > 1:
+        raise ValueError("检测框与保存的特征模型身份冲突，请重新识别后再检索")
+    return fingerprints[0] if fingerprints else ""
 
 
 def _observation_source(
@@ -332,8 +690,10 @@ def _box_feature_space(
     *,
     source: Any = None,
     resolved_paths: dict[str, Path] | None = None,
+    record: Mapping[str, Any] | None = None,
+    box_index: int | None = None,
 ) -> tuple[int, str]:
-    fingerprint = _box_fingerprint(box)
+    fingerprint = _box_fingerprint(box, record, box_index)
     if fingerprint:
         return _feature_space_from_fingerprint(fingerprint)
     if source is None:
@@ -374,12 +734,40 @@ def _selected_model_feature_space(model_path: Any) -> tuple[int, str]:
     )
 
 
-def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
+def _build_index(
+    root: Path,
+    db_paths: list[Path],
+    progress: Callable | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+    file_counts: Mapping[Path, int] | None = None,
+) -> _SearchIndex:
     single_file = root.is_file()
     missing_feature_count = 0
     seen_obs: set[tuple] = set()
     space_obs: dict[tuple[int, str, int], list[str]] = {}
     space_meta: dict[tuple[int, str, int], list[dict[str, Any]]] = {}
+    if single_file:
+        total_files = 1
+    elif file_counts is None:
+        total_files = 0
+    else:
+        total_files = sum(
+            file_counts.get(folder, 0)
+            for folder in {path.parent for path in db_paths}
+        )
+
+    def report_records(completed: int, total: int) -> None:
+        if progress is not None:
+            progress(
+                "读取标注文件",
+                completed,
+                total,
+                _scaled_progress(0.10, 0.72, completed, total),
+                "文件",
+            )
+
+    if progress is not None:
+        progress("读取标注文件", 0, total_files, 0.10, "文件")
 
     with ExitStack() as stack:
         vectors: dict[tuple[int, str, int], Any] = {}
@@ -387,7 +775,16 @@ def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
         spilled_spaces: set[tuple[int, str, int]] = set()
         buffered_total = 0
         skipped: set[Path] = set()
-        for file_path, raw_json in search_records(db_paths, only=root if single_file else None, skipped=skipped):
+        for file_path, raw_json in search_records(
+            db_paths,
+            only=root if single_file else None,
+            skipped=skipped,
+            total_files=total_files,
+            progress=report_records if progress is not None else None,
+            check_cancelled=check_cancelled,
+        ):
+            if check_cancelled is not None:
+                check_cancelled()
             camera_name = file_path.parent.name
             try:
                 data = json.loads(raw_json)
@@ -399,18 +796,26 @@ def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
             if not isinstance(boxes, list) or not boxes:
                 continue
             for idx, box in enumerate(boxes):
+                if check_cancelled is not None:
+                    check_cancelled()
                 if not isinstance(box, Mapping) or not _is_eligible_rejected_box(box):
                     continue
                 vec = _decode_box_vector(idx, box, data)
                 if vec is None:
                     missing_feature_count += 1
                     continue
-                oid = _box_observation_id(file_path, idx, box)
+                oid, legacy_id = _search_identifiers(file_path, idx, box)
                 observation_key = (os.path.normcase(str(file_path)), idx)
                 if observation_key in seen_obs:
                     continue
                 seen_obs.add(observation_key)
-                version, identity = _box_feature_space(box, source=file_path)
+                try:
+                    version, identity = _box_feature_space(
+                        box, source=file_path, record=data, box_index=idx,
+                    )
+                except ValueError:
+                    missing_feature_count += 1
+                    continue
                 space_key = (version, identity, int(vec.size))
                 buffer = vectors.get(space_key)
                 if buffer is None:
@@ -445,6 +850,7 @@ def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
                 space_meta.setdefault(space_key, []).append(
                     {
                         "observation_id": oid,
+                        "_legacy_id": legacy_id,
                         "file_path": str(file_path),
                         "filename": file_path.name,
                         "camera": camera_name,
@@ -461,10 +867,15 @@ def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
                 )
 
         spaces = {}
-        for space_key, buffer in vectors.items():
+        space_total = len(vectors)
+        if progress is not None:
+            progress("整理特征索引", 0, space_total, 0.72, "特征空间")
+        for space_number, (space_key, buffer) in enumerate(vectors.items(), 1):
+            if check_cancelled is not None:
+                check_cancelled()
             version, identity, dim = space_key
             group_obs = space_obs[space_key]
-            raw = _matrix(buffer, len(group_obs), dim)
+            raw = _matrix(buffer, len(group_obs), dim, check_cancelled=check_cancelled)
             spaces[space_key] = _FeatureSpaceIndex(
                 version,
                 identity,
@@ -473,17 +884,141 @@ def _build_index(root: Path, db_paths: list[Path]) -> _SearchIndex:
                 raw,
                 space_meta[space_key],
             )
+            if check_cancelled is not None:
+                check_cancelled()
+            if progress is not None:
+                progress(
+                    "整理特征索引",
+                    space_number,
+                    space_total,
+                    _scaled_progress(0.72, 0.76, space_number, space_total),
+                    "特征空间",
+                )
     return _SearchIndex(spaces, missing_feature_count, len(skipped))
 
 
-def _get_index(root: Path, timing: dict | None = None) -> _SearchIndex:
+def _wait_for_build(
+    build: _BuildTask,
+    task,
+    timing: dict | None,
+    token: object,
+    *,
+    lease: bool = False,
+) -> _SearchIndex:
+    registered = task is not None and task.registered
+    wait_started = time.perf_counter()
+
+    def finish_waiter(*, cancel_if_empty: bool = False, retire_uncached: bool = False) -> None:
+        released = build.detach(token, cancel_if_empty=cancel_if_empty)
+        if released is None:
+            return
+        closing: list[_SearchIndex] = []
+        with _CACHE_LOCK:
+            if retire_uncached and not build.result_cached:
+                released._retired = True
+            if released._reader_count > 0:
+                released._reader_count -= 1
+            if released._retired and released._reader_count <= 0 and not released._closed:
+                closing.append(released)
+        _close_indices(closing)
+
+    try:
+        if registered:
+            while True:
+                task.check_cancelled()
+                try:
+                    result = build.future.result(timeout=0.05)
+                    break
+                except FutureTimeoutError:
+                    if build.future.done():
+                        result = build.future.result()
+                        break
+                    continue
+        else:
+            result = build.future.result()
+    except BaseException:
+        finish_waiter(cancel_if_empty=True, retire_uncached=True)
+        raise
+    else:
+        retained = True
+        if lease:
+            with _CACHE_LOCK:
+                retained = _retain_index_locked(result)
+                if retained and not build.result_cached:
+                    result._retired = True
+        if not retained:
+            finish_waiter(cancel_if_empty=True, retire_uncached=True)
+            raise RuntimeError("检索索引已回收，请重试。")
+        finish_waiter()
+        if timing is not None:
+            timing["build_ms"] = round((time.perf_counter() - wait_started) * 1000, 3)
+        return result
+
+
+def _get_index(
+    root: Path,
+    timing: dict | None = None,
+    *,
+    task=None,
+    lease: bool = False,
+) -> _SearchIndex:
     started = time.perf_counter()
     root_key = os.path.normcase(str(root.resolve()))
     skipped_directories: list[Path] = []
-    tracked, db_paths, stamps = search_databases(
-        _discover_camera_dbs(root, skipped_directories=skipped_directories),
-        _db_stamp,
+    media_stamps: dict[Path, int] = {}
+    file_counts: dict[Path, int] = {}
+    registered = task is not None and task.registered
+    check_cancelled = task.check_cancelled if registered else None
+    if registered:
+        task.check_cancelled()
+        task.update("扫描标注目录", 0, 0, 0.0, "目录")
+    directories_seen = 0
+
+    def scan_progress(completed: int) -> None:
+        nonlocal directories_seen
+        directories_seen = completed
+        if registered:
+            task.update("扫描标注目录", completed, 0, 0.0, "目录")
+
+    discovered = _discover_camera_dbs(
+        root,
+        skipped_directories=skipped_directories,
+        media_stamps=media_stamps,
+        file_counts=file_counts,
+        progress=scan_progress if registered else None,
+        check_cancelled=check_cancelled,
     )
+    if registered:
+        if root.is_file():
+            task.update("扫描标注目录", 1, 1, 0.04, "目录")
+        else:
+            task.update("扫描标注目录", directories_seen, directories_seen, 0.04, "目录")
+
+    def database_progress(completed: int, total: int) -> None:
+        if registered:
+            task.update(
+                "检查标注数据库",
+                completed,
+                total,
+                _scaled_progress(0.04, 0.10, completed, total),
+                "数据库",
+            )
+
+    tracked, db_paths, db_stamps = search_databases(
+        discovered,
+        _db_stamp,
+        progress=database_progress if registered else None,
+        check_cancelled=check_cancelled,
+    )
+    if registered:
+        task.update(
+            "检查标注数据库",
+            len(discovered),
+            len(discovered),
+            _scaled_progress(0.04, 0.10, len(discovered), len(discovered)),
+            "数据库",
+        )
+    stamps = (db_stamps, tuple(media_stamps.get(path.parent) for path in tracked))
     skipped_directory_count = len(skipped_directories)
     key = (
         root_key,
@@ -492,66 +1027,94 @@ def _get_index(root: Path, timing: dict | None = None) -> _SearchIndex:
     )
     if timing is not None:
         timing["scan_ms"] = round((time.perf_counter() - started) * 1000, 3)
-    with _CACHE_LOCK:
-        cached = _INDEX_CACHE.get(root_key)
-        if cached and cached[0] == stamps and not skipped_directory_count:
-            _INDEX_CACHE.move_to_end(root_key)
-            if timing is not None:
-                timing["cache_hit"] = True
-                timing["build_ms"] = 0.0
-            return cached[1]
-        # Drop an out-of-date root before building its replacement. Callers
-        # already scoring against the old snapshot retain their own reference.
-        _INDEX_CACHE.pop(root_key, None)
-        future = _BUILDING.get(key)
-        owner = future is None
-        if owner:
-            future = _BUILDING[key] = Future()
-    if not owner:
-        if timing is not None:
-            timing["shared_build"] = True
-        wait_started = time.perf_counter()
-        shared = future.result()
-        if timing is not None:
-            timing["build_ms"] = round((time.perf_counter() - wait_started) * 1000, 3)
-        return shared
-
+    evicted: list[_SearchIndex] = []
+    start_released: _SearchIndex | None = None
     try:
-        build_started = time.perf_counter()
-        index = _build_index(root, db_paths)
-        unavailable = index.skipped_database_count
-        index.skipped_database_count += len(tracked) - len(db_paths)
-        index.skipped_directory_count = skipped_directory_count
-        if timing is not None:
-            timing["build_ms"] = round((time.perf_counter() - build_started) * 1000, 3)
-        if stamps != tuple(_db_stamp(p) for p in tracked):
-            raise RuntimeError("检索期间标注已变化，请重试。")
         with _CACHE_LOCK:
-            if (_BUILDING.get(key) is future
-                    and not unavailable
-                    and not skipped_directory_count
-                    and index.cache_bytes <= _MAX_CACHE_BYTES
-                    and index.mapped_bytes <= _MAX_MAPPED_BYTES):
-                _INDEX_CACHE[root_key] = (stamps, index)
-                while (len(_INDEX_CACHE) > _MAX_CACHED_ROOTS
-                       or sum(entry.cache_bytes for _, entry in _INDEX_CACHE.values()) > _MAX_CACHE_BYTES
-                       or sum(entry.mapped_bytes for _, entry in _INDEX_CACHE.values()) > _MAX_MAPPED_BYTES):
-                    _INDEX_CACHE.popitem(last=False)
-        future.set_result(index)
-        return index
-    except BaseException as exc:
-        future.set_exception(exc)
+            now = time.monotonic()
+            cached = _INDEX_CACHE.get(root_key)
+            expires_at = _INDEX_EXPIRES.get(root_key)
+            expired = expires_at is not None and expires_at <= now
+            if (
+                cached
+                and not expired
+                and cached[0] == stamps
+                and not skipped_directory_count
+            ):
+                if not lease or _retain_index_locked(cached[1]):
+                    _INDEX_CACHE.move_to_end(root_key)
+                    _INDEX_EXPIRES[root_key] = now + _CACHE_IDLE_SECONDS
+                    _schedule_cache_timer_locked()
+                    if timing is not None:
+                        timing["cache_hit"] = True
+                        timing["build_ms"] = 0.0
+                    return cached[1]
+            # Retire an out-of-date root before building its replacement.
+            # Callers already scoring against the old snapshot hold a lease.
+            if cached is not None:
+                _INDEX_CACHE.pop(root_key, None)
+                _INDEX_EXPIRES.pop(root_key, None)
+                _retire_indices_locked([cached[1]], evicted)
+                _schedule_cache_timer_locked()
+            listener = task.update if registered else None
+            build = _BUILDING.get(key)
+            token = (
+                build.attach(listener, require_existing_waiters=True)
+                if build is not None else None
+            )
+            owner = token is None
+            if owner:
+                build = _BuildTask(
+                    key,
+                    root,
+                    db_paths,
+                    tracked,
+                    db_stamps,
+                    stamps,
+                    skipped_directory_count,
+                    file_counts,
+                )
+                token = build.attach(listener)
+                assert token is not None
+                _BUILDING[key] = build
+                try:
+                    build.start()
+                except BaseException:
+                    start_released = build.detach(token, cancel_if_empty=True)
+                    if _BUILDING.get(key) is build:
+                        del _BUILDING[key]
+                    raise
+            elif timing is not None:
+                timing["shared_build"] = True
+    except BaseException:
+        _close_indices(evicted)
+        if start_released is not None:
+            _release_index(start_released)
         raise
-    finally:
-        with _CACHE_LOCK:
-            if _BUILDING.get(key) is future:
-                del _BUILDING[key]
+    _close_indices(evicted)
+    return _wait_for_build(build, task, timing, token, lease=lease)
 
 
 def clear_search_cache() -> None:
+    closing: list[_SearchIndex] = []
     with _CACHE_LOCK:
+        tasks = list(_BUILDING.values())
+        timer = _cancel_cache_timer_locked()
+        _retire_indices_locked(
+            [entry[1] for entry in _INDEX_CACHE.values()],
+            closing,
+        )
         _INDEX_CACHE.clear()
+        _INDEX_EXPIRES.clear()
         _BUILDING.clear()
+    if timer is not None:
+        timer.cancel()
+    for task in tasks:
+        task.cancel_event.set()
+    if closing:
+        _close_indices(closing)
+    else:
+        gc.collect()
 
 
 def _selected_space(
@@ -591,16 +1154,28 @@ def _selected_space(
     return selected_key
 
 
-def validate_similar_selection(request: Any, boxes: Sequence[Mapping[str, Any]]) -> None:
+def _check_expected_space(request: Any, identity: str, dimension: int | None) -> None:
+    expected = getattr(request, "expected_feature_space", None)
+    expected_dim = getattr(request, "expected_feature_dimension", None)
+    if ((expected is not None and expected != identity)
+            or (expected_dim is not None and expected_dim != dimension)):
+        raise ValueError("检索后模型特征空间或特征维度已变化，请重新检索")
+
+
+def validate_similar_selection(
+    request: Any, boxes: Sequence[Mapping[str, Any]], *,
+    records: Mapping[str, tuple[Mapping[str, Any], int]] | None = None,
+) -> None:
     """Reject a similar-review submission spanning incompatible feature spaces."""
     selected_boxes = list(boxes or [])
     if not selected_boxes:
         raise ValueError("请选择要标注的检测框")
-    observation_ids = list(getattr(request, "observation_ids", None) or [])
+    observation_ids = [str(value).strip() for value in getattr(request, "observation_ids", None) or []]
     if observation_ids and len(observation_ids) != len(selected_boxes):
         raise ValueError("相似检索提交列表与当前检测框不一致，请刷新后重试")
 
     selected_spaces: set[tuple[int, str]] = set()
+    dimensions: set[int] = set()
     unidentified_sources: list[Path | None] = []
     resolved_paths: dict[str, Path] = {}
     for index, box in enumerate(selected_boxes):
@@ -612,7 +1187,17 @@ def validate_similar_selection(request: Any, boxes: Sequence[Mapping[str, Any]])
             if identifier
             else _box_observation_source(box, resolved_paths)
         )
-        space = _box_feature_space(box, source=source, resolved_paths=resolved_paths)
+        record, box_index = records[identifier] if records is not None else (None, index)
+        space = _box_feature_space(
+            box, source=source, resolved_paths=resolved_paths, record=record, box_index=box_index,
+        )
+        vector = _decode_box_vector(box_index, box, record or {})
+        dimension = int(vector.size) if vector is not None else None
+        _check_expected_space(request, space[1], dimension)
+        if dimension is not None:
+            dimensions.add(dimension)
+            if len(dimensions) > 1:
+                raise ValueError("所选检测框的特征维度不同，请重新检索")
         selected_spaces.add(space)
         if _is_unidentified_feature_space(space[1]):
             unidentified_sources.append(source)
@@ -643,8 +1228,23 @@ def validate_similar_selection(request: Any, boxes: Sequence[Mapping[str, Any]])
         raise ValueError("所选检测框不属于当前分类模型的编码器特征空间，请重新检索")
 
 
+def _sorted_indices(scores: np.ndarray) -> np.ndarray:
+    return np.argsort(-scores)
+
+
 def search_similar_rejections(request: Any) -> dict[str, Any]:
     """Search eligible rejected boxes within one encoder/version feature space."""
+    search_id = getattr(request, "search_id", None)
+    if search_id == "":
+        search_id = None
+    task = begin_search(search_id)
+    try:
+        return _search_similar_rejections(request, task)
+    finally:
+        finish_search(task)
+
+
+def _search_similar_rejections(request: Any, task) -> dict[str, Any]:
     root = Path(str(getattr(request, "input_path", "") or "")).expanduser().resolve()
     pos_raw = list(getattr(request, "positive_observation_ids", None) or [])
     neg_raw = list(getattr(request, "negative_observation_ids", None) or [])
@@ -661,7 +1261,41 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
 
     t0 = time.perf_counter()
     timing = {"cache_hit": False, "shared_build": False}
-    index = _get_index(root, timing)
+    index = _get_index(root, timing, task=task, lease=True)
+    try:
+        return _score_similar_index(
+            request,
+            task,
+            index,
+            pos_ids,
+            neg_ids,
+            limit,
+            min_similarity,
+            include_noise,
+            t0,
+            timing,
+        )
+    finally:
+        _release_index(index)
+
+
+def _score_similar_index(
+    request: Any,
+    task,
+    index: _SearchIndex,
+    pos_ids: list[str],
+    neg_ids: list[str],
+    limit: int,
+    min_similarity: float,
+    include_noise: bool,
+    t0: float,
+    timing: dict[str, Any],
+) -> dict[str, Any]:
+    task.check_cancelled()
+    if index.legacy_ids:
+        pos_ids = list(dict.fromkeys(index.legacy_ids.get(oid, oid) for oid in pos_ids))
+        neg_ids = list(dict.fromkeys(index.legacy_ids.get(oid, oid) for oid in neg_ids))
+        neg_ids = [oid for oid in neg_ids if oid not in pos_ids]
     scoring = time.perf_counter()
     pos_locations = [
         index.obs_to_location[oid] for oid in pos_ids if oid in index.obs_to_location
@@ -687,6 +1321,7 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
         neg_locations,
         getattr(request, "classification_model_path", None),
     )
+    _check_expected_space(request, selected_space_key[1], selected_space_key[2])
     group = index.spaces[selected_space_key]
     pos_idx = [local_index for space_key, local_index in pos_locations]
     neg_idx = [local_index for space_key, local_index in neg_locations]
@@ -700,7 +1335,30 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
     else:
         q = pos_c
     pos_r = _unit_vec(group.e_raw[pos_idx].mean(axis=0))
-    scores, raw_scores = group.score(q, pos_r)
+    task.check_cancelled()
+    score_blocks = (
+        1
+        if group.e_centered is not None or not len(group.obs_ids)
+        else (len(group.obs_ids) + _BLOCK_ROWS - 1) // _BLOCK_ROWS
+    )
+    task.update("特征比对", 0, score_blocks, 0.76, "批")
+
+    def score_progress(completed: int, total: int) -> None:
+        task.update(
+            "特征比对",
+            completed,
+            total,
+            _scaled_progress(0.76, 0.92, completed, total),
+            "批",
+        )
+
+    scores, raw_scores = group.score(
+        q,
+        pos_r,
+        progress=score_progress if task.registered else None,
+        check_cancelled=task.check_cancelled if task.registered else None,
+    )
+    task.check_cancelled()
     sorting = time.perf_counter()
 
     pos_set = set(pos_idx)
@@ -716,9 +1374,17 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
             }
         )
 
-    order = np.argsort(-scores)
+    task.update("排序结果", 0, len(scores), 0.92, "候选")
+    order = _sorted_indices(scores)
+    task.check_cancelled()
+    task.update("排序结果", len(scores), len(scores), 0.96, "候选")
+    rank_goal = min(limit, max(0, len(scores) - len(pos_set) - len(neg_set)))
+    result_total = len(items) + rank_goal
+    task.update("整理结果", len(items), result_total, 0.96, "结果框")
     added = 0
+    report_step = max(1, rank_goal // 20) if rank_goal else 1
     for raw_i in order:
+        task.check_cancelled()
         idx = int(raw_i)
         if idx in pos_set or idx in neg_set:
             continue
@@ -736,9 +1402,18 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
             }
         )
         added += 1
+        if task.registered and added % report_step == 0:
+            task.update(
+                "整理结果",
+                len(items),
+                result_total,
+                _scaled_progress(0.96, 1.0, added, rank_goal),
+                "结果框",
+            )
         if added >= limit:
             break
 
+    task.check_cancelled()
     finished = time.perf_counter()
     query_ms = (finished - t0) * 1000.0
     incompatible_feature_count = sum(
@@ -747,7 +1422,7 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
         if space_key != selected_space_key
     )
     version, identity, _dim = selected_space_key
-    return {
+    result = {
         "items": items,
         "indexed_count": len(group.obs_ids),
         "missing_feature_count": index.missing_feature_count,
@@ -756,6 +1431,7 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
         "incompatible_feature_count": incompatible_feature_count,
         "feature_space": identity,
         "feature_space_version": version,
+        "feature_dimension": group.dim,
         "positive_count": len(pos_idx),
         "negative_count": len(neg_idx),
         "query_ms": round(query_ms, 3),
@@ -767,3 +1443,6 @@ def search_similar_rejections(request: Any) -> dict[str, Any]:
         "mapped_bytes": index.mapped_bytes,
         **timing,
     }
+    task.check_cancelled()
+    task.update("整理结果", len(items), len(items), 1.0, "结果框")
+    return result

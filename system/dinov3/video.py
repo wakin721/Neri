@@ -141,6 +141,8 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
         check_cancelled()
         if len(predictions) != len(crops):
             raise RuntimeError("DINOv3视频分类结果数量与目标数量不一致")
+        from .review_quality import review_quality
+        review_metrics = review_quality(features, (crop.sharpness for crop in crops), sequences)
 
     output = []
     offset = 0
@@ -170,6 +172,7 @@ def finalize_video_frames(classifier, path, frames, *, fps, input_path, check_ca
                 if feature is not None:
                     review_features[str(len(boxes))] = feature
             candidate = prediction.as_candidate(detection_confidence=crop.detection_confidence)
+            candidate.update(review_metrics[offset - 1])
             if not prediction.accepted and getattr(classifier, "model_fingerprint", None):
                 candidate["model_fingerprint"] = classifier.model_fingerprint
             candidate.update(name=name, observation_id=observation_id,

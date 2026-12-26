@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:neri_flutter/src/models/false_positive.dart';
 import 'package:neri_flutter/src/widgets/false_positive_dialogs.dart';
+import 'package:neri_flutter/src/widgets/review_preview_pane.dart';
 
 const _pngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAFUlEQVR4nGP8//8/A27AhEduBEsDAKXjAxF9kqZqAAAAAElFTkSuQmCC';
@@ -38,6 +39,7 @@ Future<void> _openReview(
   required bool burst,
   required ValueChanged<List<FalsePositiveCandidate>?> onResult,
   Size size = const Size(600, 750),
+  bool trackReview = false,
   Map<String, String> burstKeys = const {},
   Future<Uint8List> Function(String)? loadThumbnail,
 }) async {
@@ -53,6 +55,7 @@ Future<void> _openReview(
                   context,
                   candidates: candidates,
                   burst: burst,
+                  trackReview: trackReview,
                   burstKeys: burstKeys,
                   loadThumbnail: loadThumbnail,
                 ),
@@ -121,6 +124,23 @@ Future<void> _waitForFinder(WidgetTester tester, Finder finder) async {
     );
     await tester.pump();
   }
+}
+
+bool _hasLegendSwatch(WidgetTester tester, Finder scope, Color color) {
+  final containers = tester.widgetList<Container>(
+    find.descendant(of: scope, matching: find.byType(Container)),
+  );
+  for (final container in containers) {
+    final decoration = container.decoration;
+    if (decoration is! BoxDecoration) continue;
+    final border = decoration.border;
+    if (border is Border &&
+        border.top.color == color &&
+        border.top.width == 2) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void main() {
@@ -359,8 +379,37 @@ void main() {
       await tester.pumpAndSettle();
       await _flushPreviewReads(tester);
 
-      expect(find.text('frame_02.png'), findsOneWidget);
-      expect(find.text('frame_01.mp4'), findsOneWidget);
+      final preview = find.byKey(const ValueKey('fp-stacked-preview'));
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('fp-candidate-card-2')),
+          matching: find.text('frame_02.png'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('fp-candidate-card-1')),
+          matching: find.text('frame_01.mp4'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: preview, matching: find.text('frame_01.mp4')),
+        findsOneWidget,
+      );
+      final previewPane = tester.widget<ReviewPreviewPane>(
+        find.descendant(
+          of: preview,
+          matching: find.byType(ReviewPreviewPane),
+          matchRoot: true,
+        ),
+      );
+      expect(previewPane.isVideo, isTrue);
+      expect(previewPane.infoKey, const ValueKey('fp-file-info'));
+      expect(previewPane.expandKey, const ValueKey('fp-expand-preview'));
+      expect(previewPane.expandLabel, '放大查看');
+      expect(previewPane.subtitle, startsWith('已选 · '));
       expect(find.text('相似度 95%'), findsOneWidget);
       expect(find.text('相似度 86%'), findsOneWidget);
       expect(find.text('匹配理由：同连拍外观高度相似'), findsOneWidget);
@@ -387,8 +436,18 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('原图位置'), findsOneWidget);
+      final originalDialog = find.byKey(
+        const ValueKey('fp-original-location-dialog'),
+      );
+      expect(
+        find.descendant(
+          of: originalDialog,
+          matching: find.byKey(const ValueKey('review-zoom-viewport')),
+        ),
+        findsOneWidget,
+      );
       final overlay = find.descendant(
-        of: find.byKey(const ValueKey('fp-original-location-dialog')),
+        of: originalDialog,
         matching: find.byKey(const ValueKey('fp-original-box-overlay')),
       );
       await _waitForFinder(tester, overlay);
@@ -600,6 +659,21 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('帧 1 ·'), findsOneWidget);
       expect(loads.length, initial);
+      final detailCropImage = find.descendant(
+        of: find.byKey(const ValueKey('fp-preview-detail-thumbnail')),
+        matching: find.byType(Image),
+      );
+      await _waitForFinder(tester, detailCropImage);
+      expect(detailCropImage, findsOneWidget);
+      final detailCrop = tester.widget<Image>(detailCropImage).image;
+      expect(detailCrop, isA<ResizeImage>());
+      final detailCropResize = detailCrop as ResizeImage;
+      expect(detailCropResize.width, 140);
+      expect(detailCropResize.imageProvider, isA<MemoryImage>());
+      expect(
+        identical((detailCropResize.imageProvider as MemoryImage).bytes, bytes),
+        isTrue,
+      );
       await tester.drag(
         find.byKey(const ValueKey('fp-grid-scroll')),
         const Offset(0, -720),
@@ -610,6 +684,52 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
       await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'preview detail falls back to the original crop when a saved thumbnail fails',
+    (tester) async {
+      final imagePath = _writeImage('camera/fallback.png');
+      var loads = 0;
+      await _openReview(
+        tester,
+        candidates: [
+          FalsePositiveCandidate(
+            path: imagePath,
+            observationId: 'dinov3:broken',
+            species: '獐',
+            reason: '同机位相似',
+            bbox: const [0.1, 0.2, 0.6, 0.8],
+            score: 0.91,
+            seed: true,
+            onlyBox: true,
+          ),
+        ],
+        burst: false,
+        loadThumbnail: (_) async {
+          loads++;
+          throw StateError('crop unavailable');
+        },
+        onResult: (_) {},
+      );
+
+      final detailImage = find.descendant(
+        of: find.byKey(const ValueKey('fp-preview-detail-thumbnail')),
+        matching: find.byType(Image),
+      );
+      await _waitForFinder(tester, detailImage);
+      expect(detailImage, findsOneWidget);
+      expect(loads, 1);
+      expect(tester.takeException(), isNull);
+      final fallback = tester.widget<Image>(detailImage).image;
+      expect(fallback, isA<ResizeImage>());
+      final fallbackResize = fallback as ResizeImage;
+      expect(fallbackResize.width, 240);
+      expect(fallbackResize.imageProvider, isA<MemoryImage>());
+      await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
+      await tester.pumpAndSettle();
+      await _flushPreviewReads(tester);
     },
   );
 
@@ -1027,6 +1147,7 @@ void main() {
           bbox: const <double>[0.1, 0.2, 0.45, 0.75],
           score: 0.82,
           seed: true,
+          frameIndex: 3,
           onlyBox: true,
           otherBoxes: const <FalsePositiveOtherBox>[
             FalsePositiveOtherBox(
@@ -1043,6 +1164,7 @@ void main() {
           reason: '同帧还有其它有效框',
           bbox: const <double>[0.6, 0.55, 0.85, 0.85],
           score: 0.94,
+          frameIndex: 4,
           otherBoxes: const <FalsePositiveOtherBox>[
             FalsePositiveOtherBox(
               bbox: <double>[0.55, 0.15, 0.8, 0.4],
@@ -1067,6 +1189,25 @@ void main() {
 
       expect(tester.takeException(), isNull);
       final preview = find.byKey(const ValueKey('fp-wide-preview'));
+      final previewPaneFinder = find.descendant(
+        of: preview,
+        matching: find.byType(ReviewPreviewPane),
+        matchRoot: true,
+      );
+      expect(previewPaneFinder, findsOneWidget);
+      final previewPane = tester.widget<ReviewPreviewPane>(previewPaneFinder);
+      expect(previewPane.filename, 'frame_overlay.png');
+      expect(previewPane.subtitle, startsWith('未选 · '));
+      expect(previewPane.subtitle, contains('帧 3'));
+      expect(previewPane.subtitle, contains('相似度 82%'));
+      expect(previewPane.infoKey, const ValueKey('fp-file-info'));
+      expect(previewPane.expandKey, const ValueKey('fp-expand-preview'));
+      expect(previewPane.expandLabel, '放大查看');
+      expect(previewPane.currentLabel, '当前框');
+      expect(previewPane.otherLabel, isNull);
+      expect(previewPane.currentColor, const Color(0xFFFFC857));
+      expect(previewPane.otherColor, const Color(0xFF4DD0E1));
+      expect(previewPane.legendNote, '唯一有效框');
       final previewOverlay = find.descendant(
         of: preview,
         matching: find.byKey(const ValueKey('fp-original-box-overlay')),
@@ -1074,7 +1215,7 @@ void main() {
       await _waitForFinder(tester, previewOverlay);
       expect(previewOverlay, findsOneWidget);
       expect(
-        find.descendant(of: preview, matching: find.text('当前候选')),
+        find.descendant(of: preview, matching: find.text('当前框')),
         findsOneWidget,
       );
       expect(
@@ -1082,11 +1223,92 @@ void main() {
         findsOneWidget,
       );
       expect(
+        find.descendant(of: preview, matching: find.text('同帧其他框')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: preview,
+          matching: find.byKey(const ValueKey('fp-original-box-legend')),
+        ),
+        findsNothing,
+      );
+      expect(
+        _hasLegendSwatch(tester, preview, const Color(0xFFFFC857)),
+        isTrue,
+      );
+      expect(
+        _hasLegendSwatch(tester, preview, const Color(0xFF4DD0E1)),
+        isFalse,
+      );
+      final previewDetailFinder = find.descendant(
+        of: preview,
+        matching: find.byType(ReviewPreviewDetail),
+      );
+      expect(previewDetailFinder, findsOneWidget);
+      final initialDetail = tester.widget<ReviewPreviewDetail>(
+        previewDetailFinder,
+      );
+      expect(initialDetail.title, '匹配原因');
+      expect(initialDetail.description, '当前唯一有效框');
+      expect(initialDetail.onExpand, isNotNull);
+      final detailThumbnailImage = find.descendant(
+        of: find.byKey(const ValueKey('fp-preview-detail-thumbnail')),
+        matching: find.byType(Image),
+      );
+      await _waitForFinder(tester, detailThumbnailImage);
+      expect(detailThumbnailImage, findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-file-info')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-expand-preview')), findsOneWidget);
+      expect(
         find.descendant(
           of: preview,
           matching: find.byKey(const ValueKey('fp-candidate-box-label')),
         ),
-        findsOneWidget,
+        findsNothing,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('fp-file-info')));
+      await tester.pumpAndSettle();
+      final infoDialog = find.byType(AlertDialog);
+      expect(infoDialog, findsOneWidget);
+      final infoText = tester
+          .widget<SelectableText>(
+            find.descendant(
+              of: infoDialog,
+              matching: find.byType(SelectableText),
+            ),
+          )
+          .data;
+      expect(infoText, isNotNull);
+      expect(infoText, contains('完整路径：$imagePath'));
+      expect(infoText, contains('机位：${File(imagePath).parent.path}'));
+      expect(infoText, contains('类型：照片'));
+      expect(infoText, contains('帧：3'));
+      expect(infoText, contains('物种：獐'));
+      expect(infoText, contains('相似度：82%'));
+      expect(infoText, contains('匹配原因：当前唯一有效框'));
+      expect(infoText, contains('唯一有效框：是'));
+      expect(infoText, contains('同帧其他有效框：0'));
+      expect(infoText, isNot(contains('观测 ID')));
+      expect(infoText, isNot(contains('only-seed')));
+      await tester.tap(
+        find.descendant(of: infoDialog, matching: find.text('关闭')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-checkbox-0')));
+      await tester.pump();
+      expect(
+        tester.widget<ReviewPreviewPane>(previewPaneFinder).subtitle,
+        startsWith('已选 · '),
+      );
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-checkbox-0')));
+      await tester.pump();
+      expect(
+        tester.widget<ReviewPreviewPane>(previewPaneFinder).subtitle,
+        startsWith('未选 · '),
       );
       expect(
         find.descendant(
@@ -1106,29 +1328,62 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('fp-candidate-crop-1')));
       await tester.pump();
+      final activePane = tester.widget<ReviewPreviewPane>(previewPaneFinder);
+      expect(activePane.subtitle, startsWith('未选 · '));
+      expect(activePane.subtitle, contains('帧 4'));
+      expect(activePane.subtitle, contains('相似度 94%'));
+      expect(activePane.otherLabel, '同帧其他框');
+      expect(activePane.legendNote, '另有 2 个有效框');
       expect(
-        find.descendant(of: preview, matching: find.text('其它有效框 2')),
+        find.descendant(of: preview, matching: find.text('当前框')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: preview, matching: find.text('同帧其他框')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: preview, matching: find.text('另有 2 个有效框')),
         findsOneWidget,
       );
       expect(
         find.descendant(of: preview, matching: find.text('唯一有效框')),
         findsNothing,
       );
-      final firstOtherLabel = find.descendant(
-        of: preview,
-        matching: find.byKey(const ValueKey('fp-other-box-label-0')),
-      );
-      final secondOtherLabel = find.descendant(
-        of: preview,
-        matching: find.byKey(const ValueKey('fp-other-box-label-1')),
+      expect(
+        _hasLegendSwatch(tester, preview, const Color(0xFFFFC857)),
+        isTrue,
       );
       expect(
-        find.descendant(of: firstOtherLabel, matching: find.text('白鹭')),
-        findsOneWidget,
+        _hasLegendSwatch(tester, preview, const Color(0xFF4DD0E1)),
+        isTrue,
+      );
+      final activeDetail = tester.widget<ReviewPreviewDetail>(
+        previewDetailFinder,
+      );
+      expect(activeDetail.title, '匹配原因');
+      expect(activeDetail.description, '同帧还有其它有效框');
+      expect(previewOverlay, findsOneWidget);
+      expect(
+        find.descendant(
+          of: preview,
+          matching: find.byKey(const ValueKey('fp-candidate-box-label')),
+        ),
+        findsNothing,
       );
       expect(
-        find.descendant(of: secondOtherLabel, matching: find.text('池鹭')),
-        findsOneWidget,
+        find.descendant(
+          of: preview,
+          matching: find.byKey(const ValueKey('fp-other-box-label-0')),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: preview,
+          matching: find.byKey(const ValueKey('fp-other-box-label-1')),
+        ),
+        findsNothing,
       );
       expect(
         find.descendant(
@@ -1139,7 +1394,7 @@ void main() {
       );
       expect(find.text('已排除框'), findsNothing);
 
-      await tester.tap(find.text('放大查看'));
+      await tester.tap(find.byKey(const ValueKey('fp-expand-preview')));
       await tester.pumpAndSettle();
       final enlarged = find.byKey(
         const ValueKey('fp-original-location-dialog'),
@@ -1151,6 +1406,70 @@ void main() {
       );
       await _waitForFinder(tester, enlargedOverlay);
       expect(enlargedOverlay, findsOneWidget);
+      final zoomViewport = find.descendant(
+        of: enlarged,
+        matching: find.byKey(const ValueKey('review-zoom-viewport')),
+      );
+      expect(zoomViewport, findsOneWidget);
+      for (final key in <String>[
+        'review-toggle-boxes',
+        'review-fit',
+        'review-zoom-in',
+        'review-zoom-out',
+      ]) {
+        expect(
+          find.descendant(of: enlarged, matching: find.byKey(ValueKey(key))),
+          findsOneWidget,
+        );
+      }
+      final viewportRect = tester.getRect(zoomViewport);
+      expect(viewportRect.width, greaterThan(1200));
+      expect(viewportRect.height, greaterThan(650));
+      final enlargedImage = find.descendant(
+        of: zoomViewport,
+        matching: find.byType(Image),
+      );
+      await _waitForFinder(tester, enlargedImage);
+      expect(enlargedImage, findsOneWidget);
+      final fittedRect = tester.getRect(enlargedImage);
+      expect(fittedRect.width, lessThanOrEqualTo(viewportRect.width + 0.1));
+      expect(fittedRect.height, lessThanOrEqualTo(viewportRect.height + 0.1));
+      expect(fittedRect.width, closeTo(fittedRect.height, 0.1));
+      final fittedProvider =
+          tester.widget<Image>(enlargedImage).image as ResizeImage;
+      final fittedBytes = (fittedProvider.imageProvider as MemoryImage).bytes;
+      final fittedDecodeWidth = fittedProvider.width;
+
+      await tester.tap(
+        find.descendant(
+          of: enlarged,
+          matching: find.byKey(const ValueKey('review-zoom-in')),
+        ),
+      );
+      await tester.pump();
+      final zoomedRect = tester.getRect(enlargedImage);
+      expect(zoomedRect.width, greaterThan(fittedRect.width * 1.2));
+      final zoomedProvider =
+          tester.widget<Image>(enlargedImage).image as ResizeImage;
+      expect(zoomedProvider.width, fittedDecodeWidth);
+      expect(
+        identical(
+          (zoomedProvider.imageProvider as MemoryImage).bytes,
+          fittedBytes,
+        ),
+        isTrue,
+      );
+      await tester.tap(
+        find.descendant(
+          of: enlarged,
+          matching: find.byKey(const ValueKey('review-fit')),
+        ),
+      );
+      await tester.pump();
+      expect(
+        tester.getRect(enlargedImage).width,
+        closeTo(fittedRect.width, 0.1),
+      );
       expect(
         find.descendant(of: enlarged, matching: find.text('其它有效框 2')),
         findsOneWidget,
@@ -1174,8 +1493,74 @@ void main() {
         ),
         findsOneWidget,
       );
+      final candidateLabel = find.descendant(
+        of: enlarged,
+        matching: find.byKey(const ValueKey('fp-candidate-box-label')),
+      );
+      final otherLabel = find.descendant(
+        of: enlarged,
+        matching: find.byKey(const ValueKey('fp-other-box-label-0')),
+      );
+      final legend = find.descendant(
+        of: enlarged,
+        matching: find.byKey(const ValueKey('fp-original-box-legend')),
+      );
+      expect(candidateLabel, findsOneWidget);
+      expect(otherLabel, findsOneWidget);
+      expect(legend, findsOneWidget);
+      final boxToggle = find.descendant(
+        of: enlarged,
+        matching: find.byKey(const ValueKey('review-toggle-boxes')),
+      );
+      await tester.tap(boxToggle);
+      await tester.pump();
+      expect(enlargedOverlay, findsNothing);
+      expect(candidateLabel, findsNothing);
+      expect(otherLabel, findsNothing);
+      expect(legend, findsNothing);
+      expect(
+        find.descendant(of: enlarged, matching: find.text('其它有效框 2')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: enlarged,
+          matching: find.byKey(const ValueKey('fp-original-location-notice')),
+        ),
+        findsOneWidget,
+      );
+      final hiddenProvider =
+          tester.widget<Image>(enlargedImage).image as ResizeImage;
+      expect(hiddenProvider.width, fittedDecodeWidth);
+      expect(
+        identical(
+          (hiddenProvider.imageProvider as MemoryImage).bytes,
+          fittedBytes,
+        ),
+        isTrue,
+      );
+      await tester.tap(boxToggle);
+      await tester.pump();
+      expect(enlargedOverlay, findsOneWidget);
+      expect(candidateLabel, findsOneWidget);
+      expect(otherLabel, findsOneWidget);
+      expect(legend, findsOneWidget);
       expect(tester.takeException(), isNull);
 
+      await tester.tap(find.byTooltip('关闭原图位置'));
+      await tester.pumpAndSettle();
+      final previewThumbnail = find.byKey(
+        const ValueKey('fp-preview-detail-thumbnail'),
+      );
+      await tester.ensureVisible(previewThumbnail);
+      await tester.tap(previewThumbnail);
+      await tester.pumpAndSettle();
+      await _waitForFinder(tester, enlarged);
+      expect(enlarged, findsOneWidget);
+      expect(
+        find.descendant(of: enlarged, matching: find.text('原图位置')),
+        findsOneWidget,
+      );
       await tester.tap(find.byTooltip('关闭原图位置'));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
@@ -1234,6 +1619,38 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('fp-wide-preview')), findsNothing);
+      final stackedPreview = find.byKey(const ValueKey('fp-stacked-preview'));
+      expect(stackedPreview, findsOneWidget);
+      final stackedPaneFinder = find.descendant(
+        of: stackedPreview,
+        matching: find.byType(ReviewPreviewPane),
+        matchRoot: true,
+      );
+      expect(stackedPaneFinder, findsOneWidget);
+      final stackedPane = tester.widget<ReviewPreviewPane>(stackedPaneFinder);
+      expect(stackedPane.subtitle, startsWith('未选 · '));
+      expect(stackedPane.subtitle, contains('相似度 90%'));
+      expect(stackedPane.otherLabel, isNull);
+      expect(stackedPane.legendNote, '唯一有效框');
+      expect(
+        find.descendant(of: stackedPreview, matching: find.text('当前框')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: stackedPreview, matching: find.text('唯一有效框')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: stackedPreview,
+          matching: find.byKey(const ValueKey('fp-original-box-legend')),
+        ),
+        findsNothing,
+      );
+      expect(
+        _hasLegendSwatch(tester, stackedPreview, const Color(0xFFFFC857)),
+        isTrue,
+      );
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('fp-candidate-card-0')),
@@ -1248,6 +1665,40 @@ void main() {
         ),
         findsOneWidget,
       );
+
+      final previewExpand = find.byKey(const ValueKey('fp-expand-preview'));
+      expect(previewExpand, findsOneWidget);
+      await tester.ensureVisible(previewExpand);
+      await tester.tap(previewExpand);
+      await tester.pumpAndSettle();
+      final previewEnlarged = find.byKey(
+        const ValueKey('fp-original-location-dialog'),
+      );
+      await _waitForFinder(tester, previewEnlarged);
+      await _waitForFinder(
+        tester,
+        find.descendant(
+          of: previewEnlarged,
+          matching: find.byKey(const ValueKey('fp-original-box-overlay')),
+        ),
+      );
+      expect(
+        find.descendant(of: previewEnlarged, matching: find.text('原图位置')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: previewEnlarged,
+          matching: find.byKey(const ValueKey('fp-original-box-legend')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: previewEnlarged, matching: find.text('唯一有效框')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byTooltip('关闭原图位置'));
+      await tester.pumpAndSettle();
 
       final originalButton = find.byKey(
         const ValueKey('fp-candidate-original-0'),
@@ -1311,6 +1762,7 @@ void main() {
           bbox: const <double>[0.1, 0.2, 0.5, 0.8],
           score: 0.96,
           seed: true,
+          frameIndex: 5,
         ),
         FalsePositiveCandidate(
           path: imagePath,
@@ -1330,14 +1782,55 @@ void main() {
       );
 
       expect(tester.takeException(), isNull);
-      expect(find.byKey(const ValueKey('fp-wide-preview')), findsOneWidget);
-      expect(find.text('原图位置'), findsOneWidget);
+      final widePreview = find.byKey(const ValueKey('fp-wide-preview'));
+      expect(widePreview, findsOneWidget);
+      final widePaneFinder = find.descendant(
+        of: widePreview,
+        matching: find.byType(ReviewPreviewPane),
+        matchRoot: true,
+      );
+      expect(widePaneFinder, findsOneWidget);
+      final widePane = tester.widget<ReviewPreviewPane>(widePaneFinder);
+      expect(widePane.subtitle, startsWith('已选 · '));
+      expect(widePane.subtitle, contains('帧 5'));
+      expect(widePane.subtitle, contains('相似度 96%'));
+      expect(
+        find.descendant(of: widePreview, matching: find.text('原图位置')),
+        findsNothing,
+      );
+      final wideDetail = tester.widget<ReviewPreviewDetail>(
+        find.descendant(
+          of: widePreview,
+          matching: find.byType(ReviewPreviewDetail),
+        ),
+      );
+      expect(wideDetail.title, '匹配原因');
+      expect(wideDetail.description, '用户选中框');
+      expect(find.byKey(const ValueKey('fp-file-info')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-expand-preview')), findsOneWidget);
       expect(find.text('放大查看'), findsOneWidget);
       final dialogSize = tester.getSize(
         find.byKey(const ValueKey('fp-review-dialog')),
       );
       expect(dialogSize.width, lessThanOrEqualTo(1400));
       expect(dialogSize.height, lessThanOrEqualTo(900));
+
+      final wideThumbnail = find.byKey(
+        const ValueKey('fp-preview-detail-thumbnail'),
+      );
+      await tester.ensureVisible(wideThumbnail);
+      await tester.tap(wideThumbnail);
+      await tester.pumpAndSettle();
+      final enlarged = find.byKey(
+        const ValueKey('fp-original-location-dialog'),
+      );
+      await _waitForFinder(tester, enlarged);
+      expect(
+        find.descendant(of: enlarged, matching: find.text('原图位置')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byTooltip('关闭原图位置'));
+      await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
       await tester.pumpAndSettle();
@@ -1637,6 +2130,12 @@ void main() {
         final resized = img.image as ResizeImage;
         expect(resized.width, isNotNull);
         expect(resized.imageProvider, isA<MemoryImage>());
+        if (identical(
+          (resized.imageProvider as MemoryImage).bytes,
+          thumbBytes,
+        )) {
+          expect(resized.width, 140);
+        }
       }
       final detailImages = resizeImages
           .where(
@@ -1647,7 +2146,239 @@ void main() {
           )
           .toList();
       expect(detailImages.length, greaterThanOrEqualTo(2));
+      final detailImageFinder = find.descendant(
+        of: find.byKey(const ValueKey('fp-preview-detail-thumbnail')),
+        matching: find.byType(Image),
+      );
+      await _waitForFinder(tester, detailImageFinder);
+      final detailResize =
+          tester.widget<Image>(detailImageFinder).image as ResizeImage;
+      expect(detailResize.width, 140);
+      expect(
+        identical(
+          (detailResize.imageProvider as MemoryImage).bytes,
+          thumbBytes,
+        ),
+        isTrue,
+      );
       clearFalsePositiveImageCache();
     },
   );
+
+  test('FalsePositiveCandidate parses linked track metadata and defaults', () {
+    final candidate = FalsePositiveCandidate.fromJson(<String, dynamic>{
+      'path': r'C:\photos\camA\frame.png',
+      'observation_id': 'obs-track',
+      'linked_count': '4',
+      'linked_file_count': 2.0,
+      'track_id': 'track-a',
+    });
+
+    expect(candidate.linkedCount, 4);
+    expect(candidate.linkedFileCount, 2);
+    expect(candidate.trackId, 'track-a');
+    final json = candidate.toJson();
+    expect(json['linked_count'], 4);
+    expect(json['linked_file_count'], 2);
+    expect(json['track_id'], 'track-a');
+
+    final defaults = FalsePositiveCandidate.fromJson(<String, dynamic>{
+      'path': 'legacy.png',
+      'observation_id': 'legacy',
+    });
+    expect(defaults.linkedCount, 1);
+    expect(defaults.linkedFileCount, 1);
+    expect(defaults.trackId, isNull);
+    expect(defaults.toJson()['linked_count'], 1);
+    expect(defaults.toJson()['linked_file_count'], 1);
+    expect(defaults.toJson()['track_id'], isNull);
+  });
+
+  testWidgets(
+    'track review defaults to all seeds, shows impact, and keeps confirmation guards',
+    (tester) async {
+      final seedA = _writeImage('track/frame_a.png');
+      final seedB = _writeImage('track/frame_b.png');
+      final extra = _writeImage('track/frame_c.png');
+      final candidates = <FalsePositiveCandidate>[
+        FalsePositiveCandidate(
+          path: seedA,
+          observationId: 'seed-a',
+          species: '獐',
+          reason: '代表轨迹 A',
+          bbox: const [0.1, 0.1, 0.5, 0.6],
+          score: 0.95,
+          seed: true,
+          linkedCount: 3,
+          linkedFileCount: 2,
+          trackId: 'track-a',
+        ),
+        FalsePositiveCandidate(
+          path: seedB,
+          observationId: 'seed-b',
+          species: '獐',
+          reason: '代表轨迹 B',
+          bbox: const [0.2, 0.2, 0.6, 0.7],
+          score: 0.9,
+          seed: true,
+          onlyBox: true,
+          linkedCount: 2,
+          trackId: 'track-b',
+        ),
+        FalsePositiveCandidate(
+          path: extra,
+          observationId: 'extra',
+          species: '獐',
+          reason: '主动搜索候选',
+          bbox: const [0.3, 0.2, 0.7, 0.8],
+          score: 0.85,
+          trackId: 'track-c',
+        ),
+      ];
+      List<FalsePositiveCandidate>? result;
+
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: false,
+        trackReview: true,
+        burstKeys: <String, String>{seedA: 'A', seedB: 'B', extra: 'C'},
+        size: const Size(1100, 780),
+        onResult: (value) => result = value,
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('同机位联动标空复核'), findsOneWidget);
+      Checkbox checkbox(int index) => tester.widget<Checkbox>(
+        find.byKey(ValueKey('fp-candidate-checkbox-$index')),
+      );
+      expect(checkbox(0).value, isTrue);
+      expect(checkbox(1).value, isTrue);
+      expect(checkbox(2).value, isFalse);
+
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('fp-track-links-0')))
+            .data,
+        '关联 3 框 · 2 文件 · 轨迹 track-a',
+      );
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('fp-track-links-1')))
+            .data,
+        '关联 2 框 · 轨迹 track-b',
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('fp-candidate-card-1')),
+          matching: find.text('唯一有效框'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('总影响 5 框 / 2 轨迹'), findsOneWidget);
+      expect(find.text('批量标空（5 框）'), findsOneWidget);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('fp-selected-count')))
+            .data,
+        '已选 2 项 · 总影响 5 框 / 2 轨迹',
+      );
+      expect(find.byKey(const ValueKey('fp-keep-larger')), findsNothing);
+      expect(find.byKey(const ValueKey('fp-keep-smaller')), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-checkbox-2')));
+      await tester.pump();
+      expect(find.text('总影响 6 框 / 3 轨迹'), findsOneWidget);
+      expect(find.text('批量标空（6 框）'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('fp-batch-submit')));
+      await tester.pumpAndSettle();
+      await _flushPreviewReads(tester);
+      expect(find.byKey(const ValueKey('fp-confirm-dialog')), findsOneWidget);
+      expect(find.text('确认联动标空（6 框）'), findsWidgets);
+      expect(find.textContaining('3 条轨迹的 6 个框'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('fp-confirm-unique-box-warning')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('所选代表包含 1 个唯一有效框'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('fp-confirm-cross-group')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('fp-confirm-batch')),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('fp-confirm-cross-group')));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('fp-confirm-batch')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      await tester.tap(find.byKey(const ValueKey('fp-confirm-batch')));
+      await tester.pumpAndSettle();
+
+      expect(
+        result?.map((candidate) => candidate.observationId).toList(),
+        <String>['seed-a', 'seed-b', 'extra'],
+      );
+      expect(find.byKey(const ValueKey('fp-review-dialog')), findsNothing);
+    },
+  );
+
+  testWidgets('track review stays overflow-free on compact and wide screens', (
+    tester,
+  ) async {
+    final path = _writeImage('track/compact.png');
+    final candidates = <FalsePositiveCandidate>[
+      FalsePositiveCandidate(
+        path: path,
+        observationId: 'compact-seed',
+        species: '獐',
+        reason: '代表轨迹',
+        bbox: const [0.1, 0.1, 0.5, 0.6],
+        score: 0.92,
+        seed: true,
+        onlyBox: true,
+        linkedCount: 4,
+        linkedFileCount: 3,
+        trackId: 'track-compact',
+      ),
+      FalsePositiveCandidate(
+        path: _writeImage('track/other.png'),
+        observationId: 'compact-extra',
+        species: '獐',
+        reason: '主动搜索候选',
+        bbox: const [0.2, 0.2, 0.6, 0.7],
+        score: 0.82,
+        trackId: 'track-other',
+      ),
+    ];
+    for (final size in const <Size>[Size(360, 640), Size(1280, 780)]) {
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: false,
+        trackReview: true,
+        size: size,
+        onResult: (_) {},
+      );
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('fp-track-impact')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-keep-larger')), findsNothing);
+      expect(find.byKey(const ValueKey('fp-keep-smaller')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
+      await tester.pumpAndSettle();
+    }
+  });
 }

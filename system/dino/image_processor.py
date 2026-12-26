@@ -206,8 +206,7 @@ class ImageProcessor:
         *,
         force_gc: bool = True,
     ) -> None:
-        if getattr(getattr(self, "_backend", None), "kind", None) == "litert":
-            return
+        is_litert = getattr(getattr(self, "_backend", None), "kind", None) == "litert"
         try:
             now = time.monotonic()
             last_gc = getattr(self, "_last_runtime_gc", now)
@@ -215,7 +214,7 @@ class ImageProcessor:
                 gc.collect()
                 last_gc = now
             self._last_runtime_gc = last_gc
-            if not clear_cuda_cache:
+            if is_litert or not clear_cuda_cache:
                 return
             torch = _torch_module()
             if torch is None:
@@ -231,6 +230,35 @@ class ImageProcessor:
                 xpu.empty_cache()
         except Exception as exc:
             logger.warning("Runtime cache cleanup failed: %s", exc)
+
+    def close(self) -> None:
+        self.release_batch_images()
+        engine = getattr(self, "_neri_video_engine", None)
+        if engine is not None and callable(getattr(engine, "close", None)):
+            try:
+                engine.close()
+            except Exception as exc:
+                logger.warning("Video engine cleanup failed: %s", exc)
+        if hasattr(self, "_neri_video_engine"):
+            self._neri_video_engine = None
+        runtime = getattr(self, "dino_runtime", None)
+        if runtime is not None and callable(getattr(runtime, "close", None)):
+            try:
+                runtime.close()
+            except Exception as exc:
+                logger.warning("DINOv3 runtime cleanup failed: %s", exc)
+        self.dino_runtime = None
+        if hasattr(self, "_dinov3_collector"):
+            self._dinov3_collector = None
+        self.model = None
+        self.cls_model = None
+        backend = getattr(self, "_backend", None)
+        if backend is not None and callable(getattr(backend, "close", None)):
+            try:
+                backend.close()
+            except Exception as exc:
+                logger.warning("Detector backend cleanup failed: %s", exc)
+        self._backend = None
 
     def release_batch_images(self) -> None:
         engine = getattr(self, "_neri_video_engine", None)

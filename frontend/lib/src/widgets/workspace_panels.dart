@@ -218,6 +218,7 @@ class WorkspaceConfidenceControls extends StatelessWidget {
     required this.onSpeciesChanged,
     required this.value,
     required this.onChanged,
+    this.onChangeEnd,
     super.key,
   });
 
@@ -228,6 +229,7 @@ class WorkspaceConfidenceControls extends StatelessWidget {
   final ValueChanged<String> onSpeciesChanged;
   final double value;
   final ValueChanged<double> onChanged;
+  final ValueChanged<double>? onChangeEnd;
 
   // Reserve the menu and a usable slider track before fitting scaled labels.
   static double inlineWidth(double scale) => 280 + 100 * scale;
@@ -294,6 +296,7 @@ class WorkspaceConfidenceControls extends StatelessWidget {
               divisions: 90,
               label: label,
               onChanged: onChanged,
+              onChangeEnd: onChangeEnd,
             ),
           ),
         ),

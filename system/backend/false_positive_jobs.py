@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import logging
 import math
-from threading import Event, Lock, RLock
+from threading import Event, Lock, RLock, Timer
 import time
 from typing import Any, Callable
 from uuid import uuid4
@@ -47,6 +47,8 @@ class _Job:
     progress: float = 0.0
     photos_ready: bool = False
     photo_count: int = 0
+    camera_photo_total: int | None = None
+    camera_video_total: int | None = None
     photos_requested: bool = False
     error: str | None = None
     result: Any = None
@@ -144,6 +146,7 @@ class FalsePositiveSearchJobs:
         self._lock = RLock()
         self._jobs: dict[str, _Job] = {}
         self._closed = False
+        self._cleanup_timer: Timer | None = None
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="neri-fp-search",
@@ -232,6 +235,7 @@ class FalsePositiveSearchJobs:
                     _result_review_id(removed.result)
                     for removed in self._trim_terminal_locked(now)
                 )
+                self._schedule_cleanup_locked(now)
                 payload = self._snapshot_locked(job)
         _discard_ids(review_ids)
         if missing:
@@ -261,8 +265,11 @@ class FalsePositiveSearchJobs:
             if self._closed:
                 return
             self._closed = True
+            timer = self._cancel_cleanup_timer_locked()
             terminal = list(self._jobs.values())
             self._jobs.clear()
+        if timer is not None:
+            timer.cancel()
         self._executor.shutdown(wait=wait, cancel_futures=True)
         _discard_ids([_result_review_id(job.result) for job in terminal])
 
@@ -295,6 +302,7 @@ class FalsePositiveSearchJobs:
                 ),
                 cancelled=lambda: self._is_cancelled(job_id, job),
                 photos_only=lambda: self._photos_only(job_id, job),
+                inventory=lambda photos, videos: self._set_inventory(job_id, job, photos, videos),
             )
         except SearchCancelled:
             cancelled = True
@@ -350,7 +358,14 @@ class FalsePositiveSearchJobs:
                     _result_review_id(removed.result)
                     for removed in self._trim_terminal_locked(now)
                 )
+                self._schedule_cleanup_locked(now)
         _discard_ids(review_ids)
+
+    def _set_inventory(self, job_id: str, job: _Job, photos: int, videos: int) -> None:
+        with self._lock:
+            if self._jobs.get(job_id) is job and job.state == "running":
+                job.camera_photo_total = photos
+                job.camera_video_total = videos
 
     def _update_progress(
         self,
@@ -404,6 +419,9 @@ class FalsePositiveSearchJobs:
             "photos_ready": job.photos_ready,
             "photo_count": job.photo_count,
         }
+        if job.camera_photo_total is not None:
+            payload["camera_photo_total"] = job.camera_photo_total
+            payload["camera_video_total"] = job.camera_video_total
         if job.state == "error":
             payload["error"] = job.error or "查找失败"
         elif job.state == "done":
@@ -412,6 +430,39 @@ class FalsePositiveSearchJobs:
 
     def _active_count_locked(self) -> int:
         return sum(job.state == "running" for job in self._jobs.values())
+
+    def _cancel_cleanup_timer_locked(self) -> Timer | None:
+        timer = self._cleanup_timer
+        self._cleanup_timer = None
+        return timer
+
+    def _schedule_cleanup_locked(self, now: float | None = None) -> None:
+        if self._closed or self._cleanup_timer is not None:
+            return
+        deadlines = [
+            job.finished_at + self._terminal_ttl
+            for job in self._jobs.values()
+            if job.state in _TERMINAL_STATES and job.finished_at is not None
+        ]
+        if not deadlines:
+            return
+        current = self._clock() if now is None else now
+        delay = max(0.0, min(deadlines) - current)
+        timer = Timer(delay, self._run_cleanup)
+        timer.daemon = True
+        self._cleanup_timer = timer
+        timer.start()
+
+    def _run_cleanup(self) -> None:
+        removed: list[_Job] = []
+        with self._lock:
+            self._cleanup_timer = None
+            if self._closed:
+                return
+            now = self._clock()
+            removed = self._trim_terminal_locked(now)
+            self._schedule_cleanup_locked(now)
+        _discard_jobs(removed)
 
     def _maintain_locked(self, now: float) -> list[_Job]:
         return self._trim_terminal_locked(now)

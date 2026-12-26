@@ -49,6 +49,7 @@ class StartupBackend {
   final previewScans = <String>[];
   final memoryRequests = <Map<String, dynamic>>[];
   Future<http.Response> Function(Map<String, dynamic>)? memoryHandler;
+  Future<http.Response> Function(Map<String, dynamic>)? qualityHandler;
   final savedSettings = <String, dynamic>{};
   final submittedOptions = <Map<String, dynamic>>[];
   int accelerationWrites = 0;
@@ -264,6 +265,12 @@ class StartupBackend {
         return http.Response(
           '{"stage":"matching","processed":2,"total":9}',
           200,
+        );
+      }
+      if (path == '/api/dino/feedback/review-quality' &&
+          qualityHandler != null) {
+        return qualityHandler!(
+          jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, dynamic>,
         );
       }
       if (path == '/api/preview/memory') {
@@ -657,9 +664,38 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 550));
     expectPage(2, SpeciesValidationScreen);
-    await tap('了解按簇标注');
+    Future<void> tapControl(String name) async {
+      await tester.tap(find.byKey(ValueKey(name)));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 550));
+    }
+
+    await tap('练习人工校验');
     expectPage(2, SpeciesValidationScreen);
-    await tap('开始练习');
+    expect(find.byKey(const ValueKey('guide-validation-row')), findsOneWidget);
+    expect(find.byKey(const ValueKey('bucket-review-menu')), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tap('梅花鹿（需人工校验）');
+    expect(
+      find.byKey(const ValueKey('guide-validation-review')),
+      findsOneWidget,
+    );
+    await tapControl('bucket-review-menu');
+    expect(
+      find.byKey(const ValueKey('guide-cr-checkbox-deer-1')),
+      findsOneWidget,
+    );
+    await tapControl('cr-checkbox-deer-1');
+    await tester.enterText(
+      find.byKey(const ValueKey('cr-species-input')),
+      '梅花鹿',
+    );
+    await tester.pump();
+    await tap('批量赋标（2 框）');
+    await tap('确认联动赋标（2 框）');
+    expect(find.textContaining('校验完成！'), findsOneWidget);
+    await tap('练习标空误检');
     expectPage(2, SpeciesValidationScreen);
     final photo = tester.getRect(find.byType(DetectionImageViewport));
     await tester.tapAt(
@@ -682,28 +718,33 @@ void main() {
           .visibleBoxes,
       hasLength(1),
     );
-    expect(
-      find.byKey(const ValueKey('guide-practice-cluster')),
-      findsOneWidget,
-    );
-    await tester.tapAt(
-      tester.getCenter(find.byType(DetectionImageViewport)),
+    expect(find.text('给同簇的鹿赋标'), findsNothing);
+    expect(find.byKey(const ValueKey('guide-practice-finish')), findsOneWidget);
+    await tap('下一步');
+    expectPage(2, SpeciesValidationScreen);
+    expect(find.text('9 / 9'), findsOneWidget);
+    await tap('返回');
+    expect(find.text('8 / 9'), findsOneWidget);
+    expect(find.byKey(const ValueKey('guide-practice-finish')), findsOneWidget);
+    await tap('下一步');
+    expect(find.byKey(const ValueKey('guide-practice-link')), findsOneWidget);
+    await tapControl('bucket-review-menu');
+    await tester.tap(
+      find.byKey(const ValueKey('cr-target-tree-1')),
       kind: PointerDeviceKind.mouse,
       buttons: kSecondaryMouseButton,
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 550));
-    await tap('按簇批量标注（簇3）');
-    await tester.tap(find.byKey(const ValueKey('cr-exclude-fox')));
-    await tester.pump();
-    await tester.enterText(
-      find.byKey(const ValueKey('cr-species-input')),
-      '梅花鹿',
-    );
-    await tester.pump();
-    await tap('批量赋标（4 框）');
-    await tap('确认赋标（4 框）');
-    expect(find.byKey(const ValueKey('guide-practice-finish')), findsOneWidget);
+    await tapControl('anomaly-link-single');
+    await tapControl('cr-link-camera-confirm');
+    await tapControl('fp-select-all');
+    await tapControl('fp-batch-submit');
+    await tapControl('fp-confirm-cross-group');
+    await tapControl('fp-confirm-batch');
+    await tap('历史误检记忆');
+    await tapControl('fp-forget-rule-0');
+    await tapControl('fp-settings-save');
     await tap('完成');
     expectPage(2, SpeciesValidationScreen);
     expect(tester.widget<FilledButton>(filter).onPressed, isNotNull);
@@ -1407,7 +1448,7 @@ void main() {
     tester,
   ) async {
     final backend = StartupBackend();
-    await mount(tester, backend);
+    await mount(tester, backend, preferences: const {'last_input_path': ''});
     expect(backend.details, isEmpty);
     await tester.tap(find.text('预览').first);
     await tester.pump();

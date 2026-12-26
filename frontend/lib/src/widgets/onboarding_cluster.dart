@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 
 import '../models/false_positive.dart';
 import '../models/job.dart';
+import '../models/review_frame.dart';
 import '../utils/detection_box_label.dart';
+import 'bucket_review_menu.dart';
 import 'cluster_batch_review_dialog.dart';
 import 'detection_box_menu.dart';
 import 'detection_media_viewer.dart';
@@ -16,16 +18,22 @@ import 'review_guide.dart';
 import 'rounded_scroll_viewport.dart';
 import 'selectable_list_card.dart';
 
+part 'onboarding_camera.dart';
+part 'onboarding_validation.dart';
+
 /// Only the data source and the destination of confirmed changes are local.
-/// Hit testing, the menu and both review workflows are shared with validation.
+/// Hit testing, menus and review dialogs are shared with validation.
 class OnboardingCluster extends StatefulWidget {
   const OnboardingCluster({
     super.key,
+    this.cameraPractice = false,
     required this.onBack,
     required this.onSkip,
     required this.onFinish,
   });
 
+  static const lastStep = 9;
+  final bool cameraPractice;
   final VoidCallback onBack;
   final VoidCallback onSkip;
   final VoidCallback onFinish;
@@ -35,16 +43,15 @@ class OnboardingCluster extends StatefulWidget {
 }
 
 const _deerAsset = 'assets/onboarding/deer.png';
-const _foxAsset = 'assets/onboarding/fox.png';
+
 const _clusterNumber = 3;
 const _clusterId = 'example:$_clusterNumber';
 const _deer = DetectionBox(
   photoBoxNumber: 1,
   observationId: 'deer-1',
-  species: 'Unknown',
-  confidence: .93,
+  species: '梅花鹿',
+  feedbackStatus: 'confirmed',
   bbox: [.35, .10, .68, .84],
-  rejectionCluster: _deerCluster,
 );
 const _tree = DetectionBox(
   photoBoxNumber: 2,
@@ -53,14 +60,7 @@ const _tree = DetectionBox(
   confidence: .53,
   bbox: [.775, .18, .96, .74],
 );
-const _fox = DetectionBox(
-  photoBoxNumber: 1,
-  observationId: 'fox',
-  species: 'Unknown',
-  confidence: .72,
-  bbox: [.28, .22, .66, .84],
-  rejectionCluster: _deerCluster,
-);
+
 const _deerCluster = {
   'cluster_id': _clusterId,
   'candidate_number': _clusterNumber,
@@ -70,23 +70,48 @@ const _deerCluster = {
 
 class _OnboardingClusterState extends State<OnboardingCluster> {
   final _photoKey = GlobalKey();
-  final _previews = <(bool, bool, bool), Future<Uint8List>>{};
-  final _assigned = <String>{};
+
   final _emptied = <String>{};
   String? _feedback;
-  DetectionBox? _menuBox;
-  bool get _completed => _assigned.isNotEmpty && _emptied.isNotEmpty;
+  bool _menuOpen = false;
+  bool _linked = false;
+
+  bool _forgotten = false;
+  bool get _completed =>
+      widget.cameraPractice ? _forgotten : _emptied.isNotEmpty;
 
   ReviewGuideStep get _nextStep {
+    if (widget.cameraPractice) {
+      if (!_linked) {
+        return const ReviewGuideStep(
+          1,
+          2,
+          'practice-link',
+          '在「校验」左侧的物种栏选中分组后，点这一行右端高亮的「异常审核与按簇标注」按钮。',
+        );
+      }
+      if (!_forgotten) {
+        return const ReviewGuideStep(
+          2,
+          2,
+          'practice-memory',
+          '已在两个独立事件中联动标空树干。看下一张示例图，虚线框表示「疑似固定误检」。这条历史线索只提示复核，不会自动排除。',
+        );
+      }
+      return const ReviewGuideStep(
+        2,
+        2,
+        'practice-finish',
+        '已忘记示例规则。虚线提示消失了，识别框和原图仍保留。点「完成」退出。',
+      );
+    }
     final progress = _feedback ?? '';
-    if (_menuBox != null) {
-      return ReviewGuideStep(
-        _assigned.isEmpty && _emptied.isEmpty ? 1 : 2,
+    if (_menuOpen) {
+      return const ReviewGuideStep(
+        1,
         2,
         'practice-menu',
-        _menuBox == _deer
-            ? '点菜单中高亮的「按簇批量标注（簇$_clusterNumber）」。'
-            : '打开「联动标空」，点「连拍组对应框」。也可以选择「同机位相似框」。',
+        '打开「联动标空」，点「连拍组对应框」。也可以选择「同机位相似框」。',
       );
     }
     if (_completed) {
@@ -94,139 +119,81 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
         2,
         2,
         'practice-finish',
-        '$progress 两项练习已完成，点「完成」退出。',
-      );
-    }
-    if (_assigned.isEmpty) {
-      return ReviewGuideStep(
-        _emptied.isEmpty ? 1 : 2,
-        2,
-        'practice-cluster',
-        '$progress右击鹿框 #1，选择「按簇批量标注」。触屏可长按。',
+        '$progress 点「下一步」，练习同机位联动标空和历史误检记忆。',
       );
     }
     return ReviewGuideStep(
-      2,
+      1,
       2,
       'practice-empty',
-      '$progress右击树框 #2，选择「联动标空」。',
+      '$progress右击右侧的树框 #2，选择「联动标空」。触屏可长按树框。',
     );
   }
 
   void _reset() {
     setState(() {
-      _assigned.clear();
+      _linked = false;
+
+      _forgotten = false;
+      if (widget.cameraPractice) return;
+
       _emptied.clear();
       _feedback = null;
     });
   }
 
-  Future<Uint8List> _loadPreview(String id, {required bool contextImage}) {
-    final fox = id == _fox.observationId;
-    final showTree =
-        contextImage &&
-        !fox &&
-        !_emptied.contains(id.replaceFirst('deer-', 'tree-'));
-    return _previews.putIfAbsent(
-      (fox, contextImage, showTree),
-      () => _samplePreview(
-        fox ? _foxAsset : _deerAsset,
-        fox ? _fox : _deer,
-        contextImage,
-        showTree: showTree,
-      ),
-    );
+  Future<void> _practiceCamera() async {
+    final done = await _practiceCameraLink(context);
+    if (mounted && done) setState(() => _linked = true);
   }
 
-  Future<void> _reviewCluster() async {
-    final targets = <ClusterReviewTarget>[];
-    for (var i = 1; i <= 5; i++) {
-      final id = i == 5 ? 'fox' : 'deer-$i';
-      final animal = i == 5 ? _fox : _deer;
-      final filename = '示例_0$i.png';
-      final box = DetectionBox(
-        species: animal.species,
-        bbox: animal.bbox,
-        observationId: id,
-        photoBoxNumber: 1,
-        rejectionCluster: _deerCluster,
-      );
-      targets.add(
-        ClusterReviewTarget(
-          observationId: id,
-          clusterId: _clusterId,
-          clusterNumber: _clusterNumber,
-          item: DetectionItem(
-            filename: filename,
-            path: '01/$filename',
-            fileType: 'png',
-            detectionBoxes: [
-              box,
-              if (i != 5 && !_emptied.contains('tree-$i')) _tree,
-            ],
+  Future<void> _practiceMemory() async {
+    final done = await _practiceHistoryMemory(context);
+    if (mounted && done) setState(() => _forgotten = true);
+  }
+
+  Widget _practiceBucket(ReviewGuideStep next) {
+    return Center(
+      child: SizedBox(
+        width: 360,
+        height: 32 + MediaQuery.textScalerOf(context).scale(76),
+        child: SelectableListCard<String>(
+          key: const ValueKey('practice-species-list'),
+          items: const ['拒识（簇$_clusterNumber）、噪声、拒识（未聚类）'],
+          selectedIndex: 0,
+          wrapTitles: true,
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          leadingBuilder: (_) => const Icon(Icons.pending_actions_rounded),
+          titleBuilder: (label) => label,
+          subtitleBuilder: (_) => '1 组 / 4 个文件',
+          onSelected: (_, _) {},
+          trailingBuilder: (_) => guideAction(
+            next,
+            'practice-link',
+            BucketReviewButton(onPressed: _practiceCamera),
           ),
-          box: box,
-          burstKey: '连拍 ${(i + 1) ~/ 2}',
-          trackId: '${(i + 1) ~/ 2}',
-          membershipStrength: i == 5 ? .61 : 1 - i * .02,
         ),
-      );
-    }
-    final selection = await showDialog<ClusterBatchReviewSelection>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => ClusterBatchReviewDialog(
-        clusterId: _clusterId,
-        clusterNumber: _clusterNumber,
-        targets: targets,
-        existingSpecies: const ['梅花鹿', '赤狐'],
-        practice: const ClusterReviewPractice(
-          outlierId: 'fox',
-          outlierName: '狐狸',
-          species: '梅花鹿',
-        ),
-        loadThumbnail: (id) => _loadPreview(id, contextImage: false),
-        loadContext: (id) => _loadPreview(id, contextImage: true),
       ),
     );
-    if (!mounted || selection == null) return;
-    setState(() {
-      if (selection.markEmpty) {
-        _feedback = '这组里有动物。要练习批量标空，请右击右侧的树框。';
-      } else if (selection.observationIds.contains(_fox.observationId)) {
-        _feedback = '还选中了狐狸。请重新右击鹿框，取消勾选狐狸或点「筛除异类」。';
-      } else if (selection.speciesName != '梅花鹿') {
-        _feedback = '这组动物是梅花鹿。请再次右击鹿框，输入「梅花鹿」后批量赋标。';
-      } else {
-        _assigned.addAll(selection.observationIds);
-        _feedback = '已为 ${selection.observationIds.length} 个示例框赋标「梅花鹿」。';
-      }
-    });
   }
 
-  Future<void> _reviewEmpty(DetectionBox box, {required bool burst}) async {
+  Future<void> _reviewEmpty({required bool burst}) async {
     final bytes = Uint8List.sublistView(await rootBundle.load(_deerAsset));
     if (!mounted) return;
-    final isTree = box == _tree;
-    final other = isTree ? _deer : _tree;
+
     final frameCount = burst ? 4 : 5;
     final candidates = [
       for (var i = 1; i <= frameCount; i++)
         FalsePositiveCandidate(
           path: '01/示例_0$i.png',
           previewBytes: bytes,
-          observationId: '${isTree ? 'tree' : 'deer'}-$i',
-          bbox: box.bbox,
-          species: detectionBoxDisplayName(box),
+          observationId: 'tree-$i',
+          bbox: _tree.bbox,
+          species: detectionBoxDisplayName(_tree),
           onlyBox: i == frameCount,
           otherBoxes: [
             if (i != frameCount)
-              FalsePositiveOtherBox(
-                bbox: other.bbox,
-                species: isTree && _assigned.contains('deer-$i')
-                    ? '梅花鹿'
-                    : detectionBoxDisplayName(other),
-              ),
+              FalsePositiveOtherBox(bbox: _deer.bbox, species: _deer.species),
           ],
           score: 1 - (i - 1) * .03,
           seed: i == 1,
@@ -245,15 +212,11 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
         for (final (i, candidate) in candidates.indexed)
           candidate.path: '连拍 ${i ~/ 2 + 1}',
       },
-      practice: isTree
-          ? EmptyReviewPractice.markEmpty
-          : EmptyReviewPractice.keepAnimal,
+      practice: EmptyReviewPractice.markEmpty,
     );
     if (!mounted || selection == null || selection.isEmpty) return;
     setState(() {
-      if (!isTree) {
-        _feedback = '鹿是有效目标。请右击树框，选择「联动标空」。';
-      } else if (selection.length < 2) {
+      if (selection.length < 2) {
         _feedback = '刚才只选中了一个框。请再次右击树框，核对并选中多个误检框。';
       } else {
         _emptied.addAll(selection.map((candidate) => candidate.observationId));
@@ -262,16 +225,16 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
     });
   }
 
-  List<Widget> _actions(DetectionBox box) => detectionBoxBatchActions(
+  List<Widget> _actions() => detectionBoxBatchActions(
     guideColors: Theme.of(context).colorScheme,
-    clusterNumber: detectionBoxDisplayCluster(box)?.number,
-    onCluster: _reviewCluster,
-    onBurst: () => _reviewEmpty(box, burst: true),
-    onCamera: () => _reviewEmpty(box, burst: false),
+    clusterNumber: null,
+    onCluster: null,
+    onBurst: () => _reviewEmpty(burst: true),
+    onCamera: () => _reviewEmpty(burst: false),
   );
   Widget _instruction(
     BuildContext context,
-    DetectionBox box,
+    DetectionBox? box,
     String title,
     String hint,
     bool completed,
@@ -297,6 +260,8 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
                     : colors.onSurface,
                 child: completed
                     ? const Icon(Icons.check_rounded, size: 20)
+                    : box == null
+                    ? const Icon(Icons.memory_rounded)
                     : Text(
                         '#${box.photoBoxNumber}',
                         style: theme.textTheme.labelLarge,
@@ -326,7 +291,9 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
               ),
               if (!completed)
                 Icon(
-                  Icons.more_vert_rounded,
+                  box == null
+                      ? Icons.chevron_right_rounded
+                      : Icons.more_vert_rounded,
                   size: 18,
                   color: colors.onSurfaceVariant,
                 ),
@@ -341,6 +308,7 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final camera = widget.cameraPractice;
     const sourceSize = Size(1380, 612);
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 860),
@@ -361,13 +329,13 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
             return LazyContextMenu(
               anchorId: 'guide-photo',
               onClose: () {
-                if (mounted) setState(() => _menuBox = null);
+                if (mounted) setState(() => _menuOpen = false);
               },
               builder: (context, openMenu) {
                 void showMenu(DetectionBox box, Offset point) {
-                  if (box.hasHumanLabel) return;
-                  setState(() => _menuBox = box);
-                  openMenu(point, _actions(box));
+                  if (box != _tree || _completed) return;
+                  setState(() => _menuOpen = true);
+                  openMenu(point, _actions());
                 }
 
                 // The instructions also give keyboard users access to the same menu.
@@ -389,19 +357,7 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
                 }
 
                 final next = _nextStep;
-                final byCluster = guideAction(
-                  next,
-                  'practice-cluster',
-                  _instruction(
-                    context,
-                    _deer,
-                    '给同簇的鹿赋标',
-                    '右击鹿框，选「按簇批量标注」。筛除狐狸，再给梅花鹿赋标。',
-                    _assigned.isNotEmpty,
-                    () => openFor(_deer),
-                  ),
-                  radius: 20,
-                );
+
                 final byLocation = guideAction(
                   next,
                   'practice-empty',
@@ -430,7 +386,7 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: Text(
-                              '识别框批量校验',
+                              camera ? '同机位误检复核' : '批量标空误检',
                               style:
                                   (narrow
                                           ? theme.textTheme.titleMedium
@@ -439,7 +395,7 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
                             ),
                           ),
                           Text(
-                            '8 / 8',
+                            '${camera ? OnboardingCluster.lastStep : 8} / ${OnboardingCluster.lastStep}',
                             style: theme.textTheme.labelLarge?.copyWith(
                               color: colors.primary,
                             ),
@@ -468,48 +424,51 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
                                 imageSize: sourceSize,
                                 showDetections: true,
                                 visibleBoxes: [
-                                  if (!_assigned.contains(_deer.observationId))
-                                    _deer
-                                  else
-                                    DetectionBox(
-                                      bbox: _deer.bbox,
-                                      photoBoxNumber: 1,
-                                      species: '梅花鹿',
-                                      feedbackStatus: 'confirmed',
-                                    ),
-                                  if (!_emptied.contains(_tree.observationId))
+                                  _deer,
+                                  if (camera && _linked && !_forgotten)
+                                    _tree.withFalsePositive(_historyMarker)
+                                  else if (camera ||
+                                      !_emptied.contains(_tree.observationId))
                                     _tree,
                                 ],
-                                boxEditing: DetectionBoxEditing(
-                                  canEdit: (_) => false,
-                                  showMenu: showMenu,
-                                  save: (_, _) async {},
-                                ),
+                                boxEditing: camera
+                                    ? null
+                                    : DetectionBoxEditing(
+                                        canEdit: (_) => false,
+                                        showMenu: showMenu,
+                                        save: (_, _) async {},
+                                      ),
                               ),
                             ),
                           ),
                         ),
                       ),
                       const SizedBox(height: 12),
-                      if (narrow) ...[
-                        byCluster,
-                        const SizedBox(height: 8),
+                      if (camera && !_linked)
+                        _practiceBucket(next)
+                      else if (camera)
+                        guideAction(
+                          next,
+                          'practice-memory',
+                          _instruction(
+                            context,
+                            null,
+                            '历史误检记忆',
+                            '在「设置 → 固定误检记忆」中点「管理机位误检记忆」，试着忘记这条示例规则。',
+                            _forgotten,
+                            _practiceMemory,
+                          ),
+                          radius: 20,
+                        )
+                      else
                         byLocation,
-                      ] else
-                        Row(
-                          children: [
-                            Expanded(child: byCluster),
-                            const SizedBox(width: 10),
-                            Expanded(child: byLocation),
-                          ],
-                        ),
                       const SizedBox(height: 12),
                       Wrap(
                         alignment: WrapAlignment.spaceBetween,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text(
-                            '仅供练习，不会修改真实标注',
+                            '仅供练习，不会修改真实标注或设置',
                             style: theme.textTheme.bodySmall?.copyWith(
                               color: colors.onSurfaceVariant,
                             ),
@@ -523,7 +482,7 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
                                 onPressed: widget.onBack,
                                 child: const Text('返回'),
                               ),
-                              if (_assigned.isNotEmpty || _emptied.isNotEmpty)
+                              if (camera ? _linked : _emptied.isNotEmpty)
                                 TextButton(
                                   onPressed: _reset,
                                   child: const Text('再练一次'),
@@ -532,14 +491,17 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
                                 next,
                                 'practice-finish',
                                 FilledButton.icon(
+                                  key: const ValueKey('practice-continue'),
                                   onPressed: _completed
                                       ? widget.onFinish
                                       : null,
-                                  icon: const Icon(
-                                    Icons.check_rounded,
+                                  icon: Icon(
+                                    camera
+                                        ? Icons.check_rounded
+                                        : Icons.arrow_forward_rounded,
                                     size: 18,
                                   ),
-                                  label: const Text('完成'),
+                                  label: Text(camera ? '完成' : '下一步'),
                                 ),
                               ),
                             ],
@@ -558,15 +520,19 @@ class _OnboardingClusterState extends State<OnboardingCluster> {
   }
 }
 
+ReviewFrame _sampleFrame(Uint8List bytes, ClusterReviewTarget target) =>
+    ReviewFrame(
+      bytes,
+      boxes: [
+        for (final box in target.item.detectionBoxes)
+          Rect.fromLTRB(box.bbox[0], box.bbox[1], box.bbox[2], box.bbox[3]),
+      ],
+    );
+
 /// Generate the same two views as the review API from a bundled illustration.
 /// The encoded images are retained only while this exercise is open.
-Future<Uint8List> _samplePreview(
-  String asset,
-  DetectionBox box,
-  bool contextImage, {
-  required bool showTree,
-}) async {
-  final data = await rootBundle.load(asset);
+Future<Uint8List> _samplePreview(DetectionBox box, bool contextImage) async {
+  final data = await rootBundle.load(_deerAsset);
   final codec = await ui.instantiateImageCodec(
     Uint8List.sublistView(data),
     targetWidth: 840,
@@ -602,9 +568,6 @@ Future<Uint8List> _samplePreview(
         ..strokeWidth = 4
         ..style = PaintingStyle.stroke;
       canvas.drawRect(rect, outline..color = const Color(0xffffd600));
-      if (showTree) {
-        canvas.drawRect(area(_tree), outline..color = const Color(0xff00bcd4));
-      }
     }
     picture = recorder.endRecording();
     preview = await picture.toImage(source.width.ceil(), source.height.ceil());

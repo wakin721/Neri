@@ -40,6 +40,7 @@ import 'utils/media_file_types.dart';
 import 'utils/preview_snapshot_cache.dart';
 import 'utils/preview_change_refresh.dart';
 import 'utils/preview_work.dart';
+import 'utils/review_quality_backfill.dart';
 import 'utils/project_root_resolver.dart';
 import 'utils/settings_value_reader.dart';
 import 'utils/startup_preferences.dart';
@@ -51,6 +52,7 @@ import 'widgets/expressive_dialog.dart';
 import 'widgets/app_menu_style.dart';
 import 'widgets/notification_card.dart';
 import 'widgets/validation_group_menu.dart';
+import 'widgets/workspace_panels.dart';
 import 'widgets/window_overlays.dart';
 
 part 'main_window_runtime_part.dart';
@@ -124,10 +126,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   ];
 
   static const _backendOutputTailMaxCharacters = 12000;
+  static const _maxPreviewMetadataCacheEntries = 256;
   static const _activePollInterval = Duration(seconds: 2);
   static const _idlePollInterval = Duration(seconds: 10);
 
   final _inputController = TextEditingController();
+  ({DetectionItem source, DetectionItem detail})? _readOnlyPreviewDetail;
   final Map<String, DetectionItem> _previewMetadataCache =
       <String, DetectionItem>{};
   final Map<String, ({int version, Object token})> _previewMetadataLoading = {};
@@ -155,6 +159,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   final _directoryScope = DirectoryBrowsingScope();
   final _directoryMenuController = MenuController();
   ValidationGroupView _validationGroupView = defaultValidationGroupView;
+  ValidationBoxFilters _validationBoxFilters = defaultValidationBoxFilters;
   final _directoryRequests = <String>{};
   late final _previewCache = widget.previewCache ?? PreviewSnapshotCache();
   String? _directoryChoicesLoadedRoot;
@@ -187,6 +192,19 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   int _rootPreviewRequestId = 0;
   int _scopedPreviewVersion = 0;
   bool _deferredMemory = false;
+  late final _reviewQuality = ReviewQualityBackfill(
+    widget.apiClient.reviewQualityBatch,
+    () =>
+        mounted &&
+        _backendReady &&
+        !_closeFlowBlocksBackendStartup &&
+        !_previewLoading &&
+        !_directorySwitching &&
+        !_previewDetecting &&
+        !_validationBusy &&
+        !_jobs.any((job) => job.isWorkerActive) &&
+        (_validationScreenKey.currentState?.acceptsMemoryUpdates != false),
+  );
   late final _previewWork = PreviewWork(widget.apiClient)
     ..onMemory = _applyCameraMemory
     ..canPublish = (() =>
@@ -208,6 +226,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   int _previewChangesContextVersion = 0;
   final _scopedPreviewSnapshots = <String, List<DetectionItem>>{};
   int _previewContentVersion = 0;
+  int _previewAuthorityVersion = 0;
   int _previewEditVersion = 0;
   int _startSettingsRevision = 0;
   int _backendStartupGeneration = 0;
@@ -222,6 +241,34 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   bool _previewLoading = false;
   bool _previewReadFailed = false;
   bool _directorySwitching = false;
+  List<DetectionItem>? _cachedPreviewScopeSource;
+  bool _cachedPreviewScopeFlag = false;
+  bool get _currentPreviewScopeHasCachedItems {
+    final items = _directoryScope.items;
+    if (!identical(_cachedPreviewScopeSource, items)) {
+      _cachedPreviewScopeSource = items;
+      _cachedPreviewScopeFlag = items.any((item) => item.isCachedPreview);
+    }
+    return _cachedPreviewScopeFlag;
+  }
+
+  List<DetectionItem>? _authoritativePreviewSource;
+  List<DetectionItem> _authoritativePreviewItemsCache = const <DetectionItem>[];
+  List<DetectionItem> get _authoritativePreviewItems {
+    final items = _previewItems;
+    if (!identical(_authoritativePreviewSource, items)) {
+      _authoritativePreviewSource = items;
+      final authoritative = [
+        for (final item in items)
+          if (!item.isCachedPreview) item,
+      ];
+      _authoritativePreviewItemsCache = authoritative.isEmpty
+          ? const <DetectionItem>[]
+          : List<DetectionItem>.unmodifiable(authoritative);
+    }
+    return _authoritativePreviewItemsCache;
+  }
+
   Future<void>? _settingsWrite;
   bool get _settingsSaving => _settingsWrite != null;
   Future<void>? _startSettingsWrite;
@@ -307,6 +354,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   void dispose() {
     windowManager.removeListener(this);
     _previewWork.dispose();
+    _reviewQuality.cancel();
     _availableGroupTargets.dispose();
     if (Platform.isWindows) {
       _windowsShellChannel.setMethodCallHandler(null);
@@ -610,6 +658,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     _previewRefreshTimer = null;
     _previewRefreshRequestId++;
     _previewWork.changeScope(cancelRoot: true);
+    _reviewQuality.cancel();
     if (mounted) {
       setState(() {
         _closeDialogPhase = CloseDialogPhase.shuttingDown;
@@ -1248,6 +1297,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     final inputPath = _inputController.text.trim();
     if (_previewLoadedPath != inputPath) {
       _previewWork.changeScope(cancelRoot: true);
+      _reviewQuality.cancel();
       _deferredMemory = false;
     }
     if (inputPath.isEmpty) {
@@ -1260,6 +1310,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (!mounted) return;
       setState(() {
         _previewItems = const <DetectionItem>[];
+        _readOnlyPreviewDetail = null;
         _previewMetadataCache.clear();
         _previewMetadataLoading.clear();
         _previewLoadedPath = null;
@@ -1276,12 +1327,57 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     );
   }
 
+  void _putPreviewMetadataCache(String path, DetectionItem item) {
+    if (path.isEmpty) return;
+    _previewMetadataCache.remove(path);
+    _previewMetadataCache[path] = item;
+    while (_previewMetadataCache.length > _maxPreviewMetadataCacheEntries) {
+      _previewMetadataCache.remove(_previewMetadataCache.keys.first);
+    }
+  }
+
+  ProcessingJob _withoutJobResults(ProcessingJob job) => ProcessingJob(
+    id: job.id,
+    state: job.state,
+    inputDir: job.inputDir,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    outputDir: job.outputDir,
+    total: job.total,
+    processed: job.processed,
+    failedCount: job.failedCount,
+    elapsedSeconds: job.elapsedSeconds,
+    speed: job.speed,
+    remainingSeconds: job.remainingSeconds,
+    sequenceStage: job.sequenceStage,
+    sequenceProcessed: job.sequenceProcessed,
+    sequenceTotal: job.sequenceTotal,
+    message: job.message,
+    results: const <DetectionItem>[],
+    error: job.error,
+    active: job.active,
+  );
+
   void _onJobExpansionChanged(ProcessingJob job, bool expanded) {
     if (expanded) {
       _expandedJobIds.add(job.id);
       unawaited(_loadJobDetails(job));
     } else {
       _expandedJobIds.remove(job.id);
+      if (_inputController.text.trim().isNotEmpty && !job.isWorkerActive) {
+        final hadComplete = _completeJobsById.remove(job.id) != null;
+        final index = _jobs.indexWhere((current) => current.id == job.id);
+        if (hadComplete || (index >= 0 && _jobs[index].results.isNotEmpty)) {
+          setState(() {
+            if (index >= 0 && _jobs[index].results.isNotEmpty) {
+              _jobs = [
+                for (var i = 0; i < _jobs.length; i++)
+                  i == index ? _withoutJobResults(_jobs[i]) : _jobs[i],
+              ];
+            }
+          });
+        }
+      }
     }
   }
 
@@ -1487,7 +1583,8 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         _previewLoadedPath == inputPath &&
         (_previewLoadedScopePath == inputPath ||
             _previewLoadedScopePath == scanPath) &&
-        _previewItems.isNotEmpty) {
+        _previewItems.isNotEmpty &&
+        !_currentPreviewScopeHasCachedItems) {
       if (finishGlobalLoading) _stopGlobalLoading();
       return;
     }
@@ -1497,7 +1594,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     unawaited(_refreshDirectoryChoices(inputPath));
     // Share the entire operation, including decode, sort and cache publication.
     // A second tab joining it must not advance the request id.
-    if (!_previewLoading) setState(() => _previewLoading = true);
+    if (!_previewLoading) {
+      setState(() {
+        _previewLoading = true;
+        _previewReadFailed = false;
+      });
+    }
     try {
       await _previewWork.read(
         scanPath,
@@ -1528,8 +1630,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     }
     setState(() {
       _previewLoading = true;
+      _previewReadFailed = false;
       if (clearPreviewItems) {
         _previewItems = const <DetectionItem>[];
+        _readOnlyPreviewDetail = null;
         _previewMetadataCache.clear();
         _previewMetadataLoading.clear();
         _previewLoadedPath = inputPath;
@@ -1602,6 +1706,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       setState(() {
         // Fast directory snapshots omit full metadata; invalidate the previous
         // generation so selected files can load their metadata again.
+        _readOnlyPreviewDetail = null;
         _previewMetadataCache.clear();
         _previewItems = _withSavedEdits(sortedItems, edits);
         _previewLoadedPath = inputPath;
@@ -1613,6 +1718,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           edits,
         );
         _scopedPreviewVersion++;
+        _previewAuthorityVersion++;
         _previewLoading = false;
         _previewReadFailed = false;
         _previewContentVersion++;
@@ -1717,12 +1823,15 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
                   .path;
         setState(() {
           _previewItems = _withSavedEdits(sorted, edits);
+          _scopedPreviewSnapshots.clear();
+          _previewAuthorityVersion++;
           _previewLoadedPath = root;
           _previewLoadedScopePath = root;
           if (_directoryScope.selected == null) {
             _previewLoading = false;
             _previewReadFailed = false;
           }
+          _readOnlyPreviewDetail = null;
           _previewMetadataCache.clear();
           if (_directoryScope.selected == null) _previewContentVersion++;
           _directoryScope.update(_previewItems, root);
@@ -1763,6 +1872,9 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   }
 
   void _startPreviewMemory(PreviewOperation operation) {
+    if (!operation.cancelled) {
+      _reviewQuality.schedule(_directoryScope.inputPath, _directoryScope.items);
+    }
     _deferredMemory = operation.deferred;
     if (!_deferredMemory || operation.cancelled) return;
     _previewWork.startMemory(operation.path, _directoryScope.items);
@@ -1778,6 +1890,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     final indexes = <String, int>{};
     for (var index = 0; index < _previewItems.length; index++) {
       final current = _previewItems[index];
+      if (current.isCachedPreview) continue;
       final key = previewPathKey(current.path);
       final marker = byPath[key];
       if (marker == null && !detectionItemHasFalsePositiveMark(current)) {
@@ -1798,7 +1911,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       );
       for (final item in updates) {
         if (_previewMetadataCache.containsKey(item.path)) {
-          _previewMetadataCache[item.path] = item;
+          _putPreviewMetadataCache(item.path, item);
         }
       }
       _updateScopedPreviewSnapshots(updates);
@@ -1815,6 +1928,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     bool rootScan = false,
   }) async {
     final version = _previewContentVersion;
+    final authorityVersion = _previewAuthorityVersion;
     final editVersion = _previewEditVersion;
     bool current() =>
         mounted &&
@@ -1822,6 +1936,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         _inputController.text.trim() == root &&
         startupGeneration == _backendStartupGeneration &&
         version == _previewContentVersion &&
+        authorityVersion == _previewAuthorityVersion &&
         editVersion == _previewEditVersion &&
         (rootScan
             ? requestId == _rootPreviewRequestId
@@ -1846,6 +1961,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         _directoryScope.cacheDirectories(cached.directories, root);
       }
       _directoryScope.update(_previewItems, root);
+      _readOnlyPreviewDetail = null;
       _previewMetadataCache.clear();
       _selectedPreviewIndex = 0;
       _previewContentVersion++;
@@ -1855,14 +1971,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         _directoryScope.directories.contains(_pendingBrowseDirectory)) {
       _restoreBrowseDirectory(root);
     }
-    if (_directoryScope.items.isNotEmpty) {
-      unawaited(_loadPreviewMetadata(_directoryScope.items.first));
-    }
   }
 
   Future<void> _loadPreviewMetadata(DetectionItem item) async {
     if (_closeFlowBlocksBackendStartup) return;
-    if (item.path.isEmpty ||
+    if (identical(item, _readOnlyPreviewDetail?.source) ||
+        item.path.isEmpty ||
         _previewMetadataCache.containsKey(item.path) ||
         _previewMetadataLoading[item.path]?.version ==
             _previewRefreshRequestId) {
@@ -1888,6 +2002,21 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       );
       if (index < 0) return;
       final previous = _previewItems[index];
+      if (item.isCachedPreview) {
+        // A click on a provisional row may show current detail, but must
+        // never promote that row into the editable or persisted snapshot.
+        final visible = _directoryScope.items;
+        if (identical(previous, item) &&
+            visible.isNotEmpty &&
+            identical(visible[_safePreviewIndex(visible)], item) &&
+            previewPathKey(fullItem.path) == previewPathKey(item.path)) {
+          setState(() {
+            _readOnlyPreviewDetail = (source: item, detail: fullItem);
+          });
+        }
+        return;
+      }
+      if (previous.isCachedPreview) return;
       // A click loads details, not a new recognition snapshot. Keep the
       // sequence key and the latest annotations even if this request began
       // before a validation edit completed.
@@ -1895,7 +2024,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       final updated = List<DetectionItem>.from(_previewItems);
       updated[index] = hydrated;
       setState(() {
-        _previewMetadataCache[item.path] = hydrated;
+        _putPreviewMetadataCache(item.path, hydrated);
         _previewItems = updated;
         _directoryScope.update(_previewItems, _inputController.text.trim());
       });
@@ -1930,7 +2059,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     Map<String, DetectionItem> edits,
   ) => edits.isEmpty
       ? snapshot
-      : [for (final item in snapshot) edits[item.path] ?? item];
+      : [for (final item in snapshot) edits[previewPathKey(item.path)] ?? item];
 
   List<DetectionItem> _replacePreviewItems(
     List<DetectionItem> currentItems,
@@ -1938,7 +2067,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
   ) {
     for (final edits in _editsDuringScans) {
       for (final item in updates) {
-        edits[item.path] = item;
+        edits[previewPathKey(item.path)] = item;
       }
     }
     return replaceSortedMediaItems(currentItems, updates);
@@ -1964,7 +2093,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     if (nextItems == null) return currentItems;
     for (final edits in _editsDuringScans) {
       for (final item in updates) {
-        edits[item.path] = item;
+        edits[previewPathKey(item.path)] = item;
       }
     }
     return nextItems;
@@ -1972,11 +2101,17 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
   Future<void> _refreshValidationChangedPaths(Iterable<String> paths) {
     final changed = uniquePreviewChangedPaths(paths);
+    final changedKeys = {for (final path in changed) previewPathKey(path)};
     final root = _inputController.text.trim();
     if (changed.isEmpty ||
         root.isEmpty ||
         !_backendReady ||
-        _closeFlowBlocksBackendStartup) {
+        _closeFlowBlocksBackendStartup ||
+        _previewItems.any(
+          (item) =>
+              item.isCachedPreview &&
+              changedKeys.contains(previewPathKey(item.path)),
+        )) {
       return Future<void>.value();
     }
     _pendingPreviewChangesByRoot.removeWhere((key, _) => key != root);
@@ -2100,6 +2235,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         continue;
       }
       final current = _previewItems[index];
+      if (current.isCachedPreview || raw.isCachedPreview) continue;
       final merged = mergePreviewChangeItem(current, raw);
       if (!sameDetectionItemContent(current, merged)) {
         replacements[key] = merged;
@@ -2118,7 +2254,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     );
     setState(() {
       for (final item in updates) {
-        _previewMetadataCache[item.path] = item;
+        _putPreviewMetadataCache(item.path, item);
       }
       _previewItems = nextItems;
       _updateScopedPreviewSnapshots(updates);
@@ -2155,15 +2291,21 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
     List<DetectionItem> updates, {
     bool memoryOnly = false,
   }) {
-    if (updates.isEmpty) return;
-    if (!memoryOnly) _previewWork.edited(updates.map((item) => item.path));
+    final authoritative = [
+      for (final item in updates)
+        if (!item.isCachedPreview) item,
+    ];
+    if (authoritative.isEmpty) return;
+    if (!memoryOnly) {
+      _previewWork.edited(authoritative.map((item) => item.path));
+    }
     // Cancel stale disk reads without invalidating every validation group.
     _previewEditVersion++;
     final root = _inputController.text.trim();
     if (root.isEmpty || _previewCache.maxBytes == 0) return;
     final rootKey = previewPathKey(root);
     final scopes = <String, List<DetectionItem>>{};
-    for (final item in updates) {
+    for (final item in authoritative) {
       var dir = File(item.path).absolute.parent;
       while (true) {
         final key = previewPathKey(dir.path);
@@ -2316,11 +2458,15 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       if (becameReady) {
         _backendStartupGeneration += 1;
       }
+      final hasInputPath = _inputController.text.trim().isNotEmpty;
       final previousById = {for (final job in _jobs) job.id: job};
+      bool isJobLiveOrTransitioning(ProcessingJob job) =>
+          job.isWorkerActive || previousById[job.id]?.isWorkerActive == true;
       final changedJobs = summaries.where((job) {
         final complete = _completeJobsById[job.id];
         final expanded =
             _selectedIndex == 0 && _expandedJobIds.contains(job.id);
+        final liveOrTransitioning = isJobLiveOrTransitioning(job);
         final missingFailureDetails =
             expanded &&
             job.state == 'completed' &&
@@ -2332,7 +2478,10 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
                   summary: job,
                   previous: previousById[job.id],
                   complete: complete,
-                  resultsRequested: mayFetchCompleteJobResults || expanded,
+                  resultsRequested:
+                      expanded ||
+                      (mayFetchCompleteJobResults &&
+                          (!hasInputPath || liveOrTransitioning)),
                 ));
       }).toList();
       final fetchedJobs = <ProcessingJob>[];
@@ -2370,18 +2519,36 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
       final settingsChanged = shouldFetchSettings;
 
-      bool jobsChanged = fetchedJobs.isNotEmpty || _jobs.length != jobs.length;
+      final currentIds = jobs.map((job) => job.id).toSet();
+      final retainIds = <String>{
+        for (final job in jobs)
+          if (!hasInputPath ||
+              isJobLiveOrTransitioning(job) ||
+              (_selectedIndex == 0 && _expandedJobIds.contains(job.id)))
+            job.id,
+      };
+      final retainedJobs = hasInputPath
+          ? [
+              for (final job in jobs)
+                retainIds.contains(job.id) || job.results.isEmpty
+                    ? job
+                    : _withoutJobResults(job),
+            ]
+          : jobs;
+
+      bool jobsChanged =
+          fetchedJobs.isNotEmpty || _jobs.length != retainedJobs.length;
       if (!jobsChanged) {
-        for (int i = 0; i < jobs.length; i++) {
-          if (_jobs[i].id != jobs[i].id ||
-              _jobs[i].state != jobs[i].state ||
-              _jobs[i].processed != jobs[i].processed ||
-              _jobs[i].failedCount != jobs[i].failedCount ||
-              _jobs[i].active != jobs[i].active ||
-              _jobs[i].results.length != jobs[i].results.length ||
-              _jobs[i].message != jobs[i].message ||
-              _jobs[i].error != jobs[i].error ||
-              _jobs[i].updatedAt != jobs[i].updatedAt) {
+        for (int i = 0; i < retainedJobs.length; i++) {
+          if (_jobs[i].id != retainedJobs[i].id ||
+              _jobs[i].state != retainedJobs[i].state ||
+              _jobs[i].processed != retainedJobs[i].processed ||
+              _jobs[i].failedCount != retainedJobs[i].failedCount ||
+              _jobs[i].active != retainedJobs[i].active ||
+              _jobs[i].results.length != retainedJobs[i].results.length ||
+              _jobs[i].message != retainedJobs[i].message ||
+              _jobs[i].error != retainedJobs[i].error ||
+              _jobs[i].updatedAt != retainedJobs[i].updatedAt) {
             jobsChanged = true;
             break;
           }
@@ -2390,8 +2557,18 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
 
       final previewPath = _inputController.text.trim();
       final previewVersion = _previewRefreshRequestId;
-      var previewJobUpdates = fetchedJobs.isNotEmpty
-          ? _jobResultsForInputPath(fetchedJobs, previewPath)
+      // Old tasks are historical snapshots, not a new recognition pass.
+      // Publish running jobs and their final transition, never replay history
+      // over the camera database when a results tab is opened.
+      final liveJobs = fetchedJobs
+          .where(
+            (job) =>
+                job.isWorkerActive ||
+                previousById[job.id]?.isWorkerActive == true,
+          )
+          .toList();
+      var previewJobUpdates = liveJobs.isNotEmpty
+          ? _jobResultsForInputPath(liveJobs, previewPath)
           : const <DetectionItem>[];
       if (previewJobUpdates.isNotEmpty) {
         previewJobUpdates = await existingLocalDetectionItems(
@@ -2404,9 +2581,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         }
       }
 
-      final currentIds = jobs.map((job) => job.id).toSet();
-      _completeJobsById.removeWhere((id, _) => !currentIds.contains(id));
-      _completeJobsById.addAll(fetchedById);
+      _completeJobsById.removeWhere((id, _) => !retainIds.contains(id));
+      for (final entry in fetchedById.entries) {
+        if (retainIds.contains(entry.key)) {
+          _completeJobsById[entry.key] = entry.value;
+        }
+      }
       _expandedJobIds.removeWhere((id) => !currentIds.contains(id));
       _failedJobDetailIds.removeAll(fetchedById.keys);
 
@@ -2456,6 +2636,11 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
             );
           }
           if (firstLoad) {
+            final (groupView, boxFilters) = decodeValidationFilters(
+              settings.settings[validationFiltersKey],
+            );
+            _validationGroupView = groupView;
+            _validationBoxFilters = boxFilters;
             _confidence = _doubleSetting(settings, 'confidence', _confidence);
             _iou = _doubleSetting(settings, 'iou', _iou);
             _imageSize = _intSetting(
@@ -2473,21 +2658,19 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
               _vidStride,
             ).clamp(1, 120).toInt();
           }
-          _jobs = jobs;
+          _jobs = retainedJobs;
           if (previewJobUpdates.isNotEmpty) {
             // Filter at publication time: a save may have finished while
             // the historical task and media existence checks were in flight.
-            final protected = {
+            final currentByPath = {
               for (final current in _previewItems)
-                if (hasPreviewReview(current)) previewPathKey(current.path),
+                previewPathKey(current.path): current,
             };
-            previewJobUpdates = previewJobUpdates
-                .where(
-                  (item) =>
-                      !protected.contains(previewPathKey(item.path)) &&
-                      !_previewChangeVersions.wasEdited(item.path),
-                )
-                .toList();
+            previewJobUpdates = previewJobUpdates.where((item) {
+              if (_previewChangeVersions.wasEdited(item.path)) return false;
+              final current = currentByPath[previewPathKey(item.path)];
+              return current == null || canApplyPreviewJobResult(current, item);
+            }).toList();
           }
           if (previewJobUpdates.isNotEmpty) {
             final selectedPath = _directoryScope.items.isEmpty
@@ -2500,7 +2683,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
               previewJobUpdates,
             );
             for (final item in previewJobUpdates) {
-              _previewMetadataCache[item.path] = item;
+              _putPreviewMetadataCache(item.path, item);
             }
             _directoryScope.update(_previewItems, _inputController.text.trim());
             final selected = _directoryScope.items.indexWhere(
@@ -2510,6 +2693,12 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
           }
           if (clearLoading) _loading = false;
         });
+        if (previewJobUpdates.isNotEmpty) {
+          _reviewQuality.schedule(
+            _directoryScope.inputPath,
+            _directoryScope.items,
+          );
+        }
       }
       if (settingsChanged || jobsChanged || becameReady) {
         unawaited(_updateWindowsShellStatus());
@@ -2605,6 +2794,7 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
       }
       final savedQuickMarkRevision = _savedQuickMarkRevision;
       final patch = Map<String, dynamic>.from(settings)
+        ..remove(validationFiltersKey)
         ..remove(_quickMarkUsageCountsKey)
         ..remove(_quickMarkRecentHistoryKey);
       final response = await _enqueueSettingsWrite(

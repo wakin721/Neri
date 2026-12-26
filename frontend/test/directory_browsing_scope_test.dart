@@ -931,6 +931,13 @@ void main() {
       final input = Directory('startup-test-input').absolute.path;
       final camera = Directory('$input/camera-a').path;
       final otherCamera = Directory('$input/camera-b').path;
+      backend.savedSettings['validation_filters'] = {
+        'status': 'pending',
+        'order': 'mostFiles',
+        'species': ['豹猫', '中亚兔'],
+        'selected': '豹猫',
+        'thresholds': {'global': 0.3, '豹猫': 0.5},
+      };
       backend.directories = [camera, otherCamera];
       final data = [
         for (final entry in ['中亚兔', '中亚兔', '赤狐', '豹猫', '豹猫', '豹猫'].indexed)
@@ -980,6 +987,14 @@ void main() {
           tester.getTopLeft(filter).dx,
           greaterThan(tester.getTopRight(directory).dx),
         );
+        expect(labels(), ['豹猫', '中亚兔']);
+        final restored = tester.widget<SpeciesValidationScreen>(
+          find.byType(SpeciesValidationScreen),
+        );
+        expect(restored.boxFilters.selected, '豹猫');
+        expect(restored.boxFilters.thresholds, {'global': 0.3, '豹猫': 0.5});
+        await tap(filter);
+        await choose('恢复默认');
         final original = labels();
         expect(original, hasLength(3));
         await tap(filter);
@@ -995,6 +1010,11 @@ void main() {
         expect(labels(), ['中亚兔', '豹猫']);
         await choose('已校验');
         expect(labels(), ['赤狐']);
+        final saved = backend.savedSettings['validation_filters'] as Map;
+        expect(saved['status'], 'complete');
+        expect(saved['order'], 'fewestFiles');
+        expect(saved['species'], isEmpty);
+        expect(saved['thresholds'], {'global': 0.3, '豹猫': 0.5});
         final screen = tester.widget<SpeciesValidationScreen>(
           find.byType(SpeciesValidationScreen),
         );
@@ -1135,7 +1155,18 @@ void main() {
         await tap(find.text('校验').first);
         await startup.settleStartup(tester);
         final original = titles();
-        expect(original, hasLength(5));
+        expect(
+          original,
+          unorderedEquals(['中亚兔（需人工校验）', '赤狐（需人工校验）', '拒识（簇1）', '拒识（簇2）']),
+        );
+        await tap(filter);
+        await tap(find.widgetWithText(MenuItemButton, '需人工校验'));
+        expect(titles(), unorderedEquals(['中亚兔（需人工校验）', '赤狐（需人工校验）']));
+        expect(
+          backend.savedSettings['validation_filters']['status'],
+          'manualReview',
+        );
+        await tap(filter);
         await pick();
         expect(checkbox('簇10'), findsOneWidget);
         await tester.enterText(
@@ -1164,6 +1195,10 @@ void main() {
         await tap(checkbox('簇10'));
         await tap(find.text('应用'));
         expect(titles(), unorderedEquals(['拒识（簇1）', '拒识（簇10）']));
+        final saved = backend.savedSettings['validation_filters'] as Map;
+        expect(saved['status'], 'manualReview');
+        expect(saved['species'], ['赤狐']);
+        expect(saved['clusters'], [1, 10]);
         await tap(filter);
         await tap(find.widgetWithText(MenuItemButton, '已校验'));
         expect(find.text('没有符合当前筛选条件的物种分组'), findsOneWidget);
@@ -1178,7 +1213,7 @@ void main() {
         await tap(checkbox('赤狐'));
         await tap(checkbox('中亚兔'));
         await tap(find.text('应用'));
-        expect(titles(), unorderedEquals(['拒识（簇1）', '拒识（簇2）']));
+        expect(titles(), unorderedEquals(['拒识（簇1）', '拒识（簇1）、拒识（簇2）']));
       } finally {
         await startup.cleanup(tester, backend);
       }

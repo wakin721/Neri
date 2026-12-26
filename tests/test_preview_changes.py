@@ -69,6 +69,11 @@ def test_preview_publishes_saved_detections_before_camera_matching(camera, monke
             "input_path": str(folder), "paths": [str(rows[0][0])], "defer_false_positives": True,
         })
         assert edited.status_code == 200 and len(edited.json()["items"]) == 1
+        updated = edited.json()["items"][0]
+        baseline = next(item for item in base.json() if item["path"] == updated["path"])
+        assert "检测框" not in updated["detection_data"]
+        assert updated["detection_boxes"] == baseline["detection_boxes"]
+        assert updated["review_status"] == baseline["review_status"]
         assert calls == []
         memory = client.post("/api/preview/memory", json={
             "input_path": str(folder), "scan_id": "memory-check",
@@ -123,9 +128,9 @@ def test_delta_is_camera_local_and_clears_previous_matches(camera, preview_clien
     visited = []
     original = delta.storage.media_stamps
 
-    def track(directory, check):
+    def track(directory, check, **kwargs):
         visited.append(directory)
-        return original(directory, check)
+        return original(directory, check, **kwargs)
 
     monkeypatch.setattr(delta.storage, "media_stamps", track)
     for i in range(3):
@@ -136,18 +141,19 @@ def test_delta_is_camera_local_and_clears_previous_matches(camera, preview_clien
     assert snapshot(db) == saved
     assert set(diff) == {edited, *(p for p, _ in rows[3:])}
     assert diff[rows[3][0]]["detection_boxes"][0]["false_positive"]["exclude"]
+    assert all("检测框" not in row["detection_data"] for row in diff.values())
     post(client, BASE + "box", dict(seed(camera, 2), action="restore",
          previous_bbox=seed(camera, 2)["bbox"], species_name="赤狐", feedback_operation_id="restore"))
     cleared = changes(preview_client, folder, [edited], diff)
     assert set(cleared) == set(diff)
     assert all("false_positive" not in box for row in cleared.values() for box in row["detection_boxes"])
-    complete = make_preview_media_items(preview_service)(str(folder))
+    complete = make_preview_media_items(preview_service)(str(folder), compact_detection_data=True)
     assert {Path(x.path): x.model_dump(mode="json") for x in complete if Path(x.path) in diff} == cleared
     post(client, BASE + "revert", dict(classification_model_path=model, feedback_operation_id="restore"))
     # Recreated rules may be assigned a new display number on undo.
     reinstated = changes(preview_client, folder, [edited])
     assert reinstated.keys() == diff.keys()
-    complete = make_preview_media_items(preview_service)(str(folder))
+    complete = make_preview_media_items(preview_service)(str(folder), compact_detection_data=True)
     assert {Path(x.path): x.model_dump(mode="json") for x in complete if Path(x.path) in diff} == reinstated
 
 

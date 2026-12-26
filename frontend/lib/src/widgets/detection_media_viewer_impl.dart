@@ -166,7 +166,7 @@ class DetectionMediaViewer extends StatelessWidget {
   }
 }
 
-class _MediaContent extends StatelessWidget {
+class _MediaContent extends StatefulWidget {
   const _MediaContent({
     required this.item,
     required this.visibleBoxes,
@@ -193,38 +193,129 @@ class _MediaContent extends StatelessWidget {
   final ValidationVideoBackendFactory? videoBackendFactory;
   final ValidationVideoLogger? videoLogger;
 
-  bool get isVideo {
-    return _viewerVideoTypes.contains(item.fileType.toLowerCase());
+  @override
+  State<_MediaContent> createState() => _MediaContentState();
+}
+
+class _MediaContentState extends State<_MediaContent>
+    with WidgetsBindingObserver {
+  static const Duration _idleVideoReleaseDelay = Duration(seconds: 60);
+
+  Timer? _videoIdleTimer;
+  String? _lastVideoPath;
+  bool _outerTickerEnabled = true;
+
+  bool get isVideo =>
+      _viewerVideoTypes.contains(widget.item.fileType.toLowerCase());
+
+  bool get _isActiveVideo => isVideo && _outerTickerEnabled;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didUpdateWidget(_MediaContent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncVideoRetention();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _outerTickerEnabled = TickerMode.valuesOf(context).enabled;
+    _syncVideoRetention();
+  }
+
+  @override
+  void didHaveMemoryPressure() => _releaseIdleVideo();
+
+  void _syncVideoRetention() {
+    if (_isActiveVideo) {
+      _cancelIdleRelease();
+      _lastVideoPath = widget.item.path;
+      return;
+    }
+    final retained = _lastVideoPath;
+    if (retained == null) return;
+    // Switching cameras can land directly on a still image.
+    if (File(retained).parent.path != File(widget.item.path).parent.path) {
+      _cancelIdleRelease();
+      _lastVideoPath = null;
+      return;
+    }
+    _videoIdleTimer ??= Timer(_idleVideoReleaseDelay, _releaseIdleVideo);
+  }
+
+  void _releaseIdleVideo() {
+    _cancelIdleRelease();
+    if (!mounted || _isActiveVideo || _lastVideoPath == null) return;
+    setState(() => _lastVideoPath = null);
+  }
+
+  void _cancelIdleRelease() {
+    _videoIdleTimer?.cancel();
+    _videoIdleTimer = null;
+  }
+
+  @override
+  void dispose() {
+    _cancelIdleRelease();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    if (isVideo) {
-      return ValidationVideoPlayer(
-        path: item.path,
-        visibleBoxes: visibleBoxes,
-        showDetections: showDetections,
-        detectionData: item.detectionData,
-        onOpenExternal: onOpenExternal,
-        scoreFocus: scoreFocus,
-        selectedObservationId: selectedObservationId,
-        boxEditing: boxEditing,
-        pauseVideo: pauseVideo,
-        onDetectionBoxSelected: onDetectionBoxSelected,
-        backendFactory: videoBackendFactory,
-        logger: videoLogger,
-      );
-    } else {
-      return _ImageMediaViewer(
-        path: item.path,
-        visibleBoxes: visibleBoxes,
-        showDetections: showDetections,
-        scoreFocus: scoreFocus,
-        selectedObservationId: selectedObservationId,
-        boxEditing: boxEditing,
-        onDetectionBoxSelected: onDetectionBoxSelected,
-      );
-    }
+    final activeVideo = isVideo;
+    final videoPath = _lastVideoPath;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (videoPath != null)
+          Offstage(
+            offstage: !activeVideo,
+            child: TickerMode(
+              enabled: _isActiveVideo,
+              child: ValidationVideoPlayer(
+                key: ValueKey(File(videoPath).parent.path),
+                path: videoPath,
+                visibleBoxes: activeVideo
+                    ? widget.visibleBoxes
+                    : const <DetectionBox>[],
+                showDetections: activeVideo && widget.showDetections,
+                detectionData: activeVideo
+                    ? widget.item.detectionData
+                    : const <String, dynamic>{},
+                onOpenExternal: widget.onOpenExternal,
+                scoreFocus: activeVideo ? widget.scoreFocus : null,
+                selectedObservationId: activeVideo
+                    ? widget.selectedObservationId
+                    : null,
+                boxEditing: activeVideo ? widget.boxEditing : null,
+                pauseVideo: widget.pauseVideo || !activeVideo,
+                onDetectionBoxSelected: activeVideo
+                    ? widget.onDetectionBoxSelected
+                    : null,
+                backendFactory: widget.videoBackendFactory,
+                logger: widget.videoLogger,
+              ),
+            ),
+          ),
+        if (!activeVideo)
+          _ImageMediaViewer(
+            path: widget.item.path,
+            visibleBoxes: widget.visibleBoxes,
+            showDetections: widget.showDetections,
+            scoreFocus: widget.scoreFocus,
+            selectedObservationId: widget.selectedObservationId,
+            boxEditing: widget.boxEditing,
+            onDetectionBoxSelected: widget.onDetectionBoxSelected,
+          ),
+      ],
+    );
   }
 }
 

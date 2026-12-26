@@ -69,6 +69,7 @@ def _project_camera(directory: Path, cancelled, report) -> list[DetectionItem]:
     stamps = storage.media_stamps(directory, check)
     records, flags = load_media_indexes(
         stamps, lambda *args, **kwargs: dbs,
+        reuse_detections=True,
         cancelled=cancelled, progress=lambda done, total: report("indexing", done, total),
     )
     check_current()

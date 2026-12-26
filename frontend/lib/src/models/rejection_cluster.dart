@@ -82,6 +82,15 @@ double? _finiteDouble(Object? value) {
   return parsed != null && parsed.isFinite ? parsed : null;
 }
 
+int? _positiveInt(Object? value) {
+  if (value is num) {
+    if (!value.isFinite || value <= 0 || value != value.truncate()) return null;
+    return value.toInt();
+  }
+  final parsed = int.tryParse(value?.toString().trim() ?? '');
+  return parsed != null && parsed > 0 ? parsed : null;
+}
+
 class ClusterLearningResult {
   ClusterLearningResult.fromJson(Map<String, dynamic> json)
     : operationId = json['operation_id'] as String,
@@ -172,6 +181,21 @@ class SimilarRejectionHit {
   }
 }
 
+class SimilarSearchProgress {
+  SimilarSearchProgress.fromJson(Map<String, dynamic> json)
+    : phase = json['phase']?.toString().trim() ?? '',
+      unit = json['unit']?.toString().trim() ?? '',
+      completed = _positiveInt(json['completed']) ?? 0,
+      total = _positiveInt(json['total']) ?? 0,
+      progress = _finiteDouble(json['progress'])?.clamp(0.0, 1.0).toDouble();
+
+  final String phase;
+  final String unit;
+  final int completed;
+  final int total;
+  final double? progress;
+}
+
 class SimilarRejectionSearchResult {
   const SimilarRejectionSearchResult({
     required this.items,
@@ -182,6 +206,7 @@ class SimilarRejectionSearchResult {
     required this.queryMs,
     this.buildMs = 0.0,
     this.featureSpace,
+    this.featureDimension,
     this.featureSpaceVersion = 0,
     this.incompatibleFeatureCount = 0,
     this.skippedDatabaseCount = 0,
@@ -190,6 +215,7 @@ class SimilarRejectionSearchResult {
 
   factory SimilarRejectionSearchResult.fromJson(Map<String, dynamic> json) {
     final rawItems = json['items'] as List<dynamic>? ?? const <dynamic>[];
+    final space = json['feature_space']?.toString().trim();
     return SimilarRejectionSearchResult(
       items: rawItems
           .whereType<Map>()
@@ -205,7 +231,8 @@ class SimilarRejectionSearchResult {
       negativeCount: (json['negative_count'] as num?)?.toInt() ?? 0,
       queryMs: _finiteDouble(json['query_ms']) ?? 0.0,
       buildMs: _finiteDouble(json['build_ms']) ?? 0.0,
-      featureSpace: json['feature_space']?.toString(),
+      featureSpace: space == null || space.isEmpty ? null : space,
+      featureDimension: _positiveInt(json['feature_dimension']),
       featureSpaceVersion:
           (json['feature_space_version'] as num?)?.toInt() ?? 0,
       incompatibleFeatureCount:
@@ -225,6 +252,7 @@ class SimilarRejectionSearchResult {
   final double queryMs;
   final double buildMs;
   final String? featureSpace;
+  final int? featureDimension;
   final int featureSpaceVersion;
   final int incompatibleFeatureCount;
   final int skippedDatabaseCount;

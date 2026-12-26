@@ -3,6 +3,7 @@ from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import random
 import sqlite3
 from threading import Barrier, Event
 
@@ -129,6 +130,30 @@ def test_camera_refresh_after_annotation_geometry_and_file_changes(camera, monke
     assert {Path(row["path"]).name for row in collect(camera)} == {"img0.jpg", "img5.jpg"}
 
 
+def test_camera_inventory_and_progress_on_cold_warm_and_direct_search(camera, monkeypatch):
+    _, directory, _, _, db = camera
+    (directory / "unindexed.JPG").touch()
+    (directory / "video.MOV").touch()
+    (directory / "notes.txt").touch()
+    (directory / "nested").mkdir()
+    (directory / "nested" / "not-this-camera.jpg").touch()
+    monkeypatch.setattr(storage, "_BATCH", 2)
+    for mode in ("cold", "warm", "direct"):
+        if mode == "direct":
+            monkeypatch.setattr(storage, "default_state_root", lambda: db)
+        events, counts = [], []
+        assert len(collect(camera, progress=lambda *args: events.append(args),
+                           inventory=lambda photos, videos: counts.append((photos, videos)))) == 6
+        assert counts == [(7, 1)]
+        assert [e[3] for e in events] == sorted(e[3] for e in events)
+        files = [(e[1], e[2]) for e in events if e[0] == "检查机位文件"]
+        assert files[0] == (0, 8) and files[-1] == (8, 8)
+        assert (4, 8) in files
+        phase = "读取候选文件" if mode == "warm" else "读取机位标注"
+        rows = [(e[1], e[2]) for e in events if e[0] == phase]
+        assert rows[0] == (0, 6) and (2, 6) in rows and rows[-1] == (6, 6)
+
+
 def test_index_cancellation_does_not_publish_partial_geometry(camera):
     _, _, _, _, db = camera
     before = snapshot(db)
@@ -140,6 +165,73 @@ def test_index_cancellation_does_not_publish_partial_geometry(camera):
         collect(camera, progress=progress, cancelled=stop.is_set)
     assert snapshot(db) == before
     assert len(collect(camera)) == 6
+
+
+def test_camera_prefilter_is_a_superset_at_float32_and_match_boundaries(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "default_state_root", lambda: tmp_path)
+    rng = random.Random(717)
+    boxes = [
+        match._Geometry(0, 0, .5, .5),
+        match._Geometry(.3, 0, .8, .5),  # IoU exactly .25 before RTree rounding
+        match._Geometry(0, 0, 1 / 6, .5),  # area ratio 1/3
+        match._Geometry(.49, .49, .5, .5),
+        match._Geometry(.90000001, .90000001, .90000301, .90000301),
+    ]
+    for _ in range(800):
+        x, y = rng.random(), rng.random()
+        boxes.append(match._Geometry(x, y, x + (1-x)*rng.random(), y + (1-y)*rng.random()))
+    with storage.camera_index(tmp_path) as index:
+        index.conn.executemany("INSERT INTO bounds VALUES(NULL,?,?,?,?,?,?)", [
+            (g.x1, g.x2, g.y1, g.y2, "frame.jpg", i) for i, g in enumerate(boxes)
+        ])
+        assert index.camera_candidates(None, lambda: None) == {}
+        for seed_geom in boxes[:25]:
+            hits = index.camera_candidates(seed_geom, lambda: None)[tmp_path.resolve() / "frame.jpg"]
+            exact = {i for i, g in enumerate(boxes)
+                     if match._cross_position_ok(match._position_metrics(seed_geom, g))}
+            assert exact <= hits
+        first = index.camera_candidates(boxes[0], lambda: None)[tmp_path.resolve() / "frame.jpg"]
+        assert {0, 1, 2} <= first
+        assert 3 not in first
+        assert 3 in index.overlapping(boxes[0])[tmp_path.resolve() / "frame.jpg"]
+
+
+def test_camera_prefilter_skips_impossible_files_but_expands_linked_members(camera, monkeypatch):
+    _, _, _, rows, db = camera
+    seed_box = rows[0][1]["检测框"][0]
+    # The tiny nested box cannot match visually but still belongs to the
+    # seed's track. Its primary candidate carries the track id.
+    def edit(data):
+        box = data["检测框"][0]
+        box.update(边界框=[80, 80, 82, 82], event_id=seed_box["event_id"])
+        box.pop("track_id")
+        box["候选项"][0]["track_id"] = seed_box["track_id"]
+
+    update_record(db, "img1.jpg", edit)
+    update_record(db, "img3.jpg", lambda d: d["检测框"][0].update(边界框=[129, 60, 199, 135]))
+    request = FalsePositiveReviewRequest(**seed(camera), scope="camera", track_review=True)
+    reads = []
+    original = review._read_camera
+
+    def tracked_read(directory, allowed, **kwargs):
+        reads.append((kwargs.get("phase"), {p.name for p in allowed}))
+        return original(directory, allowed, **kwargs)
+
+    def run():
+        response = review.preview_review(request)
+        proposal = review._proposals[response["review_id"]]
+        review.discard_review(response.pop("review_id"))
+        return response, proposal.linked, proposal.entries
+
+    monkeypatch.setattr(review, "_read_camera", tracked_read)
+    result = run()
+    assert result[0]["candidates"][0]["linked_count"] == 2
+    assert not {"img1.jpg", "img3.jpg"} & next(names for phase, names in reads if phase == "读取候选文件")
+    assert ("补读轨迹文件", {"img1.jpg"}) in reads
+    monkeypatch.setattr(storage.CameraIndex, "camera_candidates", lambda self, g, check: self.overlapping(g))
+    assert run() == result
+    monkeypatch.setattr(storage, "default_state_root", lambda: db)
+    assert run() == result
 
 
 def test_index_reuses_sizes_and_skips_distant_boxes(camera, monkeypatch):
@@ -225,6 +317,7 @@ def test_real_http_worker_progress_and_cancellation(camera, make_manager, monkey
     body = dict(seed(camera),scope="camera")
     done = wait_terminal(client, post(client,url,body)["job_id"])
     assert done["state"] == "done" and len(done["result"]["candidates"]) == 6
+    assert (done["camera_photo_total"], done["camera_video_total"]) == (6, 0)
     client.delete(url+"/"+done["job_id"])
     assert done["result"]["review_id"] not in review._proposals
     entered, proceed = Event(), Event()
@@ -239,6 +332,7 @@ def test_real_http_worker_progress_and_cancellation(camera, make_manager, monkey
         assert entered.wait(5)
         current = client.get(url+"/"+job).json()
         assert current["state"] == "running" and current["progress"] > 0
+        assert (current["camera_photo_total"], current["camera_video_total"]) == (6, 0)
         assert client.delete(url+"/"+job).json()["state"] == "cancelled"
     finally:
         proceed.set()

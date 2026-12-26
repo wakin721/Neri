@@ -64,6 +64,25 @@ class JobStateStore:
         with self._hydrated_lock:
             self._hydrated[job_id] = results, len(results)
 
+    def can_dehydrate_results(self, job_id: str, results: list) -> bool:
+        with self._hydrated_lock:
+            hydrated = self._hydrated.get(job_id)
+            if hydrated is not None and hydrated[0] is results:
+                return True
+            saved = self._saved.get(job_id)
+            return bool(
+                saved is not None
+                and saved.results is results
+                and saved.result_count == len(results)
+            )
+
+    def forget_results(self, job_id: str) -> None:
+        with self._hydrated_lock:
+            self._hydrated.pop(job_id, None)
+            saved = self._saved.get(job_id)
+            if saved is not None and saved.results is not None:
+                self._saved[job_id] = _SavedJob(saved.job, saved.request, None, 0)
+
     @staticmethod
     def capture(jobs, requests, *, unloaded_job_ids=frozenset(), append_only_result_lists=False):
         saved = {}
@@ -195,8 +214,8 @@ class JobStateStore:
                         conn.execute("DELETE FROM results WHERE job_id=? AND position>=?", (key, current.result_count))
                 conn.execute("INSERT OR REPLACE INTO metadata VALUES('initialized','1')")
             # Advance the in-memory baseline only after a successful commit.
-            self._saved = snapshot
             with self._hydrated_lock:
+                self._saved = snapshot
                 for key in hydrated:
                     if key not in snapshot or snapshot[key].results is not None:
                         self._hydrated.pop(key, None)

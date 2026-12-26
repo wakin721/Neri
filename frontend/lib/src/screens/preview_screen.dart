@@ -23,6 +23,7 @@ class PreviewScreen extends StatefulWidget {
     required this.items,
     required this.selectedIndex,
     required this.selectedItem,
+    this.readOnlyDetail,
     required this.speciesTypes,
     required this.useCombinedConfidence,
     required this.showDetections,
@@ -33,6 +34,7 @@ class PreviewScreen extends StatefulWidget {
     required this.onConfidenceThresholdChanged,
     required this.detecting,
     required this.loading,
+    this.loadFailed = false,
     required this.onDetectCurrentImage,
     required this.onSelected,
     required this.onLoadMetadata,
@@ -45,6 +47,7 @@ class PreviewScreen extends StatefulWidget {
   final List<DetectionItem> items;
   final int selectedIndex;
   final DetectionItem? selectedItem;
+  final DetectionItem? readOnlyDetail;
   final Map<String, String> speciesTypes;
   final bool useCombinedConfidence;
   final bool showDetections;
@@ -55,6 +58,7 @@ class PreviewScreen extends StatefulWidget {
   final ValueChanged<double> onConfidenceThresholdChanged;
   final bool detecting;
   final bool loading;
+  final bool loadFailed;
   final ValueChanged<DetectionItem> onDetectCurrentImage;
   final void Function(int index, DetectionItem item) onSelected;
   final Future<void> Function(DetectionItem item) onLoadMetadata;
@@ -89,6 +93,8 @@ class _PreviewScreenState extends State<PreviewScreen> {
         icon: Icons.image_search_rounded,
         message: !hasInputPath
             ? '请先在开始界面设置输入文件夹。'
+            : widget.loadFailed
+            ? '读取预览失败，请重试。'
             : widget.loading
             ? '正在读取预览图像…'
             : '暂无预览图像。',
@@ -163,6 +169,18 @@ class _PreviewScreenState extends State<PreviewScreen> {
       subtitleBuilder: _finalResultLabel,
       trailingBuilder: (item) {
         final selected = item.path == selectedPath;
+        if (item.isCachedPreview) {
+          final failed = widget.loadFailed;
+          return Tooltip(
+            message: failed ? '临时快照，刷新失败' : '临时快照，正在刷新',
+            child: Icon(
+              failed ? Icons.sync_problem_rounded : Icons.sync_rounded,
+              semanticLabel: failed ? '临时快照，刷新失败' : '临时快照，正在刷新',
+              color: colorScheme.onSurfaceVariant,
+              size: 20,
+            ),
+          );
+        }
         final review = annotationReviewFor(item);
         if (!selected && item.error == null && review == null) return null;
         return Row(
@@ -208,7 +226,9 @@ class _PreviewScreenState extends State<PreviewScreen> {
     );
   }
 
-  Widget _buildPreviewDetail(BuildContext context, DetectionItem item) {
+  Widget _buildPreviewDetail(BuildContext context, DetectionItem row) {
+    final isProvisional = row.isCachedPreview;
+    final item = isProvisional ? widget.readOnlyDetail ?? row : row;
     final dino = isDinoItem(item);
     final speciesOptions = dino
         ? const <String>[previewAllSpeciesLabel]
@@ -218,9 +238,11 @@ class _PreviewScreenState extends State<PreviewScreen> {
     final effectiveSpecies = filterApplies
         ? widget.selectedSpeciesFilter
         : previewAllSpeciesLabel;
-    final visibleBoxes = _filteredPreviewBoxes(item, effectiveSpecies, dino);
+    final visibleBoxes = item.isCachedPreview
+        ? const <DetectionBox>[]
+        : _filteredPreviewBoxes(item, effectiveSpecies, dino);
     final colorScheme = Theme.of(context).colorScheme;
-    final review = annotationReviewFor(item);
+    final review = isProvisional ? null : annotationReviewFor(item);
 
     final media = Card.filled(
       margin: EdgeInsets.zero,
@@ -232,7 +254,7 @@ class _PreviewScreenState extends State<PreviewScreen> {
         scoreFocus: _scoreFocus,
         onDismissFocus: () => setState(() => _scoreFocus = null),
         visibleBoxes: visibleBoxes,
-        showDetections: widget.showDetections,
+        showDetections: widget.showDetections && !item.isCachedPreview,
         onOpenExternal: () => widget.onOpenExternal(item.path),
       ),
     );
@@ -261,7 +283,7 @@ class _PreviewScreenState extends State<PreviewScreen> {
               onChanged: widget.onConfidenceThresholdChanged,
             ),
       action: ExpressiveActionButton(
-        onPressed: widget.detecting || !_isPreviewImage(item)
+        onPressed: widget.detecting || isProvisional || !_isPreviewImage(item)
             ? null
             : () => widget.onDetectCurrentImage(item),
         icon: widget.detecting
@@ -288,6 +310,21 @@ class _PreviewScreenState extends State<PreviewScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(child: media),
+                if (isProvisional) ...[
+                  const SizedBox(height: 10),
+                  AnnotationReviewBanner(
+                    title: widget.loadFailed ? '刷新失败 · 临时快照' : '临时快照 · 正在刷新',
+                    message: !item.isCachedPreview
+                        ? '已从源文件夹读取当前文件的详情。列表刷新完成前仅可浏览。'
+                        : widget.loadFailed
+                        ? '未能获取最新识别与审核结果。请重试刷新。'
+                        : '列表来自缓存，识别与审核状态待确认。选择文件可查看最新详情，刷新完成前仅可浏览。',
+                    actionLabel: widget.loadFailed ? '重试刷新' : null,
+                    onAction: widget.loadFailed
+                        ? () => unawaited(widget.onRefresh())
+                        : null,
+                  ),
+                ],
                 if (review != null) ...[
                   const SizedBox(height: 10),
                   AnnotationReviewBanner(review: review),
@@ -427,7 +464,7 @@ class _PreviewScreenState extends State<PreviewScreen> {
       confidence = item.confidence?.toStringAsFixed(2) ?? 'N/A';
     }
 
-    if (item.effectiveReview == ReviewState.empty) {
+    if (!item.isCachedPreview && item.effectiveReview == ReviewState.empty) {
       species = '空';
       count = '空';
     }
@@ -435,7 +472,9 @@ class _PreviewScreenState extends State<PreviewScreen> {
       species: species,
       count: count,
       type: _typeLabel(species, item),
-      confidence: item.reviewSummary(confidence),
+      confidence: item.isCachedPreview
+          ? (widget.loadFailed ? '刷新失败' : '刷新中')
+          : item.reviewSummary(confidence),
     );
   }
 
