@@ -299,9 +299,18 @@ def recommend_keep(
                 if _same_area(current_area, other_area):
                     continue
                 features = [pair_features(current_bbox, other["bbox"], dinov3_score=dinov3_score)]
-                current_probability = float(booster.predict(features)[0])
+                try:
+                    current_probability = float(booster.predict(features)[0])
+                except (IndexError, TypeError, ValueError):
+                    continue
+                if (
+                    not math.isfinite(current_probability)
+                    or not 0.0 <= current_probability <= 1.0
+                    or current_probability == 0.5
+                ):
+                    continue
                 # The model predicts the first box, not a size preference.
-                current_is_kept = current_probability >= 0.5
+                current_is_kept = current_probability > 0.5
                 if current_is_kept == (current_area > other_area):
                     larger_votes += 1
                 else:
