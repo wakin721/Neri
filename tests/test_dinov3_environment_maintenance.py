@@ -93,6 +93,7 @@ def test_install_request_acceleration_and_repair_only_contract(monkeypatch):
         )
         return {
             "operation": "install_dinov3",
+            "maintenance_id": "test-install",
             "state": "starting",
             "message": "ok",
             "progress": 0,
@@ -102,7 +103,7 @@ def test_install_request_acceleration_and_repair_only_contract(monkeypatch):
         }
 
     monkeypatch.setattr(env_api, "start_dinov3_install", fake_start)
-    monkeypatch.setattr(env_api, "schedule_backend_shutdown", lambda: None)
+    monkeypatch.setattr(env_api, "schedule_backend_shutdown", lambda *, maintenance_id: None)
     with TestClient(app) as client:
         default_response = client.post("/api/environment/install-dinov3", json={})
         litert_response = client.post(

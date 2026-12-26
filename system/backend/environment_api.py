@@ -137,7 +137,7 @@ def install_pytorch(request: InstallPytorchRequest, background_tasks: Background
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    background_tasks.add_task(schedule_backend_shutdown)
+    background_tasks.add_task(schedule_backend_shutdown, maintenance_id=status["maintenance_id"])
     return MaintenanceStartResponse(**status)
 
 
@@ -156,7 +156,7 @@ def install_yolo_dependencies(
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    background_tasks.add_task(schedule_backend_shutdown)
+    background_tasks.add_task(schedule_backend_shutdown, maintenance_id=status["maintenance_id"])
     return MaintenanceStartResponse(**status)
 
 
@@ -171,5 +171,5 @@ def reinstall_package(
         status = start_package_reinstall(request.package, request.package_source)
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    background_tasks.add_task(schedule_backend_shutdown)
+    background_tasks.add_task(schedule_backend_shutdown, maintenance_id=status["maintenance_id"])
     return MaintenanceStartResponse(**status)

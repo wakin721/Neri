@@ -318,6 +318,7 @@ def test_environment_api_runtime_choice_contract(monkeypatch):
         calls.append((env_choice, package_source, runtime_choice))
         return {
             "operation": "install_dinov3",
+            "maintenance_id": "test-install",
             "state": "starting",
             "message": "ok",
             "progress": 0,
@@ -325,7 +326,7 @@ def test_environment_api_runtime_choice_contract(monkeypatch):
         }
 
     monkeypatch.setattr(env_api, "start_dinov3_install", fake_start)
-    monkeypatch.setattr(env_api, "schedule_backend_shutdown", lambda: None)
+    monkeypatch.setattr(env_api, "schedule_backend_shutdown", lambda *, maintenance_id: None)
     monkeypatch.setattr(
         env_api,
         "dinov3_component_status",

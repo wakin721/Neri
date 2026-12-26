@@ -450,11 +450,25 @@ def start_yolo_dependencies_install(
     )
 
 
-def schedule_backend_shutdown(delay: float = 1.0) -> None:
+def schedule_backend_shutdown(delay: float = 1.0, *, maintenance_id: str | None = None) -> None:
     """Exit the current backend after the HTTP response has had time to flush."""
 
     def _exit() -> None:
-        os._exit(0)
+        if maintenance_id is None:
+            os._exit(0)
+            return
+        # Recovery may have already reused this healthy backend. Serialize the
+        # final check with recovery and never honor a superseded task's timer.
+        try:
+            with _MAINTENANCE_LOCK, guard(maintenance_status_path(), length=1, timeout=2):
+                status = _read_status_file()
+                if (status.get("maintenance_id") == maintenance_id
+                        and status.get("state") in ACTIVE_STATES
+                        and not _worker_exited(status)):
+                    os._exit(0)
+        except MaintenanceBusy:
+            # The worker will abort if the old backend cannot safely exit.
+            return
 
     timer = threading.Timer(delay, _exit)
     timer.daemon = False

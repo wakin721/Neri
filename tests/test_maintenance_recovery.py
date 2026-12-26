@@ -198,6 +198,31 @@ def test_delayed_worker_cannot_overwrite_new_task(status_path, monkeypatch):
     assert maintenance.read_maintenance_status() == newer
 
 
+@pytest.mark.parametrize("event", ["recovered", "replaced", "dead", "active", "user_shutdown"])
+def test_delayed_shutdown_rechecks_worker_and_task_ownership(status_path, monkeypatch, event):
+    callbacks = []
+    exits = []
+    monkeypatch.setattr(maintenance.threading, "Timer", lambda delay, fn: SimpleNamespace(
+        start=lambda: callbacks.append(fn),
+    ))
+    monkeypatch.setattr(os, "_exit", exits.append)
+    task = {"maintenance_id": "first", "maintenance_pid": os.getpid(), "state": "starting"}
+    maintenance._write_status(task, replace=True)
+    if event == "user_shutdown":
+        maintenance.schedule_backend_shutdown(0.2)
+    else:
+        maintenance.schedule_backend_shutdown(maintenance_id="first")
+    if event in ("recovered", "dead"):
+        monkeypatch.setattr(maintenance, "_worker_exited", lambda status: True)
+        if event == "recovered":
+            assert maintenance.read_maintenance_status()["state"] == "failed"
+    if event == "replaced":
+        maintenance._write_status({"maintenance_id": "second"})
+    assert len(callbacks) == 1
+    callbacks[0]()
+    assert exits == ([0] if event in ("active", "user_shutdown") else [])
+
+
 def test_surviving_pip_prevents_recovery_and_a_second_launcher(status_path, monkeypatch):
     # Run the real command wrapper with a stand-in pip module. The process
     # holds its own lock while the launcher PID is already gone.

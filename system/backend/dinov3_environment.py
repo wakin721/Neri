@@ -111,7 +111,7 @@ def dinov3_environment_router() -> APIRouter:
             result.setdefault("repair_only", request.repair_only)
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        background_tasks.add_task(schedule_backend_shutdown)
+        background_tasks.add_task(schedule_backend_shutdown, maintenance_id=result["maintenance_id"])
         return DinoV3MaintenanceStartResponse(**result)
 
     @router.post(
@@ -126,7 +126,7 @@ def dinov3_environment_router() -> APIRouter:
             result = start_dinov3_remove()
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        background_tasks.add_task(schedule_backend_shutdown)
+        background_tasks.add_task(schedule_backend_shutdown, maintenance_id=result["maintenance_id"])
         return DinoV3MaintenanceStartResponse(**result)
 
     return router
