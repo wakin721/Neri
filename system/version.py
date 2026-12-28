@@ -4,9 +4,9 @@ import re
 import subprocess
 from pathlib import Path
 
-BASE_VERSION = "3.1.3-alpha1"
-DEFAULT_BUILD_CODE = "3be3fe"
-DEFAULT_BUILD_NUMBER = 1552
+BASE_VERSION = "3.1.3-alpha2"
+DEFAULT_BUILD_CODE = "96967a"
+DEFAULT_BUILD_NUMBER = 1561
 
 _BUILD_CODE_PATTERN = re.compile(r"^[0-9a-fA-F]{6}$")
 _BUILD_NUMBER_PATTERN = re.compile(r"^\d{1,5}$")
