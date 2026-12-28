@@ -30,20 +30,23 @@ Future<({int exitCode, String log})> _runWindowsUpdaterFixture({
   required Directory payloadDirectory,
   required Directory updateDirectory,
   required Directory installDirectory,
+  bool usePreparedArchive = false,
 }) async {
   await updateDirectory.create(recursive: true);
   await installDirectory.create(recursive: true);
   final archive = File('${updateDirectory.path}\\Neri-test.zip');
-  final zipResult = await Process.run('powershell.exe', <String>[
-    '-NoLogo',
-    '-NoProfile',
-    '-NonInteractive',
-    '-Command',
-    r'''& { param([string]$Source, [string]$Destination) Compress-Archive -Path (Join-Path $Source '*') -DestinationPath $Destination -Force }''',
-    payloadDirectory.path,
-    archive.path,
-  ]).timeout(const Duration(seconds: 30));
-  expect(zipResult.exitCode, 0, reason: zipResult.stderr.toString());
+  if (!usePreparedArchive) {
+    final zipResult = await Process.run('powershell.exe', <String>[
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      r'''& { param([string]$Source, [string]$Destination) Compress-Archive -Path (Join-Path $Source '*') -DestinationPath $Destination -Force }''',
+      payloadDirectory.path,
+      archive.path,
+    ]).timeout(const Duration(seconds: 30));
+    expect(zipResult.exitCode, 0, reason: zipResult.stderr.toString());
+  }
 
   final updater = AppUpdater();
   Process? blocker;
@@ -108,6 +111,193 @@ Future<({int exitCode, String log})> _runWindowsUpdaterFixture({
 }
 
 void main() {
+  test('read recovery update preferences without a running API', () async {
+    final root = await Directory.systemTemp.createTemp('neri-update-settings-');
+    addTearDown(() => _deleteDirectoryWhenReleased(root));
+    final file = File.fromUri(root.uri.resolve('temp/settings.json'));
+    expect(await readRecoveryUpdateSettings(root), (
+      channel: 'Preview',
+      source: 'auto',
+    ));
+    await _writeTextFile(
+      file.path,
+      '{"update_channel":"Release","update_source":"domestic"}',
+    );
+    expect(await readRecoveryUpdateSettings(root), (
+      channel: 'Release',
+      source: 'domestic',
+    ));
+    await file.writeAsString('broken');
+    expect(await readRecoveryUpdateSettings(root), (
+      channel: 'Preview',
+      source: 'auto',
+    ));
+  });
+
+  for (final scenario in [
+    'success',
+    'probe failure',
+    'optional failure',
+    'copy failure',
+  ]) {
+    test(
+      'complete CPython swap with optional components: $scenario',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'neri-full-runtime-',
+        );
+        addTearDown(() => _deleteDirectoryWhenReleased(root));
+        final update = await Directory.fromUri(
+          root.uri.resolve('update/'),
+        ).create();
+        final install = await Directory.fromUri(
+          root.uri.resolve('原 安装/'),
+        ).create();
+        File live(String name) => File.fromUri(install.uri.resolve(name));
+        final old = {
+          'toolkit/python.exe': 'broken',
+          'toolkit/python313._pth': 'python313.zip',
+          'toolkit/python313.zip': 'old',
+          'toolkit/_asyncio.pyd': 'old',
+          'toolkit/Lib/dead.py': 'stale',
+          'toolkit/DLLs/dead.pyd': 'stale',
+          'toolkit/Lib/site-packages/scipy/stale.pyd': 'old',
+          'toolkit/Lib/site-packages/scipy-1.0.dist-info/METADATA': 'old',
+          'toolkit/Lib/site-packages/scipy.libs/dead.dll': 'old',
+          'toolkit/Lib/site-packages/uvicorn/__init__.py': 'old',
+        };
+        final keep = {
+          'toolkit/Lib/site-packages/torch/lib/c10.dll': 'torch',
+          'toolkit/Lib/site-packages/torch/__init__.py':
+              scenario == 'optional failure'
+              ? 'raise RuntimeError("incompatible_torch")'
+              : '# working',
+          'toolkit/Lib/site-packages/torch-2.0+cpu.dist-info/METADATA':
+              'metadata',
+          'toolkit/Lib/site-packages/ultralytics/__init__.py': '# yolo',
+          'toolkit/Lib/site-packages/extra.pth': '# installed hook',
+          'toolkit/Lib/site-packages/user_pkg.egg-link': 'custom',
+          'toolkit/Lib/site-packages/sitecustomize.py': '# user setting',
+          'toolkit/Lib/site-packages/functorch/__init__.py': 'extras',
+          'toolkit/Lib/site-packages/google/cloud/__init__.py': 'namespace',
+          'toolkit/share/man/man1/extra.1': 'optional doc',
+          'toolkit/Scripts/torchrun.exe': 'script',
+          'toolkit/video_trt/sample.engine': 'video',
+          'toolkit/dinov3_trt/engine-info.json': 'custom',
+          'temp/settings.json': 'original',
+          'logs/crash.log': 'old log',
+          'res/model/custom.pt': 'custom model',
+          'res/model/detect/user/my.pt': 'user detector',
+          'res/model/cls/sync/my.bin': 'synced model',
+          'res/model/DINOv3/custom.bin': 'downloaded assets',
+          'repair-backups/keep.txt': 'backup',
+          'temp/job_state.sqlite3': 'jobs',
+        };
+        for (final entry in {...old, ...keep}.entries) {
+          await _writeTextFile(live(entry.key).path, entry.value);
+        }
+        await _writeTextFile(live('marker.txt').path, 'previous');
+        if (scenario == 'copy failure') {
+          await Directory(live('zzz.txt').path).create();
+        }
+        // Use the CI interpreter and a minimal stdlib. Only third-party imports
+        // are stubbed. The installer must actually create a Windows event loop.
+        final zip = await Process.run('python', [
+          '-I',
+          '-S',
+          '-B',
+          '-c',
+          r'''
+import sys, zipfile, pathlib
+base = pathlib.Path(sys.base_prefix)
+assert sys.version_info[:2] == (3,13)
+with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
+    for name in ['python.exe','python313.dll','python3.dll','vcruntime140.dll','vcruntime140_1.dll']:
+        if (base/name).exists(): z.write(base/name,'Neri/toolkit/'+name)
+    for f in (base/'DLLs').iterdir():
+        if f.suffix.lower() in {'.dll','.pyd'}: z.write(f,'Neri/toolkit/DLLs/'+f.name)
+    for f in (base/'Lib').iterdir():
+        if f.is_file() and f.suffix=='.py' or f.name in ('asyncio','encodings','collections','importlib','re','pathlib','concurrent','logging','urllib','json','xml','unittest'):
+            for src in ([f] if f.is_file() else f.rglob('*.py')):
+                z.write(src, 'Neri/toolkit/'+src.relative_to(base).as_posix())
+    for name, data in {'uvicorn/__init__.py':'# incoming','fastapi/__init__.py':'',
+                       'scipy/__init__.py':'','scipy/sparse/__init__.py':'',
+                       'scipy/sparse/linalg.py':'','scipy-2.0.dist-info/METADATA':'new',
+                       'sklearn/__init__.py':'','sklearn/cluster.py': 'raise RuntimeError("probe")' if sys.argv[2]=='true' else 'HDBSCAN = 1'}.items():
+        z.writestr('Neri/toolkit/Lib/site-packages/'+name,data)
+    z.writestr('Neri/temp/settings.json','unwanted')
+    z.writestr('Neri/logs/crash.log','unwanted')
+    z.writestr('Neri/marker.txt','updated')
+    z.writestr('Neri/toolkit/Lib/site-packages/google/protobuf/__init__.py','incoming')
+    z.writestr('Neri/toolkit/share/man/man1/bundled.1','bundled')
+    z.writestr('Neri/res/model/detect/user/my.pt','unwanted')
+    z.writestr('Neri/res/model/cls/sync/my.bin','unwanted')
+    z.writestr('Neri/res/model/DINOv3/custom.bin','unwanted')
+    z.writestr('Neri/res/model/detect/bundled/detector.tflite','bundled')
+    z.writestr('Neri/repair-backups/keep.txt','unwanted')
+    z.writestr('Neri/zzz.txt','extra')
+''',
+          File.fromUri(update.uri.resolve('Neri-test.zip')).path,
+          (scenario == 'probe failure').toString(),
+        ]);
+        expect(zip.exitCode, 0, reason: zip.stderr.toString());
+        final result = await _runWindowsUpdaterFixture(
+          root: root,
+          payloadDirectory: root,
+          updateDirectory: update,
+          installDirectory: install,
+          usePreparedArchive: true,
+        );
+        expect(
+          result.exitCode,
+          scenario == 'success' ? 0 : 1,
+          reason: result.log,
+        );
+        expect(result.log, contains('已整体切换'), reason: result.log);
+        for (final entry in keep.entries) {
+          expect(await live(entry.key).readAsString(), entry.value);
+        }
+        final detector = live('res/model/detect/bundled/detector.tflite');
+        if (scenario != 'success') {
+          expect(result.log, contains('故障恢复完成'));
+          if (scenario == 'copy failure') {
+            expect(result.log, contains('Python 运行库验证通过'));
+          }
+          if (scenario == 'optional failure') {
+            expect(result.log, contains('incompatible_torch'));
+          }
+          for (final entry in old.entries) {
+            expect(await live(entry.key).readAsString(), entry.value);
+          }
+          expect(await live('marker.txt').readAsString(), 'previous');
+          expect(detector.existsSync(), isFalse);
+        } else {
+          expect(await detector.readAsString(), 'bundled');
+          expect(result.log, contains('Python 运行库验证通过'));
+          for (final name in old.keys.where(
+            (name) =>
+                name != 'toolkit/python.exe' &&
+                !name.endsWith('uvicorn/__init__.py'),
+          )) {
+            expect(live(name).existsSync(), isFalse, reason: name);
+          }
+          expect(
+            await live(
+              'toolkit/Lib/site-packages/uvicorn/__init__.py',
+            ).readAsString(),
+            '# incoming',
+          );
+          expect(await live('marker.txt').readAsString(), 'updated');
+        }
+        expect(
+          install.listSync().where((f) => f.path.contains('.neri-')),
+          isEmpty,
+        );
+      },
+      skip: !Platform.isWindows,
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+  }
   group('compareNeriVersions', () {
     test('orders stable and preview releases', () {
       expect(compareNeriVersions('3.0.5', '3.0.5-alpha10'), greaterThan(0));
@@ -473,7 +663,10 @@ void main() {
             '${installDirectory.path}\\toolkit\\Lib\\site-packages';
 
         try {
-          await _writeTextFile('${payloadDirectory.path}\\marker.txt', 'update');
+          await _writeTextFile(
+            '${payloadDirectory.path}\\marker.txt',
+            'update',
+          );
           await _writeTextFile(
             '$payloadPackages\\scipy\\sparse\\linalg\\_propack\\__init__.py',
             'new-propack',
@@ -583,8 +776,9 @@ void main() {
             isFalse,
           );
           expect(
-            await File('$installPackages\\sklearn\\cluster\\__init__.py')
-                .exists(),
+            await File(
+              '$installPackages\\sklearn\\cluster\\__init__.py',
+            ).exists(),
             isTrue,
           );
           expect(
@@ -592,8 +786,9 @@ void main() {
             isFalse,
           );
           expect(
-            await File('$installPackages\\sklearn\\.libs\\new_runtime.dll')
-                .exists(),
+            await File(
+              '$installPackages\\sklearn\\.libs\\new_runtime.dll',
+            ).exists(),
             isTrue,
           );
           expect(
@@ -603,7 +798,9 @@ void main() {
             isTrue,
           );
           expect(
-            await File('$installPackages\\sklearn.libs\\old_bundle.dll').exists(),
+            await File(
+              '$installPackages\\sklearn.libs\\old_bundle.dll',
+            ).exists(),
             isFalse,
           );
           expect(
@@ -651,7 +848,10 @@ void main() {
             '${installDirectory.path}\\toolkit\\Lib\\site-packages';
 
         try {
-          await _writeTextFile('${payloadDirectory.path}\\marker.txt', 'update');
+          await _writeTextFile(
+            '${payloadDirectory.path}\\marker.txt',
+            'update',
+          );
           await _writeTextFile(
             '$payloadPackages\\scipy\\patched_component.py',
             'patched',
@@ -683,7 +883,9 @@ void main() {
           expect(result.exitCode, 0, reason: result.log);
           expect(result.log, isNot(contains('正在验证')));
           expect(
-            await File('$installPackages\\scipy\\patched_component.py').exists(),
+            await File(
+              '$installPackages\\scipy\\patched_component.py',
+            ).exists(),
             isTrue,
           );
           expect(
@@ -725,7 +927,10 @@ void main() {
             '${installDirectory.path}\\toolkit\\Lib\\site-packages';
 
         try {
-          await _writeTextFile('${payloadDirectory.path}\\marker.txt', 'update');
+          await _writeTextFile(
+            '${payloadDirectory.path}\\marker.txt',
+            'update',
+          );
           await _writeTextFile(
             '${payloadDirectory.path}\\toolkit\\python.exe',
             'not-an-executable',

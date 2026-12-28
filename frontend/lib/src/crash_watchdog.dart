@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import 'crash_reporter.dart';
 import 'python_runtime.dart';
+import 'python_runtime_guard.dart';
 import 'utils/project_root_resolver.dart';
 
 /// A close request may arrive while startup is still resolving paths or
@@ -121,7 +122,7 @@ class CrashWatchdog {
       );
       return false;
     }
-    final pythonExe = await _resolvePythonAsync(projectRoot);
+    var pythonExe = await _resolvePythonAsync(projectRoot);
     final powershellExe = await _resolvePowerShellAsync();
     if (!await pythonWatcherScript.exists() && !await watcherScript.exists()) {
       await _appendDiagnostic(
@@ -174,6 +175,19 @@ class CrashWatchdog {
     );
     final restartExecutable = File(Platform.resolvedExecutable).absolute;
 
+    // A Python watcher would lock the old DLLs before startup can repair them.
+    if (pythonExe != null && await pythonWatcherScript.exists()) {
+      try {
+        await PythonRuntimeGuard.ensureReady(projectRoot);
+      } catch (error) {
+        await _appendDiagnostic(
+          projectRoot,
+          'Python 运行库检查未通过，改用 PowerShell 监控。',
+          error,
+        );
+        pythonExe = null;
+      }
+    }
     if (pythonExe != null &&
         await pythonWatcherScript.exists() &&
         !_session.closing) {

@@ -58,6 +58,17 @@ def test_lite_dependency_probe_rejects_build_artifacts(tmp_path, relative):
         verify_lite_dependencies(tmp_path)
 
 
+@pytest.mark.parametrize("residue", ["python313.zip", "python313._pth", "_asyncio.pyd", "pyvenv.cfg"])
+def test_lite_dependency_probe_rejects_mixed_python_layout(tmp_path, residue):
+    toolkit = tmp_path / "toolkit"
+    for name in ["python.exe", "python313.dll", "DLLs/_asyncio.pyd", "Lib/os.py", residue]:
+        path = toolkit / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    with pytest.raises(RuntimeError, match="Unexpected embedded Python file"):
+        verify_lite_dependencies(tmp_path)
+
+
 def test_uvicorn_imports_bundled_dependencies_despite_host_pollution():
     root = Path(__file__).resolve().parents[1]
     assert verify(root, python_executable=sys.executable)["passed"]

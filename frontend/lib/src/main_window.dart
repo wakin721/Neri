@@ -13,6 +13,7 @@ import 'app_updater.dart';
 import 'crash_reporter.dart';
 import 'crash_watchdog.dart';
 import 'python_runtime.dart';
+import 'python_runtime_guard.dart';
 import 'dino_startup_check.dart';
 import 'frontend_version.dart';
 import 'local_maintenance_status.dart';
@@ -3091,6 +3092,21 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
         ),
         if (_startupMaintenanceStatus case final status?)
           StartupMaintenanceOverlay(status: status),
+        if (_privacyStatus?.isConsentComplete != true)
+          PrivacyGateOverlay(
+            status: _privacyStatus,
+            loading: _privacyLoading,
+            loadError: _privacyLoadError,
+            onRetry: () => unawaited(_startBackendAndInitialRefresh()),
+            onCheckUpdate: _appUpdater.isSupported && !_backendReady
+                ? () => unawaited(_checkForSoftwareUpdate(manual: true))
+                : null,
+            onSave: (trainingEnabled) => widget.apiClient.savePrivacyStatus(
+              trainingEnabled: trainingEnabled,
+            ),
+            onSaved: (status) => unawaited(_completePrivacyConsent(status)),
+            onCloseApp: () => _requestCloseWindow(forceExit: true),
+          ),
         if (_softwareUpdateProgress case final progress?)
           if (!_softwareUpdateCardDismissed)
             SoftwareUpdateProgressCard(
@@ -3122,18 +3138,6 @@ class _MainWindowState extends State<MainWindow> with WindowListener {
               onInstall: _installGuideModel,
               onClose: _dismissGuide,
             ),
-          ),
-        if (_privacyStatus?.isConsentComplete != true)
-          PrivacyGateOverlay(
-            status: _privacyStatus,
-            loading: _privacyLoading,
-            loadError: _privacyLoadError,
-            onRetry: () => unawaited(_startBackendAndInitialRefresh()),
-            onSave: (trainingEnabled) => widget.apiClient.savePrivacyStatus(
-              trainingEnabled: trainingEnabled,
-            ),
-            onSaved: (status) => unawaited(_completePrivacyConsent(status)),
-            onCloseApp: () => _requestCloseWindow(forceExit: true),
           ),
         if (_showClosingOverlay)
           ClosingOverlay(

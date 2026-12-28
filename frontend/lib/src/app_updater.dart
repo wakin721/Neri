@@ -4,6 +4,35 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
+import 'windows_runtime_update.dart';
+
+/// Only read the two update preferences when Python cannot serve /api/settings.
+Future<({String channel, String source})> readRecoveryUpdateSettings(
+  Directory installDirectory,
+) async {
+  try {
+    final file = File.fromUri(
+      installDirectory.uri.resolve('temp/settings.json'),
+    );
+    final saved = jsonDecode(await file.readAsString());
+    if (saved is Map) {
+      return (
+        channel: saved['update_channel'] == 'Release' ? 'Release' : 'Preview',
+        source: switch (saved['update_source']) {
+          'domestic' => 'domestic',
+          'github' => 'github',
+          _ => 'auto',
+        },
+      );
+    }
+  } on FileSystemException {
+    // New or damaged installations can have no readable settings.
+  } on FormatException {
+    // The settings file itself may be the reason startup failed.
+  }
+  return (channel: 'Preview', source: 'auto');
+}
+
 typedef UpdateDownloadProgressCallback =
     void Function(UpdateDownloadProgress progress);
 
@@ -957,7 +986,8 @@ String _resolveWindowsPowerShellExecutable() {
   );
 }
 
-const _windowsUpdaterScript = r'''param(
+const _windowsUpdaterScript =
+    r'''param(
     [Parameter(Mandatory = $true)][int]$ParentProcessId,
     [Parameter(Mandatory = $true)][string]$ArchivePath,
     [Parameter(Mandatory = $true)][string]$InstallDirectory,
@@ -1156,16 +1186,32 @@ function Remove-PathSafely([string]$Path) {
     [System.IO.File]::Delete($Item.FullName)
 }
 
-function Invoke-PythonRuntimeProbe([string]$PythonExecutable, [string]$WorkingDirectory) {
+''' +
+    windowsRuntimeUpdateFunctions +
+    r'''
+function Invoke-PythonRuntimeProbe([string]$PythonExecutable, [string]$WorkingDirectory, [switch]$FullRuntime) {
     $ProbeCode = 'import scipy.sparse.linalg; from sklearn.cluster import HDBSCAN'
+    if ($FullRuntime) {
+        $ProbeCode = "import sys, pathlib, asyncio, _asyncio; assert pathlib.Path(_asyncio.__file__).resolve() == pathlib.Path(sys.executable).resolve().parent / 'DLLs' / '_asyncio.pyd'; asyncio.run(asyncio.sleep(0)); import uvicorn, fastapi; " + $ProbeCode
+        $Site = Join-Path (Split-Path -Parent $PythonExecutable) 'Lib\site-packages'
+        foreach ($Module in @('torch', 'torchvision', 'torchaudio', 'ultralytics')) {
+            if ([IO.File]::Exists((Join-Path $Site "$Module\__init__.py"))) {
+                Write-UpdateLog "将验证已安装的可选组件：$Module"
+                $ProbeCode += "; import $Module"
+            }
+        }
+    }
     $StartInfo = New-Object System.Diagnostics.ProcessStartInfo
     $StartInfo.FileName = $PythonExecutable
-    $StartInfo.Arguments = '-I -B -c "' + $ProbeCode + '"'
+    $StartInfo.Arguments = '-I -B -X faulthandler -c "' + $ProbeCode + '"'
     $StartInfo.WorkingDirectory = $WorkingDirectory
     $StartInfo.UseShellExecute = $false
     $StartInfo.CreateNoWindow = $true
     $StartInfo.RedirectStandardOutput = $true
     $StartInfo.RedirectStandardError = $true
+    $StartInfo.EnvironmentVariables['YOLO_OFFLINE'] = 'true'
+    $StartInfo.EnvironmentVariables['YOLO_AUTOINSTALL'] = 'false'
+    $StartInfo.EnvironmentVariables['YOLO_CONFIG_DIR'] = Join-Path $UpdateDirectory 'probe-config'
     $Process = New-Object System.Diagnostics.Process
     $Process.StartInfo = $StartInfo
     try {
@@ -1174,9 +1220,10 @@ function Invoke-PythonRuntimeProbe([string]$PythonExecutable, [string]$WorkingDi
         }
         $StandardOutputTask = $Process.StandardOutput.ReadToEndAsync()
         $StandardErrorTask = $Process.StandardError.ReadToEndAsync()
-        if (-not $Process.WaitForExit(60000)) {
+        if (-not $Process.WaitForExit(120000)) {
             try {
                 $Process.Kill()
+                [void]$Process.WaitForExit(10000)
             } catch {}
             throw 'toolkit/python.exe 依赖探针运行超时'
         }
@@ -1188,13 +1235,15 @@ function Invoke-PythonRuntimeProbe([string]$PythonExecutable, [string]$WorkingDi
     }
     if ($ExitCode -ne 0) {
         $Detail = (($StandardError, $StandardOutput) -join "`n").Trim()
-        if ($Detail.Length -gt 800) {
-            $Detail = $Detail.Substring(0, 800)
+        if ($Detail.Length -gt 1200) {
+            # The final traceback line contains the module and actual error.
+            $Detail = '…' + $Detail.Substring($Detail.Length - 1200)
         }
         throw "Python 依赖导入验证失败（退出码 $ExitCode）：$Detail"
     }
 }
 
+$Runtime = $null
 try {
     Write-UpdateLog "等待 Neri 进程退出（PID $ParentProcessId）"
     $Deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -1247,9 +1296,32 @@ try {
         throw "更新包有效负载是重解析点，拒绝安装：$PayloadDirectory"
     }
 
+    # A partial dependency patch must never be treated as a new interpreter.
+    $IncomingToolkit = Assert-NoReparseSegments $PayloadDirectory 'toolkit' '更新包 Python 运行库'
+    $FullRuntime = (Test-Path -LiteralPath (Join-Path $PayloadDirectory 'Neri.exe'))
+    foreach ($Marker in @('python.exe','pythonw.exe','python313.dll','python3.dll','DLLs','Lib\os.py',
+                          'python313.zip','python313._pth','python._pth','pyvenv.cfg','_asyncio.pyd')) {
+        if (Test-Path -LiteralPath (Join-Path $IncomingToolkit $Marker)) { $FullRuntime = $true }
+    }
+    if ($FullRuntime) {
+        $Id = [guid]::NewGuid().ToString('N')
+        $Runtime = @{
+            Live = Assert-NoReparseSegments $InstallRoot 'toolkit' '已安装 Python 运行库'
+            Staged = Get-SafeDirectChildPath $InstallRoot ".neri-new-$Id"
+            Backup = Get-SafeDirectChildPath $InstallRoot ".neri-old-$Id"
+            AppBackup = Get-SafeDirectChildPath $InstallRoot ".neri-app-$Id"
+            Files = New-Object System.Collections.ArrayList
+            CreatedFolders = New-Object System.Collections.ArrayList
+            Moves = New-Object System.Collections.ArrayList
+            Saved = $false
+            Activated = $false
+        }
+        Install-FullRuntime $Runtime $IncomingToolkit
+    }
+
     $ManagedReplacements = @()
     $PayloadSitePackages = Join-Path $PayloadDirectory 'toolkit\Lib\site-packages'
-    if (Test-Path -LiteralPath $PayloadSitePackages -PathType Container) {
+    if (-not $FullRuntime -and (Test-Path -LiteralPath $PayloadSitePackages -PathType Container)) {
         $PayloadSitePackages = Assert-NoReparseSegments $PayloadDirectory 'toolkit\Lib\site-packages' '更新包 site-packages'
         $PayloadEntries = @(Get-ChildItem -LiteralPath $PayloadSitePackages -Force)
         foreach ($Bundle in $ManagedPythonComponents) {
@@ -1359,12 +1431,13 @@ try {
     }
 
     Write-UpdateLog "正在覆盖安装目录 $InstallDirectory"
-    $PreservedNames = @('temp', 'logs')
-    foreach ($Item in Get-ChildItem -LiteralPath $PayloadDirectory -Force) {
-        if ($PreservedNames -contains $Item.Name.ToLowerInvariant()) {
-            continue
+    if ($FullRuntime) {
+        Copy-ApplicationFiles $Runtime ([IO.DirectoryInfo]::new($PayloadDirectory)) ''
+    } else {
+        foreach ($Item in Get-ChildItem -LiteralPath $PayloadDirectory -Force) {
+            if ($Item.Name -in @('temp', 'logs', 'repair-backups')) { continue }
+            Copy-Item -LiteralPath $Item.FullName -Destination $InstallDirectory -Recurse -Force
         }
-        Copy-Item -LiteralPath $Item.FullName -Destination $InstallDirectory -Recurse -Force
     }
 
     if ($ManagedReplacements.Count -gt 0) {
@@ -1386,6 +1459,10 @@ try {
 
     $Succeeded = $true
     Write-UpdateLog '更新安装完成'
+    if ($Runtime) {
+        Clear-RuntimeDirectory $Runtime.AppBackup
+        Clear-RuntimeDirectory $Runtime.Backup
+    }
     if ($BackupDirectory -and (Test-Path -LiteralPath $BackupDirectory)) {
         try {
             Remove-PathSafely $BackupDirectory
@@ -1397,6 +1474,19 @@ try {
 } catch {
     $Message = $_.Exception.Message
     Write-UpdateLog "更新失败：$Message"
+    if ($Runtime) {
+        try {
+            Undo-ApplicationFiles $Runtime
+        } catch {
+            Write-UpdateLog "程序文件回滚失败，请保留 $($Runtime.AppBackup)：$($_.Exception.Message)"
+        }
+        try {
+            Undo-FullRuntime $Runtime
+        } catch {
+            $Message += "`nPython 运行库回滚失败：$($_.Exception.Message)"
+            Write-UpdateLog "$Message；请保留 $($Runtime.Backup) 和 $($Runtime.Staged)"
+        }
+    }
     if ($ManagedChangesStarted) {
         try {
             $RemovalPaths = @{}

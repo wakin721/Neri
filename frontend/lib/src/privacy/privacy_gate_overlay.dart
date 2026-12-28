@@ -15,6 +15,7 @@ class PrivacyGateOverlay extends StatelessWidget {
     required this.onSave,
     required this.onSaved,
     required this.onCloseApp,
+    this.onCheckUpdate,
     this.loadError,
     super.key,
   });
@@ -26,6 +27,7 @@ class PrivacyGateOverlay extends StatelessWidget {
   final PrivacySaveCallback onSave;
   final ValueChanged<PrivacyStatus> onSaved;
   final VoidCallback onCloseApp;
+  final VoidCallback? onCheckUpdate;
 
   @override
   Widget build(BuildContext context) {
@@ -107,6 +109,11 @@ class PrivacyGateOverlay extends StatelessWidget {
                               onPressed: onCloseApp,
                               child: const Text('关闭应用'),
                             ),
+                            if (onCheckUpdate != null)
+                              OutlinedButton(
+                                onPressed: onCheckUpdate,
+                                child: const Text('检查更新'),
+                              ),
                             FilledButton.icon(
                               key: privacyRetryButtonKey,
                               onPressed: onRetry,

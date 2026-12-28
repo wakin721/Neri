@@ -161,6 +161,9 @@ logs/
 frontend/*
 !frontend/lib/
 !frontend/lib/**
+!frontend/tool/
+frontend/tool/*
+!frontend/tool/repair_python_runtime.dart
 !frontend/benchmark/
 frontend/benchmark/*
 !frontend/benchmark/validation_pipeline_benchmark_test.dart
@@ -171,6 +174,7 @@ frontend/test/*
 !frontend/test/false_positive_dialogs_test.dart
 !frontend/test/validation_preparation_test.dart
 !frontend/test/app_updater_test.dart
+!frontend/test/python_runtime_guard_test.dart
 !frontend/test/close_behavior_test.dart
 !frontend/test/job_result_refresh_test.dart
 !frontend/test/job_sequence_progress_test.dart

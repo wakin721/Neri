@@ -27,13 +27,23 @@ def verify_lite_dependencies(application_root):
     cache = next((path for path in library.rglob("__pycache__") if path.is_dir()), None)
     if cache is not None:
         raise RuntimeError(f"Unexpected bytecode cache in the Lite toolkit: {cache.relative_to(toolkit)}")
-
+    for required in ("python.exe", "python313.dll", "DLLs/_asyncio.pyd", "Lib/os.py"):
+        if not (toolkit / required).is_file():
+            raise RuntimeError(f"Incomplete Python runtime: missing toolkit/{required}")
+    for path in toolkit.iterdir():
+        if path.suffix.lower() in {".pyd", "._pth"} or path.name.lower() in {"python313.zip", "pyvenv.cfg"}:
+            raise RuntimeError(f"Unexpected embedded Python file in the Lite toolkit: {path.name}")
     probe = '''import importlib.util
 from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
 assert Path(sys.base_prefix).resolve() == (root / "toolkit").resolve()
+expected = (root / "toolkit/DLLs/_asyncio.pyd").resolve()
+assert Path(importlib.util.find_spec("_asyncio").origin).resolve() == expected
+# Importing the application alone does not exercise Windows' event loop.
+import asyncio
+asyncio.run(asyncio.sleep(0))
 for name in ("torch", "torchvision", "torchaudio", "ultralytics", "tensorrt", "pytest", "httpx"):
     if importlib.util.find_spec(name) is not None:
         raise RuntimeError(f"Unexpected package in the Lite toolkit: {name}")

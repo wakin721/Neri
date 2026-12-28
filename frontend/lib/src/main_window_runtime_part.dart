@@ -40,26 +40,35 @@ extension _MainWindowRuntime on _MainWindowState {
       return;
     }
     final settings = _settings;
-    if (settings == null) {
-      if (manual) _showSnackBar('版本信息尚未加载，请稍后重试。');
-      return;
-    }
+    if (settings == null && !manual) return;
     final installDirectory = _resolveProjectRoot();
     if (installDirectory == null) {
       if (manual) _showSnackBar('未找到程序目录，无法执行自动更新。');
       return;
     }
+    _checkingForAppUpdate = true;
+    // A damaged runtime cannot supply settings or choose a download source.
+    final local = settings == null
+        ? await readRecoveryUpdateSettings(installDirectory)
+        : null;
+    if (!mounted || _closing) {
+      _checkingForAppUpdate = false;
+      return;
+    }
     final selectedChannel =
-        channel ?? _stringSetting(settings, 'update_channel', 'Preview');
+        channel ??
+        local?.channel ??
+        _stringSetting(settings!, 'update_channel', 'Preview');
     final selectedDownloadSource =
-        downloadSource ?? _stringSetting(settings, 'update_source', 'auto');
+        downloadSource ??
+        local?.source ??
+        _stringSetting(settings!, 'update_source', 'auto');
     final downloadSourceDetail = switch (selectedDownloadSource) {
       'domestic' => '将使用 Neri 国内源检查并下载更新。',
       'github' => '将使用 GitHub 官方源检查并下载更新。',
       _ => '正在选择最合适的更新源',
     };
 
-    _checkingForAppUpdate = true;
     if (manual && mounted) {
       _setState(() {
         _softwareUpdateCardDismissed = false;
@@ -71,23 +80,35 @@ extension _MainWindowRuntime on _MainWindowState {
     }
 
     try {
-      final useMainlandChinaSource = await widget.apiClient
-          .shouldUseMainlandUpdateSource(selectedDownloadSource);
-      final release = await _appUpdater.checkForUpdate(
-        currentVersion: settings.appVersion,
-        channel: selectedChannel,
-        useMainlandChinaSource: useMainlandChinaSource,
-      );
+      final useMainlandChinaSource = settings == null || !_backendReady
+          ? selectedDownloadSource == 'domestic'
+          : await widget.apiClient.shouldUseMainlandUpdateSource(
+              selectedDownloadSource,
+            );
+      Future<AppUpdateRelease?> check(bool domestic) =>
+          _appUpdater.checkForUpdate(
+            currentVersion: settings?.appVersion ?? frontendVersion,
+            channel: selectedChannel,
+            useMainlandChinaSource: domestic,
+          );
+      AppUpdateRelease? release;
+      try {
+        release = await check(useMainlandChinaSource);
+      } catch (_) {
+        if (_backendReady || selectedDownloadSource != 'auto') rethrow;
+        release = await check(!useMainlandChinaSource);
+      }
       if (!mounted || _closing) return;
       _setState(() => _softwareUpdateProgress = null);
-      if (release == null) {
+      final availableRelease = release;
+      if (availableRelease == null) {
         if (manual) _showSnackBar('当前已是所选通道的最新版本。');
         return;
       }
       _setState(() {
         _softwareUpdateCardDismissed = false;
         _availableSoftwareUpdate = _AvailableSoftwareUpdate(
-          release: release,
+          release: availableRelease,
           installDirectory: installDirectory,
         );
       });
@@ -367,6 +388,8 @@ extension _MainWindowRuntime on _MainWindowState {
     if (!pythonExe.existsSync()) {
       throw StateError('未找到 ${pythonExe.path}。');
     }
+    await PythonRuntimeGuard.ensureReady(projectRoot);
+    if (!mounted || _closeFlowBlocksBackendStartup) return;
 
     final backendLogFile = await CrashReporter.createBackendLogFile();
     _backendOutputTail = '';
@@ -708,10 +731,12 @@ extension _MainWindowRuntime on _MainWindowState {
   Directory? _resolveProjectRoot() {
     return ProjectRootResolver.find(
       isProjectRoot: (directory) =>
-          _fileUnder(directory, [
-            'toolkit',
-            Platform.isWindows ? 'python.exe' : 'python',
-          ]).existsSync() &&
+          (_fileUnder(directory, [
+                'toolkit',
+                Platform.isWindows ? 'python.exe' : 'python',
+              ]).existsSync() ||
+              (Platform.isWindows &&
+                  _fileUnder(directory, ['Neri.exe']).existsSync())) &&
           _fileUnder(directory, ['system', 'backend', 'main.py']).existsSync(),
     );
   }
