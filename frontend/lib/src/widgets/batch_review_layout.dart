@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'expressive_dialog.dart';
+import 'review_frame_dialog.dart';
 import 'review_guide.dart';
 import 'rounded_scroll_viewport.dart';
 
@@ -205,8 +206,9 @@ class BatchReviewControls extends StatelessWidget {
     super.key,
     required this.prefix,
     this.leading,
-    required this.lowFirst,
-    required this.onSort,
+    this.lowFirst = false,
+    this.onSort,
+    this.showSelection = true,
     required this.thumbnailSize,
     required this.onSize,
     required this.onAll,
@@ -222,7 +224,8 @@ class BatchReviewControls extends StatelessWidget {
   final ReviewGuideStep? guide;
   final Widget? leading;
   final bool lowFirst;
-  final VoidCallback onSort;
+  final VoidCallback? onSort;
+  final bool showSelection;
   final double thumbnailSize;
   final ValueChanged<double> onSize;
   final VoidCallback? onAll, onInvert, onClear;
@@ -283,18 +286,25 @@ class BatchReviewControls extends StatelessWidget {
               crossAxisAlignment: WrapCrossAlignment.center,
               spacing: 2,
               children: [
-                guideAction(
-                  guide,
-                  '$prefix-select-all',
-                  action('select-all', Icons.select_all_rounded, '全选', onAll),
-                ),
-                action('invert-selection', Icons.flip_rounded, '反选', onInvert),
-                action(
-                  'clear-selection',
-                  Icons.deselect_rounded,
-                  '取消选择',
-                  onClear,
-                ),
+                if (showSelection) ...[
+                  guideAction(
+                    guide,
+                    '$prefix-select-all',
+                    action('select-all', Icons.select_all_rounded, '全选', onAll),
+                  ),
+                  action(
+                    'invert-selection',
+                    Icons.flip_rounded,
+                    '反选',
+                    onInvert,
+                  ),
+                  action(
+                    'clear-selection',
+                    Icons.deselect_rounded,
+                    '取消选择',
+                    onClear,
+                  ),
+                ],
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 6),
                   child: ReviewChip(
@@ -319,7 +329,7 @@ class BatchReviewControls extends StatelessWidget {
                 ),
                 onPressed: () {
                   HapticFeedback.lightImpact();
-                  onSort();
+                  onSort?.call();
                 },
                 icon: Icon(
                   lowFirst
@@ -369,7 +379,7 @@ class BatchReviewControls extends StatelessWidget {
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 if (leading != null) leading!,
-                if (!compact && leading == null)
+                if (!compact && leading == null && description.isNotEmpty)
                   Text(
                     description,
                     key: ValueKey('$prefix-sort-description'),
@@ -377,7 +387,7 @@ class BatchReviewControls extends StatelessWidget {
                       color: scheme.onSurfaceVariant,
                     ),
                   ),
-                sort,
+                if (onSort != null) sort,
                 sizeControl,
               ],
             );
@@ -407,7 +417,9 @@ class BatchReviewControls extends StatelessWidget {
   }
 }
 
-double reviewImageHeight(double size) => (size * .68).clamp(68.0, 136.0);
+const double defaultReviewThumbnailSize = 180;
+
+double reviewImageHeight(double size) => (size * .84).clamp(68.0, 168.0);
 
 SliverGridDelegate reviewGrid(double size) =>
     SliverGridDelegateWithMaxCrossAxisExtent(
@@ -420,12 +432,51 @@ SliverGridDelegate reviewGrid(double size) =>
       mainAxisSpacing: 10,
     );
 
+/// Use the same circular marker and 48 dp hit area for every review grid.
+/// A null value indicates a partially selected track.
+class ReviewTileCheckbox extends StatelessWidget {
+  const ReviewTileCheckbox({
+    super.key,
+    required this.checkboxKey,
+    required this.label,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final Key checkboxKey;
+  final String label;
+  final bool? value;
+  final ValueChanged<bool?>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    alignment: Alignment.center,
+    children: [
+      CircleAvatar(
+        radius: 13,
+        backgroundColor: Theme.of(context).colorScheme.surface,
+      ),
+      Checkbox(
+        key: checkboxKey,
+        value: value,
+        tristate: value == null,
+        semanticLabel: label,
+        shape: const CircleBorder(),
+        onChanged: onChanged,
+        visualDensity: VisualDensity.standard,
+        materialTapTargetSize: MaterialTapTargetSize.padded,
+      ),
+    ],
+  );
+}
+
 class ReviewTile extends StatelessWidget {
   const ReviewTile({
     super.key,
     required this.active,
     required this.selected,
     required this.onTap,
+    this.onCtrlTap,
     required this.child,
     this.onSecondaryTapUp,
     this.protected = false,
@@ -433,6 +484,7 @@ class ReviewTile extends StatelessWidget {
   });
   final bool active, selected, protected, excluded;
   final VoidCallback onTap;
+  final VoidCallback? onCtrlTap;
   final GestureTapUpCallback? onSecondaryTapUp;
   final Widget child;
 
@@ -467,7 +519,7 @@ class ReviewTile extends StatelessWidget {
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          onTap: onTap,
+          onTap: () => handleReviewPhotoTap(onTap: onTap, onExpand: onCtrlTap),
           onSecondaryTapUp: onSecondaryTapUp,
           child: child,
         ),

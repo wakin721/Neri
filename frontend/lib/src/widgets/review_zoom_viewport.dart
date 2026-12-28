@@ -12,6 +12,7 @@ class ReviewZoomViewport extends StatefulWidget {
     this.canToggleBoxes = true,
     this.imageSize,
     this.initialFocus,
+    this.showToolbar = true,
   });
 
   final Widget Function(BuildContext context, bool showBoxes, double scale)
@@ -22,6 +23,7 @@ class ReviewZoomViewport extends StatefulWidget {
 
   /// Normalized bounds of the target in the uncropped source image.
   final Rect? initialFocus;
+  final bool showToolbar;
 
   @override
   State<ReviewZoomViewport> createState() => _ReviewZoomViewportState();
@@ -477,7 +479,7 @@ class _ReviewZoomViewportState extends State<ReviewZoomViewport> {
                 },
               ),
             ),
-            _buildToolbar(context, scheme),
+            if (widget.showToolbar) _buildToolbar(context, scheme),
           ],
         );
       },

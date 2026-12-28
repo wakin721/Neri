@@ -19,6 +19,7 @@ Widget _buildViewport({
   Size size = const Size(600, 400),
   bool initialShowBoxes = true,
   bool canToggleBoxes = true,
+  bool showToolbar = true,
 }) {
   return MaterialApp(
     home: Scaffold(
@@ -30,6 +31,7 @@ Widget _buildViewport({
           child: ReviewZoomViewport(
             initialShowBoxes: initialShowBoxes,
             canToggleBoxes: canToggleBoxes,
+            showToolbar: showToolbar,
             builder: (context, showBoxes, scale) {
               scales.add(scale);
               boxes.add(showBoxes);
@@ -438,6 +440,20 @@ void main() {
       await second.up();
       await tester.pump();
     }
+  });
+
+  testWidgets('可隐藏工具栏以避免右侧预览重复缩放控件', (tester) async {
+    final scales = <double>[];
+    final boxes = <bool>[];
+    await tester.pumpWidget(
+      _buildViewport(scales: scales, boxes: boxes, showToolbar: false),
+    );
+    await tester.pump();
+
+    expect(find.byKey(_viewportKey), findsOneWidget);
+    expect(find.byKey(_fitKey), findsNothing);
+    expect(find.byKey(_zoomInKey), findsNothing);
+    expect(find.byKey(_toggleKey), findsNothing);
   });
 
   testWidgets('小窗口工具栏不溢出并在空间不足时隐藏操作提示', (tester) async {

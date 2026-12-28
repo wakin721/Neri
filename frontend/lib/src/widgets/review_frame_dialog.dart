@@ -1,9 +1,59 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show HardwareKeyboard;
 
 import '../models/review_frame.dart';
 import 'review_zoom_viewport.dart';
+
+/// Expanding a review photo must not activate, select or exclude the item.
+void handleReviewPhotoTap({VoidCallback? onTap, VoidCallback? onExpand}) {
+  if (onExpand != null && HardwareKeyboard.instance.isControlPressed) {
+    onExpand();
+  } else {
+    onTap?.call();
+  }
+}
+
+PopupMenuItem<T> reviewLocationItem<T>(T value) => PopupMenuItem<T>(
+  key: const ValueKey('review-locate-target'),
+  value: value,
+  child: const Row(
+    children: [
+      Icon(Icons.my_location_rounded, size: 20),
+      SizedBox(width: 10),
+      Flexible(child: Text('跳转到对应位置')),
+    ],
+  ),
+);
+
+/// A navigation closes a review as a cancellation, never as a submission.
+GestureTapUpCallback? reviewLocationHandler(
+  BuildContext context,
+  String id,
+  ValueChanged<String>? onLocate,
+) {
+  if (onLocate == null || id.trim().isEmpty) return null;
+  return (details) async {
+    final overlay =
+        Overlay.of(context).context.findRenderObject()! as RenderBox;
+    final jump = await showMenu<bool>(
+      context: context,
+      position: RelativeRect.fromSize(
+        overlay.globalToLocal(details.globalPosition) & Size.zero,
+        overlay.size,
+      ),
+      items: [reviewLocationItem(true)],
+    );
+    if (jump != true ||
+        !context.mounted ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    Navigator.pop(context);
+    onLocate(id);
+  };
+}
 
 /// A separate route keeps the caller's active row, grid position and checkbox
 /// selection intact. Full-size images are decoded only while this route is open.
@@ -12,7 +62,7 @@ Future<void> showReviewFrameDialog(
   required String title,
   required Future<ReviewFrame> Function() load,
   String? subtitle,
-  bool focusTarget = false,
+  bool focusTarget = true,
 }) => showDialog<void>(
   context: context,
   builder: (_) => _ReviewFrameDialog(

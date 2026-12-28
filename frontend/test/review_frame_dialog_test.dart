@@ -25,8 +25,9 @@ const _payload = {
 
 Future<void> _open(
   WidgetTester tester,
-  Future<ReviewFrame> Function() load,
-) async {
+  Future<ReviewFrame> Function() load, {
+  bool focusTarget = false,
+}) async {
   await tester.pumpWidget(
     MaterialApp(
       home: Builder(
@@ -36,6 +37,7 @@ Future<void> _open(
               context,
               title: 'IMAG0232.MOV',
               load: load,
+              focusTarget: focusTarget,
             ),
             child: const Text('查看'),
           ),
@@ -122,6 +124,42 @@ void main() {
       await tester.tap(find.byTooltip('关闭代表图'));
       await tester.pumpAndSettle();
       expect(original.debugDisposed, isTrue);
+    },
+  );
+
+  testWidgets(
+    'focusTarget starts on the selected box and fit restores the complete frame',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await _open(
+        tester,
+        () async => ReviewFrame.fromJson({
+          ..._payload,
+          'boxes': [
+            [.91, .9, .98, .97],
+            [.7, .5, 1.0, .8],
+          ],
+        }),
+        focusTarget: true,
+      );
+      await pumpReviewFrame(tester);
+      final surface = find.byKey(const ValueKey('review-frame-surface'));
+      final focused = tester.getRect(surface);
+      expect(find.text('100%'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('review-fit')));
+      await tester.pumpAndSettle();
+      final fitted = tester.getRect(surface);
+      expect(fitted.width, lessThan(focused.width));
+      expect(find.text('100%'), findsOneWidget);
+      expect(
+        tester
+            .getRect(find.byKey(const ValueKey('review-zoom-viewport')))
+            .contains(fitted.center),
+        isTrue,
+      );
     },
   );
 

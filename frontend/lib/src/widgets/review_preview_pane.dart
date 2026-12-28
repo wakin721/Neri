@@ -2,6 +2,121 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Uint8List;
+
+import 'review_frame_dialog.dart';
+
+/// Bound memory per dialog and share in-flight requests between the grid
+/// and its preview.
+class ReviewImageCache {
+  ReviewImageCache.thumbnails() : capacity = 256;
+  ReviewImageCache.contexts() : capacity = 16;
+
+  final int capacity;
+  final _recent = <String, Future<Uint8List>>{};
+  final _pending = <String, Future<Uint8List>>{};
+  bool _disposed = false;
+
+  Future<Uint8List> load(String id, Future<Uint8List> Function(String) loader) {
+    final cached = _recent.remove(id);
+    if (cached != null) {
+      _recent[id] = cached;
+      return cached;
+    }
+    // Keep in-flight loads available for deduplication even during eviction.
+    return _pending.putIfAbsent(id, () {
+      late final Future<Uint8List> request;
+      request = Future<Uint8List>.microtask(() => loader(id)).whenComplete(() {
+        if (_disposed) return;
+        if (!identical(_pending[id], request)) return;
+        _pending.remove(id);
+        _recent[id] = request;
+        if (_recent.length > capacity) _recent.remove(_recent.keys.first);
+      });
+      return request;
+    });
+  }
+
+  void evict(String id) {
+    _recent.remove(id);
+    _pending.remove(id);
+  }
+
+  void dispose() {
+    _disposed = true;
+    _pending.clear();
+    _recent.clear();
+  }
+}
+
+/// Keep the decoding and retry behavior identical in the grid, preview and
+/// comparison cards. Workflows own their request cache and eviction policy.
+class ReviewImage extends StatelessWidget {
+  const ReviewImage({
+    super.key,
+    required this.future,
+    this.decodeWidth,
+    this.fit = BoxFit.contain,
+    this.onRetry,
+    this.retryKey,
+    this.retryLabel,
+    this.fallback,
+  }) : assert(onRetry != null || fallback != null);
+
+  final Future<Uint8List> future;
+  final int? decodeWidth;
+  final BoxFit fit;
+  final VoidCallback? onRetry;
+  final Key? retryKey;
+  final String? retryLabel;
+  final Widget? fallback;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget error() =>
+        fallback ??
+        Center(
+          child: retryLabel == null
+              ? IconButton(
+                  key: retryKey,
+                  tooltip: '重新加载图片',
+                  onPressed: onRetry,
+                  icon: const Icon(Icons.refresh_rounded),
+                )
+              : OutlinedButton.icon(
+                  key: retryKey,
+                  onPressed: onRetry,
+                  icon: const Icon(Icons.refresh_rounded),
+                  label: Text(retryLabel!),
+                ),
+        );
+    return FutureBuilder<Uint8List>(
+      key: ObjectKey(future),
+      future: future,
+      builder: (context, snapshot) {
+        if (snapshot.hasData) {
+          return Image.memory(
+            snapshot.data!,
+            fit: fit,
+            cacheWidth: decodeWidth,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => error(),
+          );
+        }
+        if (snapshot.hasError &&
+            snapshot.connectionState == ConnectionState.done) {
+          return error();
+        }
+        return const Center(
+          child: SizedBox.square(
+            dimension: 22,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        );
+      },
+    );
+  }
+}
 
 /// Shared preview for the review dialogs. The detail row keeps its natural
 /// height; the frame takes the remaining space, with one scrollable fallback.
@@ -15,6 +130,7 @@ class ReviewPreviewPane extends StatelessWidget {
     required this.infoKey,
     required this.expandKey,
     required this.onExpand,
+    this.onSecondaryTapUp,
     this.expandLabel = '展开代表图',
     required this.photo,
     this.trackControls,
@@ -30,6 +146,7 @@ class ReviewPreviewPane extends StatelessWidget {
   final bool isVideo;
   final Key infoKey, expandKey;
   final VoidCallback onExpand;
+  final GestureTapUpCallback? onSecondaryTapUp;
   final Widget photo;
   final Widget? trackControls;
   final String currentLabel;
@@ -172,7 +289,12 @@ class ReviewPreviewPane extends StatelessWidget {
     );
     final frame = ClipRRect(
       borderRadius: BorderRadius.circular(14),
-      child: ColoredBox(color: Colors.black, child: photo),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => handleReviewPhotoTap(onExpand: onExpand),
+        onSecondaryTapUp: onSecondaryTapUp,
+        child: ColoredBox(color: Colors.black, child: photo),
+      ),
     );
     return ScrollConfiguration(
       behavior: ScrollConfiguration.of(

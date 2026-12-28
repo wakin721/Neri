@@ -9,12 +9,14 @@ class TrackPhotoPager<T> extends StatefulWidget {
     required this.representative,
     required this.id,
     required this.builder,
+    this.onViewChanged,
   });
 
   final List<T> members;
   final T representative;
   final String Function(T) id;
   final Widget Function(T member, Widget? controls) builder;
+  final ValueChanged<T>? onViewChanged;
 
   @override
   State<TrackPhotoPager<T>> createState() => _TrackPhotoPagerState<T>();
@@ -31,7 +33,12 @@ class _TrackPhotoPagerState<T> extends State<TrackPhotoPager<T>> {
     final start = members.indexWhere((member) => widget.id(member) == id);
     if (start < 0) return widget.builder(widget.representative, null);
     final index = (_index ?? start).clamp(0, members.length - 1);
-    void move(int to) => setState(() => _index = to % members.length);
+    void move(int to) {
+      final next = to % members.length;
+      setState(() => _index = next);
+      widget.onViewChanged?.call(members[next]);
+    }
+
     final colors = Theme.of(context).colorScheme;
     final controls = Material(
       color: colors.secondaryContainer,
