@@ -29,6 +29,13 @@ class DinoV3BoxFeedbackRequest(BaseModel):
     feedback_operation_id: str = Field(..., min_length=1)
 
 
+class FixedReviewSeed(BaseModel):
+    observation_id: str = Field(min_length=1)
+    bbox: list[float] = Field(min_length=4, max_length=4)
+    species: str = Field(min_length=1)
+    track_id: str | None = None
+
+
 class FalsePositiveReviewRequest(BaseModel):
     input_path: str = Field(min_length=1)
     file_path: str = Field(min_length=1)
@@ -38,13 +45,9 @@ class FalsePositiveReviewRequest(BaseModel):
     scope: Literal["burst", "camera"]
     burst_paths: list[str] = Field(default_factory=list, max_length=500)
     track_review: bool = False
-
-
-class FixedReviewSeed(BaseModel):
-    observation_id: str = Field(min_length=1)
-    bbox: list[float] = Field(min_length=4, max_length=4)
-    species: str = Field(min_length=1)
-    track_id: str | None = None
+    progressive: bool = False
+    # Manual review supplies the exact editable members of the clicked track.
+    seeds: list[FixedReviewSeed] | None = Field(default=None, min_length=1, max_length=10000)
 
 
 class FixedReviewRequest(BaseModel):
@@ -53,7 +56,13 @@ class FixedReviewRequest(BaseModel):
     seeds: list[FixedReviewSeed] = Field(min_length=1, max_length=10000)
 
 
+class RefineReviewRequest(BaseModel):
+    scope: Literal["refine"]
+    review_id: str = Field(min_length=1)
+
+
 class FalsePositiveApplyRequest(BaseModel):
+    frame_only: bool = False
     review_id: str = Field(min_length=1)
     observation_ids: list[str] = Field(min_length=1, max_length=10000)
     keep_size: Literal["larger", "smaller"] | None = None
@@ -443,7 +452,7 @@ def dino_feedback_router() -> APIRouter:
         return learning_call(preview_review, request)
 
     @router.post("/feedback/false-positives/search")
-    def search_false_positives(request: FalsePositiveReviewRequest | FixedReviewRequest):
+    def search_false_positives(request: FalsePositiveReviewRequest | FixedReviewRequest | RefineReviewRequest):
         from .false_positive_jobs import SearchCapacityError, start_search
 
         try:

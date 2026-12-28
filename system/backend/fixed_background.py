@@ -41,6 +41,11 @@ _VIDEO_TARGET_STABLE_MIN = 0.66
 _VIDEO_BACKGROUND_STABLE_MIN = 0.58
 _MOTION_SPAN_MAX = 0.014
 _MOTION_STEP_MAX = 0.016
+# Only used to propose rejected regions for manual video review.
+_REGION_MIN_AREA = 0.18
+_REGION_MIN_IOU = 0.80
+_REGION_MAX_DRIFT = 0.05
+_REGION_EDGE_FRACTION = 0.12
 _CAMERA_SHIFT_TOL = 0.015
 _CAMERA_SCALE_TOL = 0.07
 _CAMERA_ROTATION_TOL = 2.5
@@ -314,6 +319,7 @@ class _SeedGroup:
     index: int
     refs: tuple[_Ref, ...]
     geom: Any
+    edge_jitter: bool = False
 
 
 @dataclass(frozen=True)
@@ -408,6 +414,101 @@ def _is_moving_geometry(geometries: list[Any], *, require_span: float = _MOTION_
         if span > relative_limit:
             return True
     return False
+
+
+def _rejected_cluster(box):
+    """Only a verified rejection from the same run can bridge different events."""
+    cluster = box.get("rejection_cluster")
+    if (not isinstance(cluster, Mapping) or cluster.get("density_verified") is not True
+            or cluster.get("is_noise") or cluster.get("status") != "clustered"
+            or box.get("accepted") is not False
+            or _base._species(box).casefold() not in {"unknown", "拒识/unknown", "拒识"}
+            or any(source.get(k) is True for source in (box, _primary_candidate(box))
+                   for k in ("accepted", "box_accepted", "sequence_accepted"))):
+        return None
+    run = _text(cluster.get("run_id"))
+    number = _text(cluster.get("candidate_number"))
+    if (not run or not number.isdecimal() or not number.strip("0")
+            or cluster.get("cluster_id") != f"{run}:{number}"):
+        return None
+    return cluster["cluster_id"], _text(cluster.get("model_fingerprint"))
+
+
+def _stable_large_region(geometries):
+    """Allow an edge to fluctuate, but not a whole box to translate."""
+    if len(geometries) < 2 or any(g is None or g.area < _REGION_MIN_AREA for g in geometries):
+        return False
+    for start, end in (("x1", "x2"), ("y1", "y2")):
+        edges = [(getattr(g, start), getattr(g, end)) for g in geometries]
+        # At least one side on each axis must stay anchored across all frames.
+        if min(max(side) - min(side) for side in zip(*edges)) > _MOTION_SPAN_MAX:
+            return False
+        centers = [(lo + hi) / 2 for lo, hi in edges]
+        limit = min(_REGION_MAX_DRIFT, min(hi - lo for lo, hi in edges) * _REGION_EDGE_FRACTION)
+        if max(centers) - min(centers) > limit:
+            return False
+    return True
+
+
+def _reviewable_jitter(ref, geometries):
+    return (_is_video(ref.path, ref.record) and geometries[0].area >= _REGION_MIN_AREA
+            and _rejected_cluster(ref.box) is not None and _stable_large_region(geometries))
+
+
+def _stationary_clusters(context, path, record, check):
+    """Validate all track members once, including frames outside the index hit."""
+    if record.get("error") or record.get("sequence_pending") or record.get("annotation_review"):
+        return {}
+    tracks = defaultdict(list)
+    for index, box in context.boxes(path, record):
+        _check_cancelled(check)
+        track = _track_id(box)
+        if track:
+            tracks[_event_id(box), track].append(_base._BoxRef(path, index, box, record))
+    eligible = {}
+    for key, members in tracks.items():
+        cluster = _rejected_cluster(members[0].box)
+        if not cluster or len(members) < 2:
+            continue
+        frames = set()
+        geometries = []
+        for member in members:
+            _check_cancelled(check)
+            box = member.box
+            frame = _base._frame_index(member.path, record, box)
+            if (frame is None or frame in frames or _rejected_cluster(box) != cluster
+                    or not _track_reliable(box) or box.get("sequence_pending")
+                    or box.get("false_positive") or _base._manual_box(box)
+                    or _candidate_protected("", record, box, set())):
+                break
+            frames.add(frame)
+            geometries.append(context.geometry(member))
+        else:
+            if _stable_large_region(geometries):
+                eligible[key] = cluster
+    return eligible
+
+
+def recurring_video_pair(context, left, right, spatial, track_cache, check):
+    """Allow only overlapping, stationary rejection tracks from the same camera."""
+    if (spatial.iou < _REGION_MIN_IOU or left.path == right.path
+            or left.path.parent != right.path.parent
+            or not _is_video(left.path, left.record) or not _is_video(right.path, right.record)):
+        return False
+    cluster = _rejected_cluster(left.box)
+    if not cluster or cluster != _rejected_cluster(right.box):
+        return False
+    left_source = _base._video_source(left.path, left.record)
+    right_source = _base._video_source(right.path, right.record)
+    if left_source == right_source or left_source.parent != right_source.parent:
+        return False
+    for ref in (left, right):
+        if ref.path not in track_cache:
+            track_cache[ref.path] = _stationary_clusters(context, ref.path, ref.record, check)
+        key = _event_id(ref.box), _track_id(ref.box)
+        if track_cache[ref.path].get(key) != cluster:
+            return False
+    return True
 
 
 class _GeometryBook:
@@ -838,6 +939,8 @@ def _pearson(left: np.ndarray | None, right: np.ndarray | None) -> float | None:
 
 
 def _target_similarity(left: _Sample, right: _Sample) -> float:
+    if left.target.shape != right.target.shape:
+        return 0.0
     cosine = _base._clamp(float(np.dot(left.target, right.target)))
     correlation = _pearson(left.grayscale, right.grayscale)
     if correlation is None:
@@ -1323,6 +1426,7 @@ class _CandidateGroup:
     geom: Any
     is_video: bool
     signature: Hashable | None
+    edge_jitter: bool = False
 
 
 def _media_signature(
@@ -1482,9 +1586,13 @@ def indexed_candidate_files(
         # Keep the original search universe for mixed groups and probes.
         if ordered and getattr(index, "extent", None) is not None:
             ordered.sort(key=lambda pair: _ref_order(pair[0]))
-            if (any(_explicit_moving(ref.box) for ref, _ in ordered)
-                    or _is_moving_geometry([geom for _, geom in ordered])):
+            if any(_explicit_moving(ref.box) for ref, _ in ordered):
                 return set()
+            ordered_geoms = [geom for _, geom in ordered]
+            if _is_moving_geometry(ordered_geoms):
+                if not _reviewable_jitter(ordered[0][0], ordered_geoms):
+                    return set()
+                return set(index.fixed_video_names())
         if is_video:
             # Videos may register across a large camera movement or to a
             # cropped cross-media frame, so spatial bounds cannot narrow them.
@@ -1606,10 +1714,12 @@ def find_fixed_candidates(
         geometries = [item for item in geometries if item is not None]
         group_keys = {_group_key_cached(ref, row_meta[ref.key]) for ref in ordered_refs}
         has_explicit_moving = any(_explicit_moving(ref.box) for ref in ordered_refs)
-        if has_explicit_moving or (len(geometries) > 1 and _is_moving_geometry(geometries)):
+        edge_jitter = _is_moving_geometry(geometries)
+        if has_explicit_moving or (edge_jitter and (
+                history or not _reviewable_jitter(ordered_refs[0], geometries))):
             report("整理种子", seed_index + 1, len(raw_seed_groups), 0.01 + 0.07 * (seed_index + 1) / max(1, len(raw_seed_groups)))
             continue
-        seed_groups.append(_SeedGroup(seed_index, ordered_refs, _median_geometry(geometries)))
+        seed_groups.append(_SeedGroup(seed_index, ordered_refs, _median_geometry(geometries), edge_jitter))
         seed_member_ids.update((ref.key, ref.index) for ref in ordered_refs)
         for key in group_keys:
             if key and key[0] != "single":
@@ -1650,6 +1760,7 @@ def find_fixed_candidates(
     candidate_groups: list[_CandidateGroup] = []
     for key, refs in candidate_buckets.items():
         _check_cancelled(check)
+        edge_jitter = False
         if key[0] != "single":
             track_refs = all_track_members.get(key, refs)
             track_geometries = [
@@ -1657,7 +1768,8 @@ def find_fixed_candidates(
                 for ref in sorted(track_refs, key=_ref_order)
             ]
             track_geometries = [item for item in track_geometries if item is not None]
-            if len(track_geometries) > 1 and _is_moving_geometry(track_geometries):
+            edge_jitter = _is_moving_geometry(track_geometries)
+            if edge_jitter and (history or not _reviewable_jitter(track_refs[0], track_geometries)):
                 continue
         ordered = tuple(sorted(refs, key=_ref_order))
         geometries = [geometry_book.geometry(ref) for ref in ordered]
@@ -1671,6 +1783,7 @@ def find_fixed_candidates(
             geom=_median_geometry(geometries),
             is_video=_is_video(first.path, first.record),
             signature=_media_signature(first, row_meta[first.key][0], geometry_book),
+            edge_jitter=edge_jitter,
         ))
     candidate_groups.sort(key=lambda item: (
         min(_ref_order(ref) for ref in item.refs),
@@ -1684,6 +1797,7 @@ def find_fixed_candidates(
     signature_transforms = _SignatureTransforms(candidate_groups, profiles, registrations, check)
     results: list[dict] = []
     total_groups = len(candidate_groups)
+    track_cache = {}
     report("比对固定背景", 0, total_groups, 0.08)
     for group_position, group in enumerate(candidate_groups, 1):
         _check_cancelled(check)
@@ -1702,6 +1816,11 @@ def find_fixed_candidates(
                 continue
             cross_media = bool(seed_video != candidate_video)
             if not _coarse_position_ok(seed.geom, candidate_geom, cross_media=cross_media):
+                continue
+            if (seed.edge_jitter or group.edge_jitter) and not recurring_video_pair(
+                geometry_book.context, seed.refs[0], refs[0],
+                _base._position_metrics(seed.geom, candidate_geom), track_cache, check,
+            ):
                 continue
             possible_seeds.append((seed, cross_media))
         if not possible_seeds:
@@ -1817,6 +1936,8 @@ def find_fixed_candidates(
         ]
         if best[5]:
             reason_parts.append("已按静态特征配准视野")
+        if group.edge_jitter or any(s.edge_jitter and s.index == best[1] for s in seed_groups):
+            reason_parts.append("同簇大框边界波动，需人工复核")
         if candidate_video:
             reason_parts.append("视频已通过稳定保护")
         member_pairs = [(ref.path, ref.index) for ref in refs]

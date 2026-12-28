@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict
+from dataclasses import replace
 import logging
 import marshal
 from pathlib import Path
@@ -21,7 +22,7 @@ from .annotation_review import review_issue, review_snapshot
 from .false_positive_index import IndexConflict, camera_index, media_stamps
 from .false_positive_match import _is_video
 from .fixed_background import (
-    _event_id, _track_reliable, find_fixed_candidates, group_key, indexed_candidate_files,
+    _event_id, _rejected_cluster, _track_reliable, find_fixed_candidates, group_key, indexed_candidate_files,
 )
 
 
@@ -98,6 +99,14 @@ def _seed_locations(request, root):
     return camera, locations
 
 
+def _unsafe_record(path, record, history):
+    return (not isinstance(record.get("检测框"), list) or record.get("sequence_pending")
+            or record.get("annotation_review") or record.get("error")
+            or record.get("false_positive_protected") is True or record.get("learning_excluded") is True
+            or review._manual_whole_image(record)
+            or review_issue(path, record, history=history))
+
+
 def _group_seeds(request, records, blocked, locations, check):
     spec = policy.ScopedReviewSpec(
         scope="animals", label="空",
@@ -125,6 +134,8 @@ def _group_seeds(request, records, blocked, locations, check):
                 raise ValueError("检测框已改变，请刷新后重新选择") from exc
             box = boxes[i]
             policy.validate_box(spec, oid, box, path=path)
+            if review._manual_box(box):
+                raise ValueError("该检测框已受保护或已人工标注，请刷新")
             if (path, i) in selected:
                 raise ValueError("所选目标包含重复框，请刷新")
             selected[path, i] = oid
@@ -186,9 +197,17 @@ def _compact(data):
                 box["event_id"] = event
         if not policy._is_animal(box):
             box["false_positive_protected"] = True
+        # The manual video matcher needs the verified run identity even on
+        # a warm index. Do not retain embeddings or the full cluster payload.
+        cluster = box.get("rejection_cluster") if _rejected_cluster(box) else None
         for key in ("候选项", "candidates", "discrimination_evidence", "embedding", "raw_embedding",
                     "empty_original_snapshot", "rejection_cluster"):
             box.pop(key, None)
+        if cluster:
+            box["rejection_cluster"] = {k: cluster[k] for k in (
+                "cluster_id", "run_id", "candidate_number", "status",
+                "density_verified", "model_fingerprint",
+            ) if k in cluster}
     return data
 
 
@@ -209,9 +228,7 @@ def _indexed_fixed_search(
     db = review._camera_db(camera)
 
     def project(path, record):
-        if (not isinstance(record.get("检测框"), list) or record.get("sequence_pending")
-                or record.get("annotation_review") or record.get("error")
-                or review_issue(path, record, history=history)):
+        if _unsafe_record(path, record, history):
             unsafe.add(path)
             return {}
         return record if path in seed_files else _compact(record)
@@ -272,7 +289,34 @@ def _indexed_fixed_search(
         return records, revisions, blocked, groups, seeds, matches
 
 
-def preview_fixed(request, check, report, photos_only, inventory):
+def _additional_matches(base, pending, current, check):
+    """Compare actual saved members, even if the two matchers chose different covers."""
+    owners = {}
+    linked = base.linked or {oid: (oid,) for oid in base.entries}
+    for representative, members in linked.items():
+        check()
+        for member in members:
+            path, index, revision = base.entries[member]
+            if path in current and current[path] != revision:
+                raise ValueError("复核期间文件或标注已改变，请重新查找")
+            owners[path, index] = representative
+    additional, matched = [], set()
+    for candidate in pending:
+        check()
+        _, members, seed, _, _ = candidate
+        if seed:
+            continue
+        shared = {owners[ref] for ref in members if ref in owners}
+        if shared:
+            # A second hit can promote a visible track but must not enlarge
+            # its frozen selection or offer a different cover a second time.
+            matched.update(shared)
+        else:
+            additional.append(candidate)
+    return additional, matched, linked
+
+
+def preview_fixed(request, check, report, photos_only, inventory, *, extend=None):
     root = Path(request.input_path).expanduser().resolve()
     camera, locations = _seed_locations(request, root)
     seed_files = {decoded[0] for decoded in locations.values()}
@@ -294,9 +338,7 @@ def preview_fixed(request, check, report, photos_only, inventory):
         unsafe = set()
 
         def project(path, record):
-            if (not isinstance(record.get("检测框"), list) or record.get("sequence_pending")
-                    or record.get("annotation_review") or record.get("error")
-                    or review_issue(path, record, history=history)):
+            if _unsafe_record(path, record, history):
                 unsafe.add(path)
                 return {}
             return record if path in seed_files else _compact(record)
@@ -342,6 +384,9 @@ def preview_fixed(request, check, report, photos_only, inventory):
     )
     if any(current.get(p) != revisions[p] for p in paths):
         raise ValueError("候选文件或标注已改变，请重新查找")
+    if extend is not None:
+        _, base = extend
+        pending, matched, original_links = _additional_matches(base, pending, current, check)
 
     counts = {p: _frame_counts(record) for p, record in records.items()}
     frames = None
@@ -393,5 +438,17 @@ def preview_fixed(request, check, report, photos_only, inventory):
         candidates = [c for c in candidates if c["seed"] or not _is_video(
             Path(c["path"]), records[Path(c["path"])])]
         linked = {c["observation_id"]: linked[c["observation_id"]] for c in candidates}
+        entries = {oid: entries[oid] for group in linked.values() for oid in group}
+    if extend is not None:
+        if base.entries.keys() & entries.keys():
+            raise ValueError("机位内存在重复检测框标识，请重新识别后复核")
+        track_review = base.track_review or any(len(group) > 1 for group in linked.values())
+        proposal = replace(
+            base, refinement=None, extra_frames=frames, fixed_ids=frozenset(entries),
+            entries={**base.entries, **entries}, track_review=track_review,
+            linked={**original_links, **linked} if track_review else None,
+        )
+        result = review._register_proposal(proposal, candidates, records, extend=extend)
+        return dict(result, matched_ids=sorted(matched), track_review=track_review)
     proposal = review.Proposal(time.monotonic(), camera, root, None, None, entries, frames, linked)
     return review._register_proposal(proposal, candidates, records)

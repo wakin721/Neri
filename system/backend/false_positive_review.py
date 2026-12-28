@@ -13,6 +13,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Lock
 import time
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from system.detection_db import get_db_path
@@ -35,6 +36,9 @@ from . import false_positive_index as index_storage
 from .false_positive_index import camera_index, media_stamps
 from . import duplicate_recommender
 
+if TYPE_CHECKING:
+    from .dino_feedback_api import FixedReviewRequest
+
 log = logging.getLogger(__name__)
 
 
@@ -52,6 +56,12 @@ class Proposal:
     # Expansion always uses this immutable server-side snapshot.
     linked: dict[str, tuple[str, ...]] | None = None
     track_review: bool = False
+    refinement: FixedReviewRequest | None = None
+    photos_only: bool = False
+    # A combined proposal owns both sets of previews and retains the origin
+    # of every added member for fixed-background feedback on commit.
+    extra_frames: TemporaryDirectory | None = None
+    fixed_ids: frozenset[str] = frozenset()
 
 
 _proposals: dict[str, Proposal] = {}
@@ -350,7 +360,8 @@ def _sync_camera_index(index, directory, db, *, check, report=None, changed_name
     raise last_conflict or index_storage.IndexConflict("Camera index could not be synchronized")
 
 
-def _indexed_camera(index, directory, seed_path, request, check, report, inventory=None):
+def _indexed_camera(index, directory, seed_path, request, check, report, inventory=None, *,
+                    seed_files=()):
     db = _camera_db(directory)
     for _ in range(3):
         signature, changed = _sync_camera_index(
@@ -380,7 +391,7 @@ def _indexed_camera(index, directory, seed_path, request, check, report, invento
             index.conn.rollback()
             raise
         records, revisions, validated = _read_camera(
-            directory, set(hits) | {seed_path}, stamps=index.stamps, check=check, progress=report,
+            directory, set(hits).union(seed_files, {seed_path}), stamps=index.stamps, check=check, progress=report,
             phase="读取候选文件", start=.40 if changed else .10, end=.45,
         )
         context = _MatchContext(records)
@@ -800,6 +811,51 @@ def _build_track_units(matched_items, seed, records, validated, photos_only, *,
     return units
 
 
+def _explicit_camera_track(request, locations, seed, records, validated, check):
+    """Validate the clicked members using the same guards as deep review."""
+    from .annotation_review import review_snapshot
+    from .fixed_background import group_key
+    from .fixed_review import _group_seeds, _unsafe_record
+
+    history = review_snapshot()
+    blocked = set(validated)
+    for path in {location[0] for location in locations.values()}:
+        check()
+        if path not in records or _unsafe_record(path, records[path], history):
+            blocked.add(path)
+    groups, members = _group_seeds(request, records, blocked, locations, check)
+    if members.get(seed) != request.observation_id:
+        raise ValueError("当前框不在所选轨迹中，请刷新后重试")
+    keys = set()
+    for group in groups:
+        path, index = group[0]
+        keys.add(group_key(path, index, records[path]["检测框"][index], record=records[path]))
+    return members, keys
+
+
+def _refinement_request(root, candidates, entries, linked, records):
+    from .dino_feedback_api import FixedReviewRequest, FixedReviewSeed
+    from .scoped_review import _box_species, _is_animal, box_track_id
+
+    anchor = next((c["observation_id"] for c in candidates if c["seed"]), None)
+    if not anchor:
+        return None
+    members = linked[anchor] if linked else (anchor,)
+    if len(members) > 10000:
+        return None
+    seeds = []
+    for identifier in members:
+        path, index, _ = entries[identifier]
+        box = records[path]["检测框"][index]
+        if not _is_animal(box) or _manual_box(box):
+            return None
+        seeds.append(FixedReviewSeed(
+            observation_id=identifier, bbox=_box_bbox(box),
+            species=_box_species(box), track_id=box_track_id(box) or None,
+        ))
+    return FixedReviewRequest(input_path=str(root), scope="fixed", seeds=seeds)
+
+
 def preview_review(request, *, progress=None, cancelled=None, photos_only=None, inventory=None):
     def check():
         if cancelled and cancelled():
@@ -816,6 +872,16 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
             progress(phase, done, total, last_fraction, *extra)
 
     check()
+    if request.scope == "refine":
+        from .fixed_review import preview_fixed
+        with _lock:
+            base = _proposals.get(request.review_id)
+        if not base or not base.refinement or time.monotonic() - base.created > 1800:
+            raise ValueError("快速复核已结束，请重新查找相似框")
+        return preview_fixed(
+            base.refinement, check, report, (lambda: True) if base.photos_only else photos_only,
+            inventory, extend=(request.review_id, base),
+        )
     if request.scope == "fixed":
         from .fixed_review import preview_fixed
         return preview_fixed(request, check, report, photos_only, inventory)
@@ -831,6 +897,16 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
     obs = request.observation_id
     settings = _load(directory)["settings"]
     track_requested = bool(getattr(request, "track_review", False))
+    locations = {}
+    explicit_members = {}
+    seed_keys = set()
+    if getattr(request, "seeds", None) is not None:
+        from .fixed_review import _seed_locations
+        if burst or not track_requested:
+            raise ValueError("指定轨迹成员仅适用于同机位轨迹复核")
+        camera, locations = _seed_locations(request, root)
+        if camera != directory or obs not in locations:
+            raise ValueError("当前框不在所选机位轨迹中，请刷新后重试")
     track_matches = []
     track_scope_ready = False
     track_scope_fallback = False
@@ -839,7 +915,10 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
         indexed = None
         if index is not None:
             try:
-                indexed = _indexed_camera(index, directory, seed_path, request, check, report, inventory)
+                indexed = _indexed_camera(
+                    index, directory, seed_path, request, check, report, inventory,
+                    seed_files={location[0] for location in locations.values()},
+                )
             except (sqlite3.Error, index_storage.IndexConflict):
                 index.conn.rollback()
                 log.warning("Index unavailable; retrying direct camera scan", exc_info=True)
@@ -855,11 +934,20 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
             records, revisions, validated, context, hits = indexed
         check()
         seed = _validate_seed(request, seed_path, records, validated)
+        if locations:
+            explicit_members, seed_keys = _explicit_camera_track(
+                request, locations, seed, records, validated, check,
+            )
         matches = find_candidates(records, seed, burst=burst, settings=settings, validated=validated,
                                   context=context, candidates=hits, progress=report, check=check,
                                   photos_only=photos_only)
         if track_requested:
             track_matches = _matched_track_items(matches, seed, records, validated, photos_only)
+            if explicit_members:
+                # Never auto-expand the clicked track. Other hits still use
+                # the ordinary camera index and reliable-track expansion.
+                track_matches = [item for item in track_matches if item["key"] not in seed_keys]
+                matches = [item["match"] for item in track_matches]
             wanted_keys = _wanted_track_keys(track_matches)
             if wanted_keys:
                 if index is not None and indexed is not None:
@@ -916,24 +1004,19 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
             validated,
             photos_only=photos_only,
             check=check,
-                track_members=track_members,
+            track_members=track_members,
         )
-    track_active = track_units is not None
-    units = (
-        track_units
-        if track_active
-        else [
-            (
-                Path(match["path"]),
-                int(match["index"]),
-                match,
-                (Path(match["path"]), int(match["index"])) == seed,
-                None,
-                None,
-            )
-            for match in matches
-        ]
-    )
+    track_active = track_units is not None or bool(explicit_members)
+    units = track_units if track_units is not None else []
+    if track_units is None:
+        for match in matches:
+            ref = Path(match["path"]), int(match["index"])
+            units.append((*ref, match, ref == seed, None, (ref,) if track_active else None))
+    if explicit_members:
+        from .scoped_review import box_track_id
+        seed_box = records[seed_path]["检测框"][seed[1]]
+        units.insert(0, (*seed, {"score": 1., "reason": "已选误检样本"}, True,
+                         box_track_id(seed_box) or None, tuple(explicit_members)))
     candidates, entries = [], {}
     linked = {} if track_active else None
     frames = None
@@ -978,14 +1061,12 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
                 for member_path, member_index in members:
                     check()
                     member_box = records[member_path]["检测框"][member_index]
-                    member_identifier = _observation_identifier(
-                        member_path,
-                        member_index,
-                        member_box,
-                        records[member_path],
-                        seed=seed,
-                        seed_id=obs,
-                    )
+                    member_identifier = explicit_members.get((member_path, member_index))
+                    if member_identifier is None:
+                        member_identifier = _observation_identifier(
+                            member_path, member_index, member_box, records[member_path],
+                            seed=seed, seed_id=obs,
+                        )
                     if member_identifier in entries:
                         raise ValueError("存在重复检测框标识，请重新识别后再复核")
                     entries[member_identifier] = (
@@ -1064,7 +1145,8 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
                 member_refs = []
                 for member_id in linked[identifier]:
                     member_path, member_index, _ = entries[member_id]
-                    if member_id != obs and _is_video(member_path, records[member_path]):
+                    keep_seed = candidate["seed"] and (bool(explicit_members) or member_id == obs)
+                    if not keep_seed and _is_video(member_path, records[member_path]):
                         continue
                     member_ids.append(member_id)
                     member_refs.append((member_path, member_index))
@@ -1100,7 +1182,7 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
                 candidate["observation_id"]: entries[candidate["observation_id"]]
                 for candidate in candidates
             }
-    if track_active and not any(len(members) > 1 for members in linked.values()):
+    if track_active and not explicit_members and not any(len(members) > 1 for members in linked.values()):
         track_active = False
         entries = {
             candidate["observation_id"]: entries[candidate["observation_id"]]
@@ -1113,6 +1195,13 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
     if not candidates:
         raise ValueError("没有可复核的检测框")
     burst_id = sha256("\0".join(sorted(path.name for path in allowed)).encode()).hexdigest() if burst else None
+    refinement = None
+    if not burst and track_requested and getattr(request, "progressive", False):
+        try:
+            refinement = _refinement_request(root, candidates, entries, linked, records)
+        except ValueError:
+            # Legacy metadata can still be reviewed with the fast matcher.
+            log.debug("Cannot prepare fixed-background seeds", exc_info=True)
     proposal = Proposal(
         time.monotonic(),
         directory,
@@ -1123,8 +1212,12 @@ def preview_review(request, *, progress=None, cancelled=None, photos_only=None, 
         frames,
         linked=linked if track_active else None,
         track_review=track_active,
+        refinement=refinement,
+        photos_only=bool(photos_only and photos_only()),
     )
     response = _register_proposal(proposal, candidates, records)
+    if refinement is not None:
+        response["can_refine"] = True
     if track_active:
         response["track_review"] = True
     return response
@@ -1155,7 +1248,7 @@ def _linked_view(identifier, entries, records):
     return view
 
 
-def _register_proposal(proposal, candidates, records=None):
+def _register_proposal(proposal, candidates, records=None, *, extend=None):
     if proposal.linked and records is not None:
         for candidate in candidates:
             members = proposal.linked[candidate["observation_id"]]
@@ -1168,8 +1261,10 @@ def _register_proposal(proposal, candidates, records=None):
         for key, old in list(_proposals.items()):
             if time.monotonic() - old.created > 1800:
                 _proposals.pop(key)
+        if extend is not None and _proposals.get(extend[0]) is not extend[1]:
+            raise ValueError("快速复核已结束")
         while len(_proposals) >= 32:
-            _proposals.pop(next(iter(_proposals)))
+            _proposals.pop(next(k for k in _proposals if not extend or k != extend[0]))
         _proposals[review_id] = proposal
     return {"review_id": review_id, "candidates": candidates}
 
@@ -1223,10 +1318,16 @@ def apply_review(request):
         raise ValueError("复核已过期，请重新查找相似框")
     selected = set(request.observation_ids)
     keep_size = getattr(request, "keep_size", None)
+    frame_only = getattr(request, "frame_only", False)
+    if frame_only and keep_size is not None:
+        raise ValueError("逐框复核不能同时使用整轨大小筛选")
     allowed = proposal.linked if proposal.linked is not None else proposal.entries
+    if frame_only and proposal.linked is not None:
+        allowed = {member for group in proposal.linked.values() for member in group
+                   if member in proposal.entries}
     if not selected or not selected.issubset(allowed):
         raise ValueError("请选择本次复核的候选框")
-    if proposal.linked is not None:
+    if proposal.linked is not None and not frame_only:
         if keep_size is not None:
             mode = "轨迹" if proposal.track_review else "固定背景"
             raise ValueError(f"{mode}复核不支持按大小自动选择")
@@ -1244,8 +1345,11 @@ def apply_review(request):
     for identifier in selected:
         path, index, revision = proposal.entries[identifier]
         grouped[path].append((index, identifier, revision))
+    if frame_only and len(grouped) != 1:
+        raise ValueError("重叠框必须在同一文件")
     op = "fp:" + uuid4().hex
     changes, notifications = [], []
+    model = proposal.model if not selected.issubset(proposal.fixed_ids) else None
     learning_feedback_count = 0
     recommendation_scores = getattr(request, "recommendation_scores", {}) or {}
     with learning._write_lock() as conn:
@@ -1262,6 +1366,11 @@ def apply_review(request):
                 EMPTY_REVIEW_VERSION_KEY,
                 save_empty_original_snapshot,
             )
+            if frame_only:
+                boxes = [data["检测框"][index] for index, _, _ in targets]
+                if len({(b.get("frame_index"), b.get("timestamp") if b.get("frame_index") is None else None)
+                        for b in boxes}) != 1:
+                    raise ValueError("重叠框必须在同一帧")
             for index, identifier, _ in targets:
                 box = data["检测框"][index]
                 if keep_size is not None:
@@ -1278,12 +1387,12 @@ def apply_review(request):
                            observation_id=identifier, learning_eligible=False, learning_excluded=False)
                 box[EMPTY_REVIEW_VERSION_KEY] = EMPTY_REVIEW_VERSION
                 box.pop("false_positive_protected", None)
-                if proposal.linked is not None and not proposal.track_review:
+                if identifier in proposal.fixed_ids or (proposal.linked is not None and not proposal.track_review):
                     box["fixed_background_seed"] = True
                 if proposal.burst_id:
                     box["empty_burst_id"] = proposal.burst_id
-                if proposal.model:
-                    learning.stage_feedback(proposal.model, proposal.root, path, box, "empty", op, connection=conn)
+                if model and identifier not in proposal.fixed_ids:
+                    learning.stage_feedback(model, proposal.root, path, box, "empty", op, connection=conn)
             if not _is_manual(data):
                 _recompute_detection_summary(data)
             after = json.dumps(data, ensure_ascii=False)
@@ -1291,7 +1400,7 @@ def apply_review(request):
             changes.append((path.name, raw, _fingerprint(path, after, flag)))
             notifications.append((path, data, was_empty, flag))
         conn.execute("INSERT INTO false_positive_batches VALUES(?,?,?,?)",
-                     (op, str(proposal.camera), proposal.model or "", json.dumps(changes, ensure_ascii=False)))
+                     (op, str(proposal.camera), model or "", json.dumps(changes, ensure_ascii=False)))
     if learning_feedback_count > 0:
         for _ in range(3):
             with closing(learning._connect()) as read_conn:
@@ -1312,8 +1421,8 @@ def apply_review(request):
         _proposals.pop(request.review_id, None)
     for path, data, was_empty, _ in notifications:
         _sync_empty_training_contribution(path, data, was_empty=was_empty)
-    if proposal.model:
-        learning.schedule_learning(proposal.model)
+    if model:
+        learning.schedule_learning(model)
     return {"operation_id": op, "paths": [str(path) for path in grouped],
             "count": len(selected), "learning_feedback_count": learning_feedback_count,
             **({"applied_observation_ids": sorted(selected)} if proposal.linked is not None else {}),

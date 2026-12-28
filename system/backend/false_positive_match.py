@@ -2174,6 +2174,7 @@ def _video_reliable(
     candidate_desc: _Descriptors,
     *,
     burst: bool,
+    recurring_background: bool = False,
 ) -> bool:
     context.check_cancelled()
     seed_video = _is_video(seed_ref.path, seed_ref.record)
@@ -2219,7 +2220,7 @@ def _video_reliable(
         and abs((seed_time - candidate_time).total_seconds()) <= 10.0
     )
     same_group = _same_identity_values(seed_ref, candidate_ref)
-    return temporal_match or same_group or burst
+    return temporal_match or same_group or burst or recurring_background
 
 
 def _format_visual_reason(
@@ -2255,6 +2256,7 @@ def find_candidates(
 ) -> list[dict]:
     """Find similar boxes for one seed, including the seed itself."""
     from .annotation_review import review_issue, review_snapshot
+    from .fixed_background import recurring_video_pair
 
     history = review_snapshot()
     context = context or _MatchContext(records)
@@ -2284,6 +2286,7 @@ def find_candidates(
     seed_path_key = _path_key(actual_seed_path)
     seed_track = _text(seed_ref.box.get("track_id"))
     best_by_path: dict[str, dict[str, Any]] = {}
+    review_tracks = {}
     rows = [
         (path, record) for path, record in context.rows
         if candidates is None or path in candidates
@@ -2337,8 +2340,15 @@ def find_candidates(
             video_review = _is_video(actual_seed_path, seed_record) or _is_video(
                 candidate_path, candidate_record
             )
+            recurring_background = False
             if video_review and not burst and not _video_pair_possible(seed_ref, candidate_ref, spatial):
-                continue
+                # A recurring background can be days apart. Only bypass the
+                # time gate for vetted pairs, retaining both visual checks.
+                recurring_background = recurring_video_pair(
+                    context, seed_ref, candidate_ref, spatial, review_tracks, check,
+                )
+                if not recurring_background:
+                    continue
             candidate_desc = context.descriptors(
                 candidate_ref,
                 need_background=not burst,
@@ -2377,6 +2387,7 @@ def find_candidates(
                 candidate_geom,
                 candidate_desc,
                 burst=burst,
+                recurring_background=recurring_background,
             ):
                 continue
             if burst:
@@ -2445,7 +2456,7 @@ def find_candidates(
                 reason = _format_visual_reason("同机位同位置", spatial, target_match, background_match)
             if video_review:
                 score = min(score, 0.88)
-                reason = "视频待复核；" + reason
+                reason = ("同簇跨视频固定背景待复核；" if recurring_background else "视频待复核；") + reason
             path_key = _path_key(candidate_path)
             current = best_by_path.get(path_key)
             record = {

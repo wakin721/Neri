@@ -84,6 +84,7 @@ ENV/
 !/tests/test_fixed_review.py
 !/tests/test_fixed_index_reuse.py
 !/tests/test_fixed_background.py
+!/tests/test_video_background_review.py
 !/tests/test_fixed_memory.py
 !/tests/test_skip_manual_annotations.py
 
