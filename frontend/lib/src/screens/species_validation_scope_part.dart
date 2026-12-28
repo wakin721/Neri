@@ -234,7 +234,10 @@ extension _ScopedValidation on SpeciesValidationScreenState {
       _showSnackBar('所选轨迹已变化，请重新选框');
       return;
     }
-    final targets = selection.targets(scope, selected).toList();
+    final targets = selection
+        .targets(scope, selected)
+        .map(_resolveReviewId)
+        .toList();
     if (targets.isEmpty) {
       _showSnackBar('此范围没有可修改的目标，已标注框会保留');
       return;
@@ -266,6 +269,7 @@ extension _ScopedValidation on SpeciesValidationScreenState {
           context: context,
           builder: (context) => _ScopeConfirmation(
             client: widget.apiClient,
+            onLocate: (id) => _locateReviewId(id, root),
             scope: scope,
             species: species,
             targets: targets,
@@ -324,6 +328,7 @@ extension _ScopedValidation on SpeciesValidationScreenState {
     required String scope,
     required String species,
     required int targetCount,
+    List<String> emptyIds = const [],
     List<DetectionItem>? advancePast,
     bool skipNext = false,
     ValueChanged<String>? notify,
@@ -332,6 +337,7 @@ extension _ScopedValidation on SpeciesValidationScreenState {
     if (_marking || _interactionBlocked || targets.isEmpty) return false;
     final root = widget.inputPath;
     final path = _selectedPath;
+    final model = widget.classificationModelPath?.trim();
     final complete = scope == 'complete';
     final files = {for (final t in targets) t.item.path: t.item};
     final byId = {
@@ -360,7 +366,9 @@ extension _ScopedValidation on SpeciesValidationScreenState {
     _setMarking(true);
     try {
       final result = await widget.apiClient.reviewScopedBoxes(
+        emptyIds: emptyIds,
         inputPath: root,
+        classificationModelPath: model,
         feedbackOperationId: op,
         scope: scope,
         speciesName: species,
@@ -377,6 +385,7 @@ extension _ScopedValidation on SpeciesValidationScreenState {
         _recordMarkHistory(
           files.values,
           feedbackOperationId: op,
+          feedbackModel: model,
           boxFeedback: true,
         );
         _resetPendingMark();
@@ -391,7 +400,9 @@ extension _ScopedValidation on SpeciesValidationScreenState {
       });
       _publishBatchFeedback(result.items, result.paths);
       report(
-        complete
+        emptyIds.isNotEmpty
+            ? '已赋标 ${byId.length - emptyIds.length} 框，标空 ${emptyIds.length} 框，可整批撤销'
+            : complete
             ? '已补全为$species并确认 ${files.length} 个文件，可整批撤销'
             : scope == 'keep'
             ? '已保留 $targetCount 个目标的原识别（${files.length} 个文件，${byId.length} 个框），可整批撤销'
@@ -412,6 +423,7 @@ extension _ScopedValidation on SpeciesValidationScreenState {
 class _ScopeConfirmation extends StatefulWidget {
   const _ScopeConfirmation({
     required this.client,
+    required this.onLocate,
     required this.scope,
     required this.species,
     required this.targets,
@@ -421,6 +433,7 @@ class _ScopeConfirmation extends StatefulWidget {
     this.onSkip,
   });
   final NeriApiClient client;
+  final ValueChanged<String> onLocate;
   final String scope;
   final String species;
   final List<_ReviewTarget> targets;
@@ -438,7 +451,18 @@ class _ScopeConfirmationState extends State<_ScopeConfirmation> {
   late final entries = widget.previews.entries.toList();
   final sizes = <_ReviewKey, int>{};
   final filesByTarget = <_ReviewKey, Set<String>>{};
+  final _thumbnails = ReviewImageCache.thumbnails();
+  final _contexts = ReviewImageCache.contexts();
+  double _thumbnailSize = defaultReviewThumbnailSize;
+  int _activeIndex = 0;
   String? videoNote;
+
+  @override
+  void dispose() {
+    _thumbnails.dispose();
+    _contexts.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -471,13 +495,37 @@ class _ScopeConfirmationState extends State<_ScopeConfirmation> {
         videoNote = '本次涉及 $total 条动物轨迹，同帧最多 $peak 个目标。轨迹可能重复，请核对个体数量。';
       }
     }
+    if (entries.isEmpty) _activeIndex = -1;
+  }
+
+  Future<Uint8List> _thumbnailFor(String observationId) =>
+      _thumbnails.load(observationId, widget.client.fetchReviewThumbnail);
+
+  Future<Uint8List> _contextFor(String observationId) =>
+      _contexts.load(observationId, widget.client.fetchReviewContext);
+
+  void _retryThumbnail(String observationId) {
+    setState(() => _thumbnails.evict(observationId));
+  }
+
+  void _retryContext(String observationId) {
+    setState(() => _contexts.evict(observationId));
+  }
+
+  Future<void> _expandPreview(_ReviewTarget target, int total) {
+    final video = isVideoFileType(target.item.fileType);
+    return showReviewFrameDialog(
+      context,
+      title: '代表图 · ${target.item.filename}',
+      subtitle: video ? '关联 $total 帧' : '关联 $total 张',
+      load: () => widget.client.fetchReviewFrame(target.box.observationId!),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final canSelect = widget.scope == 'rejected';
     final complete = widget.scope == 'complete';
-    final scheme = Theme.of(context).colorScheme;
     final chosen = widget.chosen;
     final title = switch (widget.scope) {
       'complete' => '补全并确认整组',
@@ -491,202 +539,353 @@ class _ScopeConfirmationState extends State<_ScopeConfirmation> {
         .expand((key) => filesByTarget[key]!)
         .toSet()
         .length;
-    return AlertDialog(
-      title: NeriDialogTitle(icon: Icons.fact_check_outlined, title: title),
-      content: SizedBox(
-        width: 444,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '$files 个文件中，将 ${chosen.length} 个${complete || canSelect ? "拒识" : ""}目标（$count 个框）$action。',
-              ),
-              const SizedBox(height: 8),
-              Text(
-                complete
-                    ? '其余 ${widget.targets.length - count} 个有效框按原类别确认，保留人员、车辆及已有人工标注。'
-                    : '保留人员、车辆和已有人工标注。可一次撤销。',
-              ),
-              if (videoNote != null) ...[
-                const SizedBox(height: 8),
-                Text(videoNote!, style: Theme.of(context).textTheme.bodySmall),
-              ],
-              const SizedBox(height: 12),
-              ReviewThumbnailStrip(
-                itemCount: entries.length,
-                itemBuilder: (_, i) {
-                  final entry = entries[i];
-                  final target = entry.value;
-                  final active = chosen.contains(entry.key);
-                  final video = isVideoFileType(target.item.fileType);
-                  final total = sizes[entry.key]!;
-                  return Tooltip(
-                    message: target.item.filename,
-                    child: InkWell(
-                      key: ValueKey('scope-target-$i'),
-                      onTap: !canSelect
-                          ? null
-                          : () => setState(() {
-                              if (!chosen.remove(entry.key)) {
-                                chosen.add(entry.key);
-                              }
-                            }),
-                      borderRadius: BorderRadius.circular(12),
-                      child: Container(
-                        width: 126,
-                        padding: const EdgeInsets.all(5),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12),
-                          color: active
-                              ? scheme.secondaryContainer
-                              : scheme.surfaceContainer,
-                        ),
-                        child: Column(
-                          children: [
-                            Expanded(
-                              child: Stack(
-                                fit: StackFit.expand,
-                                children: [
-                                  _ScopePreview(
-                                    client: widget.client,
-                                    id: target.box.observationId!,
-                                  ),
-                                  Align(
-                                    alignment: Alignment.topLeft,
-                                    child: IconButton.filledTonal(
-                                      key: ValueKey('scope-expand-$i'),
-                                      tooltip: '展开代表图',
-                                      visualDensity: VisualDensity.compact,
-                                      icon: const Icon(
-                                        Icons.open_in_full_rounded,
-                                        size: 15,
-                                      ),
-                                      onPressed: () => showReviewFrameDialog(
-                                        context,
-                                        title: '代表图 · ${target.item.filename}',
-                                        subtitle: video
-                                            ? '关联 $total 帧'
-                                            : '关联 $total 张',
-                                        load: () =>
-                                            widget.client.fetchReviewFrame(
-                                              target.box.observationId!,
-                                            ),
-                                      ),
-                                    ),
-                                  ),
-                                  if (canSelect)
-                                    Align(
-                                      alignment: Alignment.topRight,
-                                      child: Icon(
-                                        active
-                                            ? Icons.check_circle
-                                            : Icons.circle_outlined,
-                                        color: active
-                                            ? scheme.primary
-                                            : scheme.outline,
-                                        shadows: const [
-                                          Shadow(
-                                            color: Colors.white,
-                                            blurRadius: 4,
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                            Text(
-                              video ? '视频 · $total 帧' : '照片 · $total 张',
-                              style: Theme.of(context).textTheme.labelMedium,
-                            ),
-                            Text(
-                              target.item.filename,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-              if (canSelect && entries.length > 1)
-                const Text('点击缩略图可取消选中，同一轨迹的框一起处理。'),
-              if (widget.onSkip != null)
-                CheckboxListTile(
-                  value: skip,
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  title: const Text('本次校验中，单组补全不再询问'),
-                  onChanged: (value) {
-                    setState(() => skip = value == true);
-                    widget.onSkip!(skip);
-                  },
-                ),
-            ],
-          ),
-        ),
+    final summary =
+        '$files 个文件中，将 ${chosen.length} 个${complete || canSelect ? "拒识" : ""}目标（$count 个框）$action。';
+    final note = complete
+        ? '其余 ${widget.targets.length - count} 个有效框按原类别确认，保留人员、车辆及已有人工标注。'
+        : '保留人员、车辆和已有人工标注。可一次撤销。';
+    final activeEntry = _activeIndex >= 0 && _activeIndex < entries.length
+        ? entries[_activeIndex]
+        : null;
+    return BatchReviewLayout(
+      dialogKey: const ValueKey('scope-confirmation-dialog'),
+      title: title,
+      subtitle: summary,
+      subtitleTooltip: summary,
+      closeTooltip: '关闭范围确认',
+      controls: _buildControls(
+        context,
+        files: files,
+        chosenCount: chosen.length,
+        count: count,
+        note: note,
+        canSelect: canSelect,
       ),
-      actions: [
-        if (widget.onReview != null)
-          TextButton.icon(
-            key: const ValueKey('open-manual-review'),
-            onPressed: chosen.isEmpty ? null : widget.onReview,
-            icon: const Icon(Icons.photo_library_outlined),
-            label: const Text('按轨迹审核'),
-          ),
-        TextButton(
-          onPressed: () => Navigator.pop(context, false),
-          child: const Text('取消'),
+      targets: _buildTargets(context, canSelect: canSelect),
+      preview: activeEntry == null
+          ? null
+          : _buildPreview(context, activeEntry, canSelect: canSelect),
+      footer: _buildFooter(context, complete: complete, empty: chosen.isEmpty),
+    );
+  }
+
+  Widget _buildControls(
+    BuildContext context, {
+    required int files,
+    required int chosenCount,
+    required int count,
+    required String note,
+    required bool canSelect,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final secondaryStyle = theme.textTheme.bodySmall?.copyWith(
+      color: colors.onSurfaceVariant,
+    );
+    final chosen = widget.chosen;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        BatchReviewControls(
+          prefix: 'scope',
+          showSelection: canSelect,
+          thumbnailSize: _thumbnailSize,
+          onSize: (size) => setState(() => _thumbnailSize = size),
+          onAll: () => setState(() => chosen.addAll(widget.previews.keys)),
+          onInvert: () => setState(() {
+            for (final key in widget.previews.keys) {
+              if (!chosen.remove(key)) chosen.add(key);
+            }
+          }),
+          onClear: chosen.isEmpty ? null : () => setState(chosen.clear),
+          selectedCount: count,
+          description: '',
+          badges: [
+            ReviewChip(
+              label: '$files 个文件 · $chosenCount 个目标',
+              icon: Icons.folder_outlined,
+            ),
+          ],
         ),
-        FilledButton(
-          key: const ValueKey('scope-confirm'),
-          onPressed: chosen.isEmpty ? null : () => Navigator.pop(context, true),
-          child: Text(complete ? '确认并继续' : '确定'),
+        const SizedBox(height: 6),
+        Text(
+          [
+            note,
+            if (videoNote != null) videoNote!,
+            if (canSelect && entries.length > 1) '点击缩略图可取消选中，同一轨迹的框一起处理。',
+          ].join(' '),
+          style: secondaryStyle,
         ),
       ],
     );
   }
-}
 
-class _ScopePreview extends StatefulWidget {
-  const _ScopePreview({required this.client, required this.id});
-  final NeriApiClient client;
-  final String id;
-  @override
-  State<_ScopePreview> createState() => _ScopePreviewState();
-}
-
-class _ScopePreviewState extends State<_ScopePreview> {
-  late final image = widget.client.fetchDinoObservationReviewImage(
-    widget.id,
-    context: false,
-  );
-  @override
-  Widget build(BuildContext context) {
-    const fallback = Icon(Icons.image_not_supported_outlined);
-    return FutureBuilder(
-      future: image,
-      builder: (_, snapshot) {
-        if (snapshot.hasError) return fallback;
-        if (!snapshot.hasData) {
-          return const Center(child: CircularProgressIndicator());
+  Widget _buildTargets(BuildContext context, {required bool canSelect}) {
+    if (entries.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            '当前没有需要预览的目标。',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      );
+    }
+    final colors = Theme.of(context).colorScheme;
+    final decodeWidth =
+        (_thumbnailSize * MediaQuery.devicePixelRatioOf(context))
+            .round()
+            .clamp(64, 360)
+            .toInt();
+    return GridView.builder(
+      key: const ValueKey('scope-grid-scroll'),
+      padding: const EdgeInsets.only(bottom: 6),
+      gridDelegate: reviewGrid(_thumbnailSize),
+      itemCount: entries.length,
+      addAutomaticKeepAlives: false,
+      itemBuilder: (context, index) {
+        final entry = entries[index];
+        final target = entry.value;
+        final observationId = target.box.observationId!;
+        final total = sizes[entry.key]!;
+        final video = isVideoFileType(target.item.fileType);
+        final selected = widget.chosen.contains(entry.key);
+        final active = _activeIndex == index;
+        final mediaLabel = video ? '视频 · $total 帧' : '照片 · $total 张';
+        void expand() => unawaited(_expandPreview(target, total));
+        void toggle() {
+          if (!widget.chosen.remove(entry.key)) widget.chosen.add(entry.key);
         }
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: Image.memory(
-            snapshot.data!,
-            fit: BoxFit.contain,
-            cacheWidth: 256,
-            errorBuilder: (_, _, _) => fallback,
+
+        final tile = ReviewTile(
+          key: ValueKey('scope-target-$index'),
+          active: active,
+          selected: selected,
+          onTap: () {
+            if (canSelect) {
+              setState(() {
+                _activeIndex = index;
+                toggle();
+              });
+            } else if (_activeIndex != index) {
+              setState(() => _activeIndex = index);
+            }
+          },
+          onCtrlTap: expand,
+          onSecondaryTapUp: reviewLocationHandler(
+            context,
+            observationId,
+            widget.onLocate,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                height: reviewImageHeight(_thumbnailSize),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ColoredBox(
+                      color: colors.surfaceContainerHighest,
+                      child: ReviewImage(
+                        key: ValueKey('scope-thumb-$index'),
+                        future: _thumbnailFor(observationId),
+                        decodeWidth: decodeWidth,
+                        fit: BoxFit.contain,
+                        onRetry: () => _retryThumbnail(observationId),
+                        retryKey: ValueKey('scope-thumb-retry-$index'),
+                      ),
+                    ),
+                    if (canSelect)
+                      Positioned(
+                        left: 0,
+                        top: 0,
+                        child: ReviewTileCheckbox(
+                          checkboxKey: ValueKey('scope-checkbox-$index'),
+                          label: '选择 ${target.item.filename}',
+                          value: selected,
+                          onChanged: (_) => setState(toggle),
+                        ),
+                      ),
+                    Positioned(
+                      right: 2,
+                      top: 2,
+                      child: IconButton.filledTonal(
+                        key: ValueKey('scope-expand-$index'),
+                        tooltip: '展开代表图',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.open_in_full_rounded, size: 15),
+                        onPressed: expand,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        mediaLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.labelMedium,
+                      ),
+                      const SizedBox(height: 2),
+                      Tooltip(
+                        message: target.item.path,
+                        child: Text(
+                          target.item.filename,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
         );
+        return Tooltip(
+          message: '${target.item.filename} · Ctrl + 点击放大',
+          child: tile,
+        );
       },
+    );
+  }
+
+  Widget _buildPreview(
+    BuildContext context,
+    MapEntry<_ReviewKey, _ReviewTarget> entry, {
+    required bool canSelect,
+  }) {
+    final target = entry.value;
+    final observationId = target.box.observationId!;
+    final total = sizes[entry.key]!;
+    final video = isVideoFileType(target.item.fileType);
+    final selected = widget.chosen.contains(entry.key);
+    final mediaLabel = video ? '视频 · $total 帧' : '照片 · $total 张';
+    final track = target.box.trackId?.trim() ?? '';
+    final stateLabel = canSelect ? (selected ? '已选入本次范围' : '已取消，不会修改') : null;
+    final subtitle = '$mediaLabel · ${stateLabel ?? '当前预览'}';
+    final screen = MediaQuery.sizeOf(context);
+    final decodeWidth =
+        (screen.width * MediaQuery.devicePixelRatioOf(context) * .5)
+            .round()
+            .clamp(320, 1400)
+            .toInt();
+    void expand() => unawaited(_expandPreview(target, total));
+    return ReviewPreviewPane(
+      key: const ValueKey('scope-preview-pane'),
+      filename: target.item.filename,
+      subtitle: subtitle,
+      fileDetails: [
+        mediaLabel,
+        if (track.isNotEmpty) '轨迹 $track',
+        target.item.path,
+      ].join('\n\n'),
+      isVideo: video,
+      infoKey: const ValueKey('scope-file-info'),
+      expandKey: const ValueKey('scope-preview-expand'),
+      onSecondaryTapUp: reviewLocationHandler(
+        context,
+        observationId,
+        widget.onLocate,
+      ),
+      onExpand: expand,
+      photo: ReviewImage(
+        key: ValueKey('scope-context-$observationId'),
+        future: _contextFor(observationId),
+        decodeWidth: decodeWidth,
+        fit: BoxFit.contain,
+        onRetry: () => _retryContext(observationId),
+        retryKey: const ValueKey('scope-context-retry'),
+      ),
+      legendNote: stateLabel ?? (track.isEmpty ? '$total 个关联框' : '轨迹 $track'),
+      detailsBuilder: (context, width, height, scale) => ReviewPreviewDetail(
+        width: width,
+        height: height,
+        scale: scale,
+        onExpand: expand,
+        thumbnail: ReviewImage(
+          key: ValueKey('scope-crop-$observationId'),
+          future: _thumbnailFor(observationId),
+          decodeWidth: 320,
+          fit: BoxFit.contain,
+          onRetry: () => _retryThumbnail(observationId),
+          retryKey: const ValueKey('scope-crop-retry'),
+        ),
+        title: '代表图 · ${target.item.filename}',
+        description: track.isEmpty
+            ? target.item.path
+            : '轨迹 $track · ${target.item.path}',
+      ),
+    );
+  }
+
+  Widget _buildFooter(
+    BuildContext context, {
+    required bool complete,
+    required bool empty,
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      color: colors.surface,
+      borderRadius: BorderRadius.circular(24),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.onSkip != null)
+              CheckboxListTile(
+                value: skip,
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text('本次校验中，单组补全不再询问'),
+                onChanged: (value) {
+                  setState(() => skip = value == true);
+                  widget.onSkip!(skip);
+                },
+              ),
+            Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                if (widget.onReview != null)
+                  TextButton.icon(
+                    key: const ValueKey('open-manual-review'),
+                    onPressed: empty ? null : widget.onReview,
+                    icon: const Icon(Icons.photo_library_outlined),
+                    label: const Text('按轨迹审核'),
+                  ),
+                TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  key: const ValueKey('scope-confirm'),
+                  onPressed: empty ? null : () => Navigator.pop(context, true),
+                  child: Text(complete ? '确认并继续' : '确定'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

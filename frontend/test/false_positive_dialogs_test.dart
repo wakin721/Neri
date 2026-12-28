@@ -2,11 +2,16 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:neri_flutter/src/models/false_positive.dart';
+import 'package:neri_flutter/src/models/review_frame.dart';
 import 'package:neri_flutter/src/widgets/false_positive_dialogs.dart';
 import 'package:neri_flutter/src/widgets/review_preview_pane.dart';
+
+import 'support/review_frame_helper.dart';
 
 const _pngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAFUlEQVR4nGP8//8/A27AhEduBEsDAKXjAxF9kqZqAAAAAElFTkSuQmCC';
@@ -41,7 +46,10 @@ Future<void> _openReview(
   Size size = const Size(600, 750),
   bool trackReview = false,
   Map<String, String> burstKeys = const {},
+  ValueListenable<CameraReviewUpdate>? cameraUpdate,
   Future<Uint8List> Function(String)? loadThumbnail,
+  Future<Uint8List> Function(String)? loadContext,
+  ReviewFrameLoader? loadFrame,
 }) async {
   _setScreen(tester, size);
   await tester.pumpWidget(
@@ -57,7 +65,10 @@ Future<void> _openReview(
                   burst: burst,
                   trackReview: trackReview,
                   burstKeys: burstKeys,
+                  cameraUpdate: cameraUpdate,
                   loadThumbnail: loadThumbnail,
+                  loadContext: loadContext,
+                  loadFrame: loadFrame,
                 ),
               );
             },
@@ -276,6 +287,55 @@ void main() {
   );
 
   testWidgets(
+    'linked review chooses the matching frame without submitting the track',
+    (tester) async {
+      final path = _writeImage('pair/frame.png');
+      final image = base64Decode(_pngBase64);
+      List<FalsePositiveCandidate>? result;
+      await _openReview(
+        tester,
+        burst: false,
+        trackReview: true,
+        size: const Size(1180, 840),
+        loadThumbnail: (_) async => image,
+        loadContext: (_) async => image,
+        onResult: (v) => result = v,
+        candidates: [
+          FalsePositiveCandidate(
+            path: path,
+            observationId: 'whole',
+            seed: true,
+            score: 1,
+            bbox: const [0, 0, 10, 10],
+          ),
+          FalsePositiveCandidate(
+            path: _writeImage('pair/other.png'),
+            observationId: 'representative',
+            linkedCount: 2,
+            score: .8,
+            bbox: const [1, 1, 6, 6],
+            linkedViews: [
+              {
+                'path': path,
+                'observation_id': 'fragment',
+                'bbox': [1, 1, 6, 6],
+              },
+            ],
+          ),
+        ],
+      );
+      expect(find.text('重叠 ×2'), findsOneWidget);
+      for (final key in ['overlap-large', 'overlap-apply', 'overlap-confirm']) {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+      expect(result, isA<FalsePositiveReviewSelection>());
+      expect(result!.single.observationId, 'fragment');
+      expect(falsePositiveKeepSizeOf(result!), isNull);
+    },
+  );
+
+  testWidgets(
     'review dialog sorts candidates, defaults the seed, and opens the original location',
     (tester) async {
       final seedPath = _writeImage('burst/frame_01.png');
@@ -372,6 +432,7 @@ void main() {
       final thumbnailSlider = tester.widget<Slider>(
         find.byKey(const ValueKey('fp-thumbnail-size')),
       );
+      expect(thumbnailSlider.value, 180);
       thumbnailSlider.onChanged!(200);
       await tester.pumpAndSettle();
       expect(find.text('200px'), findsOneWidget);
@@ -464,6 +525,122 @@ void main() {
       expect(completed, isTrue);
       expect(result, isNull);
       expect(find.byKey(const ValueKey('fp-review-dialog')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Ctrl+click opens a focused frame without changing selection behavior',
+    (tester) async {
+      final seedPath = _writeImage('focus/seed.png');
+      final otherPath = _writeImage('focus/other.png');
+      final frameCalls = <String>[];
+      final candidates = <FalsePositiveCandidate>[
+        FalsePositiveCandidate(
+          path: seedPath,
+          observationId: 'seed',
+          species: '獐',
+          reason: '种子目标',
+          bbox: const <double>[0.1, 0.1, 0.2, 0.2],
+          score: 0.9,
+          seed: true,
+        ),
+        FalsePositiveCandidate(
+          path: otherPath,
+          observationId: 'other',
+          species: '獐',
+          reason: '同机位目标',
+          bbox: const <double>[0.72, 0.68, 0.96, 0.94],
+          score: 0.8,
+        ),
+      ];
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: false,
+        size: const Size(1400, 900),
+        loadFrame: (id) async {
+          frameCalls.add(id);
+          return ReviewFrame(
+            base64Decode(_pngBase64),
+            boxes: const [Rect.fromLTRB(.72, .68, .96, .94)],
+          );
+        },
+        onResult: (_) {},
+      );
+
+      expect(frameCalls, isEmpty);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      try {
+        await tester.tap(find.byKey(const ValueKey('fp-candidate-card-1')));
+        await pumpReviewFrame(tester);
+      } finally {
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      }
+      expect(frameCalls, ['other']);
+      expect(
+        find.byKey(const ValueKey('cr-expanded-preview-dialog')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('review-fit')), findsOneWidget);
+      expect(find.text('100%'), findsNothing);
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(const ValueKey('fp-candidate-checkbox-1')),
+            )
+            .value,
+        isFalse,
+      );
+      await tester.tap(find.byKey(const ValueKey('review-fit')));
+      await tester.pumpAndSettle();
+      expect(find.text('100%'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭代表图'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-card-1')));
+      await _flushPreviewReads(tester);
+      expect(
+        find.byKey(const ValueKey('cr-expanded-preview-dialog')),
+        findsNothing,
+      );
+      final preview = find.byKey(const ValueKey('fp-wide-preview'));
+      final previewViewport = find.descendant(
+        of: preview,
+        matching: find.byKey(const ValueKey('review-zoom-viewport')),
+      );
+      expect(previewViewport, findsOneWidget);
+      expect(
+        find.descendant(
+          of: preview,
+          matching: find.byKey(const ValueKey('review-fit')),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: preview, matching: find.text('100%')),
+        findsNothing,
+      );
+
+      await tester.tap(previewViewport);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('cr-expanded-preview-dialog')),
+        findsNothing,
+      );
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      try {
+        await tester.tap(previewViewport);
+        await pumpReviewFrame(tester);
+      } finally {
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      }
+      expect(frameCalls, ['other', 'other']);
+      expect(
+        find.byKey(const ValueKey('cr-expanded-preview-dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byTooltip('关闭代表图'));
+      await tester.pumpAndSettle();
     },
   );
 
@@ -668,7 +845,7 @@ void main() {
       final detailCrop = tester.widget<Image>(detailCropImage).image;
       expect(detailCrop, isA<ResizeImage>());
       final detailCropResize = detailCrop as ResizeImage;
-      expect(detailCropResize.width, 140);
+      expect(detailCropResize.width, 180);
       expect(detailCropResize.imageProvider, isA<MemoryImage>());
       expect(
         identical((detailCropResize.imageProvider as MemoryImage).bytes, bytes),
@@ -1089,6 +1266,11 @@ void main() {
         await tester.pump();
       }
 
+      // Keep all four checkboxes mounted when the threshold is reset.
+      tester
+          .widget<Slider>(find.byKey(const ValueKey('fp-thumbnail-size')))
+          .onChanged!(140);
+      await tester.pumpAndSettle();
       await setThreshold(0.9);
       expect(find.byKey(const ValueKey('fp-candidate-card-0')), findsOneWidget);
       expect(find.byKey(const ValueKey('fp-candidate-card-1')), findsNothing);
@@ -2134,7 +2316,7 @@ void main() {
           (resized.imageProvider as MemoryImage).bytes,
           thumbBytes,
         )) {
-          expect(resized.width, 140);
+          expect(resized.width, 180);
         }
       }
       final detailImages = resizeImages
@@ -2153,7 +2335,7 @@ void main() {
       await _waitForFinder(tester, detailImageFinder);
       final detailResize =
           tester.widget<Image>(detailImageFinder).image as ResizeImage;
-      expect(detailResize.width, 140);
+      expect(detailResize.width, 180);
       expect(
         identical(
           (detailResize.imageProvider as MemoryImage).bytes,
@@ -2381,4 +2563,445 @@ void main() {
       await tester.pumpAndSettle();
     }
   });
+
+  testWidgets(
+    'camera review applies an early completed update without selecting supplements',
+    (tester) async {
+      final seedPath = _writeImage('camera/early_seed.png');
+      final generalPath = _writeImage('camera/early_general.png');
+      final matchedPath = _writeImage('camera/early_matched.png');
+      final addedPath = _writeImage('camera/early_added.png');
+      final addedCandidate = FalsePositiveCandidate(
+        path: addedPath,
+        observationId: 'added-early',
+        species: '獐',
+        reason: '固定机位补充',
+        bbox: const <double>[0.2, 0.2, 0.6, 0.8],
+        score: 0.82,
+      );
+      final candidates = <FalsePositiveCandidate>[
+        FalsePositiveCandidate(
+          path: seedPath,
+          observationId: 'seed-early',
+          species: '獐',
+          reason: '快速结果种子',
+          bbox: const <double>[0.1, 0.2, 0.5, 0.8],
+          score: 0.9,
+          seed: true,
+        ),
+        FalsePositiveCandidate(
+          path: generalPath,
+          observationId: 'general-early',
+          species: '獐',
+          reason: '快速结果一般候选',
+          bbox: const <double>[0.15, 0.2, 0.55, 0.8],
+          score: 0.85,
+        ),
+        FalsePositiveCandidate(
+          path: matchedPath,
+          observationId: 'matched-early',
+          species: '獐',
+          reason: '两种检索均命中',
+          bbox: const <double>[0.2, 0.2, 0.6, 0.8],
+          score: 0.8,
+        ),
+      ];
+      final cameraUpdate = ValueNotifier<CameraReviewUpdate>(
+        CameraReviewUpdate(
+          status: '固定机位补充完成',
+          finished: true,
+          added: <FalsePositiveCandidate>[addedCandidate],
+          matchedIds: const <String>{'matched-early'},
+          burstKeys: <String, String>{addedPath: '补充组'},
+          trackReview: true,
+        ),
+      );
+      addTearDown(cameraUpdate.dispose);
+      List<FalsePositiveCandidate>? result;
+      var completed = false;
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: false,
+        cameraUpdate: cameraUpdate,
+        size: const Size(1280, 820),
+        onResult: (value) {
+          result = value;
+          completed = true;
+        },
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('同机位联动标空复核'), findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-track-impact')), findsOneWidget);
+      final status = find.byKey(const ValueKey('fp-camera-status'));
+      expect(status, findsOneWidget);
+      expect(
+        find.descendant(of: status, matching: find.text('固定机位补充完成')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(const ValueKey('fp-candidate-checkbox-0')),
+            )
+            .value,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(const ValueKey('fp-candidate-checkbox-3')),
+            )
+            .value,
+        isFalse,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('fp-candidate-card-2')),
+          matching: find.textContaining('双重命中'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('fp-candidate-card-3')),
+          matching: find.textContaining('背景补查'),
+        ),
+        findsOneWidget,
+      );
+
+      cameraUpdate.value = CameraReviewUpdate(
+        status: '固定机位检索失败：保留快速结果',
+        finished: true,
+        added: <FalsePositiveCandidate>[
+          FalsePositiveCandidate(
+            path: _missingPath('camera/ignored.png'),
+            observationId: 'ignored-after-finish',
+            score: 0.7,
+          ),
+        ],
+      );
+      await tester.pump();
+      expect(find.text('固定机位检索失败：保留快速结果'), findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-candidate-card-4')), findsNothing);
+      expect(find.text('同机位联动标空复核'), findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-track-impact')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
+      await tester.pumpAndSettle();
+      expect(completed, isTrue);
+      expect(result, isNull);
+    },
+  );
+
+  testWidgets(
+    'late camera update keeps selection, focus, threshold, and new candidates unchecked',
+    (tester) async {
+      final seedPath = _writeImage('camera/late_seed.png');
+      final generalPath = _writeImage('camera/late_general.png');
+      final addedPath = _writeImage('camera/late_added.png');
+      final candidates = <FalsePositiveCandidate>[
+        FalsePositiveCandidate(
+          path: seedPath,
+          observationId: 'seed-late',
+          species: '獐',
+          reason: '快速结果种子',
+          bbox: const <double>[0.1, 0.2, 0.5, 0.8],
+          score: 0.9,
+          seed: true,
+        ),
+        FalsePositiveCandidate(
+          path: generalPath,
+          observationId: 'general-late',
+          species: '獐',
+          reason: '快速结果一般候选',
+          bbox: const <double>[0.15, 0.2, 0.55, 0.8],
+          score: 0.6,
+        ),
+      ];
+      final cameraUpdate = ValueNotifier<CameraReviewUpdate>(
+        const CameraReviewUpdate(status: '补查固定背景', progress: 0.1),
+      );
+      addTearDown(cameraUpdate.dispose);
+      List<FalsePositiveCandidate>? result;
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: false,
+        cameraUpdate: cameraUpdate,
+        size: const Size(1280, 820),
+        onResult: (value) => result = value,
+      );
+
+      expect(find.text('补查固定背景'), findsOneWidget);
+      final bar = find.byKey(const ValueKey('fp-camera-progress-bar'));
+      expect(tester.widget<LinearProgressIndicator>(bar).value, 0.1);
+      cameraUpdate.value = const CameraReviewUpdate(status: '补查固定背景');
+      await tester.pump();
+      expect(tester.widget<LinearProgressIndicator>(bar).value, isNull);
+      final initialSlider = tester.widget<Slider>(
+        find.byKey(const ValueKey('fp-threshold-slider')),
+      );
+      initialSlider.onChanged!(0.5);
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-checkbox-0')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-checkbox-1')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-card-1')));
+      await tester.pump();
+
+      cameraUpdate.value = const CameraReviewUpdate(
+        status: '补查固定背景',
+        progress: 0.68,
+      );
+      await tester.pump();
+      expect(tester.widget<LinearProgressIndicator>(bar).value, 0.68);
+      expect(find.text('68%'), findsOneWidget);
+      cameraUpdate.value = CameraReviewUpdate(
+        status: '固定机位补充完成',
+        finished: true,
+        added: <FalsePositiveCandidate>[
+          FalsePositiveCandidate(
+            path: addedPath,
+            observationId: 'added-late',
+            species: '獐',
+            reason: '固定机位补充',
+            bbox: const <double>[0.2, 0.2, 0.6, 0.8],
+            score: 0.7,
+          ),
+        ],
+        matchedIds: const <String>{'general-late'},
+        burstKeys: <String, String>{addedPath: '补充组'},
+      );
+      await tester.pump();
+      await _flushPreviewReads(tester);
+
+      expect(tester.takeException(), isNull);
+      expect(bar, findsNothing);
+      expect(find.text('固定机位补充完成'), findsOneWidget);
+      expect(
+        tester
+            .widget<Slider>(find.byKey(const ValueKey('fp-threshold-slider')))
+            .value,
+        0.5,
+      );
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('fp-threshold-value')))
+            .data,
+        '50%',
+      );
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(const ValueKey('fp-candidate-checkbox-0')),
+            )
+            .value,
+        isFalse,
+      );
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(const ValueKey('fp-candidate-checkbox-1')),
+            )
+            .value,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(const ValueKey('fp-candidate-checkbox-2')),
+            )
+            .value,
+        isFalse,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('fp-candidate-card-1')),
+          matching: find.textContaining('双重命中'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('fp-wide-preview')),
+          matching: find.text('late_general.png'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('机位相似框复核'), findsOneWidget);
+      expect(find.byKey(const ValueKey('fp-track-impact')), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
+      await tester.pumpAndSettle();
+      expect(result, isNull);
+    },
+  );
+
+  testWidgets('double-matched originals follow seeds in both sort directions', (
+    tester,
+  ) async {
+    final candidates = <FalsePositiveCandidate>[
+      FalsePositiveCandidate(
+        path: _missingPath('camera/sort_seed.png'),
+        observationId: 'sort-seed',
+        reason: '种子',
+        bbox: const <double>[0.1, 0.1, 0.5, 0.6],
+        score: 0.4,
+        seed: true,
+      ),
+      FalsePositiveCandidate(
+        path: _missingPath('camera/sort_matched_low.png'),
+        observationId: 'sort-matched-low',
+        reason: '双重命中低分',
+        bbox: const <double>[0.2, 0.2, 0.6, 0.7],
+        score: 0.2,
+      ),
+      FalsePositiveCandidate(
+        path: _missingPath('camera/sort_general_high.png'),
+        observationId: 'sort-general-high',
+        reason: '一般高分',
+        bbox: const <double>[0.2, 0.2, 0.6, 0.7],
+        score: 0.9,
+      ),
+      FalsePositiveCandidate(
+        path: _missingPath('camera/sort_matched_high.png'),
+        observationId: 'sort-matched-high',
+        reason: '双重命中高分',
+        bbox: const <double>[0.2, 0.2, 0.6, 0.7],
+        score: 0.7,
+      ),
+      FalsePositiveCandidate(
+        path: _missingPath('camera/sort_general_low.png'),
+        observationId: 'sort-general-low',
+        reason: '一般低分',
+        bbox: const <double>[0.2, 0.2, 0.6, 0.7],
+        score: 0.1,
+      ),
+    ];
+    final cameraUpdate = ValueNotifier<CameraReviewUpdate>(
+      const CameraReviewUpdate(
+        status: '已确认双重命中',
+        finished: true,
+        matchedIds: <String>{'sort-matched-low', 'sort-matched-high'},
+      ),
+    );
+    addTearDown(cameraUpdate.dispose);
+    await _openReview(
+      tester,
+      candidates: candidates,
+      burst: false,
+      cameraUpdate: cameraUpdate,
+      size: const Size(1280, 900),
+      onResult: (_) {},
+    );
+
+    List<int> visualOrder() {
+      final indexes = <int>[0, 1, 2, 3, 4];
+      indexes.sort((left, right) {
+        final a = tester.getTopLeft(
+          find.byKey(ValueKey('fp-candidate-card-$left')),
+        );
+        final b = tester.getTopLeft(
+          find.byKey(ValueKey('fp-candidate-card-$right')),
+        );
+        final byRow = a.dy.compareTo(b.dy);
+        return byRow != 0 ? byRow : a.dx.compareTo(b.dx);
+      });
+      return indexes;
+    }
+
+    expect(visualOrder(), <int>[0, 3, 1, 2, 4]);
+    await tester.tap(find.byKey(const ValueKey('fp-sort-direction')));
+    await tester.pump();
+    expect(visualOrder(), <int>[0, 1, 3, 4, 2]);
+
+    await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+    'supplemental candidates stay unchecked and can be submitted with merged burst groups',
+    (tester) async {
+      final seedPath = _writeImage('camera/submit_seed.png');
+      final addedPath = _writeImage('camera/submit_added.png');
+      final candidates = <FalsePositiveCandidate>[
+        FalsePositiveCandidate(
+          path: seedPath,
+          observationId: 'seed-submit',
+          species: '獐',
+          reason: '快速结果种子',
+          bbox: const <double>[0.1, 0.2, 0.5, 0.8],
+          score: 0.9,
+          seed: true,
+        ),
+      ];
+      final cameraUpdate = ValueNotifier<CameraReviewUpdate>(
+        const CameraReviewUpdate(status: '等待固定机位补充', progress: 0),
+      );
+      addTearDown(cameraUpdate.dispose);
+      List<FalsePositiveCandidate>? result;
+      var completed = false;
+      await _openReview(
+        tester,
+        candidates: candidates,
+        burst: false,
+        burstKeys: <String, String>{seedPath: '同组'},
+        cameraUpdate: cameraUpdate,
+        size: const Size(1280, 820),
+        onResult: (value) {
+          result = value;
+          completed = true;
+        },
+      );
+      cameraUpdate.value = CameraReviewUpdate(
+        status: '固定机位补充完成',
+        finished: true,
+        added: <FalsePositiveCandidate>[
+          FalsePositiveCandidate(
+            path: addedPath,
+            observationId: 'added-submit',
+            species: '獐',
+            reason: '固定机位补充',
+            bbox: const <double>[0.2, 0.2, 0.6, 0.8],
+            score: 0.8,
+          ),
+        ],
+        burstKeys: <String, String>{addedPath: '同组'},
+      );
+      await tester.pump();
+
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(const ValueKey('fp-candidate-checkbox-1')),
+            )
+            .value,
+        isFalse,
+      );
+      await tester.tap(find.byKey(const ValueKey('fp-candidate-checkbox-1')));
+      await tester.pump();
+      expect(find.textContaining('同一连拍组'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('fp-batch-submit')));
+      await tester.pumpAndSettle();
+      await _flushPreviewReads(tester);
+      expect(find.byKey(const ValueKey('fp-confirm-dialog')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('fp-confirm-cross-group')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('fp-confirm-batch')));
+      await tester.pumpAndSettle();
+
+      expect(completed, isTrue);
+      expect(
+        result?.map((candidate) => candidate.observationId).toList(),
+        <String>['seed-submit', 'added-submit'],
+      );
+      expect(find.byKey(const ValueKey('fp-review-dialog')), findsNothing);
+    },
+  );
 }

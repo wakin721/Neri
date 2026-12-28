@@ -14,18 +14,21 @@ import 'expressive_dialog.dart';
 import 'review_frame_dialog.dart';
 import 'review_preview_pane.dart';
 import 'rounded_scroll_viewport.dart';
-import 'species_autocomplete.dart';
+import 'review_label_footer.dart';
+import 'review_overlap_gallery.dart';
 
 class SimilarRejectionReviewSelection {
   const SimilarRejectionReviewSelection({
     required this.action,
     required this.speciesName,
     required this.hits,
+    this.emptyIds = const [],
   });
 
   final ClusterBatchReviewAction action;
   final String speciesName;
   final List<SimilarRejectionHit> hits;
+  final List<String> emptyIds;
 
   bool get markEmpty => action == ClusterBatchReviewAction.markEmpty;
 }
@@ -39,7 +42,11 @@ class SimilarRejectionSearchDialog extends StatefulWidget {
     required this.loadThumbnail,
     required this.loadContext,
     this.loadFrame,
+    this.onLocate,
+    this.onBatchSubmit,
     this.existingSpecies = const <String>[],
+    this.speciesTypes = const {},
+    this.speciesUsageCounts = const {},
     this.rootInputPath = '',
     this.currentInputPath = '',
   });
@@ -55,7 +62,12 @@ class SimilarRejectionSearchDialog extends StatefulWidget {
   final Future<Uint8List> Function(String observationId) loadThumbnail;
   final Future<Uint8List> Function(String observationId) loadContext;
   final ReviewFrameLoader? loadFrame;
+  final ValueChanged<String>? onLocate;
+  final Future<bool> Function(SimilarRejectionReviewSelection selection)?
+  onBatchSubmit;
   final List<String> existingSpecies;
+  final Map<String, String> speciesTypes;
+  final Map<String, int> speciesUsageCounts;
   final String rootInputPath;
   final String currentInputPath;
 
@@ -94,16 +106,20 @@ class _SimilarRejectionSearchDialogState
       <String, SimilarRejectionHit>{};
   final Set<String> _selectedIds = <String>{};
   final Set<String> _thresholdSelections = <String>{};
-  final _thumbnails = _ReviewImageCache(256);
-  final _contexts = _ReviewImageCache(16);
+  final Set<String> _submittedIds = <String>{};
+  final _thumbnails = ReviewImageCache.thumbnails();
+  final _contexts = ReviewImageCache.contexts();
 
   late final SpeciesSearchIndex _speciesSearch;
   final TextEditingController _speciesController = TextEditingController();
   final FocusNode _speciesFocusNode = FocusNode();
 
   double _threshold = 0.30;
+  double _thumbnailSize = defaultReviewThumbnailSize;
+  bool _lowFirst = false;
   bool _includeNoise = true;
   bool _confirming = false;
+  bool _submitting = false;
   String? _error;
   String? _activeId;
   int _searchEpoch = 0;
@@ -112,7 +128,8 @@ class _SimilarRejectionSearchDialogState
 
   bool get _searching => _inFlightEpoch != null;
   bool get _rerankPending => _rerankTimer != null;
-  bool get _submitBlocked => _searching || _rerankPending || _error != null;
+  bool get _submitBlocked =>
+      _searching || _rerankPending || _submitting || _error != null;
   bool get _hasManualExamples => _positives.length > 1 || _negatives.isNotEmpty;
 
   @override
@@ -125,6 +142,8 @@ class _SimilarRejectionSearchDialogState
     }
     _speciesSearch = SpeciesSearchIndex(
       widget.existingSpecies.where((name) => !_isReservedSpeciesName(name)),
+      usageCounts: widget.speciesUsageCounts,
+      speciesTypes: widget.speciesTypes,
     );
     _speciesController.addListener(_onSpeciesChanged);
     _selectByThreshold();
@@ -160,11 +179,21 @@ class _SimilarRejectionSearchDialogState
   }
 
   void _selectByThreshold() {
-    if (!_negatives.contains(widget.initialPositiveId)) {
+    _selectedIds.removeAll(_submittedIds);
+    _thresholdSelections.removeAll(_submittedIds);
+    if (!_submittedIds.contains(widget.initialPositiveId) &&
+        !_negatives.contains(widget.initialPositiveId)) {
       _selectedIds.add(widget.initialPositiveId);
+    } else {
+      _selectedIds.remove(widget.initialPositiveId);
     }
     for (final hit in _result.items) {
       final id = hit.observationId;
+      if (_submittedIds.contains(id)) {
+        _selectedIds.remove(id);
+        _thresholdSelections.remove(id);
+        continue;
+      }
       if (_negatives.contains(id)) {
         _selectedIds.remove(id);
         _thresholdSelections.remove(id);
@@ -250,8 +279,10 @@ class _SimilarRejectionSearchDialogState
     _result = next;
     final nextById = <String, SimilarRejectionHit>{};
     for (final hit in next.items) {
-      nextById[hit.observationId] = hit;
-      _knownHits[hit.observationId] = hit;
+      final id = hit.observationId;
+      if (_submittedIds.contains(id)) continue;
+      nextById[id] = hit;
+      _knownHits[id] = hit;
     }
     // A rerank may shrink automatic selection, never expand it. Manual
     // per-box choices stay untouched unless the item itself was excluded.
@@ -272,6 +303,7 @@ class _SimilarRejectionSearchDialogState
     };
     final retainedHits = <String, SimilarRejectionHit>{};
     for (final id in retainedIds) {
+      if (_submittedIds.contains(id)) continue;
       final hit = _knownHits[id];
       if (hit != null) retainedHits[id] = hit;
     }
@@ -312,6 +344,22 @@ class _SimilarRejectionSearchDialogState
     _scheduleRerank();
   }
 
+  // Bulk choices do not feed examples back into the similarity search.
+  void _selectVisible({bool invert = false}) {
+    setState(() {
+      for (final hit in _visibleItems) {
+        final id = hit.observationId;
+        if (_negatives.contains(id)) continue;
+        if (invert && _selectedIds.contains(id)) {
+          _selectedIds.remove(id);
+        } else {
+          _selectedIds.add(id);
+        }
+        _thresholdSelections.remove(id);
+      }
+    });
+  }
+
   void _resetExamples() {
     if (_searching || _rerankPending || !_hasManualExamples) return;
     setState(() {
@@ -328,13 +376,15 @@ class _SimilarRejectionSearchDialogState
     final seen = <String>{};
     final items = <SimilarRejectionHit>[];
     for (final hit in _result.items) {
-      if (seen.add(hit.observationId)) items.add(hit);
+      final id = hit.observationId;
+      if (_submittedIds.contains(id) || !seen.add(id)) continue;
+      items.add(hit);
     }
     // The backend omits excluded examples from its ranked response. Keep them
     // (and manually selected items missing from a response) visible so users
     // can restore or verify their explicit choices.
     for (final id in <String>[..._negatives, ..._positives]) {
-      if (!seen.add(id)) continue;
+      if (_submittedIds.contains(id) || !seen.add(id)) continue;
       final hit = _knownHits[id];
       if (hit != null) items.add(hit);
     }
@@ -469,6 +519,8 @@ class _SimilarRejectionSearchDialogState
                 ),
                 const SizedBox(height: 10),
                 Text('物种：$speciesName'),
+                if (!markEmpty)
+                  ReviewSpeciesType(_speciesSearch.typeOf(speciesName)),
                 const SizedBox(height: 4),
                 Text('框数：${hits.length}'),
                 const SizedBox(height: 4),
@@ -486,7 +538,8 @@ class _SimilarRejectionSearchDialogState
                 Text('最低相似度：${minSimilarity.toStringAsFixed(3)}'),
                 const SizedBox(height: 10),
                 Text(
-                  '仅修改已勾选的检测框。其他检测框和已有人工标注保持不变。本次操作不会训练模型。',
+                  '仅修改已勾选的检测框。其他检测框和已有人工标注保持不变。'
+                  '${markEmpty ? '' : '支持本地学习的 TGEF 会收录有效动物框。'}',
                   style: Theme.of(dialogContext).textTheme.bodySmall,
                 ),
               ],
@@ -522,7 +575,7 @@ class _SimilarRejectionSearchDialogState
     );
     _confirming = false;
     if (!mounted || accepted != true || _submitBlocked) return;
-    Navigator.of(context).pop(
+    await _submitSelection(
       SimilarRejectionReviewSelection(
         action: action,
         speciesName: speciesName,
@@ -531,20 +584,53 @@ class _SimilarRejectionSearchDialogState
     );
   }
 
+  Future<void> _submitSelection(
+    SimilarRejectionReviewSelection selection,
+  ) async {
+    final submit = widget.onBatchSubmit;
+    if (submit == null) {
+      Navigator.of(context).pop(selection);
+      return;
+    }
+    setState(() => _submitting = true);
+    var succeeded = false;
+    try {
+      succeeded = await submit(selection);
+    } catch (_) {
+      succeeded = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _submitting = false;
+      if (succeeded) _applySubmittedSelection(selection);
+    });
+  }
+
+  void _applySubmittedSelection(SimilarRejectionReviewSelection selection) {
+    final ids = selection.hits
+        .map((hit) => hit.observationId)
+        .where((id) => id.isNotEmpty)
+        .toSet();
+    if (ids.isEmpty) return;
+    _submittedIds.addAll(ids);
+    _selectedIds.removeAll(ids);
+    _thresholdSelections.removeAll(ids);
+    _positives.removeWhere(ids.contains);
+    _negatives.removeWhere(ids.contains);
+    _knownHits.removeWhere((id, _) => ids.contains(id));
+    final visible = _visibleItems;
+    if (_activeId == null ||
+        !visible.any((hit) => hit.observationId == _activeId)) {
+      _activeId = visible.firstOrNull?.observationId;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final selectedCount = _selectedHits.length;
-    final speciesInput = _speciesController.text.trim();
-    final resolvedSpecies = speciesInput.isEmpty
-        ? null
-        : _speciesSearch.resolve(speciesInput);
-    final assignableSpecies =
-        resolvedSpecies != null && !_isReservedSpeciesName(resolvedSpecies);
     final submitBlocked = _submitBlocked;
-    final canMarkEmpty = selectedCount > 0 && !submitBlocked;
-    final canAssign = selectedCount > 0 && assignableSpecies && !submitBlocked;
     final scopeSummary = _scopeSummary();
     final timingSummary = _result.buildMs > 0
         ? '${_result.queryMs.toStringAsFixed(1)} ms（建索引 ${_result.buildMs.toStringAsFixed(1)} ms）'
@@ -600,74 +686,54 @@ class _SimilarRejectionSearchDialogState
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Material(
-            color: colors.surface,
-            borderRadius: BorderRadius.circular(20),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text('阈值 ${_threshold.toStringAsFixed(2)}'),
-                  SizedBox(
-                    width: 140,
-                    child: Slider(
-                      key: const ValueKey('similar-threshold-slider'),
-                      min: 0.0,
-                      max: 0.90,
-                      divisions: 18,
-                      value: _threshold,
-                      onChanged: (value) => setState(() => _threshold = value),
-                    ),
+          BatchReviewControls(
+            prefix: 'similar',
+            lowFirst: _lowFirst,
+            onSort: () => setState(() => _lowFirst = !_lowFirst),
+            description: '按相似度排序',
+            thumbnailSize: _thumbnailSize,
+            onSize: (size) => setState(() => _thumbnailSize = size),
+            selectedCount: selectedCount,
+            onAll: _visibleItems.isEmpty ? null : _selectVisible,
+            onInvert: _visibleItems.isEmpty
+                ? null
+                : () => _selectVisible(invert: true),
+            onClear: _selectedIds.isEmpty
+                ? null
+                : () => setState(() {
+                    _selectedIds.clear();
+                    _thresholdSelections.clear();
+                  }),
+            badges: [
+              if (_searching || _rerankPending)
+                const SizedBox.square(
+                  key: ValueKey('similar-rerank-indicator'),
+                  dimension: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+            ],
+            leading: Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text('阈值 ${_threshold.toStringAsFixed(2)}'),
+                SizedBox(
+                  width: 140,
+                  child: Slider(
+                    key: const ValueKey('similar-threshold-slider'),
+                    min: 0,
+                    max: .90,
+                    divisions: 18,
+                    value: _threshold,
+                    onChanged: (value) => setState(() => _threshold = value),
                   ),
-                  FilledButton.tonal(
-                    key: const ValueKey('similar-select-by-threshold'),
-                    onPressed: () => setState(_selectByThreshold),
-                    child: const Text('按阈值勾选'),
-                  ),
-                  TextButton(
-                    key: const ValueKey('similar-select-all'),
-                    onPressed: _visibleItems.isEmpty
-                        ? null
-                        : () => setState(() {
-                            for (final hit in _visibleItems) {
-                              if (_negatives.contains(hit.observationId)) {
-                                continue;
-                              }
-                              _selectedIds.add(hit.observationId);
-                              _thresholdSelections.remove(hit.observationId);
-                            }
-                          }),
-                    child: const Text('全选'),
-                  ),
-                  TextButton(
-                    key: const ValueKey('similar-clear-selection'),
-                    onPressed: _selectedIds.isEmpty
-                        ? null
-                        : () => setState(() {
-                            _selectedIds.clear();
-                            _thresholdSelections.clear();
-                          }),
-                    child: const Text('清空'),
-                  ),
-                  if (_searching || _rerankPending)
-                    const SizedBox(
-                      key: ValueKey('similar-rerank-indicator'),
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  Text(
-                    '已选 $selectedCount 框',
-                    style: theme.textTheme.labelLarge?.copyWith(
-                      color: colors.primary,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
+                ),
+                FilledButton.tonal(
+                  key: const ValueKey('similar-select-by-threshold'),
+                  onPressed: () => setState(_selectByThreshold),
+                  child: const Text('按阈值勾选'),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 6),
@@ -779,80 +845,25 @@ class _SimilarRejectionSearchDialogState
         ],
       ),
       targets: _buildGrid(context, theme),
-      preview: _buildPreview(context, theme, _activeHit),
-      footer: Wrap(
-        spacing: 10,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          SizedBox(
-            width: 280,
-            child: SpeciesAutocomplete(
-              fieldKey: const ValueKey('similar-species-input'),
-              index: _speciesSearch,
-              controller: _speciesController,
-              focusNode: _speciesFocusNode,
-              direction: OptionsViewOpenDirection.up,
-              decoration: InputDecoration(
-                prefixIcon: const Icon(Icons.search_rounded),
-                hintText: '搜索或输入物种名',
-                helperText: speciesInput.isEmpty
-                    ? '支持拼音、首字母或自定义物种'
-                    : resolvedSpecies == null
-                    ? '请选择候选物种，或继续输入名称。'
-                    : assignableSpecies
-                    ? '将批量赋标为“$resolvedSpecies”'
-                    : '“空 / Unknown”请使用批量标空，或输入明确物种名。',
-                helperMaxLines: 2,
-                helperStyle: theme.textTheme.bodySmall?.copyWith(
-                  color: speciesInput.isNotEmpty && !assignableSpecies
-                      ? colors.error
-                      : colors.onSurfaceVariant,
-                ),
-                isDense: true,
-                filled: true,
-                fillColor: colors.surface,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(18),
-                  borderSide: BorderSide.none,
-                ),
+      preview: _buildPreview(context, _activeHit),
+      footer: ReviewLabelFooter(
+        prefix: 'similar',
+        count: selectedCount,
+        summaryText: '跨簇、未聚类或噪声 · 可整批撤销',
+        index: _speciesSearch,
+        controller: _speciesController,
+        focusNode: _speciesFocusNode,
+        isAssignable: (value) => !_isReservedSpeciesName(value),
+        submitOnEnter: true,
+        onEmpty: submitBlocked
+            ? null
+            : () =>
+                  unawaited(_confirmSubmit(ClusterBatchReviewAction.markEmpty)),
+        onAssign: submitBlocked
+            ? null
+            : () => unawaited(
+                _confirmSubmit(ClusterBatchReviewAction.assignSpecies),
               ),
-              onSubmitted: (_) {
-                if (canAssign) {
-                  unawaited(
-                    _confirmSubmit(ClusterBatchReviewAction.assignSpecies),
-                  );
-                }
-              },
-            ),
-          ),
-          Text(
-            '跨簇、未聚类或噪声 · 可整批撤销',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: colors.onSurfaceVariant,
-            ),
-          ),
-          OutlinedButton.icon(
-            key: const ValueKey('similar-mark-empty-button'),
-            onPressed: canMarkEmpty
-                ? () => unawaited(
-                    _confirmSubmit(ClusterBatchReviewAction.markEmpty),
-                  )
-                : null,
-            icon: const Icon(Icons.hide_image_outlined),
-            label: Text('批量标空 ($selectedCount 框)'),
-          ),
-          FilledButton.icon(
-            key: const ValueKey('similar-assign-species-button'),
-            onPressed: canAssign
-                ? () => unawaited(
-                    _confirmSubmit(ClusterBatchReviewAction.assignSpecies),
-                  )
-                : null,
-            icon: const Icon(Icons.local_offer_outlined),
-            label: Text('批量赋标 ($selectedCount 框)'),
-          ),
-        ],
       ),
     );
   }
@@ -862,16 +873,70 @@ class _SimilarRejectionSearchDialogState
     if (items.isEmpty) {
       return const Center(child: Text('未找到符合条件的拒识框'));
     }
-    return GridView.builder(
-      padding: const EdgeInsets.all(8),
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 170,
-        mainAxisExtent: 205,
-        crossAxisSpacing: 8,
-        mainAxisSpacing: 8,
+    if (_lowFirst) items.sort((a, b) => a.similarity.compareTo(b.similarity));
+    final stacks = ReviewStacks(items, [
+      for (final hit in items)
+        ReviewBox(
+          hit,
+          hit.observationId,
+          hit.filePath,
+          hit.bbox,
+          frame: hit.frameIndex,
+          time: hit.timestamp,
+        ),
+    ]);
+    Widget image(ReviewBox<SimilarRejectionHit> b) => ReviewImage(
+      future: _thumbnails.load(b.id, widget.loadThumbnail),
+      decodeWidth: 360,
+      onRetry: () => setState(() => _thumbnails.evict(b.id)),
+    );
+    final active = _activeHit;
+    return OverlapGallery<SimilarRejectionHit>(
+      groups: stacks.byOwner[active],
+      focused: _activeId,
+      image: image,
+      onFocus: (b) => setState(() => _activeId = b.id),
+      onZoom: (b) => unawaited(_openPreviewFrame(context, b.owner)),
+      isEditable: (b) => !_submitBlocked && !_negatives.contains(b.id),
+      speciesType: _speciesSearch.typeOf,
+      species: () {
+        final name = _speciesSearch.resolve(_speciesController.text);
+        return name == null || _isReservedSpeciesName(name) ? '' : name;
+      },
+      onApply: (decision) async {
+        if (_submitBlocked || _confirming) return;
+        final ids = decision.ids.toSet();
+        final hits = items.where((h) => ids.contains(h.observationId)).toList();
+        if (hits.length != ids.length) return;
+        await _submitSelection(
+          SimilarRejectionReviewSelection(
+            hits: hits,
+            speciesName: decision.label,
+            emptyIds: decision.emptyOverrides,
+            action: decision.assign.isEmpty
+                ? ClusterBatchReviewAction.markEmpty
+                : ClusterBatchReviewAction.assignSpecies,
+          ),
+        );
+      },
+      grid: GridView.builder(
+        padding: const EdgeInsets.only(bottom: 6),
+        gridDelegate: reviewGrid(_thumbnailSize),
+        itemCount: stacks.cards.length,
+        itemBuilder: (context, index) {
+          final cover = stacks.cards[index];
+          final group = stacks.cardGroups[cover];
+          final hit =
+              active != null && group?.any((b) => b.owner == active) == true
+              ? active
+              : cover;
+          return reviewStackCard(
+            group: group,
+            image: image,
+            child: _buildCard(context, theme, hit),
+          );
+        },
       ),
-      itemCount: items.length,
-      itemBuilder: (context, index) => _buildCard(context, theme, items[index]),
     );
   }
 
@@ -900,182 +965,111 @@ class _SimilarRejectionSearchDialogState
         : excluded
         ? colors.error
         : colors.onSurfaceVariant;
-    return Material(
+    return ReviewTile(
       key: ValueKey('similar-hit-$id'),
-      color: isSeed
-          ? colors.primaryContainer.withValues(alpha: 0.45)
-          : excluded
-          ? colors.errorContainer.withValues(alpha: 0.22)
-          : selected
-          ? colors.secondaryContainer.withValues(alpha: 0.55)
-          : colors.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-          color: active
-              ? colors.primary
-              : isSeed || positive
-              ? colors.primary.withValues(alpha: 0.6)
-              : excluded
-              ? colors.outlineVariant
-              : Colors.transparent,
-          width: active ? 2 : 1,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => setState(() => _activeId = id),
-        child: Padding(
-          padding: const EdgeInsets.all(6),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: FutureBuilder<Uint8List>(
-                        future: _thumbnails.load(
-                          hit.observationId,
-                          widget.loadThumbnail,
-                        ),
-                        builder: (context, snapshot) {
-                          if (snapshot.hasData) {
-                            return Image.memory(
-                              snapshot.data!,
-                              fit: BoxFit.cover,
-                              gaplessPlayback: true,
-                            );
-                          }
-                          final failed =
-                              snapshot.hasError &&
-                              snapshot.connectionState == ConnectionState.done;
-                          return ColoredBox(
-                            color: colors.surfaceContainerHighest,
-                            child: failed
-                                ? Center(
-                                    child: IconButton(
-                                      tooltip: '重试缩略图',
-                                      onPressed: () => setState(
-                                        () => _thumbnails.evict(
-                                          hit.observationId,
-                                        ),
-                                      ),
-                                      icon: const Icon(
-                                        Icons.broken_image_outlined,
-                                      ),
-                                    ),
-                                  )
-                                : Icon(
-                                    Icons.image_outlined,
-                                    color: colors.onSurfaceVariant,
-                                  ),
-                          );
-                        },
-                      ),
-                    ),
-                    Positioned(
-                      left: 4,
-                      top: 4,
-                      child: InkWell(
-                        key: ValueKey('similar-toggle-$id'),
-                        onTap: canToggle ? () => _toggleFeedback(hit) : null,
-                        child: Tooltip(
-                          message: isSeed && selected
-                              ? '初始种子保持选中'
-                              : selected
-                              ? '取消勾选并排除'
-                              : excluded
-                              ? '恢复勾选并加入检索样例'
-                              : '勾选并加入检索样例',
-                          child: CircleAvatar(
-                            radius: 12,
-                            backgroundColor: selected
-                                ? colors.primary
-                                : colors.surface.withValues(alpha: 0.85),
-                            child: Icon(
-                              selected
-                                  ? Icons.check_rounded
-                                  : Icons.circle_outlined,
-                              size: 15,
-                              color: selected
-                                  ? colors.onPrimary
-                                  : colors.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      right: 4,
-                      top: 4,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: colors.surface.withValues(alpha: 0.88),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 2,
-                          ),
-                          child: Text(
-                            hit.badgeLabel,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                hit.filename,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (_directoryLabel(hit).isNotEmpty)
-                Text(
-                  _directoryLabel(hit),
-                  key: ValueKey('similar-hit-dir-$id'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: colors.onSurfaceVariant,
+      active: active,
+      selected: selected,
+      excluded: excluded,
+      onTap: () => setState(() => _activeId = id),
+      onCtrlTap: () => unawaited(_openPreviewFrame(context, hit)),
+      onSecondaryTapUp: reviewLocationHandler(context, id, widget.onLocate),
+      child: Padding(
+        padding: const EdgeInsets.all(6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: _thumbnail(hit, detail: false),
                   ),
-                ),
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    child: Tooltip(
+                      message: !canToggle
+                          ? '初始种子保持选中'
+                          : selected
+                          ? '取消勾选并排除'
+                          : excluded
+                          ? '恢复勾选并加入检索样例'
+                          : '勾选并加入检索样例',
+                      child: ReviewTileCheckbox(
+                        checkboxKey: ValueKey('similar-toggle-$id'),
+                        label: '选择 ${hit.filename}',
+                        value: selected,
+                        onChanged: canToggle
+                            ? (_) => _toggleFeedback(hit)
+                            : null,
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    right: 4,
+                    top: 4,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: colors.surface.withValues(alpha: 0.88),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 2,
+                        ),
+                        child: Text(
+                          hit.badgeLabel,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              hit.filename,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            if (_directoryLabel(hit).isNotEmpty)
               Text(
-                statusText,
-                key: ValueKey('similar-hit-state-$id'),
+                _directoryLabel(hit),
+                key: ValueKey('similar-hit-dir-$id'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.labelSmall?.copyWith(
-                  color: statusColor,
-                  fontWeight: isSeed || positive || excluded
-                      ? FontWeight.w600
-                      : null,
+                  color: colors.onSurfaceVariant,
                 ),
               ),
-            ],
-          ),
+            Text(
+              statusText,
+              key: ValueKey('similar-hit-state-$id'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: statusColor,
+                fontWeight: isSeed || positive || excluded
+                    ? FontWeight.w600
+                    : null,
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
 
-  Widget _buildPreview(
-    BuildContext context,
-    ThemeData theme,
-    SimilarRejectionHit? hit,
-  ) {
+  Widget _buildPreview(BuildContext context, SimilarRejectionHit? hit) {
     if (hit == null) {
       return const Center(child: Text('点击左侧卡片查看上下文预览'));
     }
@@ -1094,14 +1088,21 @@ class _SimilarRejectionSearchDialogState
       infoKey: const ValueKey('similar-file-info'),
       expandKey: const ValueKey('similar-expand-preview'),
       onExpand: expand,
-      photo: _buildPreviewPhoto(theme, hit),
+      onSecondaryTapUp: reviewLocationHandler(context, id, widget.onLocate),
+      photo: ReviewImage(
+        key: ValueKey('similar-preview-photo-$id'),
+        future: _contexts.load(id, widget.loadContext),
+        retryLabel: '重试上下文预览',
+        retryKey: ValueKey('similar-preview-context-retry-$id'),
+        onRetry: () => setState(() => _contexts.evict(id)),
+      ),
       legendNote: hit.badgeLabel,
       detailsBuilder: (context, width, height, scale) => ReviewPreviewDetail(
         key: ValueKey('similar-preview-detail-$id'),
         width: width,
         height: height,
         scale: scale,
-        thumbnail: _buildPreviewThumbnail(theme, hit),
+        thumbnail: _thumbnail(hit, detail: true),
         title: directory.isEmpty ? '当前目标' : '目录 $directory',
         titleKey: const ValueKey('similar-preview-directory'),
         description: _previewDescription(hit, directory),
@@ -1179,81 +1180,18 @@ class _SimilarRejectionSearchDialogState
     ].join('\n');
   }
 
-  Widget _buildPreviewPhoto(ThemeData theme, SimilarRejectionHit hit) {
-    final colors = theme.colorScheme;
+  Widget _thumbnail(SimilarRejectionHit hit, {required bool detail}) {
     final id = hit.observationId;
-    return FutureBuilder<Uint8List>(
-      key: ValueKey('similar-preview-photo-$id'),
-      future: _contexts.load(id, widget.loadContext),
-      builder: (context, snapshot) {
-        if (snapshot.hasData) {
-          return Image.memory(
-            snapshot.data!,
-            fit: BoxFit.contain,
-            gaplessPlayback: true,
-          );
-        }
-        final failed =
-            snapshot.hasError &&
-            snapshot.connectionState == ConnectionState.done;
-        return ColoredBox(
-          color: colors.surfaceContainerHighest,
-          child: Center(
-            child: failed
-                ? OutlinedButton.icon(
-                    key: ValueKey('similar-preview-context-retry-$id'),
-                    onPressed: () => setState(() => _contexts.evict(id)),
-                    icon: const Icon(Icons.refresh_rounded),
-                    label: const Text('重试上下文预览'),
-                  )
-                : const CircularProgressIndicator(strokeWidth: 2),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildPreviewThumbnail(ThemeData theme, SimilarRejectionHit hit) {
-    final colors = theme.colorScheme;
-    final id = hit.observationId;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(14),
-      child: ColoredBox(
-        color: colors.surfaceContainerHighest,
-        child: FutureBuilder<Uint8List>(
-          key: ValueKey('similar-preview-thumbnail-$id'),
-          future: _thumbnails.load(id, widget.loadThumbnail),
-          builder: (context, snapshot) {
-            if (snapshot.hasData) {
-              return Image.memory(
-                snapshot.data!,
-                fit: BoxFit.contain,
-                gaplessPlayback: true,
-              );
-            }
-            final failed =
-                snapshot.hasError &&
-                snapshot.connectionState == ConnectionState.done;
-            if (failed) {
-              return Center(
-                child: IconButton(
-                  key: ValueKey('similar-preview-thumb-retry-$id'),
-                  tooltip: '重试缩略图',
-                  onPressed: () => setState(() => _thumbnails.evict(id)),
-                  icon: const Icon(Icons.broken_image_outlined),
-                ),
-              );
-            }
-            return const Center(
-              child: SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
-            );
-          },
-        ),
+    return ReviewImage(
+      key: ValueKey(
+        detail ? 'similar-preview-thumbnail-$id' : 'similar-thumb-$id',
       ),
+      future: _thumbnails.load(id, widget.loadThumbnail),
+      decodeWidth: detail
+          ? 320
+          : (_thumbnailSize * MediaQuery.devicePixelRatioOf(context)).round(),
+      retryKey: detail ? ValueKey('similar-preview-thumb-retry-$id') : null,
+      onRetry: () => setState(() => _thumbnails.evict(id)),
     );
   }
 
@@ -1270,43 +1208,5 @@ class _SimilarRejectionSearchDialogState
           ? ReviewFrame(await _contexts.load(id, widget.loadContext))
           : await widget.loadFrame!(id),
     );
-  }
-}
-
-class _ReviewImageCache {
-  _ReviewImageCache(this.capacity);
-
-  final int capacity;
-  final _recent = <String, Future<Uint8List>>{};
-  final _pending = <String, Future<Uint8List>>{};
-  bool _disposed = false;
-
-  Future<Uint8List> load(String id, Future<Uint8List> Function(String) loader) {
-    final cached = _recent.remove(id);
-    if (cached != null) {
-      _recent[id] = cached;
-      return cached;
-    }
-    // Keep in-flight loads available for deduplication even during eviction.
-    return _pending.putIfAbsent(id, () {
-      late final Future<Uint8List> request;
-      request = Future<Uint8List>.microtask(() => loader(id)).whenComplete(() {
-        if (_disposed) return;
-        _pending.remove(id);
-        _recent[id] = request;
-        if (_recent.length > capacity) _recent.remove(_recent.keys.first);
-      });
-      return request;
-    });
-  }
-
-  void evict(String id) {
-    _recent.remove(id);
-  }
-
-  void dispose() {
-    _disposed = true;
-    _pending.clear();
-    _recent.clear();
   }
 }

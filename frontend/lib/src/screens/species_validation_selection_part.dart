@@ -177,7 +177,6 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
         groupContext.group.items.length > 1) {
       groupToggleContext = groupContext;
     }
-    final count = selectedItems.length;
     return [
       if (groupToggleContext != null) ...[
         MenuItemButton(
@@ -191,35 +190,52 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
         ),
         _validationMenuDivider,
       ],
+      ..._fileBatchActions(selectedItems),
+    ];
+  }
+
+  List<Widget> _fileBatchActions(
+    List<DetectionItem> selectedItems, {
+    List<DetectionItem>? correctItems,
+    int skippedCorrect = 0,
+  }) {
+    final count = selectedItems.length;
+    final correct = correctItems ?? selectedItems;
+    return [
       MenuItemButton(
         leadingIcon: const Icon(Icons.check_circle_rounded),
         onPressed: _marking
             ? null
-            : () => unawaited(_markBatch(selectedItems, 'correct')),
-        child: _BatchMenuItem(label: '批量标记为正确', count: count),
+            : () => unawaited(
+                _markBatch(correct, 'correct', skippedCorrect: skippedCorrect),
+              ),
+        child: _BatchMenuItem(label: '批量标记为正确', count: correct.length),
       ),
-      MenuItemButton(
-        leadingIcon: const Icon(Icons.edit_note_rounded),
-        onPressed: _marking
-            ? null
-            : () => unawaited(_markOtherSpecies(itemsOverride: selectedItems)),
-        child: _BatchMenuItem(label: '批量标记为其他', count: count),
-      ),
-      MenuItemButton(
-        leadingIcon: const Icon(Icons.hide_image_rounded),
-        onPressed: _marking
-            ? null
-            : () => unawaited(_markBatch(selectedItems, 'empty')),
-        child: _BatchMenuItem(label: '批量标记为空', count: count),
-      ),
-      _validationMenuDivider,
-      MenuItemButton(
-        leadingIcon: const Icon(Icons.auto_fix_high_rounded),
-        onPressed: _marking
-            ? null
-            : () => unawaited(_redetectBatch(selectedItems)),
-        child: _BatchMenuItem(label: '批量重新检测', count: count),
-      ),
+      if (selectedItems.isNotEmpty) ...[
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.edit_note_rounded),
+          onPressed: _marking
+              ? null
+              : () =>
+                    unawaited(_markOtherSpecies(itemsOverride: selectedItems)),
+          child: _BatchMenuItem(label: '批量标记为其他', count: count),
+        ),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.hide_image_rounded),
+          onPressed: _marking
+              ? null
+              : () => unawaited(_markBatch(selectedItems, 'empty')),
+          child: _BatchMenuItem(label: '批量标记为空', count: count),
+        ),
+        _validationMenuDivider,
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.auto_fix_high_rounded),
+          onPressed: _marking
+              ? null
+              : () => unawaited(_redetectBatch(selectedItems)),
+          child: _BatchMenuItem(label: '批量重新检测', count: count),
+        ),
+      ],
     ];
   }
 
@@ -438,6 +454,7 @@ extension _SpeciesValidationSelection on SpeciesValidationScreenState {
     final representative = _preferredGroupItem(groupContext.group);
 
     _setState(() {
+      _clearBucketSelection();
       _invalidateValidationRows();
       if (groupContext.expanded) {
         _expandedGroupSignatures.remove(groupContext.signature);

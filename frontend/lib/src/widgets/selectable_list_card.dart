@@ -8,6 +8,7 @@ class SelectableListCard<T> extends StatefulWidget {
   const SelectableListCard({
     required this.items,
     required this.selectedIndex,
+    this.revealRevision = 0,
     required this.titleBuilder,
     this.wrapTitles = false,
     required this.onSelected,
@@ -21,12 +22,16 @@ class SelectableListCard<T> extends StatefulWidget {
     this.onMenuOpening,
     this.onSecondaryTapDown,
     this.onLongPress,
+    this.longPressSelectedForMenu = false,
     this.padding = EdgeInsets.zero,
     super.key,
   });
 
   final List<T> items;
   final int selectedIndex;
+
+  /// Reveal an already selected row after a programmatic navigation.
+  final int revealRevision;
   final String Function(T item) titleBuilder;
   final bool wrapTitles;
   final String? Function(T item)? subtitleBuilder;
@@ -41,6 +46,7 @@ class SelectableListCard<T> extends StatefulWidget {
   final void Function(TapDownDetails details, int index, T item)?
   onSecondaryTapDown;
   final void Function(int index, T item)? onLongPress;
+  final bool longPressSelectedForMenu;
   final void Function(int index, T item) onSelected;
   final EdgeInsetsGeometry padding;
 
@@ -66,7 +72,9 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
     final newlyAvailable =
         oldWidget.items.length <= widget.selectedIndex &&
         widget.selectedIndex < widget.items.length;
-    if (oldWidget.selectedIndex != widget.selectedIndex || newlyAvailable) {
+    if (oldWidget.selectedIndex != widget.selectedIndex ||
+        oldWidget.revealRevision != widget.revealRevision ||
+        newlyAvailable) {
       _scheduleSelectedTileScroll();
     }
   }
@@ -169,31 +177,37 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
           final selected =
               widget.isSelected?.call(index, item) ??
               index == widget.selectedIndex;
-          Widget buildTile({
-            void Function(TapDownDetails details)? onMenuTapDown,
-          }) {
-            final hasMenu = onMenuTapDown != null;
+          Widget buildTile({ValueChanged<Offset>? showMenuAt}) {
+            final showTouchMenu =
+                widget.longPressSelectedForMenu &&
+                selected &&
+                showMenuAt != null;
             return Listener(
               onPointerDown: (event) => _lastPointerKind = event.kind,
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onSecondaryTapDown: hasMenu || widget.onSecondaryTapDown != null
+                onSecondaryTapDown:
+                    showMenuAt != null || widget.onSecondaryTapDown != null
                     ? (details) {
-                        if (onMenuTapDown != null) {
-                          onMenuTapDown(details);
+                        if (showMenuAt != null) {
+                          showMenuAt(details.globalPosition);
                           return;
                         }
                         widget.onSecondaryTapDown?.call(details, index, item);
                       }
                     : null,
-                onLongPress: widget.onLongPress == null
+                onLongPressStart: widget.onLongPress == null && !showTouchMenu
                     ? null
-                    : () {
+                    : (details) {
                         if (_lastPointerKind == PointerDeviceKind.touch ||
                             _lastPointerKind == PointerDeviceKind.stylus ||
                             _lastPointerKind ==
                                 PointerDeviceKind.invertedStylus) {
-                          widget.onLongPress!(index, item);
+                          if (showTouchMenu) {
+                            showMenuAt(details.globalPosition);
+                          } else {
+                            widget.onLongPress?.call(index, item);
+                          }
                         } else {
                           widget.onSelected(index, item);
                         }
@@ -244,12 +258,9 @@ class _SelectableListCardState<T> extends State<SelectableListCard<T>> {
                     menuStyle: widget.menuStyle,
                     builder: (context, openMenu) {
                       return buildTile(
-                        onMenuTapDown: (details) {
+                        showMenuAt: (position) {
                           widget.onMenuOpening?.call(index, item);
-                          openMenu(
-                            details.globalPosition,
-                            menuBuilder(context, index, item),
-                          );
+                          openMenu(position, menuBuilder(context, index, item));
                         },
                       );
                     },

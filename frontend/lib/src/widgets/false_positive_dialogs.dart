@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
@@ -16,6 +17,7 @@ import '../utils/review_quality.dart';
 import 'batch_review_layout.dart';
 import 'expressive_dialog.dart';
 import 'review_guide.dart';
+import 'review_overlap_gallery.dart';
 import 'review_frame_dialog.dart';
 import 'review_preview_pane.dart';
 import 'review_zoom_viewport.dart';
@@ -24,15 +26,98 @@ import 'track_photo_pager.dart';
 
 enum EmptyReviewPractice { markEmpty, keepAnimal }
 
+class CameraReviewUpdate {
+  const CameraReviewUpdate({
+    required this.status,
+    this.progress,
+    this.finished = false,
+    this.added = const <FalsePositiveCandidate>[],
+    this.matchedIds = const <String>{},
+    this.burstKeys = const <String, String>{},
+    this.trackReview = false,
+  });
+
+  final String status;
+  final double? progress;
+  final bool finished;
+  final List<FalsePositiveCandidate> added;
+  final Set<String> matchedIds;
+  final Map<String, String> burstKeys;
+  final bool trackReview;
+
+  bool get hasResult =>
+      finished ||
+      added.isNotEmpty ||
+      matchedIds.isNotEmpty ||
+      burstKeys.isNotEmpty;
+}
+
+class _CameraReviewStatus extends StatelessWidget {
+  const _CameraReviewStatus(this.update);
+  final CameraReviewUpdate update;
+
+  @override
+  Widget build(BuildContext context) {
+    if (update.finished) {
+      return ReviewChip(
+        label: update.status,
+        emphasized: true,
+        icon: Icons.info_outline_rounded,
+      );
+    }
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final progress = update.progress;
+    return Container(
+      width: 210,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(24),
+      ),
+      child: DefaultTextStyle(
+        style: theme.textTheme.labelSmall!.copyWith(
+          color: colors.onSurfaceVariant,
+        ),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        child: Row(
+          children: [
+            Flexible(flex: 3, child: Text(update.status)),
+            const SizedBox(width: 8),
+            Expanded(
+              flex: 2,
+              child: LinearProgressIndicator(
+                key: const ValueKey('fp-camera-progress-bar'),
+                value: progress,
+                semanticsLabel: update.status,
+                minHeight: 6,
+                backgroundColor: colors.surface,
+                borderRadius: BorderRadius.circular(6),
+              ),
+            ),
+            if (progress != null) ...[
+              const SizedBox(width: 8),
+              Text('${(progress * 100).round()}%'),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 Future<List<FalsePositiveCandidate>?> showFalsePositiveReview(
   BuildContext context, {
   required List<FalsePositiveCandidate> candidates,
   required bool burst,
   bool trackReview = false,
   Map<String, String> burstKeys = const {},
+  ValueListenable<CameraReviewUpdate>? cameraUpdate,
   Future<Uint8List> Function(String)? loadThumbnail,
   Future<Uint8List> Function(String)? loadContext,
   ReviewFrameLoader? loadFrame,
+  ValueChanged<String>? onLocate,
   EmptyReviewPractice? practice,
 }) {
   return showDialog<List<FalsePositiveCandidate>>(
@@ -42,9 +127,11 @@ Future<List<FalsePositiveCandidate>?> showFalsePositiveReview(
       candidates: candidates,
       burst: burst,
       trackReview: trackReview,
+      cameraUpdate: cameraUpdate,
       loadThumbnail: loadThumbnail,
       loadContext: loadContext,
       loadFrame: loadFrame,
+      onLocate: onLocate,
       practice: practice,
       burstKeys: {
         for (final e in burstKeys.entries) previewPathKey(e.key): e.value,
@@ -139,7 +226,10 @@ class FalsePositiveReviewSelection extends ListBase<FalsePositiveCandidate> {
   }) : _items = List<FalsePositiveCandidate>.of(candidates);
 
   final List<FalsePositiveCandidate> _items;
-  final FalsePositiveKeepSize keepSize;
+  FalsePositiveReviewSelection.frame(Iterable<FalsePositiveCandidate> boxes)
+    : _items = List.of(boxes),
+      keepSize = null;
+  final FalsePositiveKeepSize? keepSize;
 
   @override
   int get length => _items.length;
@@ -223,9 +313,11 @@ class _FalsePositiveReviewDialog extends StatefulWidget {
     required this.burst,
     required this.trackReview,
     required this.burstKeys,
+    required this.cameraUpdate,
     required this.loadThumbnail,
     required this.loadContext,
     required this.loadFrame,
+    required this.onLocate,
     required this.practice,
   });
 
@@ -233,9 +325,11 @@ class _FalsePositiveReviewDialog extends StatefulWidget {
   final bool burst;
   final bool trackReview;
   final Map<String, String> burstKeys;
+  final ValueListenable<CameraReviewUpdate>? cameraUpdate;
   final Future<Uint8List> Function(String)? loadThumbnail;
   final Future<Uint8List> Function(String)? loadContext;
   final ReviewFrameLoader? loadFrame;
+  final ValueChanged<String>? onLocate;
   final EmptyReviewPractice? practice;
 
   @override
@@ -245,8 +339,16 @@ class _FalsePositiveReviewDialog extends StatefulWidget {
 
 class _FalsePositiveReviewDialogState
     extends State<_FalsePositiveReviewDialog> {
-  late final List<_CandidateEntry> _entries;
-  late final Map<int, _CandidateEntry> _entriesByIndex;
+  late List<_CandidateEntry> _entries;
+  late Map<int, _CandidateEntry> _entriesByIndex;
+  late final int _originalCount;
+  late int _nextCandidateIndex;
+  late Map<String, String> _burstKeys;
+  late bool _trackReview;
+  late final double _scoreScale;
+  final Set<String> _matchedIds = <String>{};
+  final Set<int> _supplementedIndexes = <int>{};
+  bool _cameraResultApplied = false;
   late List<_CandidateEntry> _visibleEntries;
   late Map<Key, int> _visiblePositions;
   late int _visibleUnique;
@@ -255,16 +357,31 @@ class _FalsePositiveReviewDialogState
   final _selectedBursts = <String?, int>{};
   final _discardCounts = <FalsePositiveKeepSize, int>{};
   double _threshold = 0;
-  double _thumbnailSize = 140;
+  double _thumbnailSize = defaultReviewThumbnailSize;
   bool _lowFirst = false;
-  final _thumbnails = <String, Future<Uint8List>>{};
-  final _contexts = <String, Future<Uint8List>>{};
+  final _thumbnails = ReviewImageCache.thumbnails();
+  final _contexts = ReviewImageCache.contexts();
+
+  @override
+  void dispose() {
+    widget.cameraUpdate?.removeListener(_onCameraUpdate);
+    _thumbnails.dispose();
+    _contexts.dispose();
+    super.dispose();
+  }
+
   int? _activeIndex;
+  String? _focusedBox;
+  (int, String)? _pagedBox;
 
   @override
   void initState() {
     super.initState();
-    final scoreScale =
+    _originalCount = widget.candidates.length;
+    _nextCandidateIndex = _originalCount;
+    _burstKeys = Map<String, String>.of(widget.burstKeys);
+    _trackReview = widget.trackReview;
+    _scoreScale =
         widget.candidates.any(
           (candidate) => candidate.score.isFinite && candidate.score > 1.000001,
         )
@@ -272,31 +389,166 @@ class _FalsePositiveReviewDialogState
         : 1.0;
     final entries = <_CandidateEntry>[
       for (final (index, candidate) in widget.candidates.indexed)
-        _CandidateEntry(index, candidate, _scoreFor(candidate, scoreScale)),
+        _CandidateEntry(index, candidate, _scoreFor(candidate, _scoreScale)),
     ];
-    entries.sort((left, right) {
-      final byScore = right.score.compareTo(left.score);
-      if (byScore != 0) return byScore;
-      if (left.candidate.seed != right.candidate.seed) {
-        return left.candidate.seed ? -1 : 1;
-      }
-      return left.index.compareTo(right.index);
-    });
-    _entries = List<_CandidateEntry>.unmodifiable(entries);
+    _entries = entries;
     _entriesByIndex = <int, _CandidateEntry>{
       for (final entry in _entries) entry.index: entry,
     };
+    _sortEntries();
     if (_entries.isNotEmpty) {
       for (final entry in _entries) {
         if (!entry.candidate.seed) continue;
         _activeIndex ??= entry.index;
-        if (widget.trackReview || !entry.candidate.onlyBox) {
+        if (_trackReview || !entry.candidate.onlyBox) {
           _updateSelection(entry, true);
         }
       }
       _activeIndex ??= _entries.first.index;
     }
+    final cameraUpdate = widget.cameraUpdate;
+    if (cameraUpdate != null) {
+      final orderChanged = _mergeCameraUpdate(cameraUpdate.value);
+      cameraUpdate.addListener(_onCameraUpdate);
+      if (orderChanged) _sortEntries();
+      if (_activeIndex == null && _entries.isNotEmpty) {
+        _activeIndex = _entries.first.index;
+      }
+    }
     _refreshVisibleEntries();
+  }
+
+  void _onCameraUpdate() {
+    final cameraUpdate = widget.cameraUpdate;
+    if (!mounted || cameraUpdate == null) return;
+    final update = cameraUpdate.value;
+    // Only the small status widget needs rebuilding during progress ticks.
+    if (_cameraResultApplied || !update.hasResult) return;
+    setState(() {
+      final orderChanged = _mergeCameraUpdate(update);
+      if (orderChanged) {
+        _sortEntries();
+        _refreshVisibleEntries();
+      }
+    });
+  }
+
+  bool _mergeCameraUpdate(CameraReviewUpdate update) {
+    if (!update.hasResult) return false;
+
+    var orderChanged = false;
+    _trackReview = _trackReview || update.trackReview;
+
+    var burstKeysChanged = false;
+    for (final entry in update.burstKeys.entries) {
+      final key = previewPathKey(entry.key);
+      if (_burstKeys.containsKey(key)) continue;
+      _burstKeys[key] = entry.value;
+      burstKeysChanged = true;
+    }
+    if (burstKeysChanged && _selected.isNotEmpty) {
+      _rebuildSelectedBursts();
+    }
+
+    for (final id in update.matchedIds) {
+      if (id.isNotEmpty && _matchedIds.add(id)) orderChanged = true;
+    }
+
+    final knownIds = <String>{
+      for (final entry in _entries)
+        if (entry.candidate.observationId.isNotEmpty)
+          entry.candidate.observationId,
+    };
+    final knownEmptyIdKeys = <String>{
+      for (final entry in _entries)
+        if (entry.candidate.observationId.isEmpty)
+          _candidateWithoutIdKey(entry.candidate),
+    };
+    final additions = <_CandidateEntry>[];
+    for (final candidate in update.added) {
+      final observationId = candidate.observationId;
+      if (observationId.isNotEmpty) {
+        if (!knownIds.add(observationId)) continue;
+      } else if (!knownEmptyIdKeys.add(_candidateWithoutIdKey(candidate))) {
+        continue;
+      }
+      final entry = _CandidateEntry(
+        _nextCandidateIndex++,
+        candidate,
+        _scoreFor(candidate, _scoreScale),
+      );
+      _entriesByIndex[entry.index] = entry;
+      _supplementedIndexes.add(entry.index);
+      additions.add(entry);
+    }
+    if (additions.isNotEmpty) {
+      _entries = <_CandidateEntry>[..._entries, ...additions];
+      orderChanged = true;
+    }
+    if (update.finished) _cameraResultApplied = true;
+    return orderChanged;
+  }
+
+  String _candidateWithoutIdKey(FalsePositiveCandidate candidate) {
+    return '${previewPathKey(candidate.path)}|${candidate.frameIndex ?? ''}|'
+        '${candidate.bbox.join(',')}';
+  }
+
+  bool _isDoubleMatched(_CandidateEntry entry) {
+    return entry.index < _originalCount &&
+        entry.candidate.observationId.isNotEmpty &&
+        _matchedIds.contains(entry.candidate.observationId);
+  }
+
+  void _sortEntries() {
+    final prioritizeMatches = _entries.any(_isDoubleMatched);
+    final sorted = List<_CandidateEntry>.of(_entries);
+    if (prioritizeMatches) {
+      int tier(_CandidateEntry entry) {
+        if (entry.candidate.seed) return 0;
+        if (_isDoubleMatched(entry)) return 1;
+        return 2;
+      }
+
+      sorted.sort((left, right) {
+        final byTier = tier(left).compareTo(tier(right));
+        if (byTier != 0) return byTier;
+        final byScore = _lowFirst
+            ? left.score.compareTo(right.score)
+            : right.score.compareTo(left.score);
+        if (byScore != 0) return byScore;
+        return left.index.compareTo(right.index);
+      });
+    } else {
+      sorted.sort((left, right) {
+        final byScore = _lowFirst
+            ? left.score.compareTo(right.score)
+            : right.score.compareTo(left.score);
+        if (byScore != 0) return byScore;
+        if (left.candidate.seed != right.candidate.seed) {
+          final seedFirst = left.candidate.seed ? -1 : 1;
+          return _lowFirst ? -seedFirst : seedFirst;
+        }
+        return _lowFirst
+            ? right.index.compareTo(left.index)
+            : left.index.compareTo(right.index);
+      });
+    }
+    _entries = List<_CandidateEntry>.unmodifiable(sorted);
+  }
+
+  void _rebuildSelectedBursts() {
+    _selectedBursts.clear();
+    for (final entry in _entries) {
+      if (!_selected.contains(entry.index)) continue;
+      for (final key in {
+        entry.pathKey,
+        ...entry.candidate.linkedPaths.map(previewPathKey),
+      }) {
+        final burst = _burstKeys[key];
+        _updateCount(_selectedBursts, burst == '' ? null : burst, 1);
+      }
+    }
   }
 
   double _scoreFor(FalsePositiveCandidate candidate, double scale) {
@@ -331,7 +583,7 @@ class _FalsePositiveReviewDialogState
       entry.pathKey,
       ...entry.candidate.linkedPaths.map(previewPathKey),
     }) {
-      final burst = widget.burstKeys[key];
+      final burst = _burstKeys[key];
       _updateCount(_selectedPaths, key, change);
       _updateCount(_selectedBursts, burst == '' ? null : burst, change);
     }
@@ -393,7 +645,7 @@ class _FalsePositiveReviewDialogState
       if (active != null && !_visiblePositions.containsKey(active.cardKey)) {
         _activeIndex = _visibleEntries.isEmpty
             ? null
-            : (_lowFirst ? _visibleEntries.last : _visibleEntries.first).index;
+            : _visibleEntries.first.index;
       }
     });
   }
@@ -426,7 +678,7 @@ class _FalsePositiveReviewDialogState
     });
   }
 
-  int get _practiceSteps => widget.burst || widget.trackReview ? 4 : 5;
+  int get _practiceSteps => widget.burst || _trackReview ? 4 : 5;
 
   ReviewGuideStep? _guideFor(int visible, int unique, int? groupCount) {
     if (widget.practice == null) return null;
@@ -443,10 +695,10 @@ class _FalsePositiveReviewDialogState
         1,
         _practiceSteps,
         'fp-threshold-slider',
-        widget.trackReview ? '调低相似度阈值，查看另一条轨迹。' : '把相似度阈值调低，显示更多候选框。',
+        _trackReview ? '调低相似度阈值，查看另一条轨迹。' : '把相似度阈值调低，显示更多候选框。',
       );
     }
-    if (widget.trackReview) {
+    if (_trackReview) {
       return _selected.length < 2
           ? const ReviewGuideStep(
               1,
@@ -497,13 +749,18 @@ class _FalsePositiveReviewDialogState
     setState(() => _updateSelection(entry, value == true));
   }
 
-  void _openOriginal(_CandidateEntry entry, FalsePositiveCandidate candidate) {
+  void _openOriginal(
+    _CandidateEntry entry,
+    FalsePositiveCandidate candidate, {
+    bool focusTarget = false,
+  }) {
     final load = widget.loadFrame;
-    if (candidate != entry.candidate && load != null) {
+    if (load != null && (focusTarget || candidate != entry.candidate)) {
       unawaited(
         showReviewFrameDialog(
           context,
           title: candidate.filename,
+          focusTarget: focusTarget,
           load: () => load(candidate.observationId),
         ),
       );
@@ -520,10 +777,10 @@ class _FalsePositiveReviewDialogState
   // Null means we cannot establish the burst for every selected file.
   int? get _groupCount {
     if (_selected.isEmpty) return 0;
-    if (widget.burst || (!widget.trackReview && _selected.length == 1)) {
+    if (widget.burst || (!_trackReview && _selected.length == 1)) {
       return 1;
     }
-    if (widget.trackReview &&
+    if (_trackReview &&
         _selectedEntries.any(
           (e) =>
               e.candidate.linkedFileCount > 1 &&
@@ -560,7 +817,7 @@ class _FalsePositiveReviewDialogState
         candidates: summaries,
         groupCount: groupCount,
         practice: widget.practice != null,
-        trackReview: widget.trackReview,
+        trackReview: _trackReview,
         impactBoxes: impactBoxes,
         fileCount: _selectedPaths.length,
       ),
@@ -575,11 +832,29 @@ class _FalsePositiveReviewDialogState
   Widget build(BuildContext context) {
     final visible = _visibleEntries;
     final active = _entriesByIndex[_activeIndex];
+    final stacks = ReviewStacks(visible, [
+      if (widget.practice == null)
+        for (final e in visible)
+          for (final c in [e.candidate, ...e.views.map((v) => v.photo)])
+            ReviewBox(e, c.observationId, c.path, c.bbox, frame: c.frameIndex),
+    ]);
+    final activeGroups = stacks.byOwner[active];
+    final focused =
+        activeGroups
+            ?.expand((g) => g)
+            .where((b) => b.owner == active && b.id == _focusedBox)
+            .firstOrNull ??
+        activeGroups?.first.where((b) => b.owner == active).firstOrNull;
+    final displayedId = _pagedBox?.$1 == active?.index
+        ? _pagedBox?.$2 ?? focused?.id
+        : focused?.id;
+    final currentView = focused == null ? active?.cover : _stackView(focused);
+
     final threshold = '${(_threshold * 100).round()}%';
     final unique = _visibleUnique;
     final count = _groupCount;
     final guide = _guideFor(visible.length, unique, count);
-    final impactBoxes = widget.trackReview
+    final impactBoxes = _trackReview
         ? _impactBoxCountFor(_selectedEntries)
         : _selected.length;
     // Each representative is already one distinct server-side track. IDs
@@ -594,7 +869,7 @@ class _FalsePositiveReviewDialogState
     final narrow = MediaQuery.sizeOf(context).width < 640;
     return BatchReviewLayout(
       dialogKey: const ValueKey('fp-review-dialog'),
-      title: widget.trackReview
+      title: _trackReview
           ? widget.burst
                 ? '连拍组联动标空复核'
                 : '同机位联动标空复核'
@@ -603,7 +878,7 @@ class _FalsePositiveReviewDialogState
           : '机位相似框复核',
       guide: guide,
       subtitle: guide == null
-          ? widget.trackReview
+          ? _trackReview
                 ? '显示 ${visible.length} / ${_entries.length} 条轨迹 · 勾选代表图将联动整条轨迹'
                 : '显示 ${visible.length} / ${_entries.length} 个目标框 · 黄色为当前框，青色为同帧其他框'
           : '练习 · 不会修改真实标注',
@@ -644,7 +919,11 @@ class _FalsePositiveReviewDialogState
           ),
         ),
         lowFirst: _lowFirst,
-        onSort: () => setState(() => _lowFirst = !_lowFirst),
+        onSort: () => setState(() {
+          _lowFirst = !_lowFirst;
+          _sortEntries();
+          _refreshVisibleEntries();
+        }),
         thumbnailSize: _thumbnailSize,
         onSize: (size) => setState(() => _thumbnailSize = size),
         onAll: visible.isEmpty ? null : () => _selectAll(visible, unique),
@@ -654,7 +933,13 @@ class _FalsePositiveReviewDialogState
         onClear: _selected.isEmpty ? null : _clearSelection,
         selectedCount: impactBoxes,
         badges: [
-          if (widget.trackReview)
+          if (widget.cameraUpdate case final updates?)
+            ValueListenableBuilder<CameraReviewUpdate>(
+              key: const ValueKey('fp-camera-status'),
+              valueListenable: updates,
+              builder: (_, update, _) => _CameraReviewStatus(update),
+            ),
+          if (_trackReview)
             ReviewChip(
               key: const ValueKey('fp-track-impact'),
               label: '总影响 $impactBoxes 框 / $impactTracks 轨迹',
@@ -662,7 +947,7 @@ class _FalsePositiveReviewDialogState
             ),
           if (unique > 0) ReviewChip(label: '唯一有效框 $unique', warning: true),
         ],
-        description: widget.trackReview
+        description: _trackReview
             ? unique > 0
                   ? '含唯一有效框，标空后对应画面可能不再有目标。'
                   : '勾选要一并标空的相似目标。同一轨迹只显示一张代表图。'
@@ -672,13 +957,48 @@ class _FalsePositiveReviewDialogState
       ),
       targets: _entries.isEmpty
           ? const _ReviewEmptyState()
-          : _buildCandidateGrid(visible),
+          : OverlapGallery<_CandidateEntry>(
+              groups: activeGroups,
+              focused: displayedId,
+              image: _stackImage,
+              onFocus: (b) => setState(() {
+                _activeIndex = b.owner.index;
+                _focusedBox = b.id;
+                _pagedBox = null;
+              }),
+              onZoom: (b) => _openOriginal(
+                b.owner,
+                _stackView(b).photo,
+                focusTarget: true,
+              ),
+              onApply: (decision) async {
+                final ids = decision.empty.toSet();
+                final group = activeGroups
+                    ?.where((g) => g.any((b) => b.id == displayedId))
+                    .firstOrNull;
+                if (group == null || ids.isEmpty) return;
+                final chosen = group
+                    .where((b) => ids.contains(b.id))
+                    .map((b) => _stackView(b).photo)
+                    .toList();
+                if (chosen.length == ids.length) {
+                  Navigator.pop<List<FalsePositiveCandidate>>(
+                    context,
+                    FalsePositiveReviewSelection.frame(chosen),
+                  );
+                }
+              },
+              grid: _buildCandidateGrid(stacks),
+            ),
       preview: active == null
           ? null
           : TrackPhotoPager<_TrackView>(
-              key: ValueKey(active.candidate.observationId),
+              key: ValueKey((active.candidate.observationId, focused?.id)),
               members: active.views,
-              representative: active.cover,
+              representative: currentView!,
+              onViewChanged: (v) => setState(
+                () => _pagedBox = (active.index, v.photo.observationId),
+              ),
               id: (view) => view.photo.observationId,
               builder: (view, controls) => _buildReviewPreview(
                 key: ValueKey(
@@ -687,6 +1007,11 @@ class _FalsePositiveReviewDialogState
                       : 'fp-stacked-preview',
                 ),
                 candidate: view.photo,
+                onSecondaryTapUp: reviewLocationHandler(
+                  context,
+                  view.photo.observationId,
+                  widget.onLocate,
+                ),
                 trackControls: controls,
                 contextImage: view.photo == active.candidate
                     ? null
@@ -695,8 +1020,9 @@ class _FalsePositiveReviewDialogState
                 selected: _selected.contains(active.index),
                 cacheWidth: originalDecodeWidth,
                 detailThumbnail: _crop(active, 100, view.photo),
-                trackReview: widget.trackReview,
-                onOpenOriginal: () => _openOriginal(active, view.photo),
+                trackReview: _trackReview,
+                onOpenOriginal: () =>
+                    _openOriginal(active, view.photo, focusTarget: true),
               ),
             ),
       footer: _buildFooter(
@@ -719,25 +1045,12 @@ class _FalsePositiveReviewDialogState
     final load = widget.loadContext;
     if (load == null) return null;
     final id = photo.observationId;
-    final future = _contexts.putIfAbsent(id, () => load(id));
-    if (_contexts.length > 8) _contexts.remove(_contexts.keys.first);
-    return FutureBuilder<Uint8List>(
+    final future = _contexts.load(id, load);
+    return ReviewImage(
       key: ValueKey('fp-view-$id'),
       future: future,
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          return Center(
-            child: TextButton(
-              onPressed: () => setState(() => _contexts.remove(id)),
-              child: const Text('重新加载图片'),
-            ),
-          );
-        }
-        if (!snapshot.hasData) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        return Image.memory(snapshot.data!, fit: BoxFit.contain);
-      },
+      retryLabel: '重新加载图片',
+      onRetry: () => setState(() => _contexts.evict(id)),
     );
   }
 
@@ -766,51 +1079,60 @@ class _FalsePositiveReviewDialogState
         (!id.startsWith('dinov3:') && candidate == entry.candidate)) {
       return fallback;
     }
-    final future = _thumbnails.putIfAbsent(id, () => load(id));
-    if (_thumbnails.length > 256) _thumbnails.remove(_thumbnails.keys.first);
-    return FutureBuilder<Uint8List>(
-      key: ValueKey(id),
-      future: future,
-      builder: (context, snapshot) {
-        if (snapshot.hasError) return fallback;
-        if (!snapshot.hasData) return const SizedBox.expand();
-        return ColoredBox(
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          child: Image.memory(
-            snapshot.data!,
-            fit: BoxFit.contain,
-            cacheWidth: math.max(
-              64,
-              (_thumbnailSize * MediaQuery.devicePixelRatioOf(context)).round(),
-            ),
-            errorBuilder: (_, _, _) => fallback,
-          ),
-        );
-      },
+    final future = _thumbnails.load(id, load);
+    return ColoredBox(
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
+      child: ReviewImage(
+        key: ValueKey(id),
+        future: future,
+        decodeWidth: math.max(
+          64,
+          (_thumbnailSize * MediaQuery.devicePixelRatioOf(context)).round(),
+        ),
+        fallback: fallback,
+      ),
     );
   }
 
-  Widget _buildCandidateGrid(List<_CandidateEntry> visible) {
+  _TrackView _stackView(ReviewBox<_CandidateEntry> b) {
+    return b.owner.views
+            .where((v) => v.photo.observationId == b.id)
+            .firstOrNull ??
+        _TrackView(b.owner.candidate, const ReviewQuality());
+  }
+
+  Widget _stackImage(ReviewBox<_CandidateEntry> b) =>
+      _crop(b.owner, 130, _stackView(b).photo);
+
+  Widget _buildCandidateGrid(ReviewStacks<_CandidateEntry> stacks) {
+    final visible = stacks.cards;
     if (visible.isEmpty) {
       return const Center(child: Text('没有达到当前相似度阈值的候选框。'));
     }
-    final positions = _visiblePositions;
-    final lowFirst = _lowFirst;
+    final positions = stacks.cardGroups.isEmpty
+        ? _visiblePositions
+        : {for (final (i, e) in visible.indexed) e.cardKey: i};
     return GridView.builder(
       key: const ValueKey('fp-grid-scroll'),
-      findChildIndexCallback: (key) {
-        final position = positions[key];
-        return position == null || !lowFirst
-            ? position
-            : visible.length - 1 - position;
-      },
+      findChildIndexCallback: (key) => positions[key],
       padding: const EdgeInsets.only(bottom: 6),
       gridDelegate: reviewGrid(_thumbnailSize),
       itemCount: visible.length,
       addAutomaticKeepAlives: false,
       scrollCacheExtent: const ScrollCacheExtent.pixels(120),
       itemBuilder: (context, index) {
-        final entry = visible[lowFirst ? visible.length - 1 - index : index];
+        final cover = visible[index];
+        final group = stacks.cardGroups[cover];
+        final entry =
+            group
+                ?.where(
+                  (b) =>
+                      b.owner.index == _activeIndex &&
+                      stacks.coverFor[b.owner] == cover,
+                )
+                .firstOrNull
+                ?.owner ??
+            cover;
         final candidate = entry.candidate;
         final scheme = Theme.of(context).colorScheme;
         final theme = Theme.of(context).textTheme;
@@ -821,151 +1143,169 @@ class _FalsePositiveReviewDialogState
         final score = _scoreText(entry);
         final linkedScope = _linkedScopeLabel(candidate);
         final trackLabel = _trackLabel(candidate);
-        return ReviewTile(
-          key: entry.cardKey,
-          active: _activeIndex == entry.index,
-          selected: _selected.contains(entry.index),
-          onTap: () => setState(() => _activeIndex = entry.index),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SizedBox(
-                height: height,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    KeyedSubtree(
-                      key: ValueKey('fp-candidate-crop-${entry.index}'),
-                      child: _crop(entry, height),
-                    ),
-                    Positioned(
-                      left: 2,
-                      top: 2,
-                      child: Material(
-                        color: scheme.surface.withValues(alpha: .9),
-                        shape: const CircleBorder(),
-                        child: Checkbox(
-                          key: ValueKey('fp-candidate-checkbox-${entry.index}'),
+        final doubleMatched = _isDoubleMatched(entry);
+        final supplemented = _supplementedIndexes.contains(entry.index);
+        return reviewStackCard(
+          group: group,
+          image: _stackImage,
+          child: ReviewTile(
+            key: entry.cardKey,
+            active: _activeIndex == entry.index,
+            selected: _selected.contains(entry.index),
+            onTap: () => setState(() {
+              _activeIndex = entry.index;
+              _pagedBox = null;
+            }),
+            onCtrlTap: () =>
+                _openOriginal(entry, entry.cover.photo, focusTarget: true),
+            onSecondaryTapUp: reviewLocationHandler(
+              context,
+              entry.cover.photo.observationId,
+              widget.onLocate,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  height: height,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      KeyedSubtree(
+                        key: ValueKey('fp-candidate-crop-${entry.index}'),
+                        child: _crop(entry, height),
+                      ),
+                      Positioned(
+                        left: 0,
+                        top: 0,
+                        child: ReviewTileCheckbox(
+                          checkboxKey: ValueKey(
+                            'fp-candidate-checkbox-${entry.index}',
+                          ),
+                          label: '选择 $filename',
                           value: _selected.contains(entry.index),
                           onChanged: (v) => _toggleCandidate(entry, v),
-                          visualDensity: VisualDensity.compact,
-                          materialTapTargetSize:
-                              MaterialTapTargetSize.shrinkWrap,
                         ),
                       ),
-                    ),
-                    Positioned(
-                      right: 2,
-                      top: 2,
-                      child: Material(
-                        color: scheme.surface.withValues(alpha: .9),
-                        shape: const CircleBorder(),
-                        child: IconButton(
-                          key: ValueKey('fp-candidate-original-${entry.index}'),
-                          tooltip: '查看原图位置',
-                          onPressed: () =>
-                              _openOriginal(entry, entry.cover.photo),
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(
-                            Icons.open_in_full_rounded,
-                            size: 16,
-                          ),
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      left: 4,
-                      bottom: 4,
-                      right: 4,
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: ReviewChip(
-                          label: '相似度 $score',
-                          emphasized: true,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 4,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Tooltip(
-                        message: candidate.path,
-                        child: Text(
-                          filename,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.labelMedium,
-                        ),
-                      ),
-                      Tooltip(
-                        message: reason,
-                        child: Text(
-                          '匹配理由：$reason',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.labelSmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      if (candidate.onlyBox)
-                        const ReviewChip(label: '唯一有效框', warning: true)
-                      else if (widget.trackReview && candidate.seed)
-                        const ReviewChip(label: '代表', emphasized: true)
-                      else if (others > 0)
-                        ReviewChip(label: '同帧其它框 $others')
-                      else if (candidate.seed)
-                        const ReviewChip(label: '当前选中框', emphasized: true)
-                      else if (candidate.species.isNotEmpty)
-                        ReviewChip(label: candidate.species),
-                      if (widget.trackReview)
-                        Tooltip(
-                          message: <String>[
-                            '关联 ${_linkedCountOf(candidate)} 框 · '
-                                '${_linkedFileCountOf(candidate)} 文件',
-                            if (candidate.trackId?.trim().isNotEmpty == true)
-                              '轨迹 ${candidate.trackId!.trim()}',
-                            if (candidate.onlyBox) '所在画面唯一有效框',
-                          ].join('\n'),
-                          child: Text(
-                            <String>[
-                              linkedScope,
-                              if (trackLabel.isNotEmpty) trackLabel,
-                            ].join(' · '),
-                            key: ValueKey('fp-track-links-${entry.index}'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.labelSmall?.copyWith(
-                              color: scheme.primary,
-                              fontWeight: FontWeight.w600,
+                      Positioned(
+                        right: 2,
+                        top: 2,
+                        child: Material(
+                          color: scheme.surface.withValues(alpha: .9),
+                          shape: const CircleBorder(),
+                          child: IconButton(
+                            key: ValueKey(
+                              'fp-candidate-original-${entry.index}',
+                            ),
+                            tooltip: '查看原图位置',
+                            onPressed: () =>
+                                _openOriginal(entry, entry.cover.photo),
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(
+                              Icons.open_in_full_rounded,
+                              size: 16,
                             ),
                           ),
-                        )
-                      else if (candidate.seed &&
-                          (candidate.onlyBox || others > 0))
-                        Text(
-                          '当前选中框',
-                          style: theme.labelSmall?.copyWith(
-                            color: scheme.primary,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                         ),
+                      ),
+                      Positioned(
+                        left: 4,
+                        bottom: 4,
+                        right: 4,
+                        child: Align(
+                          alignment: Alignment.bottomLeft,
+                          child: ReviewChip(
+                            label: doubleMatched
+                                ? '双重命中 $score'
+                                : supplemented
+                                ? '背景补查 $score'
+                                : '相似度 $score',
+                            emphasized: !supplemented,
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
-              ),
-            ],
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 4,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Tooltip(
+                          message: candidate.path,
+                          child: Text(
+                            filename,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.labelMedium,
+                          ),
+                        ),
+                        Tooltip(
+                          message: reason,
+                          child: Text(
+                            '匹配理由：$reason',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.labelSmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        if (candidate.onlyBox)
+                          const ReviewChip(label: '唯一有效框', warning: true)
+                        else if (_trackReview && candidate.seed)
+                          const ReviewChip(label: '代表', emphasized: true)
+                        else if (others > 0)
+                          ReviewChip(label: '同帧其它框 $others')
+                        else if (candidate.seed)
+                          const ReviewChip(label: '当前选中框', emphasized: true)
+                        else if (candidate.species.isNotEmpty)
+                          ReviewChip(label: candidate.species),
+                        if (_trackReview)
+                          Tooltip(
+                            message: <String>[
+                              '关联 ${_linkedCountOf(candidate)} 框 · '
+                                  '${_linkedFileCountOf(candidate)} 文件',
+                              if (candidate.trackId?.trim().isNotEmpty == true)
+                                '轨迹 ${candidate.trackId!.trim()}',
+                              if (candidate.onlyBox) '所在画面唯一有效框',
+                            ].join('\n'),
+                            child: Text(
+                              <String>[
+                                linkedScope,
+                                if (trackLabel.isNotEmpty) trackLabel,
+                              ].join(' · '),
+                              key: ValueKey('fp-track-links-${entry.index}'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.labelSmall?.copyWith(
+                                color: scheme.primary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          )
+                        else if (candidate.seed &&
+                            (candidate.onlyBox || others > 0))
+                          Text(
+                            '当前选中框',
+                            style: theme.labelSmall?.copyWith(
+                              color: scheme.primary,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         );
       },
@@ -984,7 +1324,7 @@ class _FalsePositiveReviewDialogState
     required bool canKeepSmaller,
   }) {
     final scheme = Theme.of(context).colorScheme;
-    final trackReview = widget.trackReview;
+    final trackReview = _trackReview;
     final submitBoxes = trackReview ? impactBoxes : selectedCount;
     final selectedText = Text(
       selectedCount == 0
@@ -1159,6 +1499,7 @@ String _reason(FalsePositiveCandidate candidate) {
 
 Widget _buildReviewPreview({
   required Key key,
+  required GestureTapUpCallback? onSecondaryTapUp,
   required Widget? trackControls,
   required Widget? contextImage,
   required FalsePositiveCandidate candidate,
@@ -1209,6 +1550,16 @@ Widget _buildReviewPreview({
       : otherBoxes.isEmpty
       ? '未发现同帧其他有效框'
       : '另有 ${otherBoxes.length} 个有效框';
+  final photo =
+      contextImage ??
+      _OriginalImageWithBox(
+        candidate: candidate,
+        cacheWidth: cacheWidth,
+        showBoxLabels: false,
+        showLegend: false,
+        focusTarget: true,
+        showToolbar: false,
+      );
   return ReviewPreviewPane(
     key: key,
     filename: filename,
@@ -1217,17 +1568,11 @@ Widget _buildReviewPreview({
     isVideo: isVideo,
     infoKey: const ValueKey('fp-file-info'),
     expandKey: const ValueKey('fp-expand-preview'),
+    onSecondaryTapUp: onSecondaryTapUp,
     expandLabel: '放大查看',
     onExpand: onOpenOriginal,
     trackControls: trackControls,
-    photo:
-        contextImage ??
-        _OriginalImageWithBox(
-          candidate: candidate,
-          cacheWidth: cacheWidth,
-          showBoxLabels: false,
-          showLegend: false,
-        ),
+    photo: photo,
     legendNote: legendNote,
     currentLabel: '当前框',
     otherLabel: otherBoxes.isEmpty && contextImage == null ? null : '同帧其他框',
@@ -1695,6 +2040,8 @@ class _OriginalImageWithBox extends StatelessWidget {
     this.showBoxLabels = true,
     this.showLegend = true,
     this.zoomScale = 1.0,
+    this.focusTarget = false,
+    this.showToolbar = true,
   });
 
   final FalsePositiveCandidate candidate;
@@ -1703,12 +2050,152 @@ class _OriginalImageWithBox extends StatelessWidget {
   final bool showBoxLabels;
   final bool showLegend;
   final double zoomScale;
+  final bool focusTarget;
+  final bool showToolbar;
+
+  Widget _buildResolvedImage({
+    required Uint8List imageBytes,
+    required Size originalSize,
+    required String filename,
+    required int safeCacheWidth,
+    required bool showBoxes,
+    required double zoomScale,
+  }) {
+    final effectiveZoom = math.max(1.0, zoomScale);
+    final box = showBoxes
+        ? _normalizedBoundingBox(candidate.bbox, imageSize: originalSize)
+        : null;
+    final otherBoxes = <_OverlayBox>[];
+    if (showBoxes) {
+      for (var index = 0; index < candidate.otherBoxes.length; index++) {
+        final other = candidate.otherBoxes[index];
+        if (other.autoExcluded) continue;
+        final normalized = _normalizedBoundingBox(
+          other.bbox,
+          imageSize: originalSize,
+        );
+        if (normalized == null) continue;
+        otherBoxes.add(
+          _OverlayBox(
+            index: index,
+            normalizedBox: normalized,
+            species: other.species,
+          ),
+        );
+      }
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth =
+            constraints.hasBoundedWidth && constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 640.0;
+        final maxHeight =
+            constraints.hasBoundedHeight && constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : 480.0;
+        if (maxWidth <= 0 || maxHeight <= 0) {
+          return const SizedBox.shrink();
+        }
+        final fitScale = math.min(
+          maxWidth / originalSize.width,
+          maxHeight / originalSize.height,
+        );
+        final fitted = Size(
+          originalSize.width * fitScale,
+          originalSize.height * fitScale,
+        );
+        final labelMaxWidth = math.min(160.0, math.max(0.0, fitted.width - 8));
+        final showLabels =
+            showBoxes &&
+            showBoxLabels &&
+            fitted.width >= 48 &&
+            fitted.height >= 28;
+        final colorScale = 1 / effectiveZoom;
+        final otherLabels = <Widget>[
+          if (showLabels)
+            for (final other in otherBoxes)
+              _buildOverlayBoxLabel(
+                key: ValueKey('fp-other-box-label-${other.index}'),
+                normalizedBox: other.normalizedBox,
+                fittedSize: fitted,
+                maxWidth: labelMaxWidth,
+                label: _otherSpeciesLabel(other.species),
+                color: _otherValidBoxColor,
+                compensationScale: colorScale,
+              ),
+        ];
+        final hasOverlay = box != null || otherBoxes.isNotEmpty;
+        return Center(
+          child: SizedBox(
+            width: fitted.width,
+            height: fitted.height,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Image.memory(
+                  imageBytes,
+                  fit: BoxFit.fill,
+                  cacheWidth: safeCacheWidth,
+                  filterQuality: FilterQuality.medium,
+                  errorBuilder: (_, _, _) => SizedBox.expand(
+                    child: _ImageUnavailable(
+                      filename: filename,
+                      detailed: true,
+                    ),
+                  ),
+                ),
+                if (showBoxes && hasOverlay)
+                  CustomPaint(
+                    key: const ValueKey('fp-original-box-overlay'),
+                    painter: _BoundingBoxPainter(
+                      candidateBox: box,
+                      otherBoxes: otherBoxes,
+                      zoomScale: effectiveZoom,
+                    ),
+                  ),
+                ...otherLabels,
+                if (showLabels && box != null)
+                  _buildOverlayBoxLabel(
+                    key: const ValueKey('fp-candidate-box-label'),
+                    normalizedBox: box,
+                    fittedSize: fitted,
+                    maxWidth: labelMaxWidth,
+                    label: _candidateSpeciesLabel(candidate.species),
+                    color: _candidateBoxColor,
+                    compensationScale: colorScale,
+                  ),
+                if (showBoxes && showLegend && fitted.width >= 48 && hasOverlay)
+                  Positioned(
+                    left: 8,
+                    bottom: 8,
+                    child: Transform.scale(
+                      scale: colorScale,
+                      alignment: Alignment.bottomLeft,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: math.max(0.0, fitted.width - 16),
+                        ),
+                        child: _OriginalBoxLegend(
+                          key: const ValueKey('fp-original-box-legend'),
+                          otherBoxCount: otherBoxes.length,
+                          onlyBox: candidate.onlyBox,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final safeCacheWidth = math.max(64, cacheWidth);
     final filename = _displayFilename(candidate);
-    final effectiveZoom = math.max(1.0, zoomScale);
     return _OriginalImageInfo(
       path: candidate.previewPath ?? candidate.path,
       previewBytes: candidate.previewBytes,
@@ -1728,139 +2215,33 @@ class _OriginalImageWithBox extends StatelessWidget {
             ),
           );
         }
-        final box = showBoxes
+        final focus = focusTarget
             ? _normalizedBoundingBox(candidate.bbox, imageSize: originalSize)
             : null;
-        final otherBoxes = <_OverlayBox>[];
-        if (showBoxes) {
-          for (var index = 0; index < candidate.otherBoxes.length; index++) {
-            final other = candidate.otherBoxes[index];
-            if (other.autoExcluded) continue;
-            final normalized = _normalizedBoundingBox(
-              other.bbox,
-              imageSize: originalSize,
-            );
-            if (normalized == null) continue;
-            otherBoxes.add(
-              _OverlayBox(
-                index: index,
-                normalizedBox: normalized,
-                species: other.species,
-              ),
-            );
-          }
+        if (focus == null) {
+          return _buildResolvedImage(
+            imageBytes: imageBytes,
+            originalSize: originalSize,
+            filename: filename,
+            safeCacheWidth: safeCacheWidth,
+            showBoxes: showBoxes,
+            zoomScale: zoomScale,
+          );
         }
-        return LayoutBuilder(
-          builder: (context, constraints) {
-            final maxWidth =
-                constraints.hasBoundedWidth && constraints.maxWidth.isFinite
-                ? constraints.maxWidth
-                : 640.0;
-            final maxHeight =
-                constraints.hasBoundedHeight && constraints.maxHeight.isFinite
-                ? constraints.maxHeight
-                : 480.0;
-            if (maxWidth <= 0 || maxHeight <= 0) {
-              return const SizedBox.shrink();
-            }
-            final fitScale = math.min(
-              maxWidth / originalSize.width,
-              maxHeight / originalSize.height,
-            );
-            final fitted = Size(
-              originalSize.width * fitScale,
-              originalSize.height * fitScale,
-            );
-            final labelMaxWidth = math.min(
-              160.0,
-              math.max(0.0, fitted.width - 8),
-            );
-            final showLabels =
-                showBoxes &&
-                showBoxLabels &&
-                fitted.width >= 48 &&
-                fitted.height >= 28;
-            final colorScale = 1 / effectiveZoom;
-            final otherLabels = <Widget>[
-              if (showLabels)
-                for (final other in otherBoxes)
-                  _buildOverlayBoxLabel(
-                    key: ValueKey('fp-other-box-label-${other.index}'),
-                    normalizedBox: other.normalizedBox,
-                    fittedSize: fitted,
-                    maxWidth: labelMaxWidth,
-                    label: _otherSpeciesLabel(other.species),
-                    color: _otherValidBoxColor,
-                    compensationScale: colorScale,
-                  ),
-            ];
-            final hasOverlay = box != null || otherBoxes.isNotEmpty;
-            return Center(
-              child: SizedBox(
-                width: fitted.width,
-                height: fitted.height,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Image.memory(
-                      imageBytes,
-                      fit: BoxFit.fill,
-                      cacheWidth: safeCacheWidth,
-                      filterQuality: FilterQuality.medium,
-                      errorBuilder: (_, _, _) => SizedBox.expand(
-                        child: _ImageUnavailable(
-                          filename: filename,
-                          detailed: true,
-                        ),
-                      ),
-                    ),
-                    if (showBoxes && hasOverlay)
-                      CustomPaint(
-                        key: const ValueKey('fp-original-box-overlay'),
-                        painter: _BoundingBoxPainter(
-                          candidateBox: box,
-                          otherBoxes: otherBoxes,
-                          zoomScale: effectiveZoom,
-                        ),
-                      ),
-                    ...otherLabels,
-                    if (showLabels && box != null)
-                      _buildOverlayBoxLabel(
-                        key: const ValueKey('fp-candidate-box-label'),
-                        normalizedBox: box,
-                        fittedSize: fitted,
-                        maxWidth: labelMaxWidth,
-                        label: _candidateSpeciesLabel(candidate.species),
-                        color: _candidateBoxColor,
-                        compensationScale: colorScale,
-                      ),
-                    if (showBoxes &&
-                        showLegend &&
-                        fitted.width >= 48 &&
-                        hasOverlay)
-                      Positioned(
-                        left: 8,
-                        bottom: 8,
-                        child: Transform.scale(
-                          scale: colorScale,
-                          alignment: Alignment.bottomLeft,
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxWidth: math.max(0.0, fitted.width - 16),
-                            ),
-                            child: _OriginalBoxLegend(
-                              key: const ValueKey('fp-original-box-legend'),
-                              otherBoxCount: otherBoxes.length,
-                              onlyBox: candidate.onlyBox,
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
+        return ReviewZoomViewport(
+          imageSize: originalSize,
+          initialFocus: focus,
+          canToggleBoxes: showBoxes,
+          showToolbar: showToolbar,
+          builder: (context, viewportShowBoxes, viewportScale) =>
+              _buildResolvedImage(
+                imageBytes: imageBytes,
+                originalSize: originalSize,
+                filename: filename,
+                safeCacheWidth: safeCacheWidth,
+                showBoxes: showBoxes && viewportShowBoxes,
+                zoomScale: zoomScale * viewportScale,
               ),
-            );
-          },
         );
       },
     );
@@ -2090,7 +2471,10 @@ class _ImageBoxCrop extends StatelessWidget {
                 imageSize: originalSize,
               );
               if (normalized == null) return wholeImage(imageBytes);
-              final crop = _expandBoundingBoxForCrop(normalized);
+              final crop = _expandBoundingBoxForCrop(
+                normalized,
+                imageSize: originalSize,
+              );
               return LayoutBuilder(
                 builder: (context, constraints) {
                   final viewport = Size(
@@ -3368,7 +3752,7 @@ Rect? _normalizedBoundingBox(List<double> bbox, {Size? imageSize}) {
   return Rect.fromLTRB(x1, y1, x2, y2);
 }
 
-Rect _expandBoundingBoxForCrop(Rect box) {
+Rect _expandBoundingBoxForCrop(Rect box, {Size? imageSize}) {
   const minimumSize = 0.04;
   var left = box.left;
   var right = box.right;
@@ -3384,7 +3768,28 @@ Rect _expandBoundingBoxForCrop(Rect box) {
     top = (center - minimumSize / 2).clamp(0.0, 1.0 - minimumSize).toDouble();
     bottom = top + minimumSize;
   }
-  return Rect.fromLTRB(left, top, right, bottom);
+  final width = right - left;
+  final height = bottom - top;
+  final double padX;
+  final double padY;
+  if (imageSize != null && !imageSize.isEmpty) {
+    final pad = math.max(
+      2.0,
+      math.max(width * imageSize.width, height * imageSize.height) * .12,
+    );
+    padX = pad / imageSize.width;
+    padY = pad / imageSize.height;
+  } else {
+    final pad = math.max(0.005, math.max(width, height) * .12);
+    padX = pad;
+    padY = pad;
+  }
+  return Rect.fromLTRB(
+    (left - padX).clamp(0.0, 1.0).toDouble(),
+    (top - padY).clamp(0.0, 1.0).toDouble(),
+    (right + padX).clamp(0.0, 1.0).toDouble(),
+    (bottom + padY).clamp(0.0, 1.0).toDouble(),
+  );
 }
 
 bool _readBool(Object? value, {required bool fallback}) {

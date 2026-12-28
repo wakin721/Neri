@@ -60,6 +60,7 @@ class _OnboardingValidationPracticeState
         anomalyReview: true,
         targets: [target],
         existingSpecies: const ['梅花鹿'],
+        speciesTypes: const {'梅花鹿': '兽'},
         practiceSpecies: '梅花鹿',
         loadThumbnail: (_) => _samplePreview(_deer, false),
         loadContext: (_) => _samplePreview(_deer, true),

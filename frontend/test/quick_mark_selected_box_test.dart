@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -88,7 +89,9 @@ void main() {
     WidgetTester tester,
     NeriApiClient api,
     List<DetectionItem> items, {
+    String? classificationModelPath = 'model.dino',
     List<String> quickMarkSpecies = const ['赤狐'],
+    Map<String, String> speciesTypes = const {},
     List<String> quantityButtons = const ['1', '2'],
     bool autoGroup = false,
     int burstSize = 4,
@@ -104,7 +107,9 @@ void main() {
         api,
         directory.path,
         items,
+        classificationModelPath: classificationModelPath,
         quickMarkSpecies: quickMarkSpecies,
+        speciesTypes: speciesTypes,
         quantityButtons: quantityButtons,
         autoGroup: autoGroup,
         burstSize: burstSize,
@@ -121,13 +126,14 @@ void main() {
     String track, {
     int? frame,
     bool human = false,
+    List<double> bbox = const [0.1, 0.1, 0.4, 0.4],
   }) => DetectionBox(
     species: species,
     observationId: 'dinov3:$id',
     trackId: track,
     frameIndex: frame,
     source: species == '人员' ? 'detector_category' : 'dinov3_ridge_within',
-    bbox: const [0.1, 0.1, 0.4, 0.4],
+    bbox: bbox,
     accepted: species != 'Unknown',
     feedbackStatus: human ? 'confirmed' : null,
     confidence: 0.85,
@@ -135,6 +141,7 @@ void main() {
 
   NeriApiClient scopeClient(
     List<Map<String, dynamic>> requests, {
+    List<Map<String, dynamic>>? cameraRequests,
     List<Map<String, dynamic>>? featureRequests,
     List<Map<String, dynamic>>? priorityRequests,
     List<String>? frameRequests,
@@ -160,6 +167,10 @@ void main() {
       }
       final body =
           jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, dynamic>;
+      if (request.url.path.endsWith('/search') && cameraRequests != null) {
+        cameraRequests.add(body);
+        return _jsonResponse({'job_id': 'camera-test', 'state': 'cancelled'});
+      }
       if (request.url.path.endsWith('/track-suggestions')) {
         featureRequests?.add(body);
         return _jsonResponse({'suggestions': suggestions});
@@ -274,6 +285,16 @@ void main() {
         expect(find.textContaining('已选 1'), findsWidgets);
       }
       expect(frameRequests, ['dinov3:horse0', 'dinov3:fox0']);
+      // Excluding a multi-frame track must also exclude its linked frames.
+      await tapKey(tester, 'cr-exclude-dinov3:horse0');
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('anomaly-assign-赤狐')),
+            )
+            .onPressed,
+        isNull,
+      );
       expect(writes, isEmpty);
       await _finish(tester);
     },
@@ -364,7 +385,16 @@ void main() {
       final api = scopeClient(writes);
       addTearDown(api.close);
       DetectionBox clustered(String id, int cluster, String track) =>
-          animal(id, 'Unknown', track).withRejectionCluster({
+          animal(
+            id,
+            'Unknown',
+            track,
+            bbox: switch (id) {
+              'b340' => [.52, .1, .72, .3],
+              'c341' => [.52, .5, .72, .72],
+              _ => [.1, .1, .4, .4],
+            },
+          ).withRejectionCluster({
             'cluster_id': 'example:$cluster',
             'candidate_number': cluster,
             'run_id': 'example',
@@ -372,23 +402,34 @@ void main() {
             'status': 'clustered',
           });
       File(imagePath).copySync('${directory.path}/second.png');
-      await pumpScreen(tester, api, [
-        photo(
-          'bird.png',
-          species: 'Unknown',
-          boxes: [
-            clustered('a340', 340, 'event:340:track_1'),
-            clustered('b340', 340, 'event:340:track_2'),
-            clustered('c341', 341, 'event:341:track_1'),
-            animal('plain', 'Unknown', 'event:plain:track_1'),
-          ],
-        ),
-        photo(
-          'second.png',
-          species: 'Unknown',
-          boxes: [clustered('linked340', 340, 'event:340:track_1')],
-        ),
-      ], autoGroup: true);
+      await pumpScreen(
+        tester,
+        api,
+        [
+          photo(
+            'bird.png',
+            species: 'Unknown',
+            boxes: [
+              clustered('a340', 340, 'event:340:track_1'),
+              clustered('b340', 340, 'event:340:track_2'),
+              clustered('c341', 341, 'event:341:track_1'),
+              animal(
+                'plain',
+                'Unknown',
+                'event:plain:track_1',
+                bbox: [.1, .6, .3, .8],
+              ),
+            ],
+          ),
+          photo(
+            'second.png',
+            species: 'Unknown',
+            boxes: [clustered('linked340', 340, 'event:340:track_1')],
+          ),
+        ],
+        autoGroup: true,
+        speciesTypes: const {'赤狐': '兽'},
+      );
       expect(
         find.byKey(const ValueKey('manual-rejection-review')),
         findsNothing,
@@ -478,6 +519,7 @@ void main() {
             .data,
         contains('2 条轨迹'),
       );
+      expect(find.text('物种类型：兽'), findsOneWidget);
       expect(writes, isEmpty);
 
       await tapKey(tester, 'cr-confirm-submit');
@@ -520,11 +562,18 @@ void main() {
     },
   );
 
-  for (final mode in ['review', 'cancel', 'stop-search']) {
+  for (final mode in [
+    'review',
+    'supplement',
+    'cancel',
+    'stop-search',
+    'locate',
+  ]) {
     testWidgets(
       'right-click anomaly link reviews one track despite other checked cameras ($mode)',
       (tester) async {
-        final cancel = mode == 'cancel';
+        final supplement = mode == 'supplement';
+        final cancel = mode == 'cancel' || supplement;
         final calls = <String, Map<String, dynamic>>{};
         for (final camera in ['camA', 'camB']) {
           Directory('${directory.path}/$camera').createSync(recursive: true);
@@ -537,7 +586,12 @@ void main() {
               boxes: [
                 animal('sheep$i', '家羊', 'event:a:track_1'),
                 animal('a$i', 'Unknown', 'event:a:track_2'),
-                animal('b$i', 'Unknown', 'event:a:track_3'),
+                animal(
+                  'b$i',
+                  'Unknown',
+                  'event:a:track_3',
+                  bbox: [.52, .1, .72, .3],
+                ),
               ],
             ),
           photo(
@@ -585,6 +639,19 @@ void main() {
                 ? <String, dynamic>{}
                 : jsonDecode(utf8.decode(request.bodyBytes))
                       as Map<String, dynamic>;
+            if (action == 'search' && body['scope'] == 'refine') {
+              calls['refine'] = body;
+              return _jsonResponse({
+                'job_id': 'job2',
+                'state': 'done',
+                'result': {
+                  'review_id': 'combined',
+                  'track_review': true,
+                  'matched_ids': ['dinov3:extra'],
+                  'candidates': [],
+                },
+              });
+            }
             calls[action] = body;
             if (action == 'search') {
               if (mode == 'stop-search') {
@@ -609,6 +676,7 @@ void main() {
                 'state': 'done',
                 'result': {
                   'review_id': 'fixed-123',
+                  'can_refine': supplement,
                   'candidates': [
                     for (final id in [
                       seedIds.contains('a0') ? 'a0' : seedIds.first,
@@ -658,19 +726,42 @@ void main() {
           }
           expect(tester.widget<Checkbox>(checkbox).value, isTrue);
         }
+        final nextFrame = mode == 'cancel';
+        if (nextFrame) {
+          await tapKey(tester, 'track-next');
+          expect(key('cr-context-dinov3:a1'), findsOneWidget);
+        }
         await tester.tap(
-          key('cr-target-dinov3:a0'),
+          key(nextFrame ? 'cr-context-dinov3:a1' : 'cr-target-dinov3:a0'),
           kind: PointerDeviceKind.mouse,
           buttons: kSecondaryMouseButton,
         );
         await tester.pumpAndSettle();
+        expect(key('anomaly-link-single'), findsOneWidget);
+        expect(key('anomaly-link-deep'), findsNothing);
         await tapKey(tester, 'anomaly-link-single');
+        expect(find.textContaining('快速搜索'), findsOneWidget);
         expect(find.textContaining('仅使用右击的这条轨迹'), findsOneWidget);
         expect(find.textContaining('2 个未保护框，涉及 2 个文件'), findsOneWidget);
         expect(calls, isEmpty);
         await tapKey(tester, 'cr-link-camera-confirm');
-        expect(calls.keys, ['search']);
-        expect(calls['search']!['scope'], 'fixed');
+        expect(calls.keys, ['search', if (supplement) 'refine']);
+        if (supplement) {
+          expect(calls['refine'], {
+            'scope': 'refine',
+            'review_id': 'fixed-123',
+          });
+        }
+        final request = calls['search']!;
+        expect(request['scope'], 'camera');
+        expect(request['progressive'], isTrue);
+        expect(request.containsKey('classification_model_path'), isFalse);
+        expect(request['file_path'], files[nextFrame ? 1 : 0].path);
+        expect(
+          request['observation_id'],
+          nextFrame ? 'dinov3:a1' : 'dinov3:a0',
+        );
+        expect(request['track_review'], isTrue);
         final seeds = calls['search']!['seeds'] as List;
         expect(
           seeds.map((s) => s['observation_id']),
@@ -708,9 +799,27 @@ void main() {
           await tester.pump();
         }
         expect(overlay, findsOneWidget);
+        if (mode == 'locate') {
+          await tester.tap(
+            key('fp-candidate-card-0'),
+            kind: PointerDeviceKind.mouse,
+            buttons: kSecondaryMouseButton,
+          );
+          await tester.pumpAndSettle();
+          await tapKey(tester, 'review-locate-target');
+          expect(calls.keys, ['search', 'discard']);
+          expect(key('fp-review-dialog'), findsNothing);
+          expect(audit, findsNothing);
+          final viewer = tester.widget<DetectionMediaViewer>(
+            find.byType(DetectionMediaViewer),
+          );
+          expect(viewer.scoreFocus?.box.observationId, 'dinov3:a0');
+          await _finish(tester);
+          return;
+        }
         if (cancel) {
           await tapKey(tester, 'fp-review-cancel');
-          expect(calls.keys, ['search', 'discard']);
+          expect(calls.keys, ['search', if (supplement) 'refine', 'discard']);
           expect(tester.element(audit), same(original));
           expect(key('cr-target-dinov3:a0'), findsOneWidget);
           expect(
@@ -767,6 +876,191 @@ void main() {
     );
   }
 
+  for (final batch in [false, true]) {
+    testWidgets(
+      'primary species assignment uses the confirmed scope (batch=$batch)',
+      (tester) async {
+        final writes = <Map<String, dynamic>>[];
+        final api = scopeClient(writes);
+        addTearDown(api.close);
+        await pumpScreen(tester, api, [
+          photo(
+            'bird.png',
+            species: '赤狐,Unknown',
+            boxes: [
+              animal('fox', '赤狐', 'fox'),
+              animal('a', 'Unknown', 'a', bbox: [.5, .1, .8, .4]),
+              animal('b', 'Unknown', 'b', bbox: [.1, .5, .4, .8]),
+              animal('c', 'Unknown', 'c', bbox: [.5, .5, .8, .8]),
+              animal('confirmed', '赤狐', 'a', human: true),
+            ],
+          ),
+        ]);
+        await tapKey(tester, 'manual-rejection-review');
+        Finder key(String value) => find.byKey(ValueKey(value));
+        final field = key('cr-species-input');
+        expect(tester.widget<TextField>(field).controller!.text, '赤狐');
+        await tapKey(tester, 'cr-checkbox-dinov3:a');
+        await tapKey(tester, 'cr-target-dinov3:a');
+        await tapKey(tester, 'anomaly-assign-赤狐');
+        expect(find.textContaining('当前轨迹的 1 个框'), findsOneWidget);
+        await tester.tap(find.text('选中照片'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('2 条轨迹的 2 个框'), findsOneWidget);
+        if (!batch) {
+          await tester.tap(find.text('仅当前轨迹'));
+          await tester.pumpAndSettle();
+        }
+        expect(writes, isEmpty);
+        await tapKey(tester, 'cr-confirm-submit');
+        expect(writes.single['species_name'], '赤狐');
+        expect(
+          writes.single['observation_ids'],
+          unorderedEquals(batch ? ['dinov3:b', 'dinov3:c'] : ['dinov3:a']),
+        );
+        await _finish(tester);
+      },
+    );
+  }
+
+  testWidgets(
+    'a rejected fixed suspect opens from both buckets and never pulls in another rule',
+    (tester) async {
+      final writes = <Map<String, dynamic>>[];
+      final api = scopeClient(writes);
+      addTearDown(api.close);
+      DetectionBox suspect(
+        String id,
+        int rule, {
+        bool exclude = false,
+        String species = 'Unknown',
+      }) => animal(id, species, 'event:shared').withFalsePositive({
+        'rule_id': 'rule-$rule',
+        'number': rule,
+        'level': exclude ? 'high' : 'suspect',
+        'exclude': exclude,
+      });
+      await pumpScreen(tester, api, [
+        photo(
+          'bird.png',
+          species: '赤狐,Unknown',
+          boxes: [
+            animal('fox', '赤狐', 'fox'),
+            suspect('rejected', 4).withRejectionCluster({
+              'cluster_id': 'example:340',
+              'candidate_number': 340,
+              'run_id': 'example',
+              'density_verified': true,
+              'status': 'clustered',
+            }),
+            suspect('excluded', 4, exclude: true),
+            suspect('other', 5, species: '赤狐'),
+            animal('human', '赤狐', 'event:shared', human: true),
+          ],
+        ),
+      ]);
+      ClusterBatchReviewDialog gallery() =>
+          tester.widget<ClusterBatchReviewDialog>(
+            find.byType(ClusterBatchReviewDialog),
+          );
+      await tapKey(tester, 'bucket-review-menu');
+      expect(gallery().targets.single.issues, {'拒识', '疑似固定误检'});
+      expect(
+        gallery().targets.single.linkedTargets.single.observationId,
+        'dinov3:rejected',
+      );
+      expect(gallery().targets.single.primaryTargets.keys, ['赤狐']);
+      await tapKey(tester, 'cr-cancel');
+      final list = find.byKey(const ValueKey('validation-species-list'));
+      await tester.tap(
+        find.descendant(of: list, matching: find.textContaining('疑似固定误检 4')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('quick-review-anomalies')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'manual-rejection-review');
+      expect(
+        gallery().targets.map((t) => t.observationId),
+        unorderedEquals(['dinov3:rejected', 'dinov3:excluded']),
+      );
+      expect(
+        gallery().targets.singleWhere((t) => t.box.autoExcluded).isProtected,
+        isTrue,
+      );
+      await tapKey(tester, 'anomaly-filter-疑似固定误检');
+      await tapKey(tester, 'cr-select-all');
+      await tapKey(tester, 'cr-mark-empty-button');
+      expect(writes, isEmpty);
+      await tapKey(tester, 'cr-confirm-submit');
+      expect(writes.single['species_name'], '空');
+      expect(writes.single['url'], endsWith('/scoped-review'));
+      expect(writes.single['observation_ids'], ['dinov3:rejected']);
+      await _finish(tester);
+    },
+  );
+
+  testWidgets('a missing review ID gives a specific explanation', (
+    tester,
+  ) async {
+    final api = scopeClient([]);
+    addTearDown(api.close);
+    await pumpScreen(tester, api, [
+      photo(
+        'bird.png',
+        species: '赤狐,Unknown',
+        boxes: [
+          animal('fox', '赤狐', 'fox'),
+          const DetectionBox(
+            species: 'Unknown',
+            bbox: [.2, .2, .3, .4],
+            accepted: false,
+          ),
+        ],
+      ),
+    ]);
+    await tapKey(tester, 'manual-rejection-review');
+    expect(find.textContaining('缺少可用标识'), findsOneWidget);
+    expect(find.byType(ClusterBatchReviewDialog), findsNothing);
+    await _finish(tester);
+  });
+
+  testWidgets('a rejection with only a saved candidate ID remains reviewable', (
+    tester,
+  ) async {
+    final writes = <Map<String, dynamic>>[];
+    final api = scopeClient(writes);
+    addTearDown(api.close);
+    await pumpScreen(tester, api, [
+      photo(
+        'bird.png',
+        species: '赤狐,Unknown',
+        boxes: [
+          animal('fox', '赤狐', 'fox'),
+          const DetectionBox(
+            species: 'Unknown',
+            bbox: [.2, .2, .3, .4],
+            accepted: false,
+            candidates: [
+              {
+                'source': 'dinov3_ridge_within',
+                'observation_id': 'dinov3:old',
+                'accepted': false,
+              },
+            ],
+          ),
+        ],
+      ),
+    ]);
+    await tapKey(tester, 'manual-rejection-review');
+    expect(find.byKey(const ValueKey('cr-target-dinov3:old')), findsOneWidget);
+    await tapKey(tester, 'cr-assign-species-button');
+    await tapKey(tester, 'cr-confirm-submit');
+    expect(writes.single['observation_ids'], ['dinov3:old']);
+    await _finish(tester);
+  });
+
   testWidgets(
     'empty choice in the species field marks selected tracks only after confirmation',
     (tester) async {
@@ -805,6 +1099,7 @@ void main() {
       await tapKey(tester, 'cr-mark-empty-button');
       expect(writes, isEmpty);
       expect(find.text('确认标空（15 框）'), findsOneWidget);
+      expect(find.textContaining('物种类型：'), findsNothing);
       await tapKey(tester, 'cr-confirm-submit');
       expect(writes.single['scope'], 'animals');
       expect(writes.single['species_name'], '空');
@@ -830,7 +1125,7 @@ void main() {
             'event:a:track_1',
             human: edited,
           ),
-          animal('b', 'Unknown', 'event:a:track_2'),
+          animal('b', 'Unknown', 'event:a:track_2', bbox: [.52, .1, .72, .3]),
         ],
       );
       final api = scopeClient(
@@ -905,7 +1200,12 @@ void main() {
               species: 'Unknown',
               boxes: [
                 animal('a$i', 'Unknown', 'event:a:track_1'),
-                animal('b$i', 'Unknown', 'event:a:track_2'),
+                animal(
+                  'b$i',
+                  'Unknown',
+                  'event:a:track_2',
+                  bbox: [.5, .1, .8, .4],
+                ),
               ],
             ),
         ],
@@ -1265,7 +1565,12 @@ void main() {
             species: '家羊,Unknown',
             boxes: [
               animal('known$i', '家羊', 'event:first:track_1'),
-              animal('reject$i', 'Unknown', 'event:first:track_2'),
+              animal(
+                'reject$i',
+                'Unknown',
+                'event:first:track_2',
+                bbox: [.5, .1, .8, .4],
+              ),
               animal('manual$i', '家羊', 'event:first:track_2', human: true),
             ],
           ),
@@ -1277,7 +1582,13 @@ void main() {
           species: const ['人员', '家羊', 'Unknown'],
           detectionBoxes: [
             animal('person', '人员', 'v1', frame: 5),
-            animal('v3a', 'Unknown', 'event:first:track_2', frame: 5),
+            animal(
+              'v3a',
+              'Unknown',
+              'event:first:track_2',
+              frame: 5,
+              bbox: [.5, .1, .8, .4],
+            ),
             for (var i = 1; i < 35; i++)
               animal(
                 'v3-$i',
@@ -1399,7 +1710,7 @@ void main() {
           species: '家羊,Unknown',
           boxes: [
             animal('sheep', '家羊', 'p1'),
-            animal('first', 'Unknown', track),
+            animal('first', 'Unknown', track, bbox: [.5, .1, .8, .4]),
           ],
         ),
         photo('second.png', species: 'Unknown', boxes: [legacy]),
@@ -1449,8 +1760,8 @@ void main() {
           species: '家羊,Unknown',
           boxes: [
             animal('sheep', '家羊', 'known'),
-            animal('a', 'Unknown', ''),
-            animal('b', 'Unknown', ''),
+            animal('a', 'Unknown', '', bbox: [.5, .1, .8, .4]),
+            animal('b', 'Unknown', '', bbox: [.1, .5, .4, .8]),
           ],
         ),
       ]);
@@ -1458,6 +1769,13 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('scope-expand-0')));
       await pumpReviewFrame(tester);
       expect(frames, ['dinov3:a']);
+      await tester.tap(find.byTooltip('关闭代表图'));
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.tap(find.byKey(const ValueKey('scope-target-1')));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await pumpReviewFrame(tester);
+      expect(frames, ['dinov3:a', 'dinov3:b']);
       await tester.tap(find.byTooltip('关闭代表图'));
       await tester.pumpAndSettle();
       await tapKey(tester, 'open-manual-review');
@@ -1469,6 +1787,7 @@ void main() {
       expect(requests, isEmpty);
       await tapKey(tester, 'cr-confirm-submit');
       expect(requests.single['scope'], 'rejected');
+      expect(requests.single['classification_model_path'], 'model.dino');
       expect(requests.single['species_name'], '赤狐');
       expect(
         requests.single['observation_ids'],
@@ -1534,6 +1853,7 @@ void main() {
       final data = requests.first;
       expect(data['url'], '/api/dino/feedback/scoped-review');
       expect(data['scope'], 'complete');
+      expect(data['classification_model_path'], 'model.dino');
       expect(data['species_name'], '家羊');
       expect(data['observation_ids'], hasLength(10));
       expect(data['previous_species']['dinov3:person'], '人员');
@@ -1542,10 +1862,712 @@ void main() {
       await tester.pumpAndSettle();
       expect(requests, hasLength(2));
       expect(requests.last['url'], '/api/dino/feedback/revert');
+      expect(requests.last['classification_model_path'], 'model.dino');
       expect(
         requests.last['feedback_operation_id'],
         data['feedback_operation_id'],
       );
+      await _finish(tester);
+    },
+  );
+
+  Future<void> selectBucket(
+    WidgetTester tester,
+    String name, {
+    bool add = false,
+  }) async {
+    final row = find.descendant(
+      of: find.byKey(const ValueKey('validation-species-list')),
+      matching: find.textContaining(name),
+    );
+    if (add) await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    try {
+      await tester.tap(row);
+    } finally {
+      if (add) await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    }
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await _waitForImage(tester);
+  }
+
+  Future<void> rightClickBucket(WidgetTester tester, String name) async {
+    final row = find.descendant(
+      of: find.byKey(const ValueKey('validation-species-list')),
+      matching: find.textContaining(name),
+    );
+    await tester.tap(
+      row,
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+  }
+
+  for (final multi in [false, true]) {
+    testWidgets(
+      'cluster peers require explicit scope and cannot leak into a batch (multi=$multi)',
+      (tester) async {
+        final writes = <Map<String, dynamic>>[];
+        final images = <Uri>[];
+        final api = scopeClient(writes, imageRequests: images);
+        addTearDown(api.close);
+        DetectionBox rejection(String id, String track, {int number = 341}) =>
+            animal(
+              id,
+              'Unknown',
+              track,
+              bbox: [.6, .6, .9, .9],
+            ).withRejectionCluster({
+              'cluster_id': 'example:$number',
+              'candidate_number': number,
+              'run_id': 'example',
+              'density_verified': true,
+              'status': 'clustered',
+            });
+        final files = [
+          photo(
+            'bird.png',
+            species: '家羊,Unknown',
+            boxes: [
+              animal('sheep', '家羊', 's'),
+              rejection('local', 'event:same'),
+            ],
+          ),
+          photo(
+            'fox.png',
+            species: '赤狐,Unknown',
+            boxes: [
+              animal('fox', '赤狐', 'f'),
+              rejection('fox-local', 'event:fox'),
+            ],
+          ),
+          // Even an identical photo track must not silently widen the selection.
+          photo(
+            'peer.png',
+            species: 'Unknown',
+            boxes: [rejection('peer', 'event:same')],
+          ),
+          photo(
+            'unrelated.png',
+            species: 'Unknown',
+            boxes: [rejection('different', 'event:other', number: 77)],
+          ),
+        ];
+        for (final item in files.skip(1)) {
+          File(imagePath).copySync(item.path);
+        }
+        await pumpScreen(tester, api, files);
+        await selectBucket(tester, '家羊（需人工校验）');
+        if (multi) {
+          await selectBucket(tester, '赤狐（需人工校验）', add: true);
+          await rightClickBucket(tester, '赤狐（需人工校验）');
+          await tapKey(tester, 'species-combined-review');
+        } else {
+          await tapKey(tester, 'bucket-review-menu');
+        }
+        Finder key(String value) => find.byKey(ValueKey(value));
+        const toggle = 'include-cluster-peers';
+        const cluster = 'bucket-select-cluster-example:341';
+        bool checked(String id) =>
+            tester.widget<Checkbox>(key('cr-checkbox-dinov3:$id')).value!;
+        final local = ['dinov3:local', if (multi) 'dinov3:fox-local'];
+        final dialog = tester.widget<ClusterBatchReviewDialog>(
+          find.byType(ClusterBatchReviewDialog),
+        );
+        expect(
+          dialog.targets.map((t) => t.observationId),
+          unorderedEquals(local),
+        );
+        expect(tester.widget<Switch>(key(toggle)).value, isFalse);
+        expect(key('cr-target-dinov3:peer'), findsNothing);
+        expect(
+          images.any((uri) => uri.pathSegments.contains('dinov3:peer')),
+          isFalse,
+        );
+        await tapKey(tester, cluster);
+        expect(checked('local'), isTrue);
+        expect(
+          find.textContaining('已选 ${local.length} 条轨迹 · ${local.length} 框'),
+          findsOneWidget,
+        );
+        await tapKey(tester, toggle);
+        expect(checked('peer'), isFalse);
+        expect(checked('local'), isTrue);
+        expect(key('cr-target-dinov3:different'), findsNothing);
+        expect(find.textContaining('3 个文件'), findsWidgets);
+        await tapKey(tester, cluster);
+        expect(checked('peer'), isTrue);
+        await tapKey(tester, toggle);
+        expect(key('cr-target-dinov3:peer'), findsNothing);
+        await tapKey(tester, toggle);
+        expect(checked('peer'), isFalse);
+        if (multi) {
+          await tapKey(tester, cluster);
+        } else {
+          await tapKey(tester, toggle);
+          await tapKey(tester, 'cr-select-all');
+        }
+        expect(writes, isEmpty);
+        await tapKey(tester, 'cr-mark-empty-button');
+        await tapKey(tester, 'cr-confirm-submit');
+        expect(writes.single['url'], endsWith('/cluster-review'));
+        expect(
+          writes.single['observation_ids'],
+          unorderedEquals(
+            multi ? ['dinov3:local', 'dinov3:fox-local', 'dinov3:peer'] : local,
+          ),
+        );
+        if (multi) {
+          await tapKey(tester, toggle);
+          await tapKey(tester, toggle);
+          expect(key('cr-target-dinov3:peer'), findsNothing);
+        }
+        await _finish(tester);
+      },
+    );
+  }
+
+  testWidgets(
+    'combined species review applies the checked targets in one scoped operation',
+    (tester) async {
+      final writes = <Map<String, dynamic>>[];
+      final api = scopeClient(writes);
+      addTearDown(api.close);
+      final files = [
+        for (final (i, name) in ['家羊', '赤狐', '家马'].indexed)
+          photo(
+            i == 0 ? 'bird.png' : 'other$i.png',
+            species: name,
+            boxes: [animal('box$i', name, 't$i')],
+          ),
+      ];
+      for (final item in files.skip(1)) {
+        File(imagePath).copySync(item.path);
+      }
+      await pumpScreen(tester, api, files);
+      await selectBucket(tester, '家羊');
+      await selectBucket(tester, '家马', add: true);
+      await rightClickBucket(tester, '家羊');
+      await tapKey(tester, 'species-combined-review');
+      final dialog = tester.widget<ClusterBatchReviewDialog>(
+        find.byType(ClusterBatchReviewDialog),
+      );
+      expect(
+        dialog.targets.map((t) => t.observationId),
+        unorderedEquals(['dinov3:box0', 'dinov3:box2']),
+      );
+      expect(find.text('合并审核 · 2 个分组'), findsOneWidget);
+      await assignReviewedSpecies(tester);
+      expect(writes, isEmpty);
+      await tapKey(tester, 'cr-confirm-submit');
+      expect(writes.single['species_name'], '赤狐');
+      expect(
+        writes.single['observation_ids'],
+        unorderedEquals(['dinov3:box0', 'dinov3:box2']),
+      );
+      await _finish(tester);
+    },
+  );
+
+  testWidgets(
+    'right-click combined review deduplicates mixed and fixed memberships',
+    (tester) async {
+      final writes = <Map<String, dynamic>>[];
+      final api = scopeClient(writes);
+      addTearDown(api.close);
+      await pumpScreen(tester, api, [
+        photo(
+          'bird.png',
+          species: '赤狐,Unknown',
+          boxes: [
+            animal('known', '赤狐', 'fox'),
+            animal(
+              'reject',
+              'Unknown',
+              'u',
+              bbox: [.5, .5, .8, .8],
+            ).withFalsePositive({
+              'rule_id': 'fixed',
+              'number': 4,
+              'level': 'suspect',
+              'exclude': false,
+            }),
+          ],
+        ),
+      ]);
+      await selectBucket(tester, '赤狐（需人工校验）');
+      await selectBucket(tester, '疑似固定误检 4', add: true);
+      await rightClickBucket(tester, '疑似固定误检 4');
+      expect(find.textContaining('2 项 · 1 个文件'), findsOneWidget);
+      expect(find.text('批量标记为空'), findsNothing);
+      await tapKey(tester, 'species-combined-review');
+      final dialog = tester.widget<ClusterBatchReviewDialog>(
+        find.byType(ClusterBatchReviewDialog),
+      );
+      expect(dialog.targets.single.observationId, 'dinov3:reject');
+      await tapKey(tester, 'cr-select-all');
+      await tapKey(tester, 'cr-mark-empty-button');
+      await tapKey(tester, 'cr-confirm-submit');
+      expect(writes.single['observation_ids'], ['dinov3:reject']);
+      await _finish(tester);
+    },
+  );
+
+  Future<void> openReviewMenu(WidgetTester tester, String key) async {
+    await tester.tap(
+      find.byKey(ValueKey(key)),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'cluster review keeps the same dialog on retry and consecutive species saves',
+    (tester) async {
+      final writes = <Map<String, dynamic>>[];
+      final api = scopeClient(
+        writes,
+        reviewResponse: (body) {
+          if (writes.length == 1) {
+            return http.Response('retry', 409);
+          }
+          return _jsonResponse({
+            'operation_id': body['feedback_operation_id'],
+            'paths': [imagePath],
+            'count': 1,
+            'items': [],
+          });
+        },
+      );
+      addTearDown(api.close);
+      DetectionBox member(String id) =>
+          animal(id, 'Unknown', 'event:$id:track_1').withRejectionCluster({
+            'cluster_id': 'example:341',
+            'candidate_number': 341,
+            'run_id': 'example',
+            'density_verified': true,
+            'status': 'clustered',
+          });
+      final files = [
+        photo('bird.png', species: 'Unknown', boxes: [member('a')]),
+        photo('next.png', species: 'Unknown', boxes: [member('b')]),
+      ];
+      File(imagePath).copySync(files.last.path);
+      await pumpScreen(tester, api, files);
+      await rightClickBucket(tester, '拒识（簇341）');
+      await tester.tap(find.text('按簇批量标注（簇341）'));
+      await tester.pumpAndSettle();
+      final dialog = find.byType(ClusterBatchReviewDialog);
+      final original = tester.state(dialog);
+      await tapKey(tester, 'cr-checkbox-dinov3:b');
+      await assignReviewedSpecies(tester);
+      await tapKey(tester, 'cr-confirm-submit');
+      expect(tester.state(dialog), same(original));
+      expect(writes.single['observation_ids'], ['dinov3:a']);
+      expect(
+        find.byKey(const ValueKey('cr-checkbox-dinov3:a')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'cr-assign-species-button');
+      await tapKey(tester, 'cr-confirm-submit');
+      expect(tester.state(dialog), same(original));
+      expect(writes.last['observation_ids'], ['dinov3:a']);
+      expect(find.byKey(const ValueKey('cr-checkbox-dinov3:a')), findsNothing);
+      await tapKey(tester, 'cr-checkbox-dinov3:b');
+      await tester.enterText(
+        find.byKey(const ValueKey('cr-species-input')),
+        '家羊',
+      );
+      await tester.pumpAndSettle();
+      await tapKey(tester, 'cr-assign-species-button');
+      await tapKey(tester, 'cr-confirm-submit');
+      expect(writes.last['observation_ids'], ['dinov3:b']);
+      expect(tester.state(dialog), same(original));
+      expect(find.byKey(const ValueKey('cr-checkbox-dinov3:b')), findsNothing);
+      await tapKey(tester, 'cr-cancel');
+      await _finish(tester);
+    },
+  );
+
+  testWidgets(
+    'ordinary cluster uses priority, camera search and track-only empty with a protected sibling',
+    (tester) async {
+      final writes = <Map<String, dynamic>>[];
+      final priority = <Map<String, dynamic>>[];
+      final searches = <Map<String, dynamic>>[];
+      final api = scopeClient(
+        writes,
+        priorityRequests: priority,
+        cameraRequests: searches,
+      );
+      addTearDown(api.close);
+      DetectionBox member(String id, {bool locked = false}) =>
+          animal(
+            id,
+            locked ? '空' : 'Unknown',
+            'event:$id:track_1',
+            human: locked,
+            bbox: locked ? [.5, .5, .8, .8] : [.1, .1, .4, .4],
+          ).withRejectionCluster({
+            'cluster_id': 'example:341',
+            'candidate_number': 341,
+            'run_id': 'example',
+            'density_verified': true,
+            'status': 'clustered',
+          });
+      final files = [
+        photo(
+          'bird.png',
+          species: 'Unknown',
+          boxes: [member('done', locked: true), member('current')],
+        ),
+        photo('next.png', species: 'Unknown', boxes: [member('other')]),
+      ];
+      File(imagePath).copySync(files.last.path);
+      await pumpScreen(tester, api, files);
+      await rightClickBucket(tester, '拒识（簇341）');
+      await tester.tap(find.text('按簇批量标注（簇341）'));
+      await tester.pumpAndSettle();
+      expect(priority.single['tracks'], [
+        ['dinov3:other'],
+      ]);
+      await tapKey(tester, 'anomaly-filter-疑似空片');
+      expect(
+        find.byKey(const ValueKey('cr-target-dinov3:current')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('cr-target-dinov3:other')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'anomaly-filter-疑似空片');
+      await openReviewMenu(tester, 'cr-target-dinov3:current');
+      await tapKey(tester, 'anomaly-link-single');
+      await tapKey(tester, 'cr-link-camera-confirm');
+      expect(searches.single['scope'], 'camera');
+      expect(searches.single['progressive'], isTrue);
+      expect(
+        (searches.single['seeds'] as List).single['observation_id'],
+        'dinov3:current',
+      );
+      expect(writes, isEmpty);
+      await openReviewMenu(tester, 'cr-target-dinov3:current');
+      await tapKey(tester, 'anomaly-empty-single');
+      await tapKey(tester, 'cr-confirm-submit');
+      expect(writes.single['url'], endsWith('/cluster-review'));
+      expect(writes.single['observation_ids'], ['dinov3:current']);
+      expect(writes.single['species_name'], '空');
+      expect(
+        find.byKey(const ValueKey('cr-target-dinov3:current')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('cr-target-dinov3:other')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'cr-cancel');
+      await _finish(tester);
+    },
+  );
+
+  testWidgets(
+    'normal same-frame peer is only included by explicit group choice',
+    (tester) async {
+      final writes = <Map<String, dynamic>>[];
+      final api = scopeClient(writes);
+      addTearDown(api.close);
+      await pumpScreen(tester, api, [
+        photo(
+          'bird.png',
+          species: '家犬,Unknown',
+          boxes: [
+            animal('known', '家犬', 'known', bbox: [.1, .1, .9, .9]),
+            animal('fragment', 'Unknown', 'fragment', bbox: [.2, .2, .4, .4]),
+            animal(
+              'locked',
+              '家犬',
+              'checked',
+              human: true,
+              bbox: [.2, .2, .4, .4],
+            ),
+          ],
+        ),
+      ]);
+      await tapKey(tester, 'manual-rejection-review');
+      expect(find.text('重叠 ×2'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('overlap-member-dinov3:locked')),
+        findsNothing,
+      );
+      await tapKey(tester, 'overlap-large');
+      expect(
+        find.byKey(const ValueKey('cr-context-dinov3:known')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'overlap-apply');
+      await tapKey(tester, 'overlap-confirm');
+      expect(writes.single['observation_ids'], ['dinov3:fragment']);
+      expect(writes.single['species_name'], '空');
+      await _finish(tester);
+    },
+  );
+
+  testWidgets('overlap group assigns and empties one frame in one request', (
+    tester,
+  ) async {
+    installFakeValidationVideoBackend();
+    final writes = <Map<String, dynamic>>[];
+    final api = scopeClient(writes);
+    addTearDown(api.close);
+    final clip = DetectionItem(
+      filename: 'same.mov',
+      path: '${directory.path}/same.mov',
+      dateTaken: '2026-11-10T12:00:01Z',
+      fileType: 'mov',
+      species: const ['Unknown'],
+      detectionData: const {
+        '物种名称': 'Unknown',
+        'sequence_completed': true,
+        'fps': 25,
+      },
+      detectionBoxes: [
+        animal('big', 'Unknown', 'large', frame: 25, bbox: [10, 10, 90, 90]),
+        animal(
+          'small',
+          'Unknown',
+          'fragment',
+          frame: 25,
+          bbox: [30, 30, 60, 60],
+        ),
+        animal(
+          'next',
+          'Unknown',
+          'fragment',
+          frame: 75,
+          bbox: [30, 30, 60, 60],
+        ),
+      ],
+    );
+    await pumpScreen(tester, api, [
+      photo('bird.png', species: '家犬', boxes: [animal('known', '家犬', 'dog')]),
+      clip,
+    ], autoGroup: true);
+    await tapKey(tester, 'manual-rejection-review');
+    await tapKey(tester, 'overlap-large');
+    expect(find.text('待标空'), findsWidgets);
+    await tapKey(tester, 'overlap-apply');
+    expect(writes, isEmpty);
+    await tester.tap(find.text('返回核对'));
+    await tester.pumpAndSettle();
+    expect(writes, isEmpty);
+    await tapKey(tester, 'overlap-apply');
+    await tapKey(tester, 'overlap-assign-kept');
+    await tapKey(tester, 'overlap-confirm');
+    expect(writes.single['species_name'], '家犬');
+    expect(writes.single['observation_ids'], ['dinov3:big', 'dinov3:small']);
+    expect(writes.single['empty_observation_ids'], ['dinov3:small']);
+    expect(find.byKey(const ValueKey('cr-target-dinov3:next')), findsOneWidget);
+    expect(find.text('重叠 ×2'), findsNothing);
+    await _finish(tester);
+  });
+
+  testWidgets(
+    'a partially overlapping video box can be cleared without its neighbor or the rest of its track',
+    (tester) async {
+      installFakeValidationVideoBackend();
+      final writes = <Map<String, dynamic>>[];
+      final api = scopeClient(writes);
+      addTearDown(api.close);
+      // The two frame-25 boxes intersect over 47% of the smaller box but
+      // only about 24% of their union, below the detector's default NMS.
+      final clip = DetectionItem(
+        filename: 'clip.mov',
+        path: '${directory.path}/clip.mov',
+        dateTaken: '2026-11-10T12:00:01Z',
+        fileType: 'mov',
+        species: const ['Unknown'],
+        detectionData: const {
+          '物种名称': 'Unknown',
+          'sequence_completed': true,
+          'fps': 25,
+        },
+        detectionBoxes: [
+          animal(
+            'fragment',
+            'Unknown',
+            'split',
+            frame: 25,
+            bbox: [127, 130, 157, 190],
+          ),
+          animal(
+            'other',
+            'Unknown',
+            'other',
+            frame: 25,
+            bbox: [100, 130, 141, 191],
+          ),
+          animal(
+            'later',
+            'Unknown',
+            'split',
+            frame: 75,
+            bbox: [100, 130, 141, 191],
+          ),
+        ],
+      );
+      await pumpScreen(tester, api, [
+        photo('bird.png', species: '家犬', boxes: [animal('known', '家犬', 'dog')]),
+        clip,
+      ], autoGroup: true);
+      await tapKey(tester, 'manual-rejection-review');
+      Finder key(String id) => find.byKey(ValueKey(id));
+      final track = tester
+          .widget<ClusterBatchReviewDialog>(
+            find.byType(ClusterBatchReviewDialog),
+          )
+          .targets
+          .singleWhere((t) => t.trackId == 'split');
+      expect(find.text('重叠 ×2'), findsOneWidget);
+      expect(find.text('组内对比'), findsOneWidget);
+      expect(find.textContaining('待标空 0'), findsOneWidget);
+      await tapKey(tester, 'anomaly-filter-同帧重叠');
+      await tapKey(tester, 'overlap-member-dinov3:fragment');
+      expect(
+        tester
+            .widget<Checkbox>(key('cr-checkbox-${track.observationId}'))
+            .value,
+        isFalse,
+      );
+      await tapKey(tester, 'overlap-member-dinov3:other');
+      expect(
+        tester.widget<Checkbox>(key('cr-checkbox-dinov3:other')).value,
+        isFalse,
+      );
+      await tapKey(tester, 'overlap-member-dinov3:fragment');
+      expect(key('cr-context-dinov3:fragment'), findsOneWidget);
+      expect(find.textContaining('小框 47%'), findsOneWidget);
+      await tapKey(tester, 'review-empty-overlap-box');
+      await tester.tap(find.text('保留两框'));
+      await tester.pumpAndSettle();
+      expect(writes, isEmpty);
+      await openReviewMenu(tester, 'cr-context-dinov3:fragment');
+      await tapKey(tester, 'anomaly-empty-box');
+      await tapKey(tester, 'confirm-empty-overlap-box');
+      expect(writes.single['observation_ids'], ['dinov3:fragment']);
+      expect(writes.single['species_name'], '空');
+      expect(key('cr-target-dinov3:other'), findsOneWidget);
+      expect(key('cr-target-dinov3:later'), findsOneWidget);
+      expect(key('anomaly-filter-同帧重叠'), findsNothing);
+      await tapKey(tester, 'cr-checkbox-dinov3:later');
+      await tapKey(tester, 'cr-assign-species-button');
+      await tapKey(tester, 'cr-confirm-submit');
+      expect(writes.last['observation_ids'], ['dinov3:later']);
+      expect(writes.last['species_name'], '家犬');
+      expect(key('cr-target-dinov3:other'), findsOneWidget);
+      await _finish(tester);
+    },
+  );
+
+  testWidgets(
+    'right click jumps to the displayed video frame in a collapsed burst',
+    (tester) async {
+      final backend = FakeValidationVideoBackend();
+      installFakeValidationVideoBackend(() => backend);
+      final writes = <Map<String, dynamic>>[];
+      final api = scopeClient(writes);
+      addTearDown(api.close);
+      final clip = DetectionItem(
+        filename: 'clip.mov',
+        path: '${directory.path}/clip.mov',
+        dateTaken: '2026-11-10T12:00:01Z',
+        fileType: 'mov',
+        species: const ['Unknown'],
+        detectionData: const {
+          '物种名称': 'Unknown',
+          'sequence_completed': true,
+          'fps': 25,
+        },
+        detectionBoxes: [
+          animal('v1', 'Unknown', 'v', frame: 25),
+          animal('v2', 'Unknown', 'v', frame: 75),
+        ],
+      );
+      await pumpScreen(tester, api, [
+        photo(
+          'bird.png',
+          species: '赤狐,Unknown',
+          boxes: [
+            animal('known', '赤狐', 'fox'),
+            animal('rejected', 'Unknown', 'r'),
+          ],
+        ),
+        clip,
+      ], autoGroup: true);
+      await tapKey(tester, 'manual-rejection-review');
+      final track = tester
+          .widget<ClusterBatchReviewDialog>(
+            find.byType(ClusterBatchReviewDialog),
+          )
+          .targets
+          .singleWhere((target) => target.item.path == clip.path);
+      await tapKey(tester, 'cr-target-${track.observationId}');
+      await tapKey(tester, 'track-next');
+      final other = track.linkedTargets.singleWhere(
+        (t) => t.observationId != track.observationId,
+      );
+      await openReviewMenu(tester, 'cr-context-${other.observationId}');
+      await tapKey(tester, 'review-locate-target');
+      final viewer = tester.widget<DetectionMediaViewer>(
+        find.byType(DetectionMediaViewer),
+      );
+      expect(find.byType(ClusterBatchReviewDialog), findsNothing);
+      expect(viewer.item.path, clip.path);
+      expect(viewer.scoreFocus?.box.observationId, other.observationId);
+      expect(viewer.showDetections, isTrue);
+      expect(find.byTooltip('折叠分组'), findsOneWidget);
+      expect(
+        backend.position,
+        Duration(milliseconds: other.box.frameIndex! * 40),
+      );
+      expect(writes, isEmpty);
+      await _finish(tester);
+    },
+  );
+
+  testWidgets(
+    'right click jumps to the requested photo without marking the checked tracks',
+    (tester) async {
+      final writes = <Map<String, dynamic>>[];
+      final api = scopeClient(writes);
+      addTearDown(api.close);
+      File(imagePath).copySync('${directory.path}/second.png');
+      await pumpScreen(tester, api, [
+        photo(
+          'bird.png',
+          species: 'Unknown',
+          boxes: [animal('a', 'Unknown', 'a')],
+        ),
+        photo(
+          'second.png',
+          species: 'Unknown',
+          boxes: [animal('b', 'Unknown', 'b')],
+        ),
+      ]);
+      await tapKey(tester, 'manual-rejection-review');
+      await openReviewMenu(tester, 'cr-target-dinov3:b');
+      expect(find.text('跳转到对应位置'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('review-locate-target')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await _waitForImage(tester);
+      final viewer = tester.widget<DetectionMediaViewer>(
+        find.byType(DetectionMediaViewer),
+      );
+      expect(viewer.item.filename, 'second.png');
+      expect(viewer.scoreFocus?.box.observationId, 'dinov3:b');
+      expect(writes, isEmpty);
       await _finish(tester);
     },
   );
@@ -1600,6 +2622,7 @@ void main() {
     expect(find.text('视频 · 2 帧'), findsOneWidget);
     await tapKey(tester, 'scope-confirm');
     expect(requests.single['scope'], 'track');
+    expect(requests.single['classification_model_path'], 'model.dino');
     expect(requests.single['observation_ids'], ['dinov3:a', 'dinov3:b']);
     await _finish(tester);
   });
@@ -1632,6 +2655,14 @@ void main() {
         findsNothing,
       );
       await tapKey(tester, 'species-家羊');
+      await tapKey(tester, 'scope-clear-selection');
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const ValueKey('scope-confirm')))
+            .onPressed,
+        isNull,
+      );
+      await tapKey(tester, 'scope-invert-selection');
       await tapKey(tester, 'scope-target-1');
       await tapKey(tester, 'scope-confirm');
       expect(requests.single['scope'], 'rejected');
@@ -1671,9 +2702,44 @@ void main() {
     await tapKey(tester, 'species-家羊');
     await tapKey(tester, 'scope-confirm');
     expect(requests.single['scope'], 'animals');
+    expect(requests.single['classification_model_path'], 'model.dino');
     expect(requests.single['observation_ids'], ['dinov3:sheep', 'dinov3:x']);
     await _finish(tester);
   });
+
+  testWidgets(
+    'scoped review omits a missing model path while still saving and undoing',
+    (tester) async {
+      final requests = <Map<String, dynamic>>[];
+      final api = scopeClient(requests);
+      addTearDown(api.close);
+      await pumpScreen(
+        tester,
+        api,
+        [
+          photo(
+            'bird.png',
+            boxes: [animal('sheep', '家羊', 'p0'), animal('x', 'Unknown', 'p1')],
+          ),
+        ],
+        classificationModelPath: null,
+        quickMarkSpecies: const ['家羊'],
+      );
+      await tapKey(tester, 'quick-mark-scope');
+      await tapKey(tester, 'quick-scope-animals');
+      await tapKey(tester, 'species-家羊');
+      await tapKey(tester, 'scope-confirm');
+      expect(requests.single['scope'], 'animals');
+      expect(requests.single['observation_ids'], ['dinov3:sheep', 'dinov3:x']);
+      expect(requests.single.containsKey('classification_model_path'), isFalse);
+      await tester.tap(find.byTooltip('撤回上一步校验'));
+      await tester.pumpAndSettle();
+      expect(requests, hasLength(2));
+      expect(requests.last['url'], '/api/dino/feedback/revert');
+      expect(requests.last.containsKey('classification_model_path'), isFalse);
+      await _finish(tester);
+    },
+  );
 
   testWidgets(
     'manually selected box updates only that box and disables quantities',
@@ -2039,7 +3105,9 @@ Widget _screen(
   NeriApiClient api,
   String directoryPath,
   List<DetectionItem> items, {
+  String? classificationModelPath = 'model.dino',
   required List<String> quickMarkSpecies,
+  Map<String, String> speciesTypes = const {},
   required List<String> quantityButtons,
   bool autoGroup = false,
   int burstSize = 4,
@@ -2050,14 +3118,14 @@ Widget _screen(
     body: SpeciesValidationScreen(
       apiClient: api,
       inputPath: directoryPath,
-      classificationModelPath: 'model.dino',
+      classificationModelPath: classificationModelPath,
       items: items,
       rootInputPath: directoryPath,
       rootItems: items,
       exportFormatMode: 'ask',
       loading: false,
       refreshVersion: 0,
-      speciesTypes: const {},
+      speciesTypes: speciesTypes,
       useCombinedConfidence: false,
       minFrameRatio: 0,
       autoGroup: autoGroup,

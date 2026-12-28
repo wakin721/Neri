@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -260,6 +261,352 @@ void main() {
     );
     await settleFrames(tester);
   }
+
+  List<String> selectedBucketTitles(WidgetTester tester) {
+    final speciesList = find.byKey(const ValueKey('validation-species-list'));
+    return tester
+        .widgetList<ListTile>(
+          find.descendant(of: speciesList, matching: find.byType(ListTile)),
+        )
+        .where((tile) => tile.selected)
+        .map((tile) => (tile.title! as Text).data!)
+        .toList();
+  }
+
+  Future<void> tapBucketWithModifier(
+    WidgetTester tester,
+    String title,
+    LogicalKeyboardKey modifier,
+  ) async {
+    await tester.sendKeyDownEvent(modifier);
+    try {
+      await tapBucket(tester, title);
+    } finally {
+      await tester.sendKeyUpEvent(modifier);
+    }
+  }
+
+  Future<void> rightClickBucket(WidgetTester tester, String title) async {
+    final speciesList = find.byKey(const ValueKey('validation-species-list'));
+    await tester.tap(
+      find.descendant(of: speciesList, matching: find.text(title)).first,
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+  }
+
+  List<DetectionItem> independentSpeciesItems() {
+    return [
+      createPhoto(
+        'cat-1.jpg',
+        species: '豹猫',
+        dateTaken: '2026-11-10T12:00:00Z',
+      ),
+      createPhoto(
+        'cat-2.jpg',
+        species: '豹猫',
+        dateTaken: '2026-11-10T12:00:01Z',
+      ),
+      createPhoto(
+        'boar-1.jpg',
+        species: '野猪',
+        dateTaken: '2026-11-10T12:00:02Z',
+      ),
+      createPhoto(
+        'fox-1.jpg',
+        species: '赤狐',
+        dateTaken: '2026-11-10T12:00:03Z',
+      ),
+      createPhoto(
+        'deer-1.jpg',
+        species: '马鹿',
+        dateTaken: '2026-11-10T12:00:04Z',
+      ),
+    ];
+  }
+
+  Future<List<String>> pumpIndependentSpeciesBuckets(
+    WidgetTester tester, {
+    GlobalKey<_RegressionHarnessState>? harnessKey,
+  }) async {
+    await tester.pumpWidget(
+      _RegressionHarness(
+        key: harnessKey,
+        apiClient: apiClient,
+        initialInputPath: tempDir.path,
+        autoGroup: false,
+        initialItems: independentSpeciesItems(),
+      ),
+    );
+    await settleFrames(tester);
+    final titles = bucketTitles(tester);
+    expect(titles, hasLength(4));
+    expect(titles.toSet(), {'豹猫', '野猪', '赤狐', '马鹿'});
+    return titles;
+  }
+
+  testWidgets(
+    'species buckets support Ctrl and Cmd multi-select, toggle cancellation, and plain single-select',
+    (tester) async {
+      configureView(tester);
+      final titles = await pumpIndependentSpeciesBuckets(tester);
+      expect(selectedBucketTitles(tester), [titles[0]]);
+
+      await tapBucketWithModifier(
+        tester,
+        titles[1],
+        LogicalKeyboardKey.controlLeft,
+      );
+      expect(selectedBucketTitles(tester).toSet(), {titles[0], titles[1]});
+      expect(find.byKey(const ValueKey('species-batch-menu')), findsNothing);
+      expect(find.textContaining('批量操作（'), findsNothing);
+
+      await tapBucketWithModifier(
+        tester,
+        titles[2],
+        LogicalKeyboardKey.controlLeft,
+      );
+      expect(selectedBucketTitles(tester).toSet(), {
+        titles[0],
+        titles[1],
+        titles[2],
+      });
+
+      await tapBucketWithModifier(
+        tester,
+        titles[1],
+        LogicalKeyboardKey.controlLeft,
+      );
+      expect(selectedBucketTitles(tester).toSet(), {titles[0], titles[2]});
+
+      await tapBucketWithModifier(
+        tester,
+        titles[2],
+        LogicalKeyboardKey.controlLeft,
+      );
+      expect(selectedBucketTitles(tester), [titles[0]]);
+
+      await tapBucketWithModifier(
+        tester,
+        titles[3],
+        LogicalKeyboardKey.metaLeft,
+      );
+      expect(selectedBucketTitles(tester).toSet(), {titles[0], titles[3]});
+
+      await tapBucket(tester, titles[1]);
+      expect(selectedBucketTitles(tester), [titles[1]]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'species buckets Shift click selects the visible range and plain click restores single-select',
+    (tester) async {
+      configureView(tester);
+      final titles = await pumpIndependentSpeciesBuckets(tester);
+
+      await tapBucket(tester, titles[0]);
+      await tapBucketWithModifier(
+        tester,
+        titles[2],
+        LogicalKeyboardKey.shiftLeft,
+      );
+      expect(selectedBucketTitles(tester), titles.sublist(0, 3));
+
+      await tapBucket(tester, titles[3]);
+      expect(selectedBucketTitles(tester), [titles[3]]);
+
+      await tapBucketWithModifier(
+        tester,
+        titles[1],
+        LogicalKeyboardKey.shiftLeft,
+      );
+      expect(selectedBucketTitles(tester), titles.sublist(1));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'select all species and Escape affect only the visible bucket selection',
+    (tester) async {
+      final titles = await pumpIndependentSpeciesBuckets(tester);
+      await tapBucket(tester, titles[1]);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      try {
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      } finally {
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      }
+      await settleFrames(tester);
+      expect(selectedBucketTitles(tester), titles);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleFrames(tester);
+      expect(selectedBucketTitles(tester), [titles[1]]);
+      expect(find.byKey(const ValueKey('species-batch-menu')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'species batch menu marks only files from selected buckets through onMarkItems',
+    (tester) async {
+      configureView(tester);
+      final harnessKey = GlobalKey<_RegressionHarnessState>();
+      await pumpIndependentSpeciesBuckets(tester, harnessKey: harnessKey);
+
+      await tapBucket(tester, '豹猫');
+      await tapBucketWithModifier(tester, '赤狐', LogicalKeyboardKey.controlLeft);
+      expect(selectedBucketTitles(tester).toSet(), {'豹猫', '赤狐'});
+
+      await rightClickBucket(tester, '赤狐');
+      expect(find.textContaining('合并审核（2 项 · 3 个文件）'), findsOneWidget);
+      final markCorrect = find.text('批量标记为正确');
+      expect(markCorrect, findsOneWidget);
+      await tester.tap(markCorrect);
+      await settleFrames(tester);
+
+      expect(harnessKey.currentState!.marks, [('correct', null, null, 3)]);
+      expect(
+        {
+          for (final item in harnessKey.currentState!._items)
+            if (item.validated == true) item.filename,
+        },
+        {'cat-1.jpg', 'cat-2.jpg', 'fox-1.jpg'},
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'species context menu clears multi-select without changing the active bucket',
+    (tester) async {
+      configureView(tester);
+      final titles = await pumpIndependentSpeciesBuckets(tester);
+      await tapBucket(tester, titles[0]);
+      await tapBucketWithModifier(
+        tester,
+        titles[1],
+        LogicalKeyboardKey.controlLeft,
+      );
+      await rightClickBucket(tester, titles[0]);
+      await tester.tap(find.text('取消多选'));
+      await tester.pumpAndSettle();
+      expect(selectedBucketTitles(tester), [titles[1]]);
+      expect(
+        find.byKey(const ValueKey('species-combined-review')),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'bulk correct includes resolved partial files without allowing whole-file replacement',
+    (tester) async {
+      configureView(tester);
+      final harnessKey = GlobalKey<_RegressionHarnessState>();
+      await tester.pumpWidget(
+        _RegressionHarness(
+          key: harnessKey,
+          apiClient: apiClient,
+          initialInputPath: tempDir.path,
+          autoGroup: false,
+          initialItems: [
+            for (final species in ['家羊', '赤狐'])
+              createPhoto(
+                '$species.jpg',
+                species: '$species,人员',
+                boxes: [
+                  DetectionBox(
+                    species: species,
+                    bbox: const [.1, .1, .4, .4],
+                    feedbackStatus: 'confirmed',
+                    accepted: false,
+                    labelSource: 'scoped_review',
+                  ),
+                  const DetectionBox(
+                    species: '人员',
+                    bbox: [.6, .1, .9, .4],
+                    accepted: true,
+                    source: 'detector_category',
+                  ),
+                ],
+              ),
+          ],
+        ),
+      );
+      await settleFrames(tester);
+      final titles = bucketTitles(tester);
+      expect(titles, hasLength(2));
+      await tapBucket(tester, titles[0]);
+      await tapBucketWithModifier(
+        tester,
+        titles[1],
+        LogicalKeyboardKey.controlLeft,
+      );
+      await rightClickBucket(tester, titles[0]);
+      expect(find.textContaining('2 个部分校验文件'), findsOneWidget);
+      expect(find.text('批量标记为空'), findsNothing);
+      await tester.tap(find.text('批量标记为正确'));
+      await settleFrames(tester);
+      expect(harnessKey.currentState!.marks, [('correct', null, null, 2)]);
+    },
+  );
+
+  testWidgets(
+    'a touch long press on an already selected species opens its batch menu',
+    (tester) async {
+      configureView(tester);
+      final titles = await pumpIndependentSpeciesBuckets(tester);
+      await tapBucket(tester, titles[0]);
+      final row = find.descendant(
+        of: find.byKey(const ValueKey('validation-species-list')),
+        matching: find.text(titles[1]),
+      );
+      await tester.longPress(row);
+      await settleFrames(tester);
+      expect(selectedBucketTitles(tester), titles.take(2).toList());
+      await tester.longPress(row);
+      await settleFrames(tester);
+      expect(
+        find.byKey(const ValueKey('species-combined-review')),
+        findsOneWidget,
+      );
+      expect(selectedBucketTitles(tester), titles.take(2).toList());
+      await tester.tap(find.text('取消多选'));
+      await settleFrames(tester);
+      expect(selectedBucketTitles(tester), [titles[1]]);
+    },
+  );
+
+  testWidgets(
+    'right-clicking a selected species bucket opens the shared batch action for the selection',
+    (tester) async {
+      configureView(tester);
+      final harnessKey = GlobalKey<_RegressionHarnessState>();
+      await pumpIndependentSpeciesBuckets(tester, harnessKey: harnessKey);
+
+      await tapBucket(tester, '野猪');
+      await tapBucketWithModifier(tester, '马鹿', LogicalKeyboardKey.controlLeft);
+      expect(selectedBucketTitles(tester).toSet(), {'野猪', '马鹿'});
+
+      await rightClickBucket(tester, '野猪');
+      expect(selectedBucketTitles(tester).toSet(), {'野猪', '马鹿'});
+      final markCorrect = find.text('批量标记为正确');
+      expect(markCorrect, findsOneWidget);
+      await tester.tap(markCorrect);
+      await settleFrames(tester);
+
+      expect(harnessKey.currentState!.marks, [('correct', null, null, 2)]);
+      expect(
+        {
+          for (final item in harnessKey.currentState!._items)
+            if (item.validated == true) item.filename,
+        },
+        {'boar-1.jpg', 'deer-1.jpg'},
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'pending filter keeps bursts intact and advances after completing a species',

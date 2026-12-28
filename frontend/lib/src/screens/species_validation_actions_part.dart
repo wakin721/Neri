@@ -261,6 +261,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
   Future<void> _markBatch(
     List<DetectionItem> items,
     String action, {
+    int skippedCorrect = 0,
     String? speciesName,
     String? speciesCount,
     String? speciesType,
@@ -307,6 +308,7 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
           ? speciesName
           : null;
       _setState(() {
+        _clearBucketSelection();
         if (action == 'unverified') {
           _discardMarkHistoryForPaths(items.map((item) => item.path).toSet());
         } else {
@@ -346,9 +348,16 @@ extension _SpeciesValidationActions on SpeciesValidationScreenState {
             feedbackOperationId != null ||
             (widget.classificationModelPath?.trim().isNotEmpty ?? false),
       );
+      final remaining = action == 'correct'
+          ? updatedItems.where((item) => !item.effectiveReview.completed).length
+          : 0;
+      final missing = targets.length - updatedItems.length;
       final message =
-          '已批量处理 ${targets.length} 个文件'
-          '${skipped > 0 ? '，跳过 $skipped 个无有效框文件' : ''}';
+          '已批量处理 ${updatedItems.length} 个文件'
+          '${missing > 0 ? '，$missing 个未返回结果，请刷新核对' : ''}'
+          '${skipped > 0 ? '，跳过 $skipped 个无有效框文件' : ''}'
+          '${skippedCorrect > 0 ? '，跳过 $skippedCorrect 个已校验、需审核或受保护的文件' : ''}'
+          '${remaining > 0 ? '，其中 $remaining 个仍需校验' : ''}';
       _showSnackBar(
         learningFeedbackSummary.isEmpty
             ? message

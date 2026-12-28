@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:neri_flutter/src/models/rejection_cluster.dart';
 import 'package:neri_flutter/src/models/review_frame.dart';
@@ -51,7 +52,7 @@ SimilarRejectionHit _hit(
   filePath: filePath ?? '$camera/$filename',
   filename: filename,
   camera: camera,
-  bbox: const [10, 20, 100, 120],
+  bbox: id == 'obs:2' ? const [120, 20, 180, 120] : const [10, 20, 100, 120],
   frameIndex: frameIndex,
   clusterId: clusterId ?? (isNoise ? 'run:noise' : 'run:$clusterNumber'),
   clusterNumber: isNoise ? 0 : clusterNumber,
@@ -157,6 +158,7 @@ Future<_DialogHarness> _openDialog(
   WidgetTester tester, {
   required SimilarRejectionSearchResult initial,
   required _SearchCallback onSearch,
+  Future<bool> Function(SimilarRejectionReviewSelection)? onBatchSubmit,
   ReviewFrameLoader? loadFrame,
   String initialPositiveId = 'obs:1',
   List<String> existingSpecies = const <String>[],
@@ -187,6 +189,7 @@ Future<_DialogHarness> _openDialog(
                         rootInputPath: rootInputPath,
                         currentInputPath: currentInputPath,
                         onSearch: onSearch,
+                        onBatchSubmit: onBatchSubmit,
                         loadFrame: loadFrame,
                         loadThumbnail: (_) async =>
                             Uint8List.fromList(_transparentPng),
@@ -211,6 +214,9 @@ Future<_DialogHarness> _openDialog(
   );
   return harness;
 }
+
+Finder get _checkedBox =>
+    find.byWidgetPredicate((w) => w is Checkbox && w.value == true);
 
 bool _buttonEnabled(WidgetTester tester, String key) =>
     tester.widget<ButtonStyleButton>(find.byKey(ValueKey(key))).onPressed !=
@@ -249,7 +255,7 @@ Future<void> _toggleSelection(
   await _scrollToCard(tester, id, delta: delta);
   final card = find.byKey(ValueKey('similar-hit-$id'));
   expect(card, findsOneWidget);
-  final toggle = find.descendant(of: card, matching: find.byType(CircleAvatar));
+  final toggle = find.descendant(of: card, matching: find.byType(Checkbox));
   expect(toggle, findsOneWidget);
   await tester.tap(toggle);
   await tester.pump();
@@ -284,6 +290,7 @@ void _expectConfirmationSummary(
   required int cameraCount,
   required int noiseCount,
   required double minSimilarity,
+  bool markEmpty = false,
 }) {
   expect(find.byKey(const ValueKey('similar-confirm-dialog')), findsOneWidget);
   expect(find.text('物种：$species'), findsOneWidget);
@@ -295,9 +302,206 @@ void _expectConfirmationSummary(
     find.text('最低相似度：${minSimilarity.toStringAsFixed(3)}'),
     findsOneWidget,
   );
+  expect(find.textContaining('本次操作不会训练模型'), findsNothing);
+  if (markEmpty) {
+    expect(find.textContaining('支持本地学习的 TGEF'), findsNothing);
+  } else {
+    expect(find.textContaining('支持本地学习的 TGEF 会收录有效动物框。'), findsOneWidget);
+  }
 }
 
 void main() {
+  testWidgets(
+    'similar results share frame grouping and leave unrelated hits untouched',
+    (tester) async {
+      final hits = _result([
+        _hit('obs:1', 'two.jpg', similarity: 1, role: 'positive'),
+        _hit('obs:8', 'two.jpg', similarity: .9),
+        _hit('obs:9', 'separate.jpg', similarity: .75),
+      ]);
+      final harness = await _openDialog(
+        tester,
+        initial: hits,
+        onSearch: (_, _, _) async => hits,
+      );
+      expect(find.text('重叠 ×2'), findsOneWidget);
+      for (final key in ['overlap-empty', 'overlap-apply', 'overlap-confirm']) {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+      expect(harness.outcome!.markEmpty, isTrue);
+      expect(
+        harness.outcome!.hits.map((h) => h.observationId),
+        unorderedEquals(['obs:1', 'obs:8']),
+      );
+    },
+  );
+
+  testWidgets(
+    'hosted submissions await callback, retain failed selection, then leave an empty state',
+    (tester) async {
+      final pending = Completer<bool>();
+      final submissions = <SimilarRejectionReviewSelection>[];
+      final hits = [
+        _hit('obs:1', 'seed.jpg', similarity: 1.0, role: 'positive'),
+        _hit('obs:2', 'candidate.jpg', similarity: 0.86),
+      ];
+      final harness = await _openDialog(
+        tester,
+        initial: _result(hits),
+        onSearch: (_, _, _) async => _result(hits),
+        onBatchSubmit: (selection) {
+          submissions.add(selection);
+          return submissions.length == 1 ? pending.future : Future.value(true);
+        },
+      );
+      await _enterSpecies(tester, '新物种甲');
+
+      await tester.tap(find.byKey(const ValueKey('similar-mark-empty-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('similar-confirm-submit')));
+      await tester.pumpAndSettle();
+
+      expect(submissions, hasLength(1));
+      expect(submissions.single.markEmpty, isTrue);
+      expect(
+        submissions.single.hits.map((hit) => hit.observationId),
+        unorderedEquals(['obs:1', 'obs:2']),
+      );
+      expect(
+        find.byKey(const ValueKey('similar-rejection-search-dialog')),
+        findsOneWidget,
+      );
+      expect(harness.outcome, isNull);
+      expect(find.text('已选 2 框'), findsOneWidget);
+
+      pending.complete(false);
+      await tester.pumpAndSettle();
+      for (final id in ['obs:1', 'obs:2']) {
+        expect(find.byKey(ValueKey('similar-hit-$id')), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(ValueKey('similar-hit-$id')),
+            matching: _checkedBox,
+          ),
+          findsOneWidget,
+        );
+      }
+      expect(find.text('已选 2 框'), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey('similar-assign-species-button')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('similar-confirm-submit')));
+      await tester.pumpAndSettle();
+
+      expect(submissions, hasLength(2));
+      expect(submissions.last.markEmpty, isFalse);
+      expect(submissions.last.speciesName, '新物种甲');
+      expect(find.text('未找到符合条件的拒识框'), findsOneWidget);
+      expect(find.byKey(const ValueKey('similar-hit-obs:1')), findsNothing);
+      expect(find.byKey(const ValueKey('similar-hit-obs:2')), findsNothing);
+      expect(harness.outcome, isNull);
+
+      await tester.tap(find.byTooltip('关闭相似拒识框检索'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('similar-rejection-search-dialog')),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'overlap submission removes only its group and keeps pending selection and filters',
+    (tester) async {
+      final pending = Completer<bool>();
+      final calls = <_SearchCall>[];
+      final submissions = <SimilarRejectionReviewSelection>[];
+      final hits = [
+        _hit('obs:1', 'seed.jpg', similarity: 1.0, role: 'positive'),
+        _hit('obs:3', 'group.jpg', similarity: 0.84),
+        _hit('obs:8', 'group.jpg', similarity: 0.78),
+        _hit('obs:4', 'pending.jpg', similarity: 0.88),
+      ];
+      final harness = await _openDialog(
+        tester,
+        initial: _result(hits),
+        onSearch: (positiveIds, negativeIds, includeNoise) async {
+          calls.add((
+            positives: List<String>.of(positiveIds),
+            negatives: List<String>.of(negativeIds),
+            includeNoise: includeNoise,
+          ));
+          return _result(hits);
+        },
+        onBatchSubmit: (selection) {
+          submissions.add(selection);
+          return pending.future;
+        },
+      );
+      const noiseChip = ValueKey('similar-include-noise-chip');
+
+      await tester.tap(find.byKey(noiseChip));
+      await _waitForRerank(tester);
+      expect(calls, hasLength(1));
+      expect(calls.single.includeNoise, isFalse);
+      await tester.tap(find.byKey(const ValueKey('similar-hit-obs:3')));
+      await tester.pumpAndSettle();
+      expect(find.text('重叠 ×2'), findsOneWidget);
+      for (final key in ['overlap-empty', 'overlap-apply', 'overlap-confirm']) {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+
+      expect(submissions, hasLength(1));
+      expect(submissions.single.markEmpty, isTrue);
+      expect(
+        submissions.single.hits.map((hit) => hit.observationId),
+        unorderedEquals(['obs:3', 'obs:8']),
+      );
+      expect(harness.outcome, isNull);
+      expect(find.byKey(const ValueKey('similar-hit-obs:3')), findsOneWidget);
+      // Both hits are represented by one group tile until the save completes.
+      expect(find.text('重叠 ×2'), findsOneWidget);
+
+      pending.complete(true);
+      await tester.pumpAndSettle();
+
+      expect(harness.outcome, isNull);
+      expect(find.byKey(const ValueKey('similar-hit-obs:3')), findsNothing);
+      expect(find.byKey(const ValueKey('similar-hit-obs:8')), findsNothing);
+      expect(find.text('重叠 ×2'), findsNothing);
+      expect(find.byKey(const ValueKey('similar-hit-obs:1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('similar-hit-obs:4')), findsOneWidget);
+      expect(find.text('已选 2 框'), findsOneWidget);
+      for (final id in ['obs:1', 'obs:4']) {
+        expect(
+          find.descendant(
+            of: find.byKey(ValueKey('similar-hit-$id')),
+            matching: _checkedBox,
+          ),
+          findsOneWidget,
+        );
+      }
+      expect(
+        tester.widget<FilterChip>(find.byKey(noiseChip)).selected,
+        isFalse,
+      );
+
+      await tester.tap(find.byKey(noiseChip));
+      await _waitForRerank(tester);
+      expect(calls, hasLength(2));
+      expect(calls.last.includeNoise, isTrue);
+      expect(find.byKey(const ValueKey('similar-hit-obs:3')), findsNothing);
+      expect(find.byKey(const ValueKey('similar-hit-obs:8')), findsNothing);
+      expect(find.byKey(const ValueKey('similar-hit-obs:1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('similar-hit-obs:4')), findsOneWidget);
+      expect(find.text('已选 2 框'), findsOneWidget);
+    },
+  );
+
   testWidgets(
     'expanded similar preview requests the active full frame lazily',
     (tester) async {
@@ -319,6 +523,10 @@ void main() {
       await pumpReviewFrame(tester);
       expect(loads, ['obs:1']);
       expect(find.byKey(const ValueKey('review-toggle-boxes')), findsOneWidget);
+      expect(find.text('100%'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('review-fit')));
+      await tester.pumpAndSettle();
+      expect(find.text('100%'), findsOneWidget);
       await tester.tap(find.byTooltip('关闭代表图'));
       await tester.pumpAndSettle();
       expect(
@@ -326,6 +534,84 @@ void main() {
         findsOneWidget,
       );
       await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+  testWidgets(
+    'Ctrl+click opens a focused frame from a hit card or the right preview',
+    (tester) async {
+      final loads = <String>[];
+      final hits = [
+        _hit('obs:1', 'seed.jpg', similarity: 1.0, role: 'positive'),
+        _hit('obs:2', 'candidate.jpg', similarity: 0.88),
+      ];
+      await _openDialog(
+        tester,
+        initial: _result(hits),
+        onSearch: (_, _, _) async => _result(hits),
+        loadFrame: (id) async {
+          loads.add(id);
+          return ReviewFrame(
+            Uint8List.fromList(_transparentPng),
+            boxes: const [Rect.fromLTRB(.1, .2, .4, .7)],
+          );
+        },
+      );
+
+      expect(loads, isEmpty);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      try {
+        await tester.tap(find.byKey(const ValueKey('similar-hit-obs:2')));
+        await pumpReviewFrame(tester);
+      } finally {
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      }
+      expect(loads, ['obs:2']);
+      expect(
+        find.byKey(const ValueKey('cr-expanded-preview-dialog')),
+        findsOneWidget,
+      );
+      expect(find.text('100%'), findsNothing);
+      final pane = find.byKey(const ValueKey('similar-preview-pane'));
+      expect(
+        find.descendant(of: pane, matching: find.text('seed.jpg')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byTooltip('关闭代表图'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('similar-hit-obs:2')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('cr-expanded-preview-dialog')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: pane, matching: find.text('candidate.jpg')),
+        findsOneWidget,
+      );
+      final previewPhoto = find.byKey(
+        const ValueKey('similar-preview-photo-obs:2'),
+      );
+      await tester.tap(previewPhoto);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('cr-expanded-preview-dialog')),
+        findsNothing,
+      );
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      try {
+        await tester.tap(previewPhoto);
+        await pumpReviewFrame(tester);
+      } finally {
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      }
+      expect(loads, ['obs:2', 'obs:2']);
+      expect(
+        find.byKey(const ValueKey('cr-expanded-preview-dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byTooltip('关闭代表图'));
+      await tester.pumpAndSettle();
     },
   );
   testWidgets(
@@ -657,6 +943,7 @@ void main() {
       expect(_buttonEnabled(tester, 'similar-assign-species-button'), isTrue);
 
       await _pressEnter(tester);
+      expect(find.text('物种类型：待补全'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('similar-confirm-submit')),
         findsOneWidget,
@@ -737,6 +1024,7 @@ void main() {
         cameraCount: 2,
         noiseCount: 2,
         minSimilarity: 0.42,
+        markEmpty: true,
       );
 
       await tester.tap(find.byKey(const ValueKey('similar-cancel-submit')));
@@ -1069,10 +1357,7 @@ void main() {
       expect(_buttonEnabled(tester, 'similar-mark-empty-button'), isTrue);
       final excludedCard = find.byKey(const ValueKey('similar-hit-obs:2'));
       expect(
-        find.descendant(
-          of: excludedCard,
-          matching: find.byIcon(Icons.check_rounded),
-        ),
+        find.descendant(of: excludedCard, matching: _checkedBox),
         findsNothing,
       );
 
@@ -1094,7 +1379,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('similar-hit-obs:5')),
-          matching: find.byIcon(Icons.check_rounded),
+          matching: _checkedBox,
         ),
         findsNothing,
       );
@@ -1247,7 +1532,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('similar-hit-obs:5')),
-          matching: find.byIcon(Icons.check_rounded),
+          matching: _checkedBox,
         ),
         findsNothing,
       );
@@ -1466,7 +1751,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('similar-hit-obs:1')),
-          matching: find.byIcon(Icons.check_rounded),
+          matching: _checkedBox,
         ),
         findsOneWidget,
       );
@@ -1488,7 +1773,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('similar-hit-obs:8')),
-          matching: find.byIcon(Icons.check_rounded),
+          matching: _checkedBox,
         ),
         findsNothing,
       );
@@ -1550,7 +1835,7 @@ void main() {
         expect(
           find.descendant(
             of: find.byKey(ValueKey('similar-hit-$id')),
-            matching: find.byIcon(Icons.check_rounded),
+            matching: _checkedBox,
           ),
           findsNothing,
         );
@@ -1785,6 +2070,7 @@ void main() {
         cameraCount: 1,
         noiseCount: 1,
         minSimilarity: 0.7,
+        markEmpty: true,
       );
     },
   );

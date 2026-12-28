@@ -45,6 +45,54 @@ ClusterReviewTarget _target(
 }
 
 void main() {
+  testWidgets('each track keeps its own edit or group default', (tester) async {
+    tester.view.physicalSize = const Size(1200, 850);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    Future<Uint8List> image(String _) async => base64Decode(_png);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ClusterBatchReviewDialog(
+            clusterId: '',
+            clusterNumber: 0,
+            targets: [
+              _target('家羊', 'a', refs: {'家羊': _target('家羊', 'sheep')}),
+              _target('家马', 'b', refs: {'家马': _target('家马', 'horse')}),
+              _target('Unknown', 'c'),
+            ],
+            anomalyReview: true,
+            loadThumbnail: image,
+            loadContext: image,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('cr-species-input'));
+    String text() => tester.widget<TextField>(field).controller!.text;
+    Future<void> activate(String id) async {
+      await tester.tap(find.byKey(ValueKey('overlap-member-$id')));
+      await tester.pumpAndSettle();
+    }
+
+    await activate('a');
+    expect(text(), '家羊');
+    await activate('c');
+    expect(text(), isEmpty);
+    await activate('b');
+    expect(text(), '家马');
+    await tester.enterText(field, '赤狐');
+    await activate('a');
+    expect(text(), '家羊');
+    await tester.tap(find.byKey(const ValueKey('cr-species-clear')));
+    await activate('b');
+    expect(text(), '赤狐');
+    await activate('a');
+    expect(text(), isEmpty);
+  });
+
   testWidgets(
     'large anomaly selection shares one action row and reflows on resize',
     (tester) async {

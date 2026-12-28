@@ -184,6 +184,7 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
         }
       }
     }
+    _pruneBucketSelection(buckets);
     final visibleRows = _visibleRows(buckets);
     // A refresh can add photos to a burst that initially only had a video.
     // Keep the active item in sync with the collapsed row, but never override
@@ -277,6 +278,26 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
+    if (_multiBucketKeys.isNotEmpty &&
+        event.logicalKey == LogicalKeyboardKey.escape) {
+      _setState(_clearBucketSelection);
+      return KeyEventResult.handled;
+    }
+    if (_activeList == _ValidationListFocus.species &&
+        event.logicalKey == LogicalKeyboardKey.keyA &&
+        (HardwareKeyboard.instance.isControlPressed ||
+            HardwareKeyboard.instance.isMetaPressed)) {
+      final buckets = _currentBuckets();
+      if (buckets.length > 1) {
+        _setState(() {
+          _bucketSelectionAnchor = _selectedBucketKey;
+          _multiBucketKeys
+            ..clear()
+            ..addAll(buckets.map((b) => b.key));
+        });
+      }
+      return KeyEventResult.handled;
+    }
     if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
       _moveSelectedPhoto(-1);
       return KeyEventResult.handled;
@@ -301,6 +322,7 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
     if (nextItem.path == _selectedPath) return;
     _setState(() {
       _activeList = _ValidationListFocus.photos;
+      _clearBucketSelection();
       _selectedPath = nextItem.path;
       _selectedPaths
         ..clear()
@@ -460,17 +482,24 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
           0.0,
           double.infinity,
         );
+        final multi = _multiBucketKeys.isNotEmpty;
         final speciesList = RepaintBoundary(
           child: SelectableListCard<_SpeciesBucket>(
             key: const ValueKey('validation-species-list'),
             wrapTitles: true,
             items: buckets,
             selectedIndex: selectedBucketIndex,
+            isSelected: (_, bucket) => _bucketSelected(bucket),
+            longPressSelectedForMenu: multi,
+            revealRevision: _reviewLocationRevision,
             padding: const EdgeInsets.symmetric(vertical: 6),
-            menuChildrenBuilder: (_, _, bucket) => _bucketReviewActions(bucket),
+            menuChildrenBuilder: (_, _, bucket) =>
+                multi && _bucketSelected(bucket)
+                ? _selectedBucketActions(buckets)
+                : _bucketReviewActions(bucket),
             // 使用 Icon 区分已校验和未校验状态
             leadingBuilder: (bucket) {
-              final selected = bucket.key == _selectedBucketKey;
+              final selected = _bucketSelected(bucket);
               final IconData icon;
               final Color color;
               final String semanticLabel;
@@ -511,6 +540,15 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
                 ? '${bucket.groups.length} 组 / ${bucket.items.length} 个文件'
                 : '${bucket.items.length} 个文件',
             trailingBuilder: (bucket) {
+              if (multi && _bucketSelected(bucket)) {
+                return trailingSlot(
+                  Icon(
+                    Icons.check_circle_rounded,
+                    color: colorScheme.primary,
+                    size: 20,
+                  ),
+                );
+              }
               if (bucket.key != _selectedBucketKey) return null;
               if (_canReviewRejections(bucket) && bucket.clusterId == null) {
                 final enabled = !_marking && !_interactionBlocked;
@@ -638,48 +676,18 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
                 ),
               );
             },
+            onLongPress: (index, _) =>
+                _chooseBucket(buckets, index, toggle: true),
             onSelected: (index, bucket) {
-              if (_selectedBucketKey == bucket.key) {
-                _setState(() => _activeList = _ValidationListFocus.species);
-                return;
-              }
-              final firstGroup = bucket.groups.first;
-              final collapsed =
-                  _useCollapsedGroups &&
-                  firstGroup.items.length > 1 &&
-                  !_expandedGroupSignatures.contains(firstGroup.signature);
-              final first = collapsed
-                  ? _preferredGroupItem(firstGroup, bucketKey: bucket.key)
-                  : bucket.isAnnotationReview
-                  ? bucket.items.firstWhere(
-                      (item) =>
-                          annotationReviewFor(item)?.kindValue ==
-                          bucket.annotationReviewKind,
-                      orElse: () => bucket.items.first,
-                    )
-                  : bucket.isFalsePositive
-                  ? bucket.items.firstWhere(
-                      (item) => item.detectionBoxes.any(
-                        (box) =>
-                            box.isSuspect &&
-                            bucket.key.endsWith(_reviewKey(item, box)),
-                      ),
-                      orElse: () => bucket.items.first,
-                    )
-                  : bucket.items.first;
-              _setState(() {
-                _activeList = _ValidationListFocus.species;
-                _selectedBucketKey = bucket.key;
-                _selectedObservationId = null;
-                _selectedPath = first.path;
-                _selectedPaths
-                  ..clear()
-                  ..add(first.path);
-                _selectionAnchorPath = first.path;
-                _setSelectedGroupFromPath(first.path, buckets: buckets);
-                _resetPendingMark();
-              });
-              unawaited(widget.onLoadMetadata(first));
+              _selectionModifiers.synchronize(
+                HardwareKeyboard.instance.logicalKeysPressed,
+              );
+              _chooseBucket(
+                buckets,
+                index,
+                toggle: _selectionModifiers.toggleSelection,
+                range: _selectionModifiers.rangeSelection,
+              );
             },
           ),
         );
@@ -687,6 +695,7 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
           key: ValueKey(_selectedBucketKey),
           items: visibleRows,
           selectedIndex: selectedPhotoIndex,
+          revealRevision: _reviewLocationRevision,
           isSelected: (_, row) => _isRowSelected(row),
           padding: const EdgeInsets.symmetric(vertical: 6),
           leadingBuilder: (row) {
@@ -798,16 +807,18 @@ extension _SpeciesValidationLayout on SpeciesValidationScreenState {
             );
           },
           onSelected: (index, row) {
-            _setState(() => _activeList = _ValidationListFocus.photos);
+            _clearBucketSelection();
             _selectItemWithKeyboard(row.item, visibleItems, row: row);
           },
           onMenuOpening: (index, row) {
+            _clearBucketSelection();
             _prepareBatchContextMenu(row);
           },
           menuChildrenBuilder: (context, index, row) {
             return _buildBatchMenuChildren(row, visibleItems);
           },
           onLongPress: (index, row) {
+            _clearBucketSelection();
             _toggleItemSelection(row.item, row: row);
           },
         );

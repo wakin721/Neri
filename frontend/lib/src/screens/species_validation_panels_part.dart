@@ -294,12 +294,12 @@ extension _SpeciesValidationPanels on SpeciesValidationScreenState {
     );
   }
 
-  bool _isCountableBox(DetectionBox box) =>
+  bool _isCountableBox(DetectionBox box, {bool includeExcluded = false}) =>
       box.bbox.length == 4 &&
       box.bbox.every((v) => v.isFinite) &&
       box.bbox[2] > box.bbox[0] &&
       box.bbox[3] > box.bbox[1] &&
-      !box.autoExcluded &&
+      (includeExcluded || !box.autoExcluded) &&
       !(box.hasHumanLabel && box.species == '空');
 
   bool _hasCountableBoxes(DetectionItem item) =>
@@ -419,7 +419,13 @@ extension _SpeciesValidationPanels on SpeciesValidationScreenState {
         if (group != null) reviewGroups[group.signature] = group;
       }
     }
-    final reviewFirst = reviewGroups.values.any(_hasAdditionalAnomalies);
+    final bucketKey = _selectedBucketKey;
+    final fixedBucketKey = bucketKey != null && bucketKey.startsWith('0::fp::')
+        ? bucketKey
+        : null;
+    final reviewFirst = fixedBucketKey == null
+        ? reviewGroups.values.any(_hasAdditionalAnomalies)
+        : reviewGroups.isNotEmpty;
     final label = switch (scope) {
       'rejected' => '仅拒识 ×${current.rejected.length}',
       'animals' => '全部动物',
@@ -448,7 +454,10 @@ extension _SpeciesValidationPanels on SpeciesValidationScreenState {
       onScopeChanged: (value) => _selectQuickScope(value, current),
       completionSpecies: completion,
       onReviewAnomalies: reviewFirst
-          ? () => _reviewGroupAnomalies(reviewGroups.values.map((g) => g.items))
+          ? () => _reviewGroupAnomalies(
+              reviewGroups.values.map((g) => g.items),
+              fixedBucketKey: fixedBucketKey,
+            )
           : null,
       onComplete: completion == null
           ? null

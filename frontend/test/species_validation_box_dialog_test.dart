@@ -1690,6 +1690,160 @@ void main() {
     );
   }
 
+  for (final outcome in ['merge', 'failure', 'cancel', 'early']) {
+    testWidgets(
+      'box menu starts a single progressive camera review ($outcome)',
+      (tester) async {
+        _setSize(tester, 1280);
+        final searches = <Map<String, dynamic>>[];
+        final cancelled = <String>[];
+        final applied = <String, dynamic>{};
+        final ready = Completer<void>();
+        final candidates =
+            _reviewResult(
+                  reviewId: 'quick',
+                  seedPath: imagePath,
+                  secondPath: imagePath,
+                )['candidates']
+                as List;
+        final api = NeriApiClient(
+          httpClient: MockClient((request) async {
+            if (request.method == 'POST' &&
+                request.url.path.endsWith('/search')) {
+              searches.add(
+                jsonDecode(utf8.decode(request.bodyBytes))
+                    as Map<String, dynamic>,
+              );
+              if (searches.length == 1) {
+                return _jsonResponse(
+                  _searchJob(
+                    jobId: 'fast',
+                    state: 'done',
+                    result: {
+                      'review_id': 'quick',
+                      'can_refine': true,
+                      'candidates': [candidates.first],
+                    },
+                  ),
+                );
+              }
+              return _jsonResponse(
+                _searchJob(jobId: 'deep', state: 'running', progress: 0.42),
+              );
+            }
+            if (request.method == 'GET' &&
+                request.url.path.endsWith('/search/deep')) {
+              await ready.future;
+              return _jsonResponse(
+                _searchJob(
+                  jobId: 'deep',
+                  state: outcome == 'failure' ? 'error' : 'done',
+                  result: {
+                    'review_id': 'combined',
+                    'matched_ids': [],
+                    'candidates': [candidates.last],
+                  },
+                ),
+              );
+            }
+            if (request.url.path.endsWith('/apply')) {
+              applied.addAll(
+                jsonDecode(utf8.decode(request.bodyBytes))
+                    as Map<String, dynamic>,
+              );
+              return _jsonResponse({
+                'operation_id': 'fp:merged',
+                'paths': [imagePath],
+                'items': [],
+                'count': (applied['observation_ids'] as List).length,
+              });
+            }
+            if (request.method == 'DELETE') {
+              cancelled.add(request.url.pathSegments.last);
+              return _jsonResponse({'discarded': true});
+            }
+            return http.Response.bytes(File(imagePath).readAsBytesSync(), 200);
+          }),
+        );
+        addTearDown(api.close);
+        await tester.pumpWidget(_screen(api, directory.path, item()));
+        await _waitForImage(tester);
+        await _openBoxMenu(tester);
+        await tester.tap(find.text('联动标空'));
+        await tester.pumpAndSettle();
+        expect(find.text('深度搜索（固定背景）'), findsNothing);
+        await tester.tap(find.text('同机位相似框'));
+        await tester.pumpAndSettle();
+        expect(searches.first['scope'], 'camera');
+        expect(searches.first['progressive'], isTrue);
+        expect(searches.last, {'scope': 'refine', 'review_id': 'quick'});
+        expect(searches, hasLength(2));
+        expect(find.byKey(const ValueKey('fp-review-dialog')), findsOneWidget);
+        final bar = find.byKey(const ValueKey('fp-camera-progress-bar'));
+        expect(tester.widget<LinearProgressIndicator>(bar).value, 0.42);
+        expect(find.text('42%'), findsOneWidget);
+        final added = find.byKey(const ValueKey('fp-candidate-checkbox-1'));
+        expect(added, findsNothing);
+        final overlay = find.byKey(const ValueKey('fp-original-box-overlay'));
+        for (var i = 0; i < 80 && overlay.evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump();
+        }
+        expect(overlay, findsOneWidget);
+        if (outcome == 'merge' || outcome == 'failure') {
+          ready.complete();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pumpAndSettle();
+          expect(bar, findsNothing);
+        }
+        if (outcome == 'merge') {
+          expect(find.text('重叠 ×2'), findsOneWidget);
+          await tester.tap(find.byKey(const ValueKey('overlap-member-bird-2')));
+          await tester.pumpAndSettle();
+          expect(tester.widget<Checkbox>(added).value, isFalse);
+          await tester.tap(added);
+          await tester.pumpAndSettle();
+        } else if (outcome == 'failure') {
+          expect(find.textContaining('仍可使用快速结果'), findsOneWidget);
+          expect(added, findsNothing);
+        }
+        if (outcome == 'cancel') {
+          await tester.tap(find.byKey(const ValueKey('fp-review-cancel')));
+        } else {
+          await tester.tap(find.byKey(const ValueKey('fp-batch-submit')));
+          await tester.pumpAndSettle();
+          final cross = find.byKey(const ValueKey('fp-confirm-cross-group'));
+          if (cross.evaluate().isNotEmpty) {
+            await tester.tap(cross);
+            await tester.pumpAndSettle();
+          }
+          await tester.tap(find.byKey(const ValueKey('fp-confirm-batch')));
+        }
+        await tester.pumpAndSettle();
+        if (!ready.isCompleted) {
+          expect(cancelled, contains('deep'));
+          ready.complete();
+          await tester.pumpAndSettle();
+        }
+        if (outcome == 'cancel') {
+          expect(applied, isEmpty);
+        } else {
+          expect(
+            applied['review_id'],
+            outcome == 'merge' ? 'combined' : 'quick',
+          );
+          expect(
+            applied['observation_ids'],
+            unorderedEquals(['bird-1', if (outcome == 'merge') 'bird-2']),
+          );
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
   testWidgets(
     'camera search waits for file totals and keeps them across phases',
     (tester) async {
@@ -1713,6 +1867,7 @@ void main() {
           if (request.method == 'POST' && endpoint == 'search') {
             final body = jsonDecode(request.body) as Map<String, dynamic>;
             expect(body['scope'], 'camera');
+            expect(body.containsKey('seeds'), isFalse);
             expect(body['track_review'], isTrue);
             expect(body['file_path'], imagePath);
             expect(body['observation_id'], 'bird-1');
@@ -2257,7 +2412,9 @@ void main() {
         }),
       );
       addTearDown(api.close);
-      await tester.pumpWidget(_screen(api, directory.path, item()));
+      await tester.pumpWidget(
+        _screen(api, directory.path, item(), speciesTypes: const {'赤狐': '兽'}),
+      );
       await _waitForImage(tester);
       await _openBoxMenu(
         tester,
@@ -2282,7 +2439,13 @@ void main() {
           matching: find.byType(TextField),
         );
         expect(field, findsOneWidget);
-        await tester.enterText(field, '赤狐');
+        await tester.enterText(field, 'chihu');
+        await tester.pumpAndSettle();
+        final match = find.byKey(const ValueKey('species-option-赤狐'));
+        expect(match, findsOneWidget);
+        await tester.tap(match);
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(field).controller!.text, '赤狐');
         await tester.tap(find.text('确定'));
         await tester.pumpAndSettle();
       }

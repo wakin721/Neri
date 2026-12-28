@@ -49,6 +49,7 @@ List<Widget> detectionBoxBatchActions({
             child: const Text('连拍组对应框'),
           ),
           MenuItemButton(
+            key: const ValueKey('linked-empty-camera'),
             leadingIcon: const Icon(Icons.camera_alt_outlined),
             onPressed: onCamera,
             child: const Text('同机位相似框'),

@@ -89,7 +89,12 @@ extension _SpeciesValidationGrouping on SpeciesValidationScreenState {
   // Filter only the species list. The complete cache still owns membership,
   // burst boundaries, group indices, and incremental validation updates.
   List<_SpeciesBucket> _displayBuckets(List<_SpeciesBucket> source) {
-    final view = widget.groupView;
+    // A linked review can point outside the active group filter. Temporarily
+    // reveal that location without rewriting the user's saved filters.
+    if (_revealedReviewPath != _selectedPath) _revealedReviewPath = null;
+    final view = _revealedReviewPath == null
+        ? widget.groupView
+        : defaultValidationGroupView;
     if (identical(_viewSource, source) && _cachedView == view) {
       return _viewBuckets;
     }

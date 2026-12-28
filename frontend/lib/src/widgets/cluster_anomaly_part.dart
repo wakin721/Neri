@@ -5,6 +5,8 @@ const double _anomalyTileFooterExtent = 42;
 enum _AnomalyFilter {
   all('全部异常'),
   rejected('拒识'),
+  fixed('疑似固定误检'),
+  overlap('同帧重叠'),
   inconsistent('物种不一致'),
   lowConfidence('低置信度'),
   conflict('轨迹冲突'),
@@ -17,6 +19,8 @@ enum _AnomalyFilter {
   bool matches(Set<String> issues) => switch (this) {
     _AnomalyFilter.all => true,
     _AnomalyFilter.rejected => issues.contains('拒识'),
+    _AnomalyFilter.fixed => issues.contains('疑似固定误检'),
+    _AnomalyFilter.overlap => issues.contains('同帧重叠'),
     _AnomalyFilter.inconsistent =>
       issues.contains('物种不一致') || issues.contains('轨迹冲突'),
     _AnomalyFilter.lowConfidence => issues.contains('低置信度'),
@@ -26,6 +30,10 @@ enum _AnomalyFilter {
 }
 
 enum _AnomalySuggestionSource { feature, group, loading, failed, none }
+
+enum _AssignmentScope { currentTrack, selected }
+
+enum _TargetAction { locate, markBoxEmpty, markTrackEmpty, linkCamera }
 
 class _AnomalySuggestionView {
   const _AnomalySuggestionView({
@@ -55,12 +63,13 @@ class _AnomalySuggestionView {
 
 extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
   Set<String> _anomalyIssues(ClusterReviewTarget target) => <String>{
+    if (_overlappingTrackIds.contains(target.observationId)) '同帧重叠',
     for (final issue in target.issues)
       if (issue.trim().isNotEmpty) issue.trim(),
   };
 
   List<String> _orderedAnomalyIssues(ClusterReviewTarget target) {
-    const order = <String>['拒识', '物种不一致', '低置信度', '轨迹冲突'];
+    const order = <String>['同帧重叠', '疑似固定误检', '拒识', '物种不一致', '低置信度', '轨迹冲突'];
     final remaining = _anomalyIssues(target);
     final ordered = <String>[
       for (final issue in order)
@@ -71,11 +80,19 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
   }
 
   bool _isPureRejectionTarget(ClusterReviewTarget target) {
+    if (!widget.manualReview) {
+      return target.clusterId.isNotEmpty && target.box.accepted == false;
+    }
     final issues = _anomalyIssues(target);
     return issues.length == 1 && issues.contains('拒识');
   }
 
   bool _anomalyShouldSelectByDefault(ClusterReviewTarget target) {
+    if (widget.combinedBuckets && target.issues.contains('所选物种')) {
+      return target.isSelectable &&
+          !_overlappingTrackIds.contains(target.observationId) &&
+          !target.issues.contains('疑似固定误检');
+    }
     if (!target.isSelectable || target.box.accepted == true) return false;
     if (!_isPureRejectionTarget(target)) return false;
     final linked =
@@ -115,7 +132,10 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
   Future<void> _loadEmptyPriority() async {
     final elapsed = Stopwatch()..start();
     final tracks = <List<String>>[];
-    for (final target in _targets) {
+    final representatives = widget.manualReview
+        ? _targets
+        : _groupsFor(ClusterBatchViewMode.track).map((g) => g.representative);
+    for (final target in representatives) {
       final id = target.observationId;
       final members = _linkedTargetsForId(id);
       if (!target.isSelectable ||
@@ -149,17 +169,22 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
       _updateClusterState(() {
         _emptyLoading = false;
         for (final entry in result.entries) {
-          if (requested.contains(entry.key) && _byId.containsKey(entry.key)) {
+          if (requested.contains(entry.key) &&
+              _byId.containsKey(entry.key) &&
+              !_linkedTargetsForId(
+                entry.key,
+              ).any((t) => _editedClusterPaths.contains(t.item.path))) {
             _emptyPriority[entry.key] = entry.value;
           }
         }
         // A late response can enable the filter, never move an active review.
-        if (!_reviewStarted &&
+        if (widget.anomalyReview &&
+            !_reviewStarted &&
             elapsed.elapsedMilliseconds < 1500 &&
             _anomalyFilter == _AnomalyFilter.all &&
             _emptyPriority.isNotEmpty) {
           _pinEmpty = true;
-          _activeId = _emptyPriority.keys.first;
+          _setActiveTarget(_emptyPriority.keys.first);
         }
       });
     } catch (_) {
@@ -259,21 +284,27 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
   }
 
   void _setAnomalyFilter(_AnomalyFilter filter) {
+    if (_clusterEmptyView && filter == _AnomalyFilter.suspectedEmpty) {
+      filter = _AnomalyFilter.all;
+    }
     if (_anomalyFilter == filter) return;
     HapticFeedback.selectionClick();
     _updateClusterState(() {
       _anomalyFilter = filter;
-      final visible = _anomalyVisibleTargets;
+      _pagedBox = null;
+      _focusedBox = null;
+      final visible = _visibleReviewTargets;
       final active = _activeId == null ? null : _byId[_activeId];
       if (filter == _AnomalyFilter.suspectedEmpty ||
           active == null ||
           !_anomalyMatchesFilter(active)) {
-        _activeId =
-            visible
-                .where((target) => target.isSelectable)
-                .firstOrNull
-                ?.observationId ??
-            visible.firstOrNull?.observationId;
+        _setActiveTarget(
+          visible
+                  .where((target) => target.isSelectable)
+                  .firstOrNull
+                  ?.observationId ??
+              visible.firstOrNull?.observationId,
+        );
       }
       _refreshSelectedFileCount();
     });
@@ -282,6 +313,7 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
   void _useAnomalySuggestion(String species) {
     final value = species.trim();
     if (value.isEmpty) return;
+    _speciesEdited = true;
     _speciesController.value = TextEditingValue(
       text: value,
       selection: TextSelection.collapsed(offset: value.length),
@@ -308,6 +340,73 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
     return result;
   }
 
+  bool _isClusterPeer(ClusterReviewTarget t) =>
+      widget.loadClusterPeers != null &&
+      widget.initialAnomalyIds?.contains(t.observationId) == false;
+
+  void _setIncludeClusterPeers(bool include) {
+    if (include == _includeClusterPeers || widget.loadClusterPeers == null) {
+      return;
+    }
+    HapticFeedback.selectionClick();
+    _updateClusterState(() {
+      _includeClusterPeers = include;
+      if (include) {
+        final firstLoad = _hiddenPeers == null;
+        final peers = _hiddenPeers ?? widget.loadClusterPeers!();
+        _hiddenPeers = null;
+        final files = <String>{};
+        for (final peer in peers) {
+          final id = peer.observationId;
+          if (!_isClusterPeer(peer) || _byId.containsKey(id)) continue;
+          _targets.add(peer);
+          _byId[id] = peer;
+          final members = _dedupeTargets([...peer.linkedTargets, peer]);
+          _linkedByRepresentative[id] = members;
+          _allRepresentativeIds.add(id);
+          if (peer.isSelectable) _selectableTargetIds.add(id);
+          if (firstLoad && widget.onMarkBoxEmpty != null) {
+            for (final member in members) {
+              if (files.add(member.item.path)) {
+                _overlaps.addAll(reviewOverlaps(member.item));
+              }
+            }
+          }
+        }
+        _targets.sort(_compareTargets);
+      } else {
+        // Remove peers from every action's source, not just from the grid.
+        // Reopening does not resurrect a checked or already saved peer.
+        _hiddenPeers = _targets.where(_isClusterPeer).toList();
+        _targets.removeWhere(_isClusterPeer);
+        for (final peer in _hiddenPeers!) {
+          final id = peer.observationId;
+          _byId.remove(id);
+          _linkedByRepresentative.remove(id);
+          _selectableTargetIds.remove(id);
+          _allRepresentativeIds.remove(id);
+          _normalSelection.remove(id);
+          _emptySelection.remove(id);
+          _excluded.remove(id);
+          _emptyPriority.remove(id);
+        }
+      }
+      _allEffectiveTargets
+        ..clear()
+        ..addAll(
+          _dedupeTargets(
+            _linkedByRepresentative.values.expand((members) => members),
+          ),
+        );
+      _refreshOverlappingTracks();
+      if (_activeTarget == null) {
+        _setActiveTarget(_anomalyVisibleTargets.firstOrNull?.observationId);
+      }
+      _refreshTargetCounts();
+      _refreshSelectedFileCount();
+    });
+  }
+
   void _selectCluster(String clusterId) {
     final matches = _targets.where(
       (target) =>
@@ -320,9 +419,54 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
       _selected
         ..clear()
         ..addAll(matches.map((target) => target.observationId));
-      _activeId = _selected.firstOrNull ?? _activeId;
+      _setActiveTarget(_selected.firstOrNull ?? _activeId);
       _refreshSelectedFileCount();
     });
+  }
+
+  Widget _reviewFilterChip(BuildContext context, _AnomalyFilter filter) {
+    final theme = Theme.of(context);
+    return guideAction(
+      _guideStep,
+      'anomaly-filter-${filter.name}',
+      ChoiceChip(
+        key: ValueKey('anomaly-filter-${filter.label}'),
+        label: Text(
+          filter == _AnomalyFilter.overlap
+              ? '同帧重叠 $_overlapCount 组'
+              : filter == _AnomalyFilter.suspectedEmpty
+              ? _emptyLoading
+                    ? '疑似空片 · 计算中'
+                    : _emptyUnavailable
+                    ? '疑似空片 · 暂不可用'
+                    : '疑似空片 ${_emptyPriority.length}'
+              : widget.combinedBuckets && filter == _AnomalyFilter.all
+              ? '全部目标'
+              : filter.label,
+        ),
+        tooltip: filter == _AnomalyFilter.overlap
+            ? '同一帧中，小框至少有 35% 与另一框重合。请核对是否为不同个体。'
+            : filter == _AnomalyFilter.suspectedEmpty
+            ? '按同机位历史空片、检测强度和轨迹特征排序，每条轨迹只展示一次。请人工核对，不会自动标空。'
+            : null,
+        selected: _anomalyFilter == filter,
+        showCheckmark: false,
+        visualDensity: VisualDensity.compact,
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        labelPadding: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        labelStyle: theme.textTheme.labelSmall?.copyWith(
+          fontWeight: _anomalyFilter == filter
+              ? FontWeight.w700
+              : FontWeight.w500,
+        ),
+        onSelected:
+            filter == _AnomalyFilter.suspectedEmpty &&
+                (_emptyLoading || _emptyUnavailable)
+            ? null
+            : (_) => _setAnomalyFilter(filter),
+      ),
+    );
   }
 
   Widget _buildAnomalyFilters(BuildContext context) {
@@ -346,49 +490,46 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
     );
     return Wrap(
       key: const ValueKey('anomaly-filters'),
+      crossAxisAlignment: WrapCrossAlignment.center,
       spacing: 4,
       runSpacing: 2,
       children: <Widget>[
-        for (final filter in _AnomalyFilter.values.where(
-          (f) =>
-              f != _AnomalyFilter.suspectedEmpty ||
-              widget.loadEmptyPriority != null,
-        ))
-          guideAction(
-            _guideStep,
-            'anomaly-filter-${filter.name}',
-            ChoiceChip(
-              key: ValueKey('anomaly-filter-${filter.label}'),
-              label: Text(
-                filter == _AnomalyFilter.suspectedEmpty
-                    ? _emptyLoading
-                          ? '疑似空片 · 计算中'
-                          : _emptyUnavailable
-                          ? '疑似空片 · 暂不可用'
-                          : '疑似空片 ${_emptyPriority.length}'
-                    : filter.label,
-              ),
-              tooltip: filter == _AnomalyFilter.suspectedEmpty
-                  ? '按同机位历史空片、检测强度和轨迹特征排序，每条轨迹只展示一次。请人工核对，不会自动标空。'
-                  : null,
-              selected: _anomalyFilter == filter,
-              showCheckmark: false,
-              visualDensity: VisualDensity.compact,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              labelPadding: const EdgeInsets.symmetric(horizontal: 4),
-              padding: const EdgeInsets.symmetric(horizontal: 2),
-              labelStyle: theme.textTheme.labelSmall?.copyWith(
-                fontWeight: _anomalyFilter == filter
-                    ? FontWeight.w700
-                    : FontWeight.w500,
-              ),
-              onSelected:
-                  filter == _AnomalyFilter.suspectedEmpty &&
-                      (_emptyLoading || _emptyUnavailable)
-                  ? null
-                  : (_) => _setAnomalyFilter(filter),
+        if (widget.loadClusterPeers != null)
+          Tooltip(
+            message: '默认仅审核所选分组。开启后显示当前目录内同簇的其他目标，不会自动勾选。关闭后移除组外勾选。',
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Switch(
+                  key: const ValueKey('include-cluster-peers'),
+                  value: _includeClusterPeers,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onChanged: _setIncludeClusterPeers,
+                ),
+                InkWell(
+                  onTap: () => _setIncludeClusterPeers(!_includeClusterPeers),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 8,
+                    ),
+                    child: Text('包含同簇其他目标', style: theme.textTheme.labelMedium),
+                  ),
+                ),
+              ],
             ),
           ),
+        for (final filter in _AnomalyFilter.values.where(
+          (f) => switch (f) {
+            _AnomalyFilter.fixed => widget.targets.any(
+              (t) => t.issues.contains('疑似固定误检'),
+            ),
+            _AnomalyFilter.overlap => _overlappingTrackIds.isNotEmpty,
+            _AnomalyFilter.suspectedEmpty => widget.loadEmptyPriority != null,
+            _ => true,
+          },
+        ))
+          _reviewFilterChip(context, filter),
         if (clusters.length <= 3)
           for (final cluster in clusters) clusterAction(cluster)
         else
@@ -423,6 +564,7 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
     final issue = issues.isEmpty ? '未标注' : issues.join('、');
     final detail = [
       if (status != null) status,
+      if (_isClusterPeer(target)) '组外',
       if (_emptyPriority.containsKey(id)) '疑似空片',
       if (target.clusterNumber > 0) '簇${target.clusterNumber}',
       if (original != 'Unknown' && original != '未记录') original,
@@ -557,9 +699,13 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         key: ValueKey('anomaly-expand-primary-$species'),
+        onSecondaryTapUp: reviewLocationHandler(
+          context,
+          primary.observationId,
+          widget.onLocate == null ? null : (_) => widget.onLocate!(primary),
+        ),
         onTap: () => showReviewFrameDialog(
           context,
-          focusTarget: true,
           title: '$species · ${primary.displayFilename}',
           subtitle: support,
           load: () async => widget.loadFrame == null
@@ -572,7 +718,7 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
           child: SizedBox(
             width: thumbWidth,
             height: thumbHeight,
-            child: _ReviewImage(
+            child: ReviewImage(
               key: ValueKey('anomaly-primary-thumb-$species'),
               future: _thumbnailFor(primary.observationId),
               decodeWidth: decodeWidth,
@@ -656,6 +802,7 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
   Widget _anomalyDetails(
     BuildContext context,
     ClusterReviewTarget target,
+    ClusterReviewTarget displayed,
     double width,
     double height,
     double scale,
@@ -664,7 +811,7 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
     final paired = entries.length == 2 && width >= 388 * scale;
     final stacked = paired || width < 338 * scale;
     final canAssign =
-        !target.isProtected &&
+        _selectedBoxCount > 0 ||
         _effectiveTargetsForRepresentatives([target]).isNotEmpty;
     final thumbHeight = height < 190
         ? 64.0
@@ -685,6 +832,8 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_overlappingTrackIds.contains(target.observationId))
+          _overlapDetails(context, target, displayed),
         _anomalyComparisonHeading(context, target, entries.isNotEmpty),
         if (entries.isNotEmpty) ...[
           const SizedBox(height: 4),
@@ -715,51 +864,92 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
     if (normalizedSpecies.isEmpty || !_isAssignableSpecies(normalizedSpecies)) {
       return;
     }
-    final effective = _effectiveTargetsForRepresentatives(<ClusterReviewTarget>[
-      target,
-    ]);
-    if (effective.isEmpty) return;
-    final files = effective
-        .map((item) => item.item.path)
-        .where((path) => path.isNotEmpty)
-        .toSet();
+    final current = _effectiveTargetsForRepresentatives([target]);
+    // Snapshot the visible selection so confirmation and submission always
+    // refer to exactly the same boxes, even if the ranking finishes loading.
+    final representatives = _selectedRepresentatives;
+    final selected = _effectiveTargetsForRepresentatives(representatives);
+    if (current.isEmpty && selected.isEmpty) return;
+    var scope = current.isEmpty
+        ? _AssignmentScope.selected
+        : _AssignmentScope.currentTrack;
     HapticFeedback.lightImpact();
-    final accepted = await showDialog<bool>(
+    final effective = await showDialog<List<ClusterReviewTarget>>(
       context: _clusterContext,
       barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        key: const ValueKey('cr-confirm-dialog'),
-        title: const NeriDialogTitle(icon: Icons.sell_rounded, title: '确认修改物种'),
-        content: SizedBox(
-          width: 420,
-          child: ScrollConfiguration(
-            behavior: _mouseDragScrollBehavior(dialogContext),
-            child: RoundedScrollViewport.singleChild(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Text(
-                '将当前轨迹的 ${effective.length} 个框改为‘$normalizedSpecies’，涉及 ${files.length} 个文件。其他轨迹不变，可整批撤销。',
-                key: const ValueKey('cr-confirm-count'),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) {
+          final batch = scope == _AssignmentScope.selected;
+          final chosen = batch ? selected : current;
+          final files = chosen.map((t) => t.item.path).toSet();
+          final source = batch ? '已选的 ${representatives.length} 条轨迹' : '当前轨迹';
+          return AlertDialog(
+            key: const ValueKey('cr-confirm-dialog'),
+            title: const NeriDialogTitle(
+              icon: Icons.sell_rounded,
+              title: '确认修改物种',
+            ),
+            content: SizedBox(
+              width: 420,
+              child: ScrollConfiguration(
+                behavior: _mouseDragScrollBehavior(dialogContext),
+                child: RoundedScrollViewport.singleChild(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SegmentedButton<_AssignmentScope>(
+                        segments: [
+                          ButtonSegment(
+                            value: _AssignmentScope.currentTrack,
+                            label: const Text('仅当前轨迹'),
+                            enabled: current.isNotEmpty,
+                          ),
+                          ButtonSegment(
+                            value: _AssignmentScope.selected,
+                            label: const Text('选中照片'),
+                            enabled: selected.isNotEmpty,
+                          ),
+                        ],
+                        selected: {scope},
+                        onSelectionChanged: (value) {
+                          HapticFeedback.selectionClick();
+                          update(() => scope = value.single);
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        '将$source的 ${chosen.length} 个框改为“$normalizedSpecies”，涉及 ${files.length} 个文件。其他轨迹不变，可整批撤销。',
+                        key: const ValueKey('cr-confirm-count'),
+                      ),
+                      ReviewSpeciesType(
+                        _speciesSearch.typeOf(normalizedSpecies),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('返回核对'),
-          ),
-          FilledButton(
-            key: const ValueKey('cr-confirm-submit'),
-            onPressed: () {
-              HapticFeedback.lightImpact();
-              Navigator.of(dialogContext).pop(true);
-            },
-            child: Text('确认改为“$normalizedSpecies”'),
-          ),
-        ],
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('返回核对'),
+              ),
+              FilledButton(
+                key: const ValueKey('cr-confirm-submit'),
+                onPressed: () {
+                  HapticFeedback.lightImpact();
+                  Navigator.of(dialogContext).pop(chosen);
+                },
+                child: Text('确认改为“$normalizedSpecies”'),
+              ),
+            ],
+          );
+        },
       ),
     );
-    if (!mounted || accepted != true) return;
+    if (!mounted || effective == null) return;
     await _submitSelection(
       ClusterBatchReviewSelection(
         action: ClusterBatchReviewAction.assignSpecies,
@@ -798,7 +988,13 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
     String? cameraLabel,
   })
   _cameraLinkEligibility(ClusterReviewTarget single) {
-    final effective = _effectiveTargetsForRepresentatives([single]);
+    final associated = _linkedTargetsForId(single.observationId);
+    final effective = associated
+        .where(
+          (target) =>
+              target.isSelectable && !_excluded.contains(target.observationId),
+        )
+        .toList();
     if (effective.isEmpty) {
       return (
         enabled: false,
@@ -808,7 +1004,6 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
         cameraLabel: null,
       );
     }
-    final associated = _linkedTargetsForId(single.observationId);
     final directories = <String, String>{};
     var missingDirectory = false;
     for (final target in associated) {
@@ -848,35 +1043,67 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
   }
 
   bool _canLinkTrack(ClusterReviewTarget target) =>
-      widget.anomalyReview &&
+      (widget.anomalyReview ||
+          (!widget.manualReview && widget.onCameraLink != null)) &&
       widget.enableCameraLink &&
       target.isSelectable &&
-      !_excluded.contains(target.observationId);
+      (_trackView
+          ? _tileIds(target.observationId).any((id) => !_excluded.contains(id))
+          : !_excluded.contains(target.observationId));
 
-  GestureTapUpCallback? _cameraLinkHandler(ClusterReviewTarget target) {
-    if (!_canLinkTrack(target)) return null;
-    return (details) =>
-        unawaited(_showCameraLinkMenu(target, details.globalPosition));
+  GestureTapUpCallback? _targetMenuHandler(
+    ClusterReviewTarget representative,
+    ClusterReviewTarget displayed,
+  ) {
+    if (!_canLinkTrack(representative) && widget.onLocate == null) return null;
+    return (details) => unawaited(
+      _showTargetMenu(representative, displayed, details.globalPosition),
+    );
   }
 
-  Future<void> _showCameraLinkMenu(
+  Future<void> _showTargetMenu(
     ClusterReviewTarget target,
+    ClusterReviewTarget displayed,
     Offset point,
   ) async {
-    final link = _cameraLinkEligibility(target);
+    final link =
+        _canLinkTrack(target) &&
+            displayed.isSelectable &&
+            (target == displayed ||
+                !_excluded.contains(displayed.observationId))
+        ? _cameraLinkEligibility(target)
+        : null;
+    if (link == null &&
+        widget.onLocate == null &&
+        !_canEmptyOverlappingBox(target, displayed)) {
+      return;
+    }
     final overlay =
         Overlay.of(_clusterContext).context.findRenderObject()! as RenderBox;
-    final action = await showMenu<ClusterBatchReviewAction>(
+    final action = await showMenu<_TargetAction>(
       context: _clusterContext,
       position: RelativeRect.fromSize(
         overlay.globalToLocal(point) & Size.zero,
         overlay.size,
       ),
       items: [
-        if (_allowDirectEmpty && link.enabled)
+        if (widget.onLocate != null) reviewLocationItem(_TargetAction.locate),
+        if (_canEmptyOverlappingBox(target, displayed))
+          const PopupMenuItem(
+            key: ValueKey('anomaly-empty-box'),
+            value: _TargetAction.markBoxEmpty,
+            child: Row(
+              children: [
+                Icon(Icons.crop_free_rounded, size: 20),
+                SizedBox(width: 10),
+                Flexible(child: Text('仅标空当前框')),
+              ],
+            ),
+          ),
+        if (_allowTrackEmpty && link?.enabled == true)
           const PopupMenuItem(
             key: ValueKey('anomaly-empty-single'),
-            value: ClusterBatchReviewAction.markEmpty,
+            value: _TargetAction.markTrackEmpty,
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -886,30 +1113,45 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
               ],
             ),
           ),
-        PopupMenuItem(
-          key: const ValueKey('anomaly-link-single'),
-          value: ClusterBatchReviewAction.linkCameraEmpty,
-          enabled: link.enabled,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.link_rounded, size: 20),
-              const SizedBox(width: 10),
-              Flexible(child: Text(link.enabled ? '同机位联动标空' : link.reason)),
-            ],
+        if (link != null)
+          PopupMenuItem(
+            key: const ValueKey('anomaly-link-single'),
+            value: _TargetAction.linkCamera,
+            enabled: link.enabled,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.camera_alt_outlined, size: 20),
+                const SizedBox(width: 10),
+                Flexible(child: Text(link.enabled ? '同机位联动标空' : link.reason)),
+              ],
+            ),
           ),
-        ),
       ],
     );
-    if (!mounted || !_canLinkTrack(target)) return;
-    if (action == ClusterBatchReviewAction.markEmpty) {
+    if (!mounted || action == null) return;
+    if (action == _TargetAction.locate) {
+      if (widget.onLocate?.call(displayed) == true && mounted) {
+        Navigator.of(_clusterContext).pop();
+      }
+      return;
+    }
+    if (action == _TargetAction.markBoxEmpty) {
+      await _confirmEmptyOverlappingBox(target, displayed);
+      return;
+    }
+    if (!_canLinkTrack(target)) return;
+    if (action == _TargetAction.markTrackEmpty) {
       await _confirmSubmit(markEmpty: true, single: target);
-    } else if (action == ClusterBatchReviewAction.linkCameraEmpty) {
-      await _confirmLinkCameraEmpty(target);
+    } else if (action == _TargetAction.linkCamera) {
+      await _confirmLinkCameraEmpty(target, displayed);
     }
   }
 
-  Future<void> _confirmLinkCameraEmpty(ClusterReviewTarget single) async {
+  Future<void> _confirmLinkCameraEmpty(
+    ClusterReviewTarget single,
+    ClusterReviewTarget displayed,
+  ) async {
     final link = _cameraLinkEligibility(single);
     if (!link.enabled) return;
     final chosen = link.targets;
@@ -951,7 +1193,7 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
                     const SizedBox(height: 10),
                   ],
                   Text(
-                    '将在当前机位目录“$cameraLabel”主动搜索相似误检。',
+                    '将在机位“$cameraLabel”快速搜索相似框，复核时自动补查固定背景。新增结果默认不勾选。',
                     key: const ValueKey('cr-link-camera-scope'),
                   ),
                   const SizedBox(height: 8),
@@ -993,9 +1235,16 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
       ),
     );
     if (!mounted || accepted != true) return;
-    final ids = chosen
-        .map((target) => target.observationId)
-        .toList(growable: false);
+    // Use the frame actually clicked for the spatial lookup, without
+    // reintroducing a protected frame or any other checked tracks.
+    final ids = [
+      for (final target in chosen)
+        if (target.observationId == displayed.observationId)
+          target.observationId,
+      for (final target in chosen)
+        if (target.observationId != displayed.observationId)
+          target.observationId,
+    ];
     final review = widget.onCameraLink;
     if (review != null) {
       final saved = await review(ids);
@@ -1013,7 +1262,47 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
     );
   }
 
-  void _removeReviewedTracks(Set<String> saved, {bool cameraLink = false}) {
+  void _removeReviewedTracks(
+    Set<String> saved, {
+    bool cameraLink = false,
+    bool markedEmpty = true,
+  }) {
+    if (!widget.manualReview) {
+      _removeClusterBoxes(saved);
+      return;
+    }
+    // Nested overlap review may have resolved just one observation.
+    // Keep the rest of each track available for review.
+    if (cameraLink) {
+      final partial = <String>[];
+      for (final members in _linkedByRepresentative.values) {
+        if (members.any((m) => !saved.contains(m.observationId))) {
+          partial.addAll(
+            members.map((m) => m.observationId).where(saved.contains),
+          );
+        }
+      }
+      _resolvedCompanions.addAll(
+        saved.where(widget.overlapCompanions.containsKey),
+      );
+      for (final id in partial) {
+        final owner = _targets
+            .where(
+              (t) => _linkedTargetsForId(
+                t.observationId,
+              ).any((m) => m.observationId == id),
+            )
+            .firstOrNull;
+        if (owner != null) _removeFrame(owner, id, empty: true);
+      }
+      _hiddenPeers?.removeWhere(
+        (target) =>
+            saved.contains(target.observationId) ||
+            target.linkedTargets.any(
+              (member) => saved.contains(member.observationId),
+            ),
+      );
+    }
     // Camera search can report a representative ID for a whole match.
     // Regular batches must account for all editable boxes of each track.
     final removed = {
@@ -1053,20 +1342,21 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
         final remaining = visible.where(
           (t) => !removed.contains(t.observationId),
         );
-        _activeId =
-            visible
-                .skipWhile((t) => t.observationId != _activeId)
-                .where((t) => !removed.contains(t.observationId))
-                .firstOrNull
-                ?.observationId ??
-            remaining.lastOrNull?.observationId;
+        _setActiveTarget(
+          visible
+                  .skipWhile((t) => t.observationId != _activeId)
+                  .where((t) => !removed.contains(t.observationId))
+                  .firstOrNull
+                  ?.observationId ??
+              remaining.lastOrNull?.observationId,
+        );
       }
       _targets.removeWhere((t) => removed.contains(t.observationId));
       for (final id in removed) {
         _byId.remove(id);
         for (final member in _linkedByRepresentative.remove(id)!) {
-          _thumbnails.remove(member.observationId);
-          _contexts.remove(member.observationId);
+          _thumbnails.evict(member.observationId);
+          _contexts.evict(member.observationId);
         }
       }
       _normalSelection.removeAll(removed);
@@ -1076,6 +1366,8 @@ extension _ClusterAnomalyReviewState on _ClusterBatchReviewDialogState {
       _excluded.removeAll(removed);
       _selectableTargetIds.removeAll(removed);
       _allRepresentativeIds.removeAll(removed);
+      if (markedEmpty) _forgetEmptyBoxes(saved);
+      _refreshOverlappingTracks();
       _allEffectiveTargets
         ..clear()
         ..addAll(

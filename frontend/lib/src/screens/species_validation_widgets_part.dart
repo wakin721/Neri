@@ -413,7 +413,6 @@ class _RestoreDinoBoxDialogState extends State<_RestoreDinoBoxDialog> {
               SpeciesAutocomplete(
                 fieldKey: const ValueKey('dino-restore-species-field'),
                 index: widget.search,
-                direction: OptionsViewOpenDirection.up,
                 controller: _speciesController,
                 autofocus: true,
                 onSubmitted: (_) => _submit(),
@@ -489,11 +488,11 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
 
   late final FocusNode _speciesFocusNode;
 
-  List<String> _suggestions = [];
-  late final _search = SpeciesSearchIndex([
-    ...widget.speciesTypes.keys,
-    ...widget.speciesOptions,
-  ], usageCounts: widget.speciesUsageCounts);
+  late final _search = SpeciesSearchIndex(
+    [...widget.speciesOptions, ...widget.speciesTypes.keys],
+    usageCounts: widget.speciesUsageCounts,
+    speciesTypes: widget.speciesTypes,
+  );
 
   @override
   void initState() {
@@ -523,32 +522,16 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
     super.dispose();
   }
 
-  List<String> _getMatches(String input) =>
-      input.trim().isEmpty ? const [] : _search.search(input, limit: 8);
-
-  int get _activePart {
-    final text = speciesController.text;
-    final cursor = speciesController.selection.start;
-    final end = cursor < 0 || cursor > text.length ? text.length : cursor;
-    return RegExp(r'[,，]').allMatches(text.substring(0, end)).length;
-  }
-
   void _onSpeciesChanged() {
-    _countError = null;
+    if (_countError != null) setState(() => _countError = null);
     final text = speciesController.text;
     if (text.isEmpty) {
-      setState(() => _suggestions = []);
       typeController.text = '';
       countController.text = '';
       return;
     }
 
     final parts = text.split(RegExp(r'[,，]'));
-    final currentWord = parts[_activePart];
-
-    setState(() {
-      _suggestions = _getMatches(currentWord);
-    });
 
     if (text.endsWith(',') || text.endsWith('，')) {
       bool changed = false;
@@ -639,23 +622,6 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
     }
   }
 
-  void _onSuggestionTapped(String species) {
-    final text = speciesController.text;
-    final parts = text.split(RegExp(r'[,，]'));
-
-    final index = _activePart;
-    parts[index] = species;
-    final newText = widget.boxOnly
-        ? species
-        : index == parts.length - 1
-        ? '${parts.join(', ')}, '
-        : parts.join(',');
-    speciesController.value = TextEditingValue(
-      text: newText,
-      selection: TextSelection.collapsed(offset: newText.length),
-    );
-  }
-
   void _toggleCountMode() {
     setState(() {
       _countError = null;
@@ -688,7 +654,6 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
           baseOffset: offset,
           extentOffset: offset + p.length,
         );
-        setState(() => _suggestions = _getMatches(p));
         return;
       }
       finalSpeciesList.add(resolved);
@@ -727,29 +692,15 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
         return KeyEventResult.ignored;
       }
 
-      if (_speciesFocusNode.hasFocus) {
-        final text = speciesController.text;
-        final parts = text.split(RegExp(r'[,，]'));
-        final currentWord = parts[_activePart].trim();
-
-        if (currentWord.isNotEmpty && _suggestions.isNotEmpty) {
-          _onSuggestionTapped(_suggestions.first);
-          _speciesFocusNode.requestFocus();
-        } else {
-          _submit();
-        }
-        return KeyEventResult.handled;
-      } else {
-        _submit();
-        return KeyEventResult.handled;
-      }
+      if (_speciesFocusNode.hasFocus) return KeyEventResult.ignored;
+      _submit();
+      return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Focus(
       onKeyEvent: _handleKeyEvent,
       child: AlertDialog(
@@ -764,7 +715,11 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              TextField(
+              SpeciesAutocomplete(
+                fieldKey: const ValueKey('other-species-input'),
+                index: _search,
+                multiple: !widget.boxOnly,
+                onSubmitted: (_) => _submit(),
                 controller: speciesController,
                 focusNode: _speciesFocusNode,
                 autofocus: true,
@@ -777,35 +732,6 @@ class _OtherSpeciesDialogState extends State<_OtherSpeciesDialog> {
                 ),
               ),
 
-              AnimatedSize(
-                duration: MediaQuery.disableAnimationsOf(context)
-                    ? Duration.zero
-                    : const Duration(milliseconds: 200),
-                child: _suggestions.isEmpty
-                    ? const SizedBox.shrink()
-                    : Padding(
-                        padding: const EdgeInsets.only(top: 10.0, bottom: 4.0),
-                        child: Wrap(
-                          spacing: 8.0,
-                          runSpacing: 8.0,
-                          children: _suggestions.take(8).map((species) {
-                            return ActionChip(
-                              label: Text(
-                                species,
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                              visualDensity: VisualDensity.compact,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              backgroundColor: scheme.surfaceContainerLow,
-                              side: BorderSide(color: scheme.outlineVariant),
-                              onPressed: () => _onSuggestionTapped(species),
-                            );
-                          }).toList(),
-                        ),
-                      ),
-              ),
               if (!widget.boxOnly) ...[
                 const SizedBox(height: 12),
                 TextField(

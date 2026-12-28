@@ -11,6 +11,7 @@ import '../models/job.dart';
 import '../models/review_frame.dart';
 import '../utils/media_file_types.dart';
 import '../utils/preview_change_refresh.dart';
+import '../utils/review_overlap.dart';
 import '../utils/review_quality.dart';
 import '../utils/species_search.dart';
 import 'batch_review_layout.dart';
@@ -19,10 +20,12 @@ import 'review_guide.dart';
 import 'review_frame_dialog.dart';
 import 'review_preview_pane.dart';
 import 'rounded_scroll_viewport.dart';
-import 'species_autocomplete.dart';
+import 'review_label_footer.dart';
+import 'review_overlap_gallery.dart';
 import 'track_photo_pager.dart';
 
 part 'cluster_anomaly_part.dart';
+part 'cluster_overlap_part.dart';
 
 enum ClusterBatchViewMode { all, burst, track }
 
@@ -143,11 +146,15 @@ class ClusterBatchReviewSelection {
     required this.action,
     required this.speciesName,
     required this.observationIds,
+    this.emptyIds = const [],
+    this.frameOnly = false,
   });
 
   final ClusterBatchReviewAction action;
   final String speciesName;
   final List<String> observationIds;
+  final List<String> emptyIds;
+  final bool frameOnly;
 
   bool get markEmpty => action == ClusterBatchReviewAction.markEmpty;
   bool get linkCameraEmpty =>
@@ -164,13 +171,20 @@ class ClusterBatchReviewDialog extends StatefulWidget {
     required this.loadContext,
     this.loadFrame,
     this.existingSpecies = const <String>[],
+    this.speciesTypes = const {},
+    this.speciesUsageCounts = const {},
     this.practiceSpecies,
     bool manualReview = false,
     bool anomalyReview = false,
     this.enableCameraLink = false,
     this.initialAnomalyIds,
+    this.loadClusterPeers,
+    this.selectedBucketCount = 0,
     this.onCameraLink,
+    this.onLocate,
     this.onMarkTrackEmpty,
+    this.onMarkBoxEmpty,
+    this.overlapCompanions = const {},
     this.onBatchSubmit,
     this.practiceCameraLink = false,
     this.loadSuggestions,
@@ -185,17 +199,29 @@ class ClusterBatchReviewDialog extends StatefulWidget {
   final Future<Uint8List> Function(String observationId) loadContext;
   final ReviewFrameLoader? loadFrame;
   final List<String> existingSpecies;
+  final Map<String, String> speciesTypes;
+  final Map<String, int> speciesUsageCounts;
   final String? practiceSpecies;
   final bool manualReview;
   final bool anomalyReview;
   final bool enableCameraLink;
 
-  /// Other bursts of a shared cluster are visible but require an explicit choice.
+  /// Members of the opening selection, including linked frames.
   final Set<String>? initialAnomalyIds;
+
+  /// Deferred until the user explicitly expands beyond the opening groups.
+  final List<ClusterReviewTarget> Function()? loadClusterPeers;
+  final int selectedBucketCount;
+  bool get combinedBuckets => selectedBucketCount > 1;
 
   /// Runs a nested review and returns only the IDs actually saved.
   final Future<Set<String>> Function(List<String> ids)? onCameraLink;
+
+  /// Only close the dialog if validation can still locate this exact box.
+  final bool Function(ClusterReviewTarget target)? onLocate;
   final Future<Set<String>> Function(List<String> ids)? onMarkTrackEmpty;
+  final Future<bool> Function(String id)? onMarkBoxEmpty;
+  final Map<String, ClusterReviewTarget> overlapCompanions;
 
   /// Keep the review open and remove only the observations saved by the host.
   final Future<Set<String>> Function(ClusterBatchReviewSelection selection)?
@@ -233,9 +259,6 @@ class _ClusterReviewGroup {
 }
 
 class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
-  static const _maxThumbnailCache = 256;
-  static const _maxContextCache = 16;
-
   late final List<ClusterReviewTarget> _targets;
   late final Map<String, ClusterReviewTarget> _byId;
   late final Map<String, List<ClusterReviewTarget>> _linkedByRepresentative;
@@ -253,23 +276,37 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
 
   final Set<String> _normalSelection = <String>{};
   final Set<String> _emptySelection = <String>{};
+  final _editedClusterPaths = <String>{};
   Set<String> get _selected => _anomalyFilter == _AnomalyFilter.suspectedEmpty
       ? _emptySelection
       : _normalSelection;
   final Set<String> _excluded = <String>{};
   final Set<String> _expandedGroups = <String>{};
-  final Map<String, Future<Uint8List>> _thumbnails =
-      <String, Future<Uint8List>>{};
-  final Map<String, Future<Uint8List>> _contexts =
-      <String, Future<Uint8List>>{};
+  final _thumbnails = ReviewImageCache.thumbnails();
+  final _contexts = ReviewImageCache.contexts();
 
   ClusterBatchViewMode _viewMode = ClusterBatchViewMode.all;
   final _trackByBox = <String, _ClusterReviewGroup>{};
-  bool get _trackView => _viewMode == ClusterBatchViewMode.track;
+  bool get _clusterEmptyView =>
+      !widget.manualReview && _anomalyFilter == _AnomalyFilter.suspectedEmpty;
+  bool get _trackView =>
+      _viewMode == ClusterBatchViewMode.track || _clusterEmptyView;
   int _selectedTrackCount = 0;
   bool _lowFirst = false;
-  late double _thumbnailSize;
+  double _thumbnailSize = defaultReviewThumbnailSize;
   String? _activeId;
+  bool _speciesEdited = false;
+  final _speciesDrafts = <String, String>{};
+  final _overlaps = <String, Map<String, double>>{};
+  final _overlappingTrackIds = <String>{};
+  int _overlapCount = 0;
+  bool _includeClusterPeers = false;
+  String? _focusedBox;
+  String? _pagedBox;
+  final _resolvedCompanions = <String>{};
+  late ReviewStacks<ClusterReviewTarget> _stacks;
+
+  List<ClusterReviewTarget>? _hiddenPeers;
   int _selectedFileCount = 0;
   int _selectedBoxCount = 0;
   Map<String, ({String species, double similarity})> _anomalySuggestions =
@@ -292,7 +329,6 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
   @override
   void initState() {
     super.initState();
-    _thumbnailSize = widget.anomalyReview ? 180 : 140;
     _lowFirst = widget.manualReview;
     final seen = <String>{};
     _targets = <ClusterReviewTarget>[
@@ -327,15 +363,19 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
             for (final target in _targets)
               if (target.representativeRank > 0) target.observationId,
           };
-    _refreshTargetCounts();
-    if (!widget.manualReview) {
-      final tracks = _groupsFor(ClusterBatchViewMode.track);
-      for (final track in tracks) {
-        for (final member in track.targets) {
-          _trackByBox[member.observationId] = track;
+    if (widget.anomalyReview && widget.onMarkBoxEmpty != null) {
+      final seenFiles = <String>{};
+      for (final target in _allEffectiveTargets) {
+        if (seenFiles.add(target.item.path)) {
+          _overlaps.addAll(reviewOverlaps(target.item));
         }
       }
-      if (tracks.length < _targets.length) {
+      _refreshOverlappingTracks();
+    }
+    _refreshTargetCounts();
+    if (!widget.manualReview) {
+      _indexClusterTracks();
+      if (_groupsFor(ClusterBatchViewMode.track).length < _targets.length) {
         _viewMode = ClusterBatchViewMode.track;
       }
     }
@@ -353,10 +393,16 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
           ? '排序：按中心相似度'
           : '排序：优先中心相似度，缺失项按聚类归属度';
     }
-    _speciesSearch = SpeciesSearchIndex([
-      if (_allowDirectEmpty) '空',
-      ...widget.existingSpecies.where((name) => !_isReservedSpeciesName(name)),
-    ]);
+    _speciesSearch = SpeciesSearchIndex(
+      [
+        if (_allowDirectEmpty) '空',
+        ...widget.existingSpecies.where(
+          (name) => !_isReservedSpeciesName(name),
+        ),
+      ],
+      usageCounts: widget.speciesUsageCounts,
+      speciesTypes: widget.speciesTypes,
+    );
     _speciesController = TextEditingController();
     _speciesFocusNode = FocusNode();
     _speciesController.addListener(_handleSpeciesChanged);
@@ -370,20 +416,21 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     }
     _refreshSelectedFileCount();
     final initialTargets = _visibleReviewTargets;
-    _activeId =
-        initialTargets
-            .where((target) => target.isSelectable)
-            .firstOrNull
-            ?.observationId ??
-        initialTargets.firstOrNull?.observationId;
+    _setActiveTarget(
+      initialTargets
+              .where((target) => target.isSelectable)
+              .firstOrNull
+              ?.observationId ??
+          initialTargets.firstOrNull?.observationId,
+    );
     if (widget.anomalyReview) {
       unawaited(_loadAnomalySuggestions());
-      if (widget.loadEmptyPriority != null) {
-        _emptyLoading = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) unawaited(_loadEmptyPriority());
-        });
-      }
+    }
+    if (widget.loadEmptyPriority != null) {
+      _emptyLoading = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_loadEmptyPriority());
+      });
     }
   }
 
@@ -391,6 +438,8 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
   void dispose() {
     if (!_emptyAbort.isCompleted) _emptyAbort.complete();
     _anomalyScroll.dispose();
+    _thumbnails.dispose();
+    _contexts.dispose();
     _speciesController.removeListener(_handleSpeciesChanged);
     _speciesController.dispose();
     _speciesFocusNode.dispose();
@@ -486,7 +535,9 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
   }
 
   List<ClusterReviewTarget> _linkedTargetsForId(String representativeId) {
-    return _linkedByRepresentative[representativeId] ?? <ClusterReviewTarget>[];
+    return _linkedByRepresentative[representativeId] ??
+        _trackByBox[representativeId]?.targets ??
+        const [];
   }
 
   String _linkedAssociationLabel(String representativeId) {
@@ -546,17 +597,25 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
       widget.anomalyReview &&
       widget.practiceSpecies == null &&
       !widget.practiceCameraLink;
+  bool get _allowTrackEmpty =>
+      _allowDirectEmpty ||
+      (!widget.manualReview && widget.onMarkTrackEmpty != null);
 
   ClusterReviewTarget? get _activeTarget {
     final target = _activeId == null ? null : _byId[_activeId];
     if (target == null) return null;
-    if (widget.anomalyReview && !_anomalyMatchesFilter(target)) return null;
+    if ((widget.anomalyReview || _clusterEmptyView) &&
+        !_anomalyMatchesFilter(target)) {
+      return null;
+    }
     return target;
   }
 
   List<String> _selectableIds({bool includeExcluded = false}) => <String>[
     for (final observationId
-        in widget.anomalyReview
+        in _clusterEmptyView
+            ? _emptyPriority.keys.expand(_tileIds)
+            : widget.anomalyReview
             ? _anomalyVisibleSelectableIds
             : _selectableTargetIds)
       if (includeExcluded || !_excluded.contains(observationId)) observationId,
@@ -580,6 +639,10 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     final seen = <String>{};
     final result = <ClusterReviewTarget>[];
     for (final representative in selectedRepresentatives) {
+      if (representative.isProtected ||
+          _excluded.contains(representative.observationId)) {
+        continue;
+      }
       for (final target in _linkedTargetsForId(representative.observationId)) {
         final id = target.observationId.trim();
         if (id.isEmpty ||
@@ -636,55 +699,22 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
         .length;
   }
 
-  double get _tileImageHeight =>
-      math.max(68, _thumbnailSize * (widget.anomalyReview ? .84 : .6));
+  double get _tileImageHeight => reviewImageHeight(_thumbnailSize);
 
-  Future<Uint8List> _thumbnailFor(String observationId) {
-    final cached = _thumbnails[observationId];
-    if (cached != null) return cached;
-    final future = widget.loadThumbnail(observationId);
-    _thumbnails[observationId] = future;
-    while (_thumbnails.length > _maxThumbnailCache) {
-      final oldest = _thumbnails.keys.firstWhere(
-        (key) => key != observationId,
-        orElse: () => '',
-      );
-      if (oldest.isEmpty) break;
-      _thumbnails.remove(oldest);
-    }
-    return future;
-  }
+  Future<Uint8List> _thumbnailFor(String id) =>
+      _thumbnails.load(id, widget.loadThumbnail);
 
-  Future<Uint8List> _contextFor(String observationId) {
-    final cached = _contexts[observationId];
-    if (cached != null) return cached;
-    final future = widget.loadContext(observationId);
-    _contexts[observationId] = future;
-    while (_contexts.length > _maxContextCache) {
-      final oldest = _contexts.keys.firstWhere(
-        (key) => key != observationId,
-        orElse: () => '',
-      );
-      if (oldest.isEmpty) break;
-      _contexts.remove(oldest);
-    }
-    return future;
-  }
+  Future<Uint8List> _contextFor(String id) =>
+      _contexts.load(id, widget.loadContext);
 
-  void _retryThumbnail(String observationId) {
-    setState(() {
-      _thumbnails.remove(observationId);
-    });
-  }
+  void _retryThumbnail(String id) => setState(() => _thumbnails.evict(id));
 
-  void _retryContext(String observationId) {
-    setState(() {
-      _contexts.remove(observationId);
-    });
-  }
+  void _retryContext(String id) => setState(() => _contexts.evict(id));
 
   List<ClusterReviewTarget> get _visibleReviewTargets {
-    if (widget.anomalyReview) return _anomalyVisibleTargets;
+    if (widget.anomalyReview || _clusterEmptyView) {
+      return _anomalyVisibleTargets;
+    }
     if (!_trackView) return _targets;
     return [
       for (final target in _targets)
@@ -781,24 +811,56 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     });
   }
 
-  void _activate(String observationId) {
-    if (_activeId == observationId) return;
-    setState(() => _activeId = observationId);
+  void _setActiveTarget(String? id) {
+    final previous = _activeId;
+    _activeId = id;
+    if (previous != id) {
+      _focusedBox = null;
+      _pagedBox = null;
+    }
+    if (!_allowDirectEmpty || previous == id) return;
+    // A draft belongs to one track. Going back restores even a deliberate
+    // clear, but the next track starts with its own burst's suggestion.
+    if (_speciesEdited && previous != null) {
+      _speciesDrafts[previous] = _speciesController.text;
+    }
+    final draft = _speciesDrafts[id];
+    _speciesEdited = draft != null;
+    final target = _activeTarget;
+    final primary = target?.primaryTargets.keys.where(_isAssignableSpecies);
+    final suggested = target?.suggestedSpecies?.trim();
+    final name =
+        draft ??
+        (suggested != null && primary?.contains(suggested) == true
+            ? suggested
+            : primary?.firstOrNull ?? '');
+    if (_speciesController.text == name) return;
+    _speciesController.value = TextEditingValue(
+      text: name,
+      selection: TextSelection.collapsed(offset: name.length),
+    );
+  }
+
+  void _activate(String id) {
+    if (_activeId == id) return;
+    setState(() => _setActiveTarget(id));
   }
 
   void _setViewMode(ClusterBatchViewMode mode) {
-    if (_viewMode == mode) return;
+    if (_viewMode == mode && !_clusterEmptyView) return;
     HapticFeedback.selectionClick();
     setState(() {
+      _anomalyFilter = _AnomalyFilter.all;
       _viewMode = mode;
       _expandedGroups.clear();
       if (_trackView) {
         _activeId = _trackByBox[_activeId]?.representative.observationId;
-        _refreshSelectedFileCount();
       } else if (mode == ClusterBatchViewMode.burst) {
         final groups = _groupsFor(mode);
         if (groups.isNotEmpty) _expandedGroups.add(groups.first.key);
       }
+      _activeId ??= _visibleReviewTargets.firstOrNull?.observationId;
+      _refreshSelectedFileCount();
     });
   }
 
@@ -828,6 +890,70 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     return targets.reduce(
       (a, b) => (b.similarityScore ?? -2) > (a.similarityScore ?? -2) ? b : a,
     );
+  }
+
+  void _indexClusterTracks() {
+    _trackByBox.clear();
+    for (final track in _groupsFor(ClusterBatchViewMode.track)) {
+      for (final member in track.targets) {
+        _trackByBox[member.observationId] = track;
+      }
+    }
+  }
+
+  // Cluster mode stores one row per box, unlike the pre-grouped manual
+  // review. A camera match can remove just the current cover of a track.
+  void _removeClusterBoxes(Set<String> saved) {
+    final removed = saved.where(_byId.containsKey).toSet();
+    if (removed.isEmpty) return;
+    final active = _activeId;
+    final previous = _visibleReviewTargets.indexWhere(
+      (t) => t.observationId == active,
+    );
+    final sibling = _trackByBox[active]?.targets
+        .where((t) => t.isSelectable && !removed.contains(t.observationId))
+        .firstOrNull;
+    setState(() {
+      for (final id in removed) {
+        _editedClusterPaths.add(_byId.remove(id)!.item.path);
+        _thumbnails.evict(id);
+        _contexts.evict(id);
+      }
+      _emptyPriority.removeWhere(
+        (id, _) => _linkedTargetsForId(
+          id,
+        ).any((m) => _editedClusterPaths.contains(m.item.path)),
+      );
+      _emptySelection.retainAll(
+        _emptyPriority.keys
+            .expand(_linkedTargetsForId)
+            .map((t) => t.observationId),
+      );
+      _targets.removeWhere((t) => removed.contains(t.observationId));
+      _normalSelection.removeAll(removed);
+      _excluded.removeAll(removed);
+      _selectableTargetIds.removeAll(removed);
+      _allRepresentativeIds.removeAll(removed);
+      _groupsCache.clear();
+      _indexClusterTracks();
+      _refreshTargetCounts();
+      _refreshSelectedFileCount();
+      _focusedBox = null;
+      _pagedBox = null;
+      final visible = _visibleReviewTargets;
+      final preferred = _trackView
+          ? _trackByBox[sibling?.observationId ?? active]
+                ?.representative
+                .observationId
+          : active;
+      _setActiveTarget(
+        visible.any((t) => t.observationId == preferred)
+            ? preferred
+            : visible.isEmpty
+            ? null
+            : visible[previous.clamp(0, visible.length - 1)].observationId,
+      );
+    });
   }
 
   List<_ClusterReviewGroup> _groupsFor(ClusterBatchViewMode mode) {
@@ -973,13 +1099,14 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
         : manualReview
         ? '仅联动当前已勾选的轨迹代表及其关联框'
         : '簇 ${widget.clusterNumber} · 仅修改已勾选的检测框';
+    final learningNote = markEmpty ? '' : '支持本地学习的 TGEF 会收录有效动物框。';
     final noteText = single != null
         ? '其他轨迹和受保护框保持不变，可撤销。'
         : widget.anomalyReview
-        ? '未选及受保护目标保持不变。本次操作不会训练模型。'
+        ? '未选及受保护目标保持不变。$learningNote'
         : manualReview
-        ? '联动仅修改所选轨迹内未受保护的关联框，其他检测框和已有人工标注保持不变。本次操作不会训练模型。'
-        : '其他检测框和已有人工标注保持不变。本次操作不会训练模型。';
+        ? '联动仅修改所选轨迹内未受保护的关联框，其他检测框和已有人工标注保持不变。$learningNote'
+        : '其他检测框和已有人工标注保持不变。$learningNote';
     final confirmLabel = widget.anomalyReview && markEmpty
         ? '确认标空（${chosen.length} 框）'
         : widget.manualReview
@@ -1015,6 +1142,8 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
                     const SizedBox(height: 12),
                   ],
                   Text(countText, key: const ValueKey('cr-confirm-count')),
+                  if (!markEmpty)
+                    ReviewSpeciesType(_speciesSearch.typeOf(species)),
                   const SizedBox(height: 10),
                   Text(
                     detailText,
@@ -1102,7 +1231,9 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
       return;
     }
     final saved = await submit(selection);
-    if (mounted && saved.isNotEmpty) _removeReviewedTracks(saved);
+    if (mounted && saved.isNotEmpty) {
+      _removeReviewedTracks(saved, markedEmpty: selection.markEmpty);
+    }
   }
 
   Future<void> _openExpandedPreview(
@@ -1119,7 +1250,6 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     return showReviewFrameDialog(
       context,
       title: '$kind · ${target.displayFilename}',
-      focusTarget: widget.anomalyReview,
       subtitle: widget.manualReview
           ? '${_linkedAssociationLabel(representativeId)} · ${target.trajectoryLabel}'
           : target.similarityText,
@@ -1206,7 +1336,7 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
         for (final (mode, icon, title) in modes)
           Builder(
             builder: (context) {
-              final selected = _viewMode == mode;
+              final selected = !_clusterEmptyView && _viewMode == mode;
               const round = Radius.circular(24);
               const join = Radius.circular(6);
               final shape = RoundedRectangleBorder(
@@ -1275,13 +1405,38 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final guide = _guideStep;
+    final visible = _visibleReviewTargets;
+    _stacks = ReviewStacks(visible, [
+      if (widget.practiceSpecies == null &&
+          !widget.practiceCameraLink &&
+          (_clusterEmptyView || _viewMode != ClusterBatchViewMode.burst))
+        for (final owner in visible)
+          for (final t in _comparisonMembers(owner))
+            if (!t.box.autoExcluded && t.box.species != '空')
+              ReviewBox(
+                owner,
+                t.observationId,
+                t.item.path,
+                t.box.bbox,
+                frame: t.box.frameIndex,
+                time: t.box.timestamp,
+                video: _isFrameTarget(t),
+              ),
+    ]);
     final manualReview = widget.manualReview;
-    final visibleSelectableIds = widget.anomalyReview
+    final visibleSelectableIds = _clusterEmptyView
+        ? _emptyPriority.keys
+        : widget.anomalyReview
         ? _anomalyVisibleSelectableIds
         : _selectableTargetIds;
     final hasVisibleSelection = widget.anomalyReview
         ? _selectedRepresentatives.isNotEmpty
         : _selected.isNotEmpty;
+    final scopeLabel = widget.loadClusterPeers == null
+        ? ''
+        : _includeClusterPeers
+        ? '含同簇其他目标 · '
+        : '仅所选分组 · ';
     final anomalySubtitle = widget.anomalyReview
         ? _anomalyVisibleTargets.length == _targets.length
               ? '${_targets.length} 个异常目标 · 关联 ${_allEffectiveTargets.length} 个框 · $_totalFileCount 个文件'
@@ -1306,7 +1461,7 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
         }
         _groupsCache.remove(ClusterBatchViewMode.burst);
         if (_targets.isNotEmpty) {
-          _activeId = _visibleReviewTargets.firstOrNull?.observationId;
+          _setActiveTarget(_visibleReviewTargets.firstOrNull?.observationId);
         }
       }),
       thumbnailSize: _thumbnailSize,
@@ -1315,12 +1470,18 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
       onInvert: visibleSelectableIds.isEmpty ? null : _invertSelection,
       onClear: hasVisibleSelection ? _clearSelection : null,
       selectedCount: manualReview ? _selectedBoxCount : _selectedCount,
-      description: _trackView ? '勾选代表图可联动同簇轨迹，切换「全部目标」可逐框调整' : _sortDescription,
+      description: _trackView && !_clusterEmptyView
+          ? '勾选代表图可联动同簇轨迹，切换「全部目标」可逐框调整'
+          : _sortDescription,
       badges: [
-        if (widget.enableCameraLink && _allowDirectEmpty)
-          const ReviewChip(
-            key: ValueKey('anomaly-link-instruction'),
-            label: '右击缩略图或预览图，可单独联动标空当前轨迹',
+        if (!manualReview && widget.loadEmptyPriority != null)
+          _reviewFilterChip(context, _AnomalyFilter.suspectedEmpty),
+        if (widget.enableCameraLink && _allowTrackEmpty)
+          ReviewChip(
+            key: const ValueKey('anomaly-link-instruction'),
+            label: widget.onLocate == null
+                ? '右击缩略图或预览图，可单独联动标空当前轨迹'
+                : '右击缩略图或预览图，可跳转定位或标空',
             icon: Icons.info_outline_rounded,
             warning: true,
           ),
@@ -1342,7 +1503,9 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
       behavior: _mouseDragScrollBehavior(context),
       child: BatchReviewLayout(
         dialogKey: const ValueKey('cluster-batch-review-dialog'),
-        title: widget.anomalyReview
+        title: widget.combinedBuckets
+            ? '合并审核 · ${widget.selectedBucketCount} 个分组'
+            : widget.anomalyReview
             ? widget.targets.any(
                     (t) => t.clusterNumber > 0 && t.clusterId.isNotEmpty,
                   )
@@ -1353,10 +1516,14 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
             : '按簇批量标注 · 簇${widget.clusterNumber}',
         guide: guide,
         subtitle: guide == null
-            ? widget.anomalyReview
-                  ? anomalySubtitle!
+            ? widget.combinedBuckets
+                  ? '$scopeLabel显示 ${_visibleReviewTargets.length} / ${_targets.length} 条轨迹 · ${_allEffectiveTargets.length} 个框 · $_totalFileCount 个文件'
+                  : widget.anomalyReview
+                  ? '$scopeLabel$anomalySubtitle'
                   : manualReview
                   ? '${_targets.length} 个目标 · 关联 ${_allEffectiveTargets.length} 个框 · $_totalFileCount 个文件'
+                  : _clusterEmptyView
+                  ? '疑似空片 · ${_emptyPriority.length} 条轨迹 · 仅供人工核对'
                   : _trackView
                   ? '${_groupsFor(ClusterBatchViewMode.track).length} 条轨迹 · ${_targets.length} 个框 · $_totalFileCount 个文件'
                   : '${_targets.length} 个目标框 · $_totalFileCount 个文件'
@@ -1383,10 +1550,10 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
             : reviewControls,
         targets: KeyedSubtree(
           key: ValueKey(_anomalyFilter == _AnomalyFilter.suspectedEmpty),
-          child: _buildTargetArea(context, theme),
+          child: _overlapGallery(_buildTargetArea(context, theme)),
         ),
         preview: _buildPreviewPane(context, _activeTarget),
-        footer: _buildFooter(context, theme, guide),
+        footer: _buildFooter(guide),
       ),
     );
     if (widget.loadEmptyPriority == null) return layout;
@@ -1424,14 +1591,16 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
         ),
       );
     }
-    final visibleTargets = _visibleReviewTargets;
+    final visibleTargets = _stacks.cards;
     if (visibleTargets.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Text(
             _anomalyFilter == _AnomalyFilter.suspectedEmpty
-                ? '当前没有符合条件的疑似空片，其他异常仍可正常审核。'
+                ? widget.anomalyReview
+                      ? '当前没有符合条件的疑似空片，其他异常仍可正常审核。'
+                      : '当前簇没有符合条件的疑似空片。再次点击「疑似空片」返回。'
                 : '当前筛选没有匹配的异常目标。',
             textAlign: TextAlign.center,
             style: theme.textTheme.bodyMedium?.copyWith(
@@ -1535,20 +1704,37 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
           ),
           delegate: SliverChildBuilderDelegate(
             (context, index) {
-              final target = targets[index];
-              final tile = _buildTargetTile(
-                target,
-                representative: representativeIds.contains(
-                  target.observationId,
+              final cover = targets[index];
+              final group = _stacks.cardGroups[cover];
+              final activeMember = _memberOnCard(group);
+              final target =
+                  activeMember != null &&
+                      _stacks.coverFor[activeMember] == cover
+                  ? activeMember
+                  : cover;
+              final tile = reviewStackCard(
+                group: group,
+                image: _overlapImage,
+                child: _buildTargetTile(
+                  target,
+                  representative: representativeIds.contains(
+                    target.observationId,
+                  ),
                 ),
               );
-              if (!_canLinkTrack(target)) return tile;
+              if (!_canLinkTrack(target) && widget.onLocate == null) {
+                return tile;
+              }
               return guideAction(
                 widget.practiceCameraLink ? _guideStep : null,
                 'practice-tree-menu',
                 GestureDetector(
                   onLongPressStart: (details) => unawaited(
-                    _showCameraLinkMenu(target, details.globalPosition),
+                    _showTargetMenu(
+                      target,
+                      _displayedFrame(target),
+                      details.globalPosition,
+                    ),
                   ),
                   child: tile,
                 ),
@@ -1598,7 +1784,19 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
               ),
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onTap: () => _activate(group.representative.observationId),
+                onSecondaryTapUp: _targetMenuHandler(
+                  group.representative,
+                  group.representative,
+                ),
+                onTap: () {
+                  final target = group.representative;
+                  handleReviewPhotoTap(
+                    onTap: () => _activate(target.observationId),
+                    onExpand: () => unawaited(
+                      _openExpandedPreview(target, target.observationId),
+                    ),
+                  );
+                },
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(10),
                   child: SizedBox(
@@ -1609,7 +1807,7 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
                     height: 56,
                     child: ColoredBox(
                       color: scheme.surfaceContainerHighest,
-                      child: _ReviewImage(
+                      child: ReviewImage(
                         future: _thumbnailFor(
                           group.representative.observationId,
                         ),
@@ -1700,21 +1898,16 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     final indicatorColor = protected || excluded
         ? scheme.error
         : scheme.onSurfaceVariant;
+    final displayed = _displayedFrame(target);
     return ReviewTile(
       key: ValueKey('cr-target-$id'),
       selected: selected,
       active: active,
       excluded: excluded,
       protected: protected,
-      onTap: () {
-        if (widget.anomalyReview &&
-            HardwareKeyboard.instance.isControlPressed) {
-          unawaited(_openExpandedPreview(target, id));
-        } else {
-          _activate(id);
-        }
-      },
-      onSecondaryTapUp: _cameraLinkHandler(target),
+      onTap: () => _activate(id),
+      onCtrlTap: () => unawaited(_openExpandedPreview(displayed, id)),
+      onSecondaryTapUp: _targetMenuHandler(target, displayed),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1731,11 +1924,11 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
                         : protected
                         ? .68
                         : 1,
-                    child: _ReviewImage(
-                      future: _thumbnailFor(id),
+                    child: ReviewImage(
+                      future: _thumbnailFor(displayed.observationId),
                       decodeWidth: decodeWidth,
                       fit: BoxFit.contain,
-                      onRetry: () => _retryThumbnail(id),
+                      onRetry: () => _retryThumbnail(displayed.observationId),
                       retryKey: ValueKey('cr-thumb-retry-$id'),
                     ),
                   ),
@@ -1756,34 +1949,20 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
                             ),
                           ),
                         )
-                      : Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            CircleAvatar(
-                              radius: 13,
-                              backgroundColor: scheme.surface,
-                            ),
-                            guideAction(
-                              guide,
-                              'cr-checkbox-$id',
-                              Checkbox(
-                                key: ValueKey('cr-checkbox-$id'),
-                                value: partial ? null : selected,
-                                tristate: partial,
-                                semanticLabel: '选择 ${target.displayFilename}',
-                                shape: const CircleBorder(),
-                                onChanged: excluded
-                                    ? null
-                                    : (value) => _toggleSelected(
-                                        id,
-                                        partial ? true : value,
-                                      ),
-                                visualDensity: VisualDensity.standard,
-                                materialTapTargetSize:
-                                    MaterialTapTargetSize.padded,
-                              ),
-                            ),
-                          ],
+                      : guideAction(
+                          guide,
+                          'cr-checkbox-$id',
+                          ReviewTileCheckbox(
+                            checkboxKey: ValueKey('cr-checkbox-$id'),
+                            label: '选择 ${target.displayFilename}',
+                            value: partial ? null : selected,
+                            onChanged: excluded
+                                ? null
+                                : (value) => _toggleSelected(
+                                    id,
+                                    partial ? true : value,
+                                  ),
+                          ),
                         ),
                 ),
                 if (!protected)
@@ -1813,11 +1992,16 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
                       ),
                     ),
                   ),
-                if (representative && !excluded && !widget.anomalyReview)
-                  const Positioned(
+                if (!excluded &&
+                    !widget.anomalyReview &&
+                    (representative || _emptyPriority.containsKey(id)))
+                  Positioned(
                     left: 6,
                     bottom: 6,
-                    child: ReviewChip(label: '代表图', emphasized: true),
+                    child: ReviewChip(
+                      label: _emptyPriority.containsKey(id) ? '疑似空片' : '代表图',
+                      emphasized: true,
+                    ),
                   ),
               ],
             ),
@@ -1923,16 +2107,26 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     if (target == null) {
       return const Center(child: Text('选择目标查看原图上下文。'));
     }
+    final extra = widget.overlapCompanions[_focusedBox];
+    if (extra != null &&
+        _activeStack(target)?.any((b) => b.id == _focusedBox) == true) {
+      return _trackPreview(context, target, extra, null);
+    }
     final id = target.observationId;
     final members = widget.manualReview
         ? _linkedTargetsForId(id)
         : _trackView
         ? _trackByBox[id]!.targets
         : const <ClusterReviewTarget>[];
+    final overlapOnly = _anomalyFilter == _AnomalyFilter.overlap;
+    final frames = overlapOnly
+        ? members.where((m) => _overlaps.containsKey(m.observationId)).toList()
+        : members;
     return TrackPhotoPager<ClusterReviewTarget>(
-      key: ValueKey((_viewMode, id)),
-      members: members,
-      representative: target,
+      key: ValueKey((_viewMode, id, overlapOnly, _focusedBox)),
+      members: frames,
+      representative: _displayedFrame(target),
+      onViewChanged: (view) => setState(() => _pagedBox = view.observationId),
       id: (member) => member.observationId,
       builder: (view, controls) =>
           _trackPreview(context, target, view, controls),
@@ -1949,7 +2143,10 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     final repId = representative.observationId;
     final anomaly = widget.anomalyReview;
     final manual = widget.manualReview;
-    final linked = manual
+    final companion = widget.overlapCompanions.containsKey(id);
+    final linked = companion
+        ? '同帧对照框'
+        : manual
         ? _linkedAssociationLabel(repId)
         : _trackView
         ? _associationLabel(_trackByBox[id]!.targets)
@@ -1959,12 +2156,15 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
       if (_excluded.contains(manual ? repId : id))
         '已筛除'
       else if (target.isProtected)
-        '已保护'
+        target.box.autoExcluded ? '已自动排除导出 · 仅查看' : '已保护'
       else if (anomaly && target.box.accepted == true)
         '已接纳'
       else if (!manual && target.representativeRank > 0)
         '代表图',
-      if (anomaly) ..._orderedAnomalyIssues(representative),
+      if (companion)
+        '同帧对照框'
+      else if (anomaly)
+        ..._orderedAnomalyIssues(representative),
       if (_emptyPriority[repId] case final reason?) '疑似空片 · $reason',
       if (anomaly && representative.clusterNumber > 0)
         '簇${representative.clusterNumber}',
@@ -1993,27 +2193,21 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
       infoKey: ValueKey(anomaly ? 'anomaly-file-info' : 'cr-file-info'),
       expandKey: const ValueKey('cr-expand-preview'),
       onExpand: expand,
-      photo: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: anomaly
-            ? () {
-                if (HardwareKeyboard.instance.isControlPressed) expand();
-              }
-            : null,
-        onSecondaryTapUp: _cameraLinkHandler(representative),
-        child: _ReviewImage(
-          key: ValueKey('cr-context-$id'),
-          future: _contextFor(id),
-          decodeWidth:
-              (MediaQuery.sizeOf(context).width *
-                      MediaQuery.devicePixelRatioOf(context) *
-                      .5)
-                  .round()
-                  .clamp(320, 1400),
-          fit: BoxFit.contain,
-          onRetry: () => _retryContext(id),
-          retryKey: ValueKey('cr-context-retry-$id'),
-        ),
+      onSecondaryTapUp: companion
+          ? null
+          : _targetMenuHandler(representative, target),
+      photo: ReviewImage(
+        key: ValueKey('cr-context-$id'),
+        future: _contextFor(id),
+        decodeWidth:
+            (MediaQuery.sizeOf(context).width *
+                    MediaQuery.devicePixelRatioOf(context) *
+                    .5)
+                .round()
+                .clamp(320, 1400),
+        fit: BoxFit.contain,
+        onRetry: () => _retryContext(id),
+        retryKey: ValueKey('cr-context-retry-$id'),
       ),
       legendNote: anomaly
           ? linked
@@ -2021,15 +2215,23 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
           ? target.trajectoryLabel
           : '簇${target.clusterNumber}',
       detailsBuilder: (context, width, height, scale) {
+        if (companion) return const Text('当前为同帧对照框，仅通过「确认本组」处理，不参与整轨批量操作。');
         if (anomaly) {
-          return _anomalyDetails(context, representative, width, height, scale);
+          return _anomalyDetails(
+            context,
+            representative,
+            target,
+            width,
+            height,
+            scale,
+          );
         }
         return ReviewPreviewDetail(
           width: width,
           height: height,
           scale: scale,
           onExpand: expand,
-          thumbnail: _ReviewImage(
+          thumbnail: ReviewImage(
             key: ValueKey('cr-crop-$id'),
             future: _thumbnailFor(id),
             decodeWidth: 320,
@@ -2044,268 +2246,32 @@ class _ClusterBatchReviewDialogState extends State<ClusterBatchReviewDialog> {
     );
   }
 
-  Widget _buildFooter(
-    BuildContext context,
-    ThemeData theme,
-    ReviewGuideStep? guide,
-  ) {
-    final manualReview = widget.manualReview;
-    final count = manualReview ? _selectedBoxCount : _selectedCount;
-    final selectedTrackCount = _trackView
-        ? _selectedTrackCount
-        : _selectedCount;
-    final species = _speciesController.text.trim();
-    final resolved = _speciesSearch.resolve(species);
-    final assignable = resolved != null && _isAssignableSpecies(resolved);
-    // A fuzzy or phonetic match alone must never mark a track empty.
-    final markEmpty = _allowDirectEmpty && species == '空';
-    final colors = theme.colorScheme;
-    final search = guideAction(
-      guide,
-      'cr-species-input',
-      SpeciesAutocomplete(
-        fieldKey: const ValueKey('cr-species-input'),
-        emptyQueryOptions: _allowDirectEmpty ? const ['空'] : const [],
-        index: _speciesSearch,
-        controller: _speciesController,
-        focusNode: _speciesFocusNode,
-        direction: OptionsViewOpenDirection.up,
-        decoration: InputDecoration(
-          isDense: true,
-          filled: true,
-          fillColor: colors.surfaceContainer,
-          prefixIcon: const Icon(Icons.search_rounded),
-          hintText: _allowDirectEmpty ? '输入物种名或「空」' : '搜索或输入物种名',
-          helperText: markEmpty || (_allowDirectEmpty && species.isEmpty)
-              ? null
-              : species.isEmpty
-              ? '支持拼音、首字母或自定义物种'
-              : resolved == null
-              ? '请选择候选物种，或继续输入名称。'
-              : widget.anomalyReview && assignable && species == resolved
-              ? null
-              : assignable
-              ? '将批量赋标为“$resolved”'
-              : widget.anomalyReview
-              ? _allowDirectEmpty
-                    ? '请选择物种或「空」。'
-                    : '请输入明确物种名。'
-              : '“空 / Unknown”请使用批量标空，或输入明确物种名。',
-          helperStyle: theme.textTheme.bodySmall?.copyWith(
-            color: species.isNotEmpty && !assignable
-                ? colors.error
-                : colors.onSurfaceVariant,
-          ),
-          helperMaxLines: 2,
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(28),
-            borderSide: BorderSide.none,
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(28),
-            borderSide: BorderSide(color: colors.primary, width: 2),
-          ),
-          suffixIcon: species.isEmpty
-              ? null
-              : IconButton(
-                  key: const ValueKey('cr-species-clear'),
-                  tooltip: '清空物种输入',
-                  onPressed: () {
-                    _speciesController.clear();
-                    _speciesFocusNode.requestFocus();
-                  },
-                  icon: const Icon(Icons.clear_rounded, size: 18),
-                ),
-        ),
-      ),
-      radius: 18,
-    );
-    final summary = Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(Icons.undo_rounded, size: 17, color: colors.onSurfaceVariant),
-        const SizedBox(width: 6),
-        Flexible(
-          child: Text(
-            count == 0
-                ? manualReview || _trackView
-                      ? '尚未选择轨迹'
-                      : '尚未选择目标'
-                : manualReview || _trackView
-                ? '已选 $selectedTrackCount 条轨迹 · $count 框 · $_selectedFileCount 文件'
-                : '已选 $count 框 · $_selectedFileCount 文件 · 可整批撤销',
-            key: const ValueKey('cr-selected-summary'),
-            maxLines: widget.anomalyReview ? null : 2,
-            overflow: widget.anomalyReview
-                ? TextOverflow.clip
-                : TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: colors.onSurfaceVariant,
-            ),
-          ),
-        ),
-      ],
-    );
-    final cancel = TextButton(
-      key: const ValueKey('cr-cancel'),
-      style: TextButton.styleFrom(visualDensity: VisualDensity.standard),
-      onPressed: () => Navigator.of(context).pop(),
-      child: const Text('取消'),
-    );
-    final emptyButton = FilledButton.tonalIcon(
-      key: const ValueKey('cr-mark-empty-button'),
-      onPressed: count == 0 || guide != null
-          ? null
-          : () => unawaited(_confirmSubmit(markEmpty: true)),
-      style: FilledButton.styleFrom(
-        foregroundColor: markEmpty ? colors.onError : colors.onErrorContainer,
-        backgroundColor: markEmpty ? colors.error : colors.errorContainer,
-        minimumSize: const Size(48, 48),
-        padding: EdgeInsets.symmetric(
-          horizontal: widget.anomalyReview ? 12 : 16,
-        ),
-        visualDensity: VisualDensity.standard,
-        shape: const StadiumBorder(),
-      ),
-      icon: const Icon(Icons.block_rounded, size: 18),
-      label: Text('批量标空（$count 框）', textAlign: TextAlign.center),
-    );
-    final assignButton = guideAction(
-      guide,
-      'cr-assign-species-button',
-      FilledButton.icon(
-        key: const ValueKey('cr-assign-species-button'),
-        onPressed:
-            count == 0 ||
-                !assignable ||
-                (guide != null && guide.target != 'cr-assign-species-button')
-            ? null
-            : () => unawaited(_confirmSubmit()),
-        style: FilledButton.styleFrom(
-          minimumSize: const Size(48, 48),
-          padding: EdgeInsets.symmetric(
-            horizontal: widget.anomalyReview ? 12 : 18,
-          ),
-          visualDensity: VisualDensity.standard,
-          shape: const StadiumBorder(),
-        ),
-        icon: const Icon(Icons.sell_outlined, size: 18),
-        label: Text('批量赋标（$count 框）', textAlign: TextAlign.center),
-      ),
-    );
-
-    return Material(
-      color: colors.surface,
-      borderRadius: BorderRadius.circular(24),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
-        child: LayoutBuilder(
-          builder: (context, bounds) {
-            final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-            final width = bounds.maxWidth / scale;
-            if (width >= (widget.anomalyReview ? 900 : 914)) {
-              return Row(
-                children: [
-                  Expanded(flex: widget.anomalyReview ? 5 : 7, child: search),
-                  const SizedBox(width: 18),
-                  Expanded(flex: 4, child: summary),
-                  cancel,
-                  const SizedBox(width: 6),
-                  emptyButton,
-                  const SizedBox(width: 8),
-                  assignButton,
-                ],
-              );
-            }
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (width >= 560)
-                  Row(
-                    children: [
-                      Expanded(child: search),
-                      const SizedBox(width: 12),
-                      Expanded(child: summary),
-                    ],
-                  )
-                else ...[
-                  search,
-                  const SizedBox(height: 8),
-                  summary,
-                ],
-                const SizedBox(height: 6),
-                Wrap(
-                  alignment: WrapAlignment.end,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 6,
-                  runSpacing: 4,
-                  children: [cancel, emptyButton, assignButton],
-                ),
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
-class _ReviewImage extends StatelessWidget {
-  const _ReviewImage({
-    super.key,
-    required this.future,
-    required this.decodeWidth,
-    required this.fit,
-    required this.onRetry,
-    required this.retryKey,
-  });
-
-  final Future<Uint8List> future;
-  final int decodeWidth;
-  final BoxFit fit;
-  final VoidCallback onRetry;
-  final Key retryKey;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return FutureBuilder<Uint8List>(
-      future: future,
-      builder: (context, snapshot) {
-        if (snapshot.hasData) {
-          return Image.memory(
-            snapshot.data!,
-            fit: fit,
-            cacheWidth: decodeWidth,
-            gaplessPlayback: true,
-            errorBuilder: (context, error, stackTrace) =>
-                _buildError(context, scheme),
-          );
-        }
-        if (snapshot.hasError) return _buildError(context, scheme);
-        return Center(
-          child: SizedBox(
-            width: 22,
-            height: 22,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: scheme.primary,
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildError(BuildContext context, ColorScheme scheme) {
-    return Center(
-      child: IconButton(
-        key: retryKey,
-        tooltip: '重新加载图片',
-        onPressed: onRetry,
-        icon: Icon(Icons.refresh_rounded, color: scheme.onSurfaceVariant),
-      ),
+  Widget _buildFooter(ReviewGuideStep? guide) {
+    final manual = widget.manualReview;
+    final count = manual ? _selectedBoxCount : _selectedCount;
+    final trackCount = _trackView ? _selectedTrackCount : _selectedCount;
+    final byTrack = manual || _trackView;
+    return ReviewLabelFooter(
+      prefix: 'cr',
+      count: count,
+      summaryText: count == 0
+          ? byTrack
+                ? '尚未选择轨迹'
+                : '尚未选择目标'
+          : byTrack
+          ? '已选 $trackCount 条轨迹 · $count 框 · $_selectedFileCount 文件'
+          : '已选 $count 框 · $_selectedFileCount 文件 · 可整批撤销',
+      index: _speciesSearch,
+      controller: _speciesController,
+      focusNode: _speciesFocusNode,
+      isAssignable: _isAssignableSpecies,
+      guide: guide,
+      compact: widget.anomalyReview,
+      allowDirectEmpty: _allowDirectEmpty,
+      prefilled: _allowDirectEmpty && !_speciesEdited,
+      onChanged: (_) => _speciesEdited = true,
+      onEmpty: () => unawaited(_confirmSubmit(markEmpty: true)),
+      onAssign: () => unawaited(_confirmSubmit()),
     );
   }
 }

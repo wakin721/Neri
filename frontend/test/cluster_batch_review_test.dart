@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -53,6 +54,7 @@ DetectionBox _box(
   double? membershipStrength,
   String? trackId,
   bool rejectedCandidate = true,
+  bool? accepted,
   Map<String, dynamic>? rejectionCluster,
   List<Map<String, dynamic>>? candidates,
 }) => DetectionBox(
@@ -62,6 +64,7 @@ DetectionBox _box(
   trackId: trackId,
   observationId: id,
   feedbackStatus: feedbackStatus,
+  accepted: accepted,
   rejectionCluster:
       rejectionCluster ??
       {
@@ -112,9 +115,11 @@ ClusterReviewTarget _target(
   String reviewUnit = '',
   int representativeRank = 0,
   String? protectionReason,
+  bool? accepted,
+  Set<String> issues = const <String>{},
 }) {
   final item = _item(filename.replaceAll('.png', ''), [
-    _box(observationId, cluster: cluster),
+    _box(observationId, cluster: cluster, accepted: accepted),
   ]);
   return ClusterReviewTarget(
     observationId: observationId,
@@ -130,16 +135,62 @@ ClusterReviewTarget _target(
     centerSimilarity: centerSimilarity,
     membershipStrength: membershipStrength,
     protectionReason: protectionReason,
+    issues: issues,
   );
+}
+
+ClusterReviewTarget _rejectedTarget(
+  String id, {
+  int cluster = 1,
+  String track = 't1',
+  String burst = 'b1',
+  int rank = 0,
+  String? locked,
+}) => _target(
+  id,
+  filename: '$id.png',
+  cluster: cluster,
+  trackId: track,
+  burstKey: burst,
+  representativeRank: rank,
+  protectionReason: locked,
+  accepted: false,
+  issues: const {'拒识'},
+);
+
+Future<Uint8List> _pngImage(String _) async => base64Decode(_pngBase64);
+
+Future<void> _tapKey(WidgetTester tester, String key) async {
+  await tester.tap(find.byKey(ValueKey(key)));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _tapText(WidgetTester tester, String text) async {
+  await tester.tap(find.text(text));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _rightClickKey(WidgetTester tester, String key) async {
+  await tester.tap(
+    find.byKey(ValueKey(key)),
+    kind: PointerDeviceKind.mouse,
+    buttons: kSecondaryMouseButton,
+  );
+  await tester.pumpAndSettle();
 }
 
 Future<void> _openDialog(
   WidgetTester tester, {
   required List<ClusterReviewTarget> targets,
-  required Future<Uint8List> Function(String observationId) loadThumbnail,
-  required Future<Uint8List> Function(String observationId) loadContext,
+  Future<Uint8List> Function(String observationId) loadThumbnail = _pngImage,
+  Future<Uint8List> Function(String observationId) loadContext = _pngImage,
   ReviewFrameLoader? loadFrame,
   List<String> existingSpecies = const <String>[],
+  bool enableCameraLink = false,
+  Future<Set<String>> Function(List<String>)? onMarkTrackEmpty,
+  Future<Set<String>> Function(List<String>)? onCameraLink,
+  Future<Map<String, String>> Function(List<List<String>>, Future<void>)?
+  loadEmptyPriority,
   ValueChanged<ClusterBatchReviewSelection?>? onResult,
 }) async {
   await tester.pumpWidget(
@@ -160,6 +211,10 @@ Future<void> _openDialog(
                     loadThumbnail: loadThumbnail,
                     loadContext: loadContext,
                     loadFrame: loadFrame,
+                    enableCameraLink: enableCameraLink,
+                    onMarkTrackEmpty: onMarkTrackEmpty,
+                    onCameraLink: onCameraLink,
+                    loadEmptyPriority: loadEmptyPriority,
                   ),
                 ).then((value) => onResult?.call(value)),
               );
@@ -739,6 +794,21 @@ void main() {
     Finder control(String name) => find.byKey(ValueKey('cr-$name'));
     expect(find.text('当前框'), findsOneWidget);
     expect(find.text('同帧其他框'), findsOneWidget);
+    final slider = tester.widget<Slider>(control('thumbnail-size'));
+    expect(slider.value, 180);
+    for (final name in ['target-f1', 'context-f0']) {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.tap(control(name));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await pumpReviewFrame(tester);
+      await tester.tap(find.byTooltip('关闭代表图'));
+      await tester.pumpAndSettle();
+      expect(control('context-f0'), findsOneWidget);
+      expect(find.text('已选 11 框'), findsOneWidget);
+    }
+    // The compact setting still fits all eleven targets in the viewport.
+    slider.onChanged!(100);
+    await tester.pumpAndSettle();
     final check = tester.getRect(control('checkbox-f1'));
     final exclude = tester.getRect(control('exclude-f1'));
     for (final rect in [check, exclude]) {
@@ -943,7 +1013,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('cr-assign-species-button')));
       await tester.pumpAndSettle();
       expect(find.text('将把 1 个框标记为“岩羊”，涉及 1 个文件。'), findsOneWidget);
+      expect(find.text('物种类型：待补全'), findsOneWidget);
       expect(find.textContaining('已筛除异类 1 框'), findsOneWidget);
+      expect(find.textContaining('本次操作不会训练模型'), findsNothing);
+      expect(find.textContaining('支持本地学习的 TGEF 会收录有效动物框。'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('cr-confirm-submit')));
       await tester.pumpAndSettle();
 
@@ -1003,6 +1076,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('cr-mark-empty-button')));
     await tester.pumpAndSettle();
     expect(find.text('将把 2 个框标记为空，涉及 2 个文件。'), findsOneWidget);
+    expect(find.textContaining('支持本地学习的 TGEF'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('cr-confirm-submit')));
     await tester.pumpAndSettle();
     expect(result, isNotNull);
@@ -1075,6 +1149,7 @@ void main() {
         (request) => request.url.path.endsWith('/cluster-review'),
       );
       final body = jsonDecode(post.body) as Map<String, dynamic>;
+      expect(body['classification_model_path'], 'model.neri.json');
       expect(body['cluster_id'], 'run:1');
       expect(body['feedback_operation_id'], 'cr:client-operation');
       expect(body['species_name'], '岩羊');
@@ -1083,6 +1158,20 @@ void main() {
         'dinov3:a': [0.2, 0.2, 0.8, 0.8],
         'dinov3:b': [0.1, 0.1, 0.5, 0.6],
       });
+
+      await api.reviewDinoCluster(
+        inputPath: 'C:/synthetic',
+        clusterId: 'run:1',
+        observationIds: const ['dinov3:a'],
+        previousBoxes: const {
+          'dinov3:a': [0.2, 0.2, 0.8, 0.8],
+        },
+        speciesName: '岩羊',
+        feedbackOperationId: 'cr:no-model',
+      );
+      final noModelBody =
+          jsonDecode(requests.last.body) as Map<String, dynamic>;
+      expect(noModelBody.containsKey('classification_model_path'), isFalse);
 
       await api.fetchDinoObservationReviewImage('dinov3:a/b?c', context: false);
       await api.fetchDinoObservationReviewImage('dinov3:a/b?c', context: true);
@@ -1107,6 +1196,50 @@ void main() {
       expect(revert.restoredCount, 2);
       expect(revert.items, hasLength(1));
       expect(revert.paths, ['C:/synthetic/updated.png']);
+    },
+  );
+
+  test(
+    'scoped review forwards an optional trimmed model path and keeps model-less payloads valid',
+    () async {
+      final bodies = <Map<String, dynamic>>[];
+      final api = NeriApiClient(
+        httpClient: MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          bodies.add(body);
+          return http.Response(
+            jsonEncode({
+              'operation_id': body['feedback_operation_id'],
+              'paths': const <String>[],
+              'count': (body['observation_ids'] as List).length,
+              'items': const <Object>[],
+              'affected_species': const <String>[],
+            }),
+            200,
+            headers: const {'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(api.close);
+
+      Future<void> submit(String operationId, String? model) =>
+          api.reviewScopedBoxes(
+            inputPath: 'C:/synthetic',
+            scope: 'complete',
+            speciesName: '岩羊',
+            boxes: {'dinov3:a': _box('dinov3:a')},
+            feedbackOperationId: operationId,
+            classificationModelPath: model,
+          );
+
+      await submit('cr:scope-model', '  model.neri.json  ');
+      await submit('cr:scope-blank', '   ');
+      await submit('cr:scope-none', null);
+
+      expect(bodies, hasLength(3));
+      expect(bodies[0]['classification_model_path'], 'model.neri.json');
+      expect(bodies[1].containsKey('classification_model_path'), isFalse);
+      expect(bodies[2].containsKey('classification_model_path'), isFalse);
     },
   );
 
@@ -1181,6 +1314,7 @@ void main() {
         expectedFeatureDimension: 384,
       );
       body = jsonDecode(requests.last.body) as Map<String, dynamic>;
+      expect(body['classification_model_path'], 'model.neri.json');
       expect(body['expected_feature_space'], 'encoder-v1:pytorch:enc:enc');
       expect(body['expected_feature_dimension'], 384);
 
@@ -1204,6 +1338,7 @@ void main() {
         feedbackOperationId: 'cr:legacy-operation',
       );
       body = jsonDecode(requests.last.body) as Map<String, dynamic>;
+      expect(body.containsKey('classification_model_path'), isFalse);
       expect(body.containsKey('expected_feature_space'), isFalse);
       expect(body.containsKey('expected_feature_dimension'), isFalse);
     },
@@ -1407,7 +1542,7 @@ void main() {
                 items: [a, b, c],
                 loading: false,
                 refreshVersion: 0,
-                speciesTypes: const {'豹猫': '兽类'},
+                speciesTypes: const {'豹猫': '兽类', '岩鸽': '鸟类', '岩羊': '兽类'},
                 useCombinedConfidence: false,
                 minFrameRatio: 0,
                 autoGroup: true,
@@ -1419,7 +1554,7 @@ void main() {
                 undoSteps: 20,
                 quickMarkSpecies: const [],
                 quickMarkRecentHistory: const [],
-                quickMarkUsageCounts: const {},
+                quickMarkUsageCounts: const {'岩羊': 20},
                 quantityButtons: const ['1'],
                 exportColumns: const [],
                 favoritePhotoPaths: const [],
@@ -1583,14 +1718,27 @@ void main() {
 
         await tester.enterText(
           find.byKey(const ValueKey('cr-species-input')),
-          '岩羊',
+          '岩',
         );
-        await tester.pump();
+        await tester.pumpAndSettle();
+        final frequent = find.byKey(const ValueKey('species-option-岩羊'));
+        final other = find.byKey(const ValueKey('species-option-岩鸽'));
+        expect(
+          tester.getCenter(frequent).dy,
+          greaterThan(tester.getCenter(other).dy),
+        );
+        expect(
+          find.descendant(of: frequent, matching: find.text('兽类')),
+          findsOneWidget,
+        );
+        await tester.tap(frequent);
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey('cr-assign-species-button')),
         );
         await tester.pumpAndSettle();
         expect(find.text('将把 2 个框标记为“岩羊”，涉及 2 个文件。'), findsOneWidget);
+        expect(find.text('物种类型：兽类'), findsOneWidget);
         await tester.tap(find.byKey(const ValueKey('cr-confirm-submit')));
         await tester.pumpAndSettle();
 
@@ -1600,7 +1748,11 @@ void main() {
         final reviewBody =
             jsonDecode(reviewRequest.body) as Map<String, dynamic>;
         expect(reviewBody['input_path'], _tempDirectory.path);
-        expect(reviewBody['classification_model_path'], model);
+        if (model == null) {
+          expect(reviewBody.containsKey('classification_model_path'), isFalse);
+        } else {
+          expect(reviewBody['classification_model_path'], model);
+        }
         expect(reviewBody['cluster_id'], 'run:1');
         expect(reviewBody['species_name'], '岩羊');
         expect(
@@ -1638,6 +1790,9 @@ void main() {
           isTrue,
         );
 
+        expect(find.byType(ClusterBatchReviewDialog), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('cr-cancel')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byTooltip('撤回上一步校验'));
         await tester.pumpAndSettle();
         final revertRequest = requests.firstWhere(
@@ -1646,7 +1801,11 @@ void main() {
         final revertBody =
             jsonDecode(revertRequest.body) as Map<String, dynamic>;
         expect(revertBody['feedback_operation_id'], 'cr:backend-op');
-        expect(revertBody['classification_model_path'], model);
+        if (model == null) {
+          expect(revertBody.containsKey('classification_model_path'), isFalse);
+        } else {
+          expect(revertBody['classification_model_path'], model);
+        }
         expect(updatedBatches.length, greaterThanOrEqualTo(2));
         expect(find.textContaining('已撤销按簇批量标注'), findsOneWidget);
       },
@@ -1971,9 +2130,7 @@ void main() {
 
       final seedCard = find.byKey(const ValueKey('similar-hit-dinov3:seed'));
       await tester.tap(
-        find
-            .descendant(of: seedCard, matching: find.byType(CircleAvatar))
-            .first,
+        find.descendant(of: seedCard, matching: find.byType(Checkbox)).first,
       );
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
@@ -1999,9 +2156,7 @@ void main() {
         const ValueKey('similar-hit-dinov3:sibling'),
       );
       await tester.tap(
-        find
-            .descendant(of: siblingCard, matching: find.byType(CircleAvatar))
-            .first,
+        find.descendant(of: siblingCard, matching: find.byType(Checkbox)).first,
       );
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pumpAndSettle();
@@ -2029,6 +2184,7 @@ void main() {
       );
       final reviewBody = jsonDecode(reviewRequest.body) as Map<String, dynamic>;
       expect(reviewBody['input_path'], root.path);
+      expect(reviewBody['classification_model_path'], 'model.neri.json');
       expect(reviewBody['observation_ids'], ['dinov3:sibling']);
       expect(
         reviewBody['expected_feature_space'],
@@ -2042,17 +2198,21 @@ void main() {
       expect(refreshedPaths, contains(fileB.path));
       expect(refreshedPaths, isNot(contains(fileA.path)));
 
+      expect(
+        find.byKey(const ValueKey('similar-rejection-search-dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('similar-cancel')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('撤回上一步校验'));
       await tester.pumpAndSettle();
 
       final revertRequest = requests.singleWhere(
         (request) => request.url.path.endsWith('/revert'),
       );
-      expect(
-        (jsonDecode(revertRequest.body)
-            as Map<String, dynamic>)['feedback_operation_id'],
-        'cr:similar-root-op',
-      );
+      final revertBody = jsonDecode(revertRequest.body) as Map<String, dynamic>;
+      expect(revertBody['feedback_operation_id'], 'cr:similar-root-op');
+      expect(revertBody['classification_model_path'], 'model.neri.json');
       expect(updatedBatches.last.single.path, fileB.path);
       expect(
         updatedBatches.expand((batch) => batch).map((item) => item.path),
@@ -2807,12 +2967,7 @@ void main() {
       await tester.pumpAndSettle();
       final crossItem = find.byKey(const ValueKey('anomaly-link-single'));
       expect(crossItem, findsOneWidget);
-      expect(
-        tester
-            .widget<PopupMenuItem<ClusterBatchReviewAction>>(crossItem)
-            .enabled,
-        isFalse,
-      );
+      expect(tester.widget<PopupMenuItem>(crossItem).enabled, isFalse);
       expect(find.byKey(const ValueKey('anomaly-empty-single')), findsNothing);
       expect(find.textContaining('跨机位'), findsOneWidget);
       expect(
@@ -2899,6 +3054,139 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('cr-cancel')));
         await tester.pumpAndSettle();
       }
+    },
+  );
+
+  testWidgets(
+    'ordinary single actions scope to one editable track and preserve choices',
+    (tester) async {
+      _setScreen(tester, const Size(1280, 900));
+      final emptyIds = <List<String>>[];
+      final linkIds = <List<String>>[];
+      Finder key(String id) => find.byKey(ValueKey(id));
+      await _openDialog(
+        tester,
+        targets: [
+          _rejectedTarget('a1', rank: 1),
+          _rejectedTarget('a2'),
+          _rejectedTarget('locked', locked: '已人工标注'),
+          _rejectedTarget('excluded'),
+          _rejectedTarget('b1', track: 't2', burst: 'b2', rank: 1),
+          _rejectedTarget('b2', track: 't2', burst: 'b2'),
+          _rejectedTarget('c1', track: 't3', burst: 'b3', rank: 1),
+          _rejectedTarget('c2', track: 't3', burst: 'b3'),
+          _rejectedTarget('keep', track: 't4', burst: 'b4'),
+          _rejectedTarget('foreign', cluster: 2),
+        ],
+        enableCameraLink: true,
+        onMarkTrackEmpty: (ids) async {
+          emptyIds.add(ids);
+          return {...ids};
+        },
+        onCameraLink: (ids) async {
+          linkIds.add(ids);
+          return {'c1'};
+        },
+      );
+      await _tapText(tester, '全部目标');
+      await _tapKey(tester, 'cr-exclude-excluded');
+      expect(tester.widget<Checkbox>(key('cr-checkbox-keep')).value, isTrue);
+      for (final view in const ['全部目标', '按连拍', '按轨迹']) {
+        await _tapText(tester, view);
+        await _rightClickKey(tester, 'cr-target-a1');
+        expect(key('anomaly-empty-single'), findsOneWidget);
+        expect(key('anomaly-link-single'), findsOneWidget);
+        await _tapKey(tester, 'anomaly-empty-single');
+        expect(find.textContaining('2 个框标为空'), findsOneWidget);
+        await _tapText(tester, '返回核对');
+        await _rightClickKey(tester, 'cr-context-a1');
+        expect(key('anomaly-empty-single'), findsOneWidget);
+        expect(key('anomaly-link-single'), findsOneWidget);
+        await tester.tapAt(const Offset(1, 1));
+        await tester.pumpAndSettle();
+      }
+      await _tapKey(tester, 'cr-clear-selection');
+      await _tapKey(tester, 'cr-checkbox-c1');
+      await _tapKey(tester, 'cr-checkbox-keep');
+      await _rightClickKey(tester, 'cr-target-b1');
+      await _tapKey(tester, 'anomaly-empty-single');
+      await _tapKey(tester, 'cr-confirm-submit');
+      expect(emptyIds.single, unorderedEquals(['b1', 'b2']));
+      expect(key('cluster-batch-review-dialog'), findsOneWidget);
+      expect(key('cr-target-b1'), findsNothing);
+      expect(tester.widget<Checkbox>(key('cr-checkbox-c1')).value, isTrue);
+      await _rightClickKey(tester, 'cr-target-c1');
+      await _tapKey(tester, 'anomaly-link-single');
+      await _tapKey(tester, 'cr-link-camera-confirm');
+      expect(linkIds.single, unorderedEquals(['c1', 'c2']));
+      expect(key('cluster-batch-review-dialog'), findsOneWidget);
+      expect(key('cr-target-c1'), findsNothing);
+      expect(key('cr-target-c2'), findsOneWidget);
+      expect(tester.widget<Checkbox>(key('cr-checkbox-c2')).value, isTrue);
+      expect(tester.widget<Checkbox>(key('cr-checkbox-keep')).value, isTrue);
+      await _rightClickKey(tester, 'cr-target-a1');
+      await _tapKey(tester, 'anomaly-empty-single');
+      await _tapKey(tester, 'cr-confirm-submit');
+      expect(key('cluster-batch-review-dialog'), findsOneWidget);
+      expect(emptyIds.last, unorderedEquals(['a1', 'a2']));
+      expect(tester.widget<Checkbox>(key('cr-checkbox-c2')).value, isTrue);
+      expect(tester.widget<Checkbox>(key('cr-checkbox-keep')).value, isTrue);
+    },
+  );
+
+  testWidgets(
+    'ordinary suspected-empty filter ranks tracks and exits cleanly',
+    (tester) async {
+      _setScreen(tester, const Size(1280, 900));
+      final requests = <List<List<String>>>[];
+      Finder key(String id) => find.byKey(ValueKey(id));
+      await _openDialog(
+        tester,
+        targets: [
+          _rejectedTarget('a1', rank: 1),
+          _rejectedTarget('a2'),
+          _rejectedTarget('b1', track: 't2', burst: 'b2'),
+          _rejectedTarget('locked', track: 't3', burst: 'b3', locked: '已人工标注'),
+        ],
+        enableCameraLink: true,
+        onMarkTrackEmpty: (ids) async => {...ids},
+        onCameraLink: (ids) async => {...ids},
+        loadEmptyPriority: (tracks, _) async {
+          requests.add(tracks);
+          return {'b1': '位置重复', 'a1': '外观相似'};
+        },
+      );
+      expect(requests.single, [
+        ['a1', 'a2'],
+        ['b1'],
+      ]);
+      expect(find.text('疑似空片 2'), findsOneWidget);
+      await _tapText(tester, '全部目标');
+      final filter = key('anomaly-filter-疑似空片');
+      bool picked(String id) =>
+          tester.widget<Checkbox>(key('cr-checkbox-$id')).value ?? false;
+      bool filtering() => tester.widget<ChoiceChip>(filter).selected;
+      await _tapKey(tester, 'anomaly-filter-疑似空片');
+      expect(key('cr-target-a1'), findsOneWidget);
+      expect(key('cr-target-a2'), findsNothing);
+      expect(key('cr-target-b1'), findsOneWidget);
+      expect(key('cr-target-locked'), findsNothing);
+      expect(picked('a1'), isFalse);
+      expect(picked('b1'), isFalse);
+      await _tapKey(tester, 'cr-checkbox-b1');
+      expect(picked('b1'), isTrue);
+      expect(picked('a1'), isFalse);
+      await _tapKey(tester, 'anomaly-filter-疑似空片');
+      expect(filtering(), isFalse);
+      expect(key('cr-target-a2'), findsOneWidget);
+      expect(picked('a1'), isTrue);
+      await _tapKey(tester, 'anomaly-filter-疑似空片');
+      await _tapText(tester, '按轨迹');
+      expect(filtering(), isFalse);
+      await _tapKey(tester, 'anomaly-filter-疑似空片');
+      await _tapText(tester, '全部目标');
+      expect(filtering(), isFalse);
+      expect(key('cr-target-a2'), findsOneWidget);
     },
   );
 }

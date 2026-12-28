@@ -60,6 +60,26 @@ List<String> _primaryAnimals(Map<String, _AnimalSupport> support) {
 }
 
 extension _GroupAnomalies on SpeciesValidationScreenState {
+  // Older records may only expose the saved ID on a candidate or raw box.
+  // Use the same identity as the overlay and the cluster editor.
+  _ReviewTarget _resolveReviewId(_ReviewTarget target, [int? index]) {
+    final (:item, :box) = target;
+    if (box.observationId?.trim().isNotEmpty == true) return target;
+    final position = index ?? item.detectionBoxes.indexOf(box);
+    if (position < 0 ||
+        box.bbox.length != 4 ||
+        !box.bbox.every((v) => v.isFinite)) {
+      return target;
+    }
+    final raw = findRawDinoBox(box, position, item.detectionData['检测框']);
+    final id = _effectiveClusterObservationId(item, box, position, raw);
+    if (id.isEmpty) return target;
+    return (
+      item: item,
+      box: box.withRejectionCluster(box.rejectionCluster, observationId: id),
+    );
+  }
+
   bool _weakAnimal(DetectionBox box) {
     final confidence = box.confidence;
     if (confidence != null &&
@@ -75,11 +95,14 @@ extension _GroupAnomalies on SpeciesValidationScreenState {
     return score != null && gate != null && score < gate;
   }
 
-  _BurstAnomalies _burstAnomalies(List<DetectionItem> files) {
+  _BurstAnomalies _burstAnomalies(
+    List<DetectionItem> files, {
+    String? fixedBucketKey,
+  }) {
     final result = _BurstAnomalies();
     if (!files.any((f) => f.detectionBoxes.isNotEmpty)) return result;
     final editable = _scopeFor(files).editable.toSet();
-    if (editable.isEmpty) return result;
+    if (editable.isEmpty && fixedBucketKey == null) return result;
     final tracks = <Object, List<_ReviewTarget>>{};
     final support = <String, _AnimalSupport>{};
     final weak = <_ReviewTarget>{};
@@ -91,14 +114,35 @@ extension _GroupAnomalies on SpeciesValidationScreenState {
           item.isSequencePending) {
         continue;
       }
-      for (final box in item.detectionBoxes) {
-        if (!_isCountableBox(box) ||
-            _protectedCategory(box) ||
-            box.species == '空' ||
-            box.isSuspect && !box.hasHumanLabel) {
+      for (final (index, original) in item.detectionBoxes.indexed) {
+        if (_protectedCategory(original) || original.species == '空') continue;
+        final raw = (item: item, box: original);
+        final target = _resolveReviewId(raw, index);
+        final box = target.box;
+        if (box.isSuspect) {
+          // Suspects are never supporting evidence for a species. Keep a
+          // rejected suspect visible in the same scope as the quick panel.
+          final rejected = _unresolvedAnimal(box);
+          final matches = fixedBucketKey == null
+              ? rejected
+              : _matchesFixedBucket(fixedBucketKey, target);
+          // Allow inspection of export exclusions in their own queue. They
+          // remain locked for scoped writes, including select-all and linking.
+          final viewOnly =
+              fixedBucketKey != null &&
+              box.autoExcluded &&
+              _isCountableBox(box, includeExcluded: true);
+          if (matches &&
+              (editable.contains(raw) || viewOnly) &&
+              box.observationId?.trim().isNotEmpty == true) {
+            result.issues[target] = {'疑似固定误检', if (rejected) '拒识'};
+          }
           continue;
         }
-        final target = (item: item, box: box);
+        if (!_isCountableBox(box)) continue;
+        if (!identical(box, original) && editable.remove(raw)) {
+          editable.add(target);
+        }
         final key = box.trackId?.trim().isNotEmpty == true
             ? _reviewTargetKey(target)
             : target;
@@ -156,7 +200,9 @@ extension _GroupAnomalies on SpeciesValidationScreenState {
         final rejected = _unresolvedAnimal(t.box);
         final id = t.box.observationId?.trim();
         if (id == null || id.isEmpty) continue;
-        if (editable.contains(t) && (rejected || conflict || anomalous)) {
+        if (fixedBucketKey == null &&
+            editable.contains(t) &&
+            (rejected || conflict || anomalous)) {
           result.issues[t] = {
             if (rejected) '拒识',
             if (conflict) '轨迹冲突',

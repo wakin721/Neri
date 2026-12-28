@@ -33,13 +33,14 @@ import '../widgets/bucket_review_menu.dart';
 import '../widgets/partzoom_review_dialog.dart';
 import '../widgets/similar_rejection_search_dialog.dart';
 import '../widgets/annotation_review.dart';
+import '../widgets/batch_review_layout.dart';
 import '../widgets/detection_box_menu.dart';
 import '../widgets/detection_media_viewer.dart';
 import '../widgets/dino_feature_scatter.dart';
 import '../widgets/expressive_dialog.dart';
 import '../widgets/quick_mark_panel.dart';
-import '../widgets/review_thumbnail_strip.dart';
 import '../widgets/review_frame_dialog.dart';
+import '../widgets/review_preview_pane.dart';
 import '../widgets/rounded_scroll_viewport.dart';
 import '../widgets/selectable_list_card.dart';
 import '../widgets/validation_group_menu.dart';
@@ -58,6 +59,7 @@ part 'species_validation_manual_review_part.dart';
 part 'species_validation_anomalies_part.dart';
 part 'species_validation_panels_part.dart';
 part 'species_validation_selection_part.dart';
+part 'species_validation_bucket_selection_part.dart';
 part 'species_validation_grouping_part.dart';
 part 'species_validation_actions_part.dart';
 part 'species_validation_widgets_part.dart';
@@ -121,6 +123,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   final Set<String> _pendingBoxRefreshPaths = <String>{};
   String? _reviewProgress;
   bool _reviewSearchActive = false;
+  _CameraRefinement? _reviewRefinement;
   VoidCallback? _refreshManualReview;
   FalsePositiveSearchJob? _reviewSearchJob;
   NeriApiClient? _reviewSearchClient;
@@ -139,6 +142,10 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   // cluster highlighting and score navigation are independent of selection.
   ({String path, DetectionBox box})? _quickBox;
   DetectionBoxFocus? _scoreFocus;
+  int _reviewLocationRevision = 0;
+  final _multiBucketKeys = <String>{};
+  String? _bucketSelectionAnchor;
+  String? _revealedReviewPath;
   // Selection, score focus and the display switch affect only the viewer
   // and quick controls. Do not rebuild the directory on each click.
   final _boxViewRevision = ValueNotifier<int>(0);
@@ -264,6 +271,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
     if (_pageActive == true && !pageActive) {
       _pageActivationEpoch++;
       _similarSearch?.cancel();
+      _reviewRefinement?.stop();
     }
     _pageActive = pageActive;
     if (!pageActive && _reviewSearchActive) {
@@ -274,6 +282,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   @override
   void dispose() {
     _similarSearch?.cancel();
+    _reviewRefinement?.stop();
     _boxViewRevision.dispose();
     _snackBarCloseTimer?.cancel();
     _preparationGeneration++;
@@ -327,11 +336,17 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
   @override
   void didUpdateWidget(covariant SpeciesValidationScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.groupView != oldWidget.groupView ||
+        widget.inputPath != oldWidget.inputPath) {
+      _revealedReviewPath = null;
+      _clearBucketSelection();
+    }
     if (oldWidget.inputPath != widget.inputPath ||
         oldWidget.rootInputPath != widget.rootInputPath ||
         oldWidget.classificationModelPath != widget.classificationModelPath ||
         (!oldWidget.interactionBlocked && widget.interactionBlocked)) {
       _similarSearch?.cancel();
+      _reviewRefinement?.stop();
       _clearQuickBox();
     }
     if (oldWidget.boxFilters != widget.boxFilters) {
@@ -433,6 +448,7 @@ class SpeciesValidationScreenState extends State<SpeciesValidationScreen>
       _pendingValidationEchoPaths.clear();
     }
     if (widget.items.isEmpty) {
+      _clearBucketSelection();
       _notifyAutoGroupInferredBurstSize(null);
       final keepSelectionAcrossTransientLoad =
           oldWidget.inputPath == widget.inputPath &&
