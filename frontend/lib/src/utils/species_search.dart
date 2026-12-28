@@ -110,15 +110,25 @@ class SpeciesSearchIndex {
     }
   }
 
-  SpeciesSearchIndex(Iterable<String> names, {this.usageCounts = const {}})
-    : _names = names
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toSet()
-          .toList();
+  SpeciesSearchIndex(
+    Iterable<String> names, {
+    this.usageCounts = const {},
+    this.speciesTypes = const {},
+  }) : _names = names
+           .map((s) => s.trim())
+           .where((s) => s.isNotEmpty)
+           .toSet()
+           .toList();
 
   final List<String> _names;
   final Map<String, int> usageCounts;
+  final Map<String, String> speciesTypes;
+
+  String typeOf(String species) {
+    final type = speciesTypes[species.trim()]?.trim() ?? '';
+    return type == '空' || type == '待补全' ? '' : type;
+  }
+
   String? _lastQuery;
   List<String> _results = const [];
 
