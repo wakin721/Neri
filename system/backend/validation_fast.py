@@ -54,6 +54,79 @@ def _has_image_annotated_boxes(data: dict[str, Any]) -> bool:
     )
 
 
+def _preserve_partial_review(
+    path: Path, data: dict[str, Any], action: str, operation_id: str, history,
+) -> tuple[dict[str, Any], bool | None] | None:
+    """Confirm a resolved mixed file without relabelling any of its boxes."""
+    from .annotation_review import REVIEW_PARTIAL, REVIEW_REVIEW, review_status
+    from .semantics import UNKNOWN_SPECIES
+
+    annotation = data.get("image_annotation")
+    if isinstance(annotation, dict) and annotation.get("source") == "human":
+        previous = annotation.get("before_partial_confirmation")
+        if isinstance(previous, dict) and action == "correct":
+            # A double submission must not replace the original undo snapshot.
+            return data, True
+        if isinstance(previous, dict) and action == "unverified":
+            restored = dict(data)
+            restored.pop("image_annotation")
+            for key in ("物种名称", "物种数量", "最低置信度"):
+                if key in previous:
+                    restored[key] = previous[key]
+                else:
+                    restored.pop(key, None)
+            return restored, None
+
+    if action != "correct" or annotation or data.get("最低置信度") == "人工校验":
+        return None
+    boxes = data.get("检测框")
+    if not isinstance(boxes, list) or not any(
+        isinstance(b, dict) and b.get("feedback_status") in {"confirmed", "image_label"}
+        for b in boxes
+    ):
+        return None
+    status = review_status(path, data, history=history)
+    if status == REVIEW_REVIEW:
+        raise ValueError(f"{path.name} 仍有标注冲突或风险，请先审核")
+    if status != REVIEW_PARTIAL:
+        return None
+
+    from .dino_feedback_service import _recompute_detection_summary
+    from .scoped_review import _box_species, _is_complete_eligible, _looks_rejected_species
+
+    if data.get("sequence_pending") or data.get("error"):
+        raise ValueError(f"{path.name} 检测结果尚未就绪，请刷新后核对")
+    summary_boxes = []
+    for box in boxes:
+        if not isinstance(box, dict):
+            raise ValueError(f"{path.name} 检测框无效，请重新核对")
+        label = _box_species(box)
+        # Keep the original box records unchanged, including legacy key names.
+        summary_boxes.append({"物种": label, "frame_index": box.get("frame_index")})
+        if label == "空" and box.get("feedback_status") in {"confirmed", "image_label"}:
+            continue
+        if (label.casefold() in UNKNOWN_SPECIES or _looks_rejected_species(label)
+                or box.get("sequence_pending") or box.get("false_positive_protected")):
+            raise ValueError(f"{path.name} 仍有需审核的框，未覆盖原有标注")
+        if box.get("feedback_status") not in {"confirmed", "image_label"} and (
+            box.get("accepted") is False or box.get("false_positive") or not _is_complete_eligible(box)
+        ):
+            raise ValueError(f"{path.name} 仍有未确认或受保护的框，请先审核")
+
+    summary = {"检测框": summary_boxes}
+    _recompute_detection_summary(summary)
+    updated = {**data, "物种名称": summary["物种名称"], "物种数量": summary["物种数量"]}
+    updated["最低置信度"] = "人工校验"
+    updated["image_annotation"] = {
+        "source": "human", "operation_id": operation_id,
+        "species": updated["物种名称"], "count": updated["物种数量"],
+        "before_partial_confirmation": {
+            key: data[key] for key in ("物种名称", "物种数量", "最低置信度") if key in data
+        },
+    }
+    return updated, True
+
+
 def make_mark_validation_items(services_module: Any):
     """Build the common batched annotation path, with learning for supported models."""
 
@@ -103,6 +176,7 @@ def make_mark_validation_items(services_module: Any):
         label_all_plans: dict[Path, dict[str, Any]] = {}
         staged_boxes = []
         ids_by_path = {}
+        preserved_paths = set()
         updates: list[tuple[Path, dict[str, Any], bool | None]] = []
         updated_items = []
         species_database_updates: set[tuple[str, str]] = set()
@@ -111,16 +185,23 @@ def make_mark_validation_items(services_module: Any):
         for path in paths:
             item = services_module._build_fast_metadata_item(path)
             raw_detection_data = detection_data_for(path)
-            detection_data, validated = services_module._build_validation_update(
-                request,
-                path,
-                raw_detection_data,
-                validation_flags=validation_flags,
-                metadata_item=item,
-                review_history=review_history,
-                label_all_plans=label_all_plans,
+            preserved = _preserve_partial_review(
+                path, raw_detection_data, request.action, operation_id, review_history,
             )
-            if (
+            if preserved is not None:
+                detection_data, validated = preserved
+                preserved_paths.add(path)
+            else:
+                detection_data, validated = services_module._build_validation_update(
+                    request,
+                    path,
+                    raw_detection_data,
+                    validation_flags=validation_flags,
+                    metadata_item=item,
+                    review_history=review_history,
+                    label_all_plans=label_all_plans,
+                )
+            if preserved is None and (
                 label_all_boxes
                 or joint_model
                 or frozen_model
@@ -164,9 +245,10 @@ def make_mark_validation_items(services_module: Any):
         )
         withdrawn = 0
         with (_write_lock() if joint_model else nullcontext()) as connection:
-            if joint_model:
-                if len(updates) == 1:
-                    path = updates[0][0]
+            learning_paths = [path for path, _, _ in updates if path not in preserved_paths]
+            if joint_model and learning_paths:
+                if len(learning_paths) == 1:
+                    path = learning_paths[0]
                     withdrawn += reconcile_image_samples(
                         model_path, input_path, path, ids_by_path.get(path, set()),
                         operation_id, connection=connection,
@@ -177,7 +259,7 @@ def make_mark_validation_items(services_module: Any):
                         input_path,
                         {
                             path: ids_by_path.get(path, set())
-                            for path, _detection_data, _validated in updates
+                            for path in learning_paths
                         },
                         operation_id,
                         connection=connection,

@@ -92,6 +92,66 @@ def write_model(tmp_path: Path) -> Path:
     return model
 
 
+@pytest.mark.parametrize("video", [False, True])
+def test_correct_partial_preserves_box_decisions_and_undo(tmp_path, video):
+    camera = tmp_path / "camera"
+    boxes = [
+        make_box("家羊", feedback_status="confirmed", label_source="scoped_review", accepted=False),
+        make_box("家羊", accepted=True),
+        make_box("人员", accepted=True, detector_category="person"),
+        make_box("空", feedback_status="confirmed", label_source="box_annotation",
+                 empty_review_version=2),
+    ]
+    if video:
+        for box in boxes:
+            box["frame_index"] = 0
+        boxes.append(make_box("家羊", accepted=True, frame_index=100))
+    media = write_photo(camera, "sample.mov" if video else "sample.jpg", boxes,
+                        物种名称="家羊,人员", 物种数量="2,1", 最低置信度=0.13)
+    other = write_photo(camera, "second.jpg", [make_box("赤狐")], 物种名称="赤狐")
+    db = write_db(camera, [media, other])
+    original = get_detection(str(db), media[0].stem)
+
+    def mark(action):
+        return services.mark_validation_items(ValidationBatchMarkRequest(
+            input_path=str(camera), file_paths=[str(media[0]), str(other[0])],
+            action=action,
+        ))
+
+    assert review_status(media[0], original) == REVIEW_PARTIAL
+    result = mark("correct")
+    assert [item.review_status for item in result] == [REVIEW_COMPLETE, REVIEW_COMPLETE]
+    saved = get_detection(str(db), media[0].stem)
+    assert saved["检测框"] == original["检测框"]
+    assert saved["物种名称"] == "家羊,人员" and saved["物种数量"] == "2,1"
+    assert mark("correct")[0].review_status == REVIEW_COMPLETE
+    assert get_detection(str(db), media[0].stem) == saved
+    assert mark("unverified")[0].review_status == REVIEW_PARTIAL
+    assert get_detection(str(db), media[0].stem) == original
+
+
+@pytest.mark.parametrize("pending", [
+    make_box("Unknown", accepted=False),
+    make_box("家羊", accepted=False),
+    make_box("家羊", false_positive_protected=True),
+    make_box("家羊", false_positive={"level": "suspect", "exclude": False}),
+])
+def test_correct_partial_cannot_confirm_unknown_or_change_other_files(tmp_path, pending):
+    camera = tmp_path / "camera"
+    first = write_photo(camera, "first.jpg", [make_box("家羊")])
+    partial = write_photo(camera, "partial.jpg", [
+        make_box("家羊", feedback_status="confirmed", label_source="scoped_review"),
+        pending,
+    ])
+    db = write_db(camera, [first, partial])
+    before = [get_detection(str(db), path.stem) for path, _ in (first, partial)]
+    with pytest.raises(ValueError, match="审核"):
+        services.mark_validation_items(ValidationBatchMarkRequest(
+            input_path=str(camera), file_paths=[str(first[0]), str(partial[0])], action="correct",
+        ))
+    assert [get_detection(str(db), path.stem) for path, _ in (first, partial)] == before
+
+
 def test_detection_item_exposes_optional_review_status():
     default = DetectionItem(filename="a.jpg", path="a.jpg", file_type="jpg")
     assert default.review_status is None
