@@ -88,6 +88,7 @@ mixin _CoreApiRequests {
   }
 
   Future<DinoClusterReviewResult> reviewDinoCluster({
+    List<String> emptyIds = const [],
     required String inputPath,
     String? classificationModelPath,
     required String clusterId,
@@ -108,6 +109,7 @@ mixin _CoreApiRequests {
             'cluster_id': clusterId,
             'observation_ids': observationIds,
             'previous_boxes': previousBoxes,
+            if (emptyIds.isNotEmpty) 'empty_observation_ids': emptyIds,
             'species_name': speciesName,
             'feedback_operation_id': feedbackOperationId,
           }),
@@ -274,6 +276,7 @@ mixin _CoreApiRequests {
   }
 
   Future<DinoClusterReviewResult> reviewScopedBoxes({
+    List<String> emptyIds = const [],
     required String inputPath,
     required String scope,
     required String speciesName,
@@ -288,6 +291,7 @@ mixin _CoreApiRequests {
           body: jsonEncode({
             'input_path': inputPath,
             'scope': scope,
+            if (emptyIds.isNotEmpty) 'empty_observation_ids': emptyIds,
             'species_name': speciesName,
             'feedback_operation_id': feedbackOperationId,
             if (classificationModelPath?.trim().isNotEmpty == true)
@@ -310,6 +314,7 @@ mixin _CoreApiRequests {
   }
 
   Future<DinoClusterReviewResult> reviewSimilarRejections({
+    List<String> emptyIds = const [],
     required String inputPath,
     String? classificationModelPath,
     required List<String> observationIds,
@@ -331,6 +336,7 @@ mixin _CoreApiRequests {
               'classification_model_path': classificationModelPath.trim(),
             'observation_ids': observationIds,
             'previous_boxes': previousBoxes,
+            if (emptyIds.isNotEmpty) 'empty_observation_ids': emptyIds,
             'species_name': speciesName,
             'feedback_operation_id': feedbackOperationId,
             if (featureSpace != null && featureSpace.isNotEmpty)
@@ -375,6 +381,13 @@ mixin _CoreApiRequests {
     _ensureSuccess(response);
     return decodeReviewFrame(response.bodyBytes);
   }
+
+  Future<Uint8List> fetchReviewThumbnail(String id) =>
+      fetchDinoObservationReviewImage(id, context: false);
+
+  /// Default right-hand review photo. Full frames are loaded on expansion.
+  Future<Uint8List> fetchReviewContext(String id) =>
+      fetchDinoObservationReviewImage(id, context: true, focus: true);
 
   Future<Uint8List> fetchDinoObservationReviewImage(
     String observationId, {

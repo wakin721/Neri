@@ -579,6 +579,79 @@ def test_rejected_scope_only_changes_selected_rejected_animals(api, tmp_path):
     assert _snapshot(db_known) == before_known
 
 
+def test_mixed_overlap_cannot_commit_across_video_frames(api, tmp_path):
+    root = tmp_path / "clip"
+    video = root / "cam" / "night.mov"
+    _save_media(video, video=True)
+    _, first = _box(video, 0, [10, 10, 90, 90], frame_index=3)
+    _, later = _box(video, 1, [20, 20, 40, 40], frame_index=4)
+    db = _write_db(video.parent, [(video, {"检测框": [first, later], "sequence_completed": True})])
+    before = _snapshot(db)
+    body = _payload(root, scope="rejected", species="岩羊", operation_id="cr:cross-frame",
+                    selected=[(video, first), (video, later)])
+    body["empty_observation_ids"] = [later["observation_id"]]
+    result = api.post(APPLY, json=body)
+    assert result.status_code == 400 and "同一帧" in result.text
+    assert _snapshot(db) == before
+
+
+def test_cluster_overlap_writes_only_the_two_chosen_boxes(api, tmp_path):
+    root = tmp_path / "cluster"
+    photo = root / "cam" / "three.jpg"
+    _save_media(photo)
+    _, big = _box(photo, 0, [10, 10, 90, 90])
+    _, small = _box(photo, 1, [35, 20, 55, 40])
+    _, extra = _box(photo, 2, [72, 1, 85, 14])
+    db = _write_db(photo.parent, [(photo, {"检测框": [big, small, extra], "sequence_completed": True})])
+    before = _snapshot(db)
+    body = _payload(root, scope="rejected", species="岩羊", operation_id="cr:cluster-two",
+                    selected=[(photo, big), (photo, small)])
+    body["cluster_id"] = "run-86:1"
+    body["empty_observation_ids"] = [small["observation_id"]]
+    for key in ("scope", "previous_species", "previous_tracks"):
+        del body[key]
+    response = api.post("/api/dino/feedback/cluster-review", json=body)
+    _assert_apply_response(response, operation_id="cr:cluster-two", paths=[photo], count=2)
+    boxes = _boxes_by_id(_read_data(db, photo.name))
+    assert boxes[big["observation_id"]]["物种"] == "岩羊"
+    assert boxes[small["observation_id"]]["物种"] == "空"
+    assert boxes[extra["observation_id"]] == extra
+    _assert_revert_response(api.post(REVERT, json={"feedback_operation_id": "cr:cluster-two"}),
+                            operation_id="cr:cluster-two", paths=[photo], count=2)
+    assert _snapshot(db) == before
+
+
+def test_overlap_mixed_write_is_atomic_idempotent_and_reversible(api, tmp_path):
+    root = tmp_path / "overlap"
+    photo = root / "cam" / "same.jpg"
+    _save_media(photo)
+    _, animal = _box(photo, 0, [10, 10, 90, 90])
+    _, fragment = _box(photo, 1, [35, 20, 55, 40])
+    _, nearby = _box(photo, 2, [70, 5, 79, 15])
+    db = _write_db(photo.parent, [(photo, {"检测框": [animal, fragment, nearby],
+                                           "sequence_completed": True})])
+    before = _snapshot(db)
+    body = _payload(root, scope="animals", species="岩羊", operation_id="cr:overlap",
+                    selected=[(photo, animal), (photo, fragment)])
+    for invalid in ([nearby["observation_id"]], body["observation_ids"]):
+        bad = api.post(APPLY, json={**body, "empty_observation_ids": invalid})
+        assert bad.status_code == 400
+        assert _snapshot(db) == before
+    body["empty_observation_ids"] = [fragment["observation_id"]]
+    for _ in range(2):
+        _assert_apply_response(api.post(APPLY, json=body), operation_id="cr:overlap",
+                               paths=[photo], count=2)
+    different = api.post(APPLY, json={**body, "empty_observation_ids": [animal["observation_id"]]})
+    assert different.status_code == 400
+    boxes = _boxes_by_id(_read_data(db, photo.name))
+    assert boxes[animal["observation_id"]]["物种"] == "岩羊"
+    assert boxes[fragment["observation_id"]]["物种"] == "空"
+    assert boxes[nearby["observation_id"]] == nearby
+    _assert_revert_response(api.post(REVERT, json={"feedback_operation_id": "cr:overlap"}),
+                            operation_id="cr:overlap", paths=[photo], count=2)
+    assert _snapshot(db) == before
+
+
 def test_animals_scope_only_relabels_selected_animals(api, tmp_path):
     root = tmp_path / "animals"
     photo = root / "cam" / "animals.jpg"

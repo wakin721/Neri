@@ -189,6 +189,7 @@ frontend/test/*
 !frontend/test/review_thumbnail_strip_test.dart
 !frontend/test/review_zoom_viewport_test.dart
 !frontend/test/review_frame_dialog_test.dart
+!frontend/test/review_overlap_test.dart
 !frontend/test/track_photo_quality_test.dart
 !frontend/test/review_quality_backfill_test.dart
 !frontend/test/suspected_empty_test.dart

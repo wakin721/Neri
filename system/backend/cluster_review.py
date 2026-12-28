@@ -1566,6 +1566,15 @@ def _apply_review_batch(
         seen_ids.add(identifier)
         ordered_ids.append(identifier)
 
+    # A retained label and explicit same-frame discards share validation,
+    # transaction, undo snapshot and retry identity.
+    raw_empty = list(getattr(request, "empty_observation_ids", None) or [])
+    empty_ids = set(raw_empty)
+    if empty_ids and (
+        len(empty_ids) != len(raw_empty) or not empty_ids < seen_ids
+        or (scoped_requested and scoped_scope not in {"animals", "rejected"})
+    ):
+        raise ValueError("重叠框标空范围无效，请重新核对")
     scoped = None
     scoped_policy = None
     if scoped_requested:
@@ -1626,6 +1635,12 @@ def _apply_review_batch(
             expected_feature_dimension=getattr(request, "expected_feature_dimension", None),
         )
 
+    if empty_ids:
+        if label == "空":
+            raise ValueError("重叠框需要明确的保留物种")
+        request_fingerprint = _request_fingerprint(
+            "overlap", batch=request_fingerprint, empty_ids=sorted(empty_ids)
+        )
     journal = _recovery_journal()
     intent_ref: RecoveryIntentRef | None = None
     with learning._write_lock(durable=True) as conn:
@@ -1830,6 +1845,11 @@ def _apply_review_batch(
                     (path, raw, data, validated, selected_for_file, _file_stamp(path))
                 )
 
+            if empty_ids:
+                frames = {(box.get("frame_index"), box.get("timestamp") if box.get("frame_index") is None else None)
+                          for _, _, _, _, entries, _ in prepared_files for _, box in entries}
+                if len(prepared_files) != 1 or len(frames) != 1:
+                    raise ValueError("重叠框必须在同一文件的同一帧")
             if cluster_id is not None and (
                 len(seen_model_fingerprints) > 1 or len(seen_run_ids) > 1
             ):
@@ -1861,6 +1881,8 @@ def _apply_review_batch(
             for path, raw, data, validated, selected_for_file, stamp in prepared_files:
                 for identifier, box in selected_for_file:
                     target_species = scoped_targets[identifier] if scoped is not None else label
+                    if identifier in empty_ids:
+                        target_species = "空"
                     if target_species == "空":
                         from .box_restore import (
                             EMPTY_REVIEW_VERSION,

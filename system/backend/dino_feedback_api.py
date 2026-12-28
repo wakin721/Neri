@@ -139,6 +139,7 @@ class DinoClusterFeedbackRequest(BaseModel):
 
 
 class DinoClusterReviewRequest(DinoClusterFeedbackRequest):
+    empty_observation_ids: list[str] = Field(default_factory=list, max_length=10000)
     classification_model_path: OptionalFeedbackModel = None
 
 
@@ -165,6 +166,7 @@ class SimilarRejectionSearchRequest(BaseModel):
 
 
 class SimilarRejectionReviewRequest(BaseModel):
+    empty_observation_ids: list[str] = Field(default_factory=list, max_length=10000)
     input_path: str = Field(..., min_length=1)
     classification_model_path: OptionalFeedbackModel = None
     expected_feature_space: str | None = Field(default=None, min_length=1)
@@ -176,6 +178,7 @@ class SimilarRejectionReviewRequest(BaseModel):
 
 
 class ScopedReviewRequest(BaseModel):
+    empty_observation_ids: list[str] = Field(default_factory=list, max_length=10000)
     input_path: str = Field(..., min_length=1)
     classification_model_path: OptionalFeedbackModel = None
     feedback_operation_id: str = Field(..., min_length=1)
