@@ -276,6 +276,7 @@ frontend/windows/runner/*
 !/tests/test_cluster_images.py
 !/tests/test_cluster_review.py
 !/tests/test_cluster_review_recovery.py
+!/tests/test_batch_learning.py
 !/tests/test_repair_failed_rejection_clusters.py
 !/tests/test_review_status.py
 

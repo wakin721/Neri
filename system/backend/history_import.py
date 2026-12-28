@@ -17,7 +17,7 @@ import uuid
 
 import numpy as np
 
-from . import dinov3_learning as learning, tgef_adaptation, video_learning
+from . import batch_learning, dinov3_learning as learning, tgef_adaptation, video_learning
 from .annotation_review import review_issue
 from .box_restore import whole_image_state
 from .semantics import BATCH_REVIEW_SOURCES
@@ -155,8 +155,10 @@ def _image_targets(path, data, validated):
         if (not isinstance(box, dict) or box.get('frame_index') is not None
                 or box.get('learning_excluded') or box.get('false_positive')):
             continue
-        name = str(box.get('物种') or box.get('species') or '').strip()
         source = box.get('label_source')
+        if source in BATCH_REVIEW_SOURCES and not batch_learning.eligible(path, box):
+            continue
+        name = str(box.get('物种') or box.get('species') or '').strip()
         status = str(box.get('feedback_status') or '').casefold()
         if status == 'confirmed' and (source == 'box_annotation' or source in BATCH_REVIEW_SOURCES):
             if box.get('false_positive_protected') and box.get('learning_eligible') is False:
@@ -195,6 +197,9 @@ def _video_targets(path, data, validated):
     result = []
     for index, box in video_learning.select_video_boxes(path, data, include_clusters=True):
         if not isinstance(box, dict):
+            continue
+        source = box.get('label_source')
+        if source in BATCH_REVIEW_SOURCES and not batch_learning.eligible(path, box):
             continue
         if box.get('false_positive_protected') and box.get('learning_eligible') is False:
             continue
@@ -537,7 +542,8 @@ def _import(job,selected):
         job.check()
     if imported:
         with closing(learning._connect()) as conn:
-            if any(tgef_adaptation.automatic_paths(conn, key)):
+            if (tgef_adaptation.automatic_enabled(conn, job.payload)
+                    or any(tgef_adaptation.automatic_paths(conn, key))):
                 learning.schedule_learning(job.manifest)
     with _LOCK:
         job.stats['imported']=imported

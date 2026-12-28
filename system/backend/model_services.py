@@ -93,6 +93,7 @@ def _load_dinov3_model_classes(
     recipe = manifest.get("inference_recipe")
     if recipe == TGEF_RECIPE:
         from . import tgef_adaptation
+        tgef_adaptation.prepare_for_load(manifest_path, manifest)
     if recipe == TGEF_RECIPE and tgef_adaptation.snapshot_id(manifest):
         # A configured local gate may add species outside the frozen inventory.
         base = load_manifest_checkpoint(manifest_path, manifest)

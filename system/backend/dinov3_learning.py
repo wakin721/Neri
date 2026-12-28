@@ -156,7 +156,9 @@ def _update_candidate_memory(manifest, payload):
         pending = conn.execute("SELECT * FROM samples WHERE model=? AND applied=0", (key,)).fetchall()
     prepared = []
     unreadable = []
-    pending_encode = []
+    # Keep an undo record per observation, but encode identical pixels once per update.
+    pending_encode = {}
+    encoded = {}
     pending_bytes = 0
     encoder = None
 
@@ -166,20 +168,14 @@ def _update_candidate_memory(manifest, payload):
             return
         if encoder is None:
             encoder = load_manifest_encoder(manifest, payload)
-        crops = [item[2] for item in pending_encode]
-        features = encoder.encode(crops, array_color="rgb")
+        features = encoder.encode(list(pending_encode.values()), array_color="rgb")
         if len(features) != len(pending_encode):
             raise ValueError("本地确认样本特征无效。")
-        for (row, data, _crop), raw_vector in zip(pending_encode, features):
+        for sample_id, raw_vector in zip(pending_encode, features):
             vector = np.asarray(raw_vector, np.float32)
             if vector.shape != (768,) or not np.isfinite(vector).all() or not vector.any():
                 raise ValueError("本地确认样本特征无效。")
-            data["encoder_sha256"] = payload["encoder_sha256"]
-            if payload.get("encoder_litert_sha256"):
-                data["encoder_litert_sha256"] = payload["encoder_litert_sha256"]
-            else:
-                data.pop("encoder_litert_sha256", None)
-            prepared.append((row, data, vector.tobytes()))
+            encoded[sample_id] = vector.tobytes()
         pending_encode.clear()
         pending_bytes = 0
 
@@ -192,15 +188,26 @@ def _update_candidate_memory(manifest, payload):
                 try:
                     crop, data["sample_id"], _ = _load_crop(
                         data, tight="partzoom" in payload or payload.get("inference_recipe") == "tgef")
-                except (OSError, ValueError) as exc:
-                    if "frame_index" not in data:
+                except (OSError, ValueError, OverflowError) as exc:
+                    is_video = "frame_index" in data
+                    batch_photo = str(row["operation"]).startswith("cr:")
+                    if not is_video and not batch_photo:
                         raise
-                    unreadable.append((row, str(exc)))
+                    unreadable.append((row, str(exc), is_video))
+                    continue
+                data["encoder_sha256"] = payload["encoder_sha256"]
+                if payload.get("encoder_litert_sha256"):
+                    data["encoder_litert_sha256"] = payload["encoder_litert_sha256"]
+                else:
+                    data.pop("encoder_litert_sha256", None)
+                prepared.append((row, data, None))
+                sample_id = data["sample_id"]
+                if sample_id in pending_encode or sample_id in encoded:
                     continue
                 if encoder is None:
                     encoder = load_manifest_encoder(manifest, payload)
                 batch_limit = max(1, int(getattr(encoder, "batch_size", _UPDATE_ENCODE_BATCH_SIZE) or _UPDATE_ENCODE_BATCH_SIZE))
-                pending_encode.append((row, data, crop))
+                pending_encode[sample_id] = crop
                 pending_bytes += int(getattr(crop, "nbytes", 0))
                 if len(pending_encode) >= batch_limit or pending_bytes >= _UPDATE_CROP_BUFFER_BYTES:
                     flush_pending()
@@ -211,9 +218,10 @@ def _update_candidate_memory(manifest, payload):
         pending_encode.clear()
     counts = Counter()
     applied = 0
-    skipped = []
+    skipped_video = []
+    skipped_photo = []
     with _write_lock() as conn:
-        for row, error in unreadable:
+        for row, error, is_video in unreadable:
             # A missing frame must not block unrelated photos or future adaptation.
             # Keep the annotation and undo journal, never retain a stale feature.
             changed = conn.execute("DELETE FROM samples WHERE model=? AND observation=? AND operation=? "
@@ -222,8 +230,10 @@ def _update_candidate_memory(manifest, payload):
             if changed:
                 conn.execute("DELETE FROM shared_learning_committed WHERE model=? AND observation=?",
                              (key,row["observation"]))
-                skipped.append(error)
+                (skipped_video if is_video else skipped_photo).append(error)
         for row, data, blob in prepared:
+            if blob is None and data["species"]:
+                blob = encoded[data["sample_id"]]
             serialized = json.dumps(data, ensure_ascii=False)
             changed = conn.execute("UPDATE samples SET data=?,feature=?,applied=1 WHERE model=? AND observation=? "
                                    "AND operation=? AND data=? AND applied=0",
@@ -234,13 +244,27 @@ def _update_candidate_memory(manifest, payload):
                 applied += 1
                 if data["species"]:
                     counts[data["species"]] += 1
-        message = (f"校验已保存，{len(skipped)} 个视频框无法取帧，已跳过。可从历史样本重新导入。"
-                   if skipped else "本地候选样本已更新。")
+        skipped = skipped_video + skipped_photo
+        if skipped_video and skipped_photo:
+            detail = (f"{len(skipped)} 个检测框无法读取（视频框 {len(skipped_video)} 个、"
+                      f"照片框 {len(skipped_photo)} 个）")
+            message = f"校验已保存，{detail}，已跳过。可从历史样本重新导入。"
+        elif skipped_photo:
+            message = (f"校验已保存，{len(skipped_photo)} 个照片检测框无法读取或检测框无效，"
+                       "已跳过。可从历史样本重新导入。")
+        elif skipped_video:
+            message = (f"校验已保存，{len(skipped_video)} 个视频检测框无法取帧，"
+                       "已跳过。可从历史样本重新导入。")
+        else:
+            message = "本地候选样本已更新。"
         if prepared or skipped:
             conn.execute("INSERT OR REPLACE INTO learning_runs VALUES(?,?,?,?,?)",
                          (key,"ready",message,datetime.now(timezone.utc).isoformat(),skipped[0] if skipped else None))
     return dict(updated_count=applied,species_counts=dict(counts),model_path=str(manifest),
-                message=message,skipped_video_count=len(skipped),video_error=skipped[0] if skipped else None)
+                message=message,skipped_video_count=len(skipped_video),
+                skipped_photo_count=len(skipped_photo),
+                video_error=skipped_video[0] if skipped_video else None,
+                photo_error=skipped_photo[0] if skipped_photo else None)
 
 
 class _Superseded(RuntimeError):
@@ -553,7 +577,8 @@ def stage_feedback(
                                  bbox[2] <= bbox[0] or bbox[3] <= bbox[1]):
         raise ValueError("几何更新需要有效的目标检测框。")
     stat = file_path.stat()
-    primary = (box.get("候选项") or [{}])[0]
+    candidates = box.get("候选项")
+    primary = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else {}
     camera = camera_id_for_path(file_path, root=input_path)
     sequence = str(box.get("event_id") or primary.get("event_id") or
                    f"single:{make_dinov3_observation_id(file_path, 0)}")
@@ -563,7 +588,13 @@ def stage_feedback(
     if box.get("frame_index") is not None:
         data["frame_index"] = int(box["frame_index"])
         if box.get("timestamp") is not None:
-            data["timestamp"] = float(box["timestamp"])
+            # A valid frame index is sufficient for extraction from older video records.
+            try:
+                timestamp = float(box["timestamp"])
+            except (TypeError, ValueError, OverflowError):
+                timestamp = None
+            if timestamp is not None and np.isfinite(timestamp):
+                data["timestamp"] = timestamp
     if box.get("track_id") is not None:
         data["track_id"] = str(box["track_id"])
     if video is not None:
@@ -731,7 +762,8 @@ def stage_feedback_batch(model_path, input_path, entries, operation_id, *, conne
 
 def revert_staged_feedback(model_path, operation_id, *, connection=None):
     """Undo pending supplements alongside annotation undo; never pretend to untrain."""
-    prepare_shared_learning(model_path, connection=connection)
+    if not (isinstance(model_path, str) and model_path.startswith("candidate:")):
+        prepare_shared_learning(model_path, connection=connection)
     with (nullcontext(connection) if connection is not None else _write_lock()) as conn:
         rows = conn.execute("SELECT * FROM operations WHERE model=? AND operation=?",
                             (_key(model_path), operation_id)).fetchall()
@@ -934,6 +966,7 @@ def learning_status(model_path, include_species=False):
         info = {"classes": classes}
     manifest,payload=prepare_shared_learning(manifest,payload)
     extra_status = {}
+    should_schedule = False
     with closing(_connect()) as conn:
         conn.execute("BEGIN")
         rows = conn.execute("SELECT data FROM samples WHERE model=? AND applied=0", (_key(manifest),)).fetchall()
@@ -943,6 +976,8 @@ def learning_status(model_path, include_species=False):
             records = candidate_records(conn, payload, by_source=by_source)
             adaptation = tgef_adaptation.status(conn, payload, records, by_source, include_species)
             extra_status["tgef_adaptation"] = adaptation
+            should_schedule = (adaptation["mode"] == tgef_adaptation.AUTO_FULL
+                               and (adaptation["stale"] or bool(rows)))
             if adaptation["active"]:
                 classes = classes + sorted(set(adaptation["positive_species"]) - set(classes))
     counts = Counter(name for row in rows if (name := json.loads(row["data"])["species"]))
@@ -1003,6 +1038,8 @@ def learning_status(model_path, include_species=False):
     if include_species:
         details["original_species"] = _original_classes(manifest, payload, info)
         details["current_species"] = classes
+    if should_schedule and state not in ("blocked", "failed") and not (run and run["last_error"]):
+        _ensure_learning_scheduled(manifest)
     return dict(pending_count=len(rows), species_counts=dict(counts),
                 calibration_available=available, message=message, state=state,
                 learned_count=len(learned), learned_species_counts=dict(Counter(learned.values())),
@@ -1083,7 +1120,10 @@ def _load_crop(data, *, tight=False):
         source_digest = hashlib.sha256(memoryview(np.ascontiguousarray(frame))).hexdigest()
     else:
         image_bytes = path.read_bytes()
-        frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        try:
+            frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        except cv2.error as exc:
+            raise ValueError(f"无法读取补图照片：{path.name}") from exc
         source_digest = hashlib.sha256(image_bytes).hexdigest()
     if frame is None:
         raise ValueError(f"无法读取补图照片：{path.name}")
@@ -1314,8 +1354,9 @@ def _learning_worker(model, root, control):
             if result.get("superseded"):
                 control["event"].set()
                 continue
-            if result.get("skipped_video_count"):
-                _run_state(model, "ready", result["message"], result.get("video_error"))
+            if result.get("skipped_video_count") or result.get("skipped_photo_count"):
+                _run_state(model, "ready", result["message"],
+                           result.get("video_error") or result.get("photo_error"))
             else:
                 _run_state(model, "ready", "人工确认样本已自动学习，下次识别生效。")
         except Exception as exc:
@@ -1325,8 +1366,7 @@ def _learning_worker(model, root, control):
             control["idle"].set()
 
 
-def schedule_learning(model_path):
-    """Notify one background worker after annotation persistence has committed."""
+def _schedule_learning(model_path, *, only_if_idle):
     if not model_path or _is_fixed_dual_evidence(model_path):
         return
     model = str(Path(model_path).expanduser().resolve())
@@ -1341,9 +1381,20 @@ def schedule_learning(model_path):
             control["thread"] = thread
             _WORKERS[key] = control
             thread.start()
+        elif only_if_idle and not control["idle"].is_set():
+            return
         control["idle"].clear()
         control['model_path']=model
         control["event"].set()
+
+
+def schedule_learning(model_path):
+    """Notify one background worker after annotation persistence has committed."""
+    _schedule_learning(model_path, only_if_idle=False)
+
+
+def _ensure_learning_scheduled(model_path):
+    _schedule_learning(model_path, only_if_idle=True)
 
 
 def resume_learning():

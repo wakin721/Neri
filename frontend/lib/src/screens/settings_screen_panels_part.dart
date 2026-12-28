@@ -179,7 +179,7 @@ extension _SettingsPanels on SettingsScreenState {
               subtitle: selectedClassificationInfo?.supportsDinoLearning != true
                   ? '当前模型不支持自动学习'
                   : selectedClassificationInfo?.inferenceRecipe == 'tgef'
-                  ? '查看学习记录，开启 TGEF 自动全量拟合或回退原模型'
+                  ? '查看学习记录，调整 TGEF 自动全量拟合或回退原模型'
                   : selectedClassificationInfo?.usesLocalCandidateLearning ==
                         true
                   ? '在设备本地学习拒识候选，不改服务器阈值'

@@ -603,7 +603,9 @@ def test_cpu_update_preserves_candidates_and_supports_corrections(
     learning.update_model(installed)
     learning_result = learning.learning_status(installed, include_species=True)
     assert learning_result["learned_species_counts"] == {"corrected": 1}
-    assert learning_result["current_species"] == ["A", "B"]
+    assert learning_result["original_species"] == ["A", "B"]
+    assert learning_result["tgef_adaptation"]["mode"] == "auto_full"
+    assert learning_result["current_species"] == ["A", "B", "corrected"]
     installed_payload = read_manifest(installed)
     checkpoint = root / installed_payload["checkpoint"]
     assert sha256(checkpoint) == installed_payload["checkpoint_sha256"]

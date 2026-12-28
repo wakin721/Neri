@@ -26,19 +26,23 @@ TGEF_FINGERPRINT = "a" * 64 + ":" + "b" * 64
 
 
 @pytest.fixture
-def api(tmp_path, monkeypatch):
+def review_client(tmp_path, monkeypatch):
     monkeypatch.setenv("NERI_DINO_STATE_DIR", str(tmp_path / "state"))
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("cluster review must not stage or schedule model learning")
-
-    monkeypatch.setattr(learning, "stage_feedback", forbidden)
-    monkeypatch.setattr(learning, "schedule_learning", forbidden)
-    monkeypatch.setattr(learning, "update_model", forbidden)
     app = FastAPI()
     app.include_router(dino_feedback_router())
     with TestClient(app) as client:
         yield client
+
+
+@pytest.fixture
+def api(review_client, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("review without a compatible model must not start learning")
+
+    monkeypatch.setattr(learning, "stage_feedback", forbidden)
+    monkeypatch.setattr(learning, "schedule_learning", forbidden)
+    monkeypatch.setattr(learning, "update_model", forbidden)
+    return review_client
 
 
 def _write_model(
@@ -1441,9 +1445,13 @@ def test_local_snapshot_requires_matching_tgef_base_and_valid_digest(tmp_path):
     [("", ""), ("", "c" * 64), ("d" * 64, "c" * 64), ("d" * 64, "")],
     ids=["base", "enabled", "refitted", "disabled"],
 )
-def test_model_less_revert_restores_model_bound_batch(api, tmp_path, saved_digest, active_digest):
+def test_model_less_revert_restores_model_bound_batch(
+    review_client, tmp_path, saved_digest, active_digest, monkeypatch,
+):
     from system.backend import tgef_adaptation
 
+    scheduled = []
+    monkeypatch.setattr(learning, "schedule_learning", lambda path: scheduled.append(Path(path)))
     model = tmp_path / "tgef.neri.json"
     fingerprint = _write_model(model, local_tgef=True)
     if active_digest:
@@ -1476,7 +1484,7 @@ def test_model_less_revert_restores_model_bound_batch(api, tmp_path, saved_diges
         ],
     )
     before = _snapshot(db_path)
-    applied = api.post(
+    applied = review_client.post(
         APPLY,
         json={
             "input_path": str(root),
@@ -1491,6 +1499,9 @@ def test_model_less_revert_restores_model_bound_batch(api, tmp_path, saved_diges
     stored_model, stored_fingerprint = _batch_journal("cr:model-bound")
     assert stored_model
     assert stored_fingerprint == fingerprint
+    assert scheduled == [model]
+    with closing(learning._connect()) as conn:
+        assert conn.execute("SELECT observation FROM samples").fetchone()[0] == oid
 
     reverted = review.revert_cluster_review(
         SimpleNamespace(
@@ -1500,3 +1511,6 @@ def test_model_less_revert_restores_model_bound_batch(api, tmp_path, saved_diges
     )
     assert reverted["restored_count"] == 1
     assert _snapshot(db_path) == before
+    assert scheduled == [model, model]
+    with closing(learning._connect()) as conn:
+        assert not conn.execute("SELECT 1 FROM samples").fetchone()

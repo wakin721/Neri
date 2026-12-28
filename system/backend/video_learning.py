@@ -36,12 +36,8 @@ def _frame(value):
 
 
 def _track(box):
-    candidates = box.get('候选项') or []
-    first = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else {}
-    track = box.get('track_id')
-    if track is None or track == '':
-        track = first.get('track_id')
-    return str(track) if track is not None and track != '' else ''
+    from .scoped_review import box_track_id
+    return box_track_id(box)
 
 
 def _mode(data):
@@ -59,8 +55,9 @@ def video_metadata(path, data, box):
         raise ValueError('视频框缺少有效帧号。')
     track = _track(box)
     clip = hashlib.sha256(os.path.normcase(str(Path(path).resolve())).encode()).hexdigest()
+    unit = f'track:{track}' if track else f'frame:{index}'
     return dict(frame_index=index, track_id=track, video_mode=_mode(data),
-                sequence=f'video:{clip}:track:{track}')
+                sequence=f'video:{clip}:{unit}')
 
 
 def select_video_boxes(path, data, *, include_clusters=False):
@@ -93,8 +90,9 @@ def select_video_boxes(path, data, *, include_clusters=False):
         tracks[_track(box), name].append((index, i))
 
     selected = []
-    for points in tracks.values():
-        if fast:
+    for (track, _name), points in tracks.items():
+        # Without a track ID there is no evidence that these targets are one animal.
+        if fast or not track:
             selected.extend(i for _, i in points)
             continue
         # At most one observation per track and frame. Choose the confirmed
@@ -143,6 +141,31 @@ def read_frame(path, frame_index):
         cap.release()
 
 
+def track_feedback(path, detection, tracks, existing):
+    """Rebalance confirmed frames only on the edited tracks, including earlier representatives."""
+    boxes = [
+        box for box in detection.get('检测框', []) if isinstance(box, dict)
+        and _track(box) in tracks and box.get('observation_id')
+        and (box.get('label_source') not in BATCH_REVIEW_SOURCES
+             or box.get('learning_eligible') is True or box['observation_id'] in existing)
+    ]
+    selected = {box['observation_id']: box for _, box in
+                select_video_boxes(path, dict(detection, 检测框=boxes), include_clusters=True)}
+    entries = []
+    for obs, data in existing.items():
+        if data.get('species') and data.get('track_id') in tracks and obs not in selected:
+            entries.append((path, dict(observation_id=obs, 边界框=data['bbox'], 物种=data['species']),
+                            'unverified', None))
+    for obs, box in selected.items():
+        if box.get('label_source') in BATCH_REVIEW_SOURCES:
+            # Imported labels can predate automatic admission of batch decisions.
+            if existing.get(obs, {}).get('species') == box.get('物种'):
+                continue
+            box = dict(box, learning_eligible=True)
+        entries.append((path, box, 'update', video_metadata(path, detection, box)))
+    return selected, entries
+
+
 def stage_review(model_path, root, path, detection, target, action, operation):
     """Synchronize just the edited track, after the detection DB has committed."""
     from . import dinov3_learning as learning
@@ -164,29 +187,10 @@ def stage_review(model_path, root, path, detection, target, action, operation):
                 "SELECT observation,data FROM samples WHERE model=? AND json_extract(data,'$.file_path')=?",
                 (key, str(path))).fetchall()
             existing = {row['observation']: json.loads(row['data']) for row in previous}
-            # An edit must not enroll unrelated bulk labels. Only a previous
-            # history import can make a batch-reviewed track eligible here.
-            boxes = [box for box in detection.get('检测框', []) if isinstance(box, dict)
-                     and _track(box) == track and box.get('observation_id')
-                     and (box.get('label_source') not in BATCH_REVIEW_SOURCES
-                          or box['observation_id'] in existing)]
-            subset = dict(detection, 检测框=boxes)
-            selected = {box['observation_id']: box for _, box in
-                        select_video_boxes(path, subset, include_clusters=True)}
-            for obs, data in existing.items():
-                if data.get('species') and data.get('track_id') == track and obs not in selected:
-                    learning.stage_feedback(model_path, root, path,
-                        dict(observation_id=obs, 边界框=data['bbox'], 物种=data['species']),
-                        'unverified', operation, connection=conn)
-            for obs, box in selected.items():
-                if box.get('label_source') in BATCH_REVIEW_SOURCES:
-                    # Only previously imported observations are present here.
-                    # Reinstate one if it becomes a representative again.
-                    if existing[obs].get('species'):
-                        continue
-                    box = dict(box, learning_eligible=True)
-                learning.stage_feedback(model_path, root, path, box, 'update', operation,
-                                        connection=conn, video=video_metadata(path, detection, box))
+            selected, entries = track_feedback(path, detection, {track}, existing)
+            for _, box, queue_action, metadata in entries:
+                learning.stage_feedback(model_path, root, path, box, queue_action, operation,
+                                        connection=conn, video=metadata)
         learning.schedule_learning(model_path)
         if action in ('correct','update') and target['observation_id'] not in selected:
             if _frame(target.get('frame_index')) is None:

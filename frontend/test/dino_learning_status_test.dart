@@ -314,7 +314,7 @@ void main() {
         expect(
           find.text(
             model.$1 == 'tgef'
-                ? '查看学习记录，开启 TGEF 自动全量拟合或回退原模型'
+                ? '查看学习记录，调整 TGEF 自动全量拟合或回退原模型'
                 : '在设备本地学习拒识候选，不改服务器阈值',
           ),
           findsOneWidget,

@@ -1104,7 +1104,7 @@ class _DinoLearningHistoryImportDialogState
         ),
         const SizedBox(height: 8),
         Text(
-          '已开启自动全量拟合时，导入的有效动物样本将参与下一次拟合。导入不会更改学习开关。',
+          '导入不会更改学习开关。自动全量拟合开启时（支持的 TGEF 默认开启），导入的有效动物样本将参与下一次拟合。',
           style: theme.textTheme.bodySmall?.copyWith(
             color: colors.onSurfaceVariant,
           ),
@@ -1583,7 +1583,7 @@ class _DinoLearningHistoryImportDialogState
           ),
           const SizedBox(height: 4),
           Text(
-            '导入不会更改学习开关。开启自动全量拟合后，有效动物样本将参与拟合。',
+            '导入不会更改学习开关。自动全量拟合开启时（支持的 TGEF 默认开启），有效动物样本将参与拟合。',
             style: theme.textTheme.bodySmall?.copyWith(
               color: ready
                   ? colors.onPrimaryContainer

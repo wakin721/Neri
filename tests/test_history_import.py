@@ -13,8 +13,9 @@ from fastapi.testclient import TestClient
 
 from system.backend import history_import as history, dinov3_learning as learning, video_learning
 from system.backend.dino_feedback_api import dino_feedback_router
+from system.backend.semantics import BATCH_REVIEW_SOURCES
 from system.dinov3.encoder import sha256
-from tests.test_tgef_local_adaptation import manifest, apply, load
+from tests.test_tgef_local_adaptation import manifest, apply, load, fixture_arrays
 
 
 @pytest.fixture
@@ -132,10 +133,13 @@ def test_scope_dedup_repeated_import_and_adaptation(api,manifest,tmp_path,encode
     assert after['imported']==after['duplicates']==encoder.processed==1
     api('import',409,job_id=state['job_id'],groups=[group['id']])
     assert sha256(cam/'detections.db')==original
+    key=(learning._key(manifest),str(learning.default_state_root()))
+    assert learning._WORKERS[key]['idle'].wait(30)
     status=learning.learning_status(manifest,True)
     assert status['learned_species_counts']=={'乙':1}
     assert status['tgef_adaptation']['sources']==[dict(path=str(cam.parent),species_counts={'乙':1})]
-    assert not status['tgef_adaptation']['active']
+    assert status['tgef_adaptation']['mode']=='auto_full'
+    assert status['tgef_adaptation']['active']
     apply(manifest,['乙'],source=str(cam.parent))
     done=run(api,scan(api,manifest,cam))
     assert done['duplicates']==2 and done['imported']==1 and encoder.processed==2
@@ -402,3 +406,62 @@ def test_video_conflicts_are_atomic(api,manifest,tmp_path,encoder):
     result=run(api,scan(api,manifest,cam))
     assert result['state']=='done' and result['imported']==0 and result['conflicts']==2
     assert learning.learning_status(manifest)['learned_count']==0
+
+
+def test_explicitly_disabled_default_does_not_auto_fit_import(api,manifest,tmp_path,encoder):
+    apply(manifest,enabled=False)
+    cam=tmp_path/'disabled'/'01'
+    put(cam,'one.png',27,{'检测框':[box('丙')]})
+    result=run(api,scan(api,manifest,cam))
+    assert result['state']=='done' and result['imported']==1
+    key=(learning._key(manifest),str(learning.default_state_root()))
+    assert key not in learning._WORKERS
+    status=learning.learning_status(manifest)
+    assert status['tgef_adaptation']['mode']=='off'
+    assert not status['tgef_adaptation']['active']
+    assert load(manifest).classifier.classes==('甲','乙')
+
+
+def test_import_refreshes_other_enabled_release_same_encoder(
+        api,manifest,tmp_path,encoder):
+    payload=history.read_manifest(manifest)
+    head=tmp_path/'other.npz'
+    np.savez(head, **dict(fixture_arrays(), threshold=-9., encoder_sha256=payload['encoder_sha256']))
+    peer=tmp_path/'peer.neri.json'
+    peer.write_text(json.dumps(dict(payload, checkpoint=head.name,
+                                    checkpoint_sha256=sha256(head))))
+    apply(manifest,mode='auto_full')
+    apply(peer,enabled=False)
+    cam=tmp_path/'shared'/'01'
+    put(cam,'one.png',27,{'检测框':[box('丙')]})
+    result=run(api,scan(api,peer,cam))
+    assert result['state']=='done' and result['imported']==1
+    key=(learning._key(peer),str(learning.default_state_root()))
+    assert learning._WORKERS[key]['idle'].wait(30)
+    assert learning.learning_status(peer)['tgef_adaptation']['mode']=='off'
+    assert '丙' in load(manifest).classifier.classes
+    assert '丙' not in load(peer).classifier.classes
+
+
+@pytest.mark.parametrize("batch_source", BATCH_REVIEW_SOURCES)
+def test_batch_history_import_uses_eligibility_for_images_and_video(
+        api,manifest,tmp_path,encoder,batch_source):
+    apply(manifest,enabled=False)
+    cam=tmp_path/'batch_labels'/'01'
+    put(cam,'people.png',22,{'检测框':[box('人员',batch_source,learning_eligible=False)]})
+    put(cam,'legacy.png',27,{'检测框':[box('丙',batch_source,learning_eligible=False)]})
+    put_video(cam,'mixed.avi',[30,60],{
+        'video_mode':'fast',
+        '检测框':[
+            box('车辆',batch_source,learning_eligible=False,track_id='bad',
+                frame_index=0,observation_id='v:bad:0'),
+            box('乙',batch_source,learning_eligible=False,track_id='good',
+                frame_index=1,observation_id='v:good:1'),
+        ]})
+    state=scan(api,manifest,cam)
+    assert state['state']=='ready' and state['scanned']==3
+    assert {group['species'] for group in state['groups']}=={'乙','丙'}
+    result=run(api,state)
+    assert result['state']=='done' and result['imported']==2 and result['conflicts']==0
+    status=learning.learning_status(manifest,True)
+    assert status['learned_species_counts']=={'乙':1,'丙':1}

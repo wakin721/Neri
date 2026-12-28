@@ -302,6 +302,9 @@ def load_dinov3_model(model_path, *, device=None, encoder_factory=None, use_shar
 
     path = Path(model_path).expanduser().resolve()
     payload = read_manifest(path)
+    if use_shared_learning and payload.get("inference_recipe") == TGEF_RECIPE:
+        from system.backend.tgef_adaptation import prepare_for_load
+        prepare_for_load(path, payload)
     resource_path=path
     from .shared_learning import family_descriptor
     if use_shared_learning and family_descriptor(path,payload) is not None:

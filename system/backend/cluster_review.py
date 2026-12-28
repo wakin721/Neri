@@ -24,7 +24,7 @@ from system.dinov3.observation_support import (
     decode_saved_box_id,
     parse_dinov3_observation_id,
 )
-from . import dinov3_learning as learning
+from . import batch_learning, dinov3_learning as learning
 from .annotation_review import review_issue, review_snapshot
 from .cluster_recovery import ClusterRecoveryJournal, RecoveryIntentRef
 from .dino_feedback_service import _path_identity, _recompute_detection_summary
@@ -100,6 +100,7 @@ class _Mutation:
 
 
 def _ensure_batch_table(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_operations_by_operation ON operations(operation)")
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {_BATCH_TABLE}(
@@ -977,6 +978,7 @@ def _cleanup_recovered_intents(
     for item in recovered:
         if item.get("token"):
             _cleanup_intent(journal, RecoveryIntentRef(item["operation_id"], item["token"]))
+        batch_learning.notify(item["payload"].get("learning_model"))
 
 
 def _current_file_stamp(path: Path) -> tuple[int, int] | None:
@@ -1113,6 +1115,7 @@ def _recover_apply_intent(
                 "批量标注恢复回滚失败",
             )
             if batch_exists:
+                batch_learning.revert(conn, operation_id, recovery=True)
                 conn.execute(
                     f"DELETE FROM {_BATCH_TABLE} WHERE operation_id = ?",
                     (operation_id,),
@@ -1149,6 +1152,12 @@ def _recover_apply_intent(
         )
 
     if not batch_exists:
+        manifest = payload.get("learning_model")
+        if manifest and Path(manifest).is_file() and learning._key(manifest) == payload.get("learning_key"):
+            batch_learning.stage(
+                conn, manifest, payload["input_path"], operation_id,
+                ((entry["path"], json.loads(entry["state"]), entry["validated"]) for entry in entries),
+            )
         batch_changes = [
             _recovery_batch_entry(
                 entry,
@@ -1277,6 +1286,8 @@ def _recover_revert_intent(
             compensations,
             "批量撤销恢复失败",
         )
+    # Do not keep supervision from a rolled-back or conflicted review.
+    batch_learning.revert(conn, operation_id, recovery=True)
     if retained_changes:
         conn.execute(
             f"UPDATE {_RECEIPT_TABLE} SET reverted=0, revert_fingerprint=NULL, "
@@ -1680,6 +1691,7 @@ def _apply_review_batch(
             targets_by_file.setdefault(path, []).append((identifier, decoded))
 
         model = _load_model(model_path) if model_path else None
+        learning_model = model.path if model and model.supports_local_tgef else None
         from .camera_records import (
             insert_review_copy, prepare_review_rows, review_snapshot_rows, upgrade_review_schema,
         )
@@ -1866,7 +1878,9 @@ def _apply_review_batch(
                     box["feedback_status"] = "confirmed"
                     box["label_source"] = label_source
                     box["cluster_review_operation"] = operation_id
-                    box["learning_eligible"] = False
+                    box["learning_eligible"] = learning_model is not None and batch_learning.eligible(path, box)
+                    if box["learning_eligible"] and not box.get("observation_id"):
+                        box["observation_id"] = identifier
                 _recompute_detection_summary(data)
                 new_raw = json.dumps(data, ensure_ascii=False)
                 mutations.append(
@@ -1883,6 +1897,10 @@ def _apply_review_batch(
                 )
                 notifications.append((path, data, validated))
 
+            if learning_model and not batch_learning.stage(
+                conn, learning_model, root, operation_id, notifications,
+            ):
+                learning_model = None
             changes = _batch_changes(mutations)
             model_identity = model.identity if model is not None else ""
             model_fingerprint = (
@@ -1894,6 +1912,8 @@ def _apply_review_batch(
                 "apply",
                 {
                     "model": model_identity,
+                    "learning_model": str(learning_model) if learning_model else None,
+                    "learning_key": learning._key(learning_model) if learning_model else None,
                     "model_fingerprint": model_fingerprint,
                     "input_path": str(root),
                     "created_at": created_at,
@@ -1956,6 +1976,7 @@ def _apply_review_batch(
             )
     if intent_ref:
         _cleanup_intent(journal, intent_ref)
+    batch_learning.notify(learning_model)
     return result
 
 
@@ -2140,11 +2161,13 @@ def revert_cluster_review(request: Any) -> dict[str, Any]:
                     }
                 )
 
+            learning_model = batch_learning.revert(conn, operation_id)
             intent_token = journal.put(
                 operation_id,
                 "revert",
                 {
                     "model": stored_model,
+                    "learning_model": learning_model,
                     "model_fingerprint": stored_model_fingerprint,
                     "input_path": stored_input_path,
                     "created_at": stored_created_at,
@@ -2194,4 +2217,5 @@ def revert_cluster_review(request: Any) -> dict[str, Any]:
             )
     if intent_ref:
         _cleanup_intent(journal, intent_ref)
+    batch_learning.notify(learning_model)
     return result

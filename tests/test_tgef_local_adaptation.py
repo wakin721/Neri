@@ -1,6 +1,8 @@
 """Exercise the application entry points and decisions, including rollback."""
+from contextlib import closing
 import json
 from pathlib import Path
+import threading
 
 import numpy as np
 import pytest
@@ -69,6 +71,7 @@ def test_end_to_end_update_reapply_and_disable(manifest):
     add(manifest,"5","丙",e[3],source="elsewhere")
     status = apply(manifest,["甲","丙"],["丁"],source="survey")
     info = status['tgef_adaptation']
+    assert info['mode']=="manual"
     assert info['active'] and not info['stale'] and info['source']=="survey"
     assert info['positive_count']==2 and info['negative_count']==1
     assert status['original_species']==['甲','乙'] and status['current_species']==['甲','乙','丙']
@@ -232,12 +235,11 @@ def test_auto_full_empty_add_correct_and_undo_last_sample(manifest, tmp_path, mo
     assert calls == [1]
 
 
-def test_auto_full_never_reenables_after_rollback_during_fit(manifest, monkeypatch):
+def test_default_auto_full_never_reenables_after_rollback_during_fit(manifest, monkeypatch):
     from system.dinov3 import tgef_local
     from system.backend import tgef_adaptation
     x = np.eye(3,768)
     add(manifest, '1', '甲', x[0])
-    apply(manifest, mode='auto_full')
     add(manifest, '2', '丙', x[1])
     payload = read_manifest(manifest)
     assert not tgef_adaptation.snapshot_id(payload)
@@ -264,14 +266,13 @@ def test_auto_full_rejects_manual_filters_and_stale_configuration(manifest):
     assert not learning.learning_status(manifest)['tgef_adaptation']['active']
 
 
-def test_auto_full_background_worker_and_restart(manifest, tmp_path, monkeypatch):
+def test_default_auto_full_background_worker_and_restart(manifest, tmp_path, monkeypatch):
     from system.dinov3 import runtime
     from tests.test_dinov3_learning import stage, _write_image
     class Encoder:
         def encode(self, images, **kwargs):
             return np.eye(len(images), 768, k=5)
     monkeypatch.setattr(runtime, 'load_manifest_encoder', lambda *args, **kwargs: Encoder())
-    apply(manifest, mode='auto_full')
     photo = tmp_path/'auto.jpg'
     _write_image(photo, 88)
     stage(manifest, photo, '新种', 'op-auto')
@@ -299,8 +300,170 @@ def test_auto_full_is_scoped_to_release_and_refreshes_from_shared_encoder(manife
     peer.write_text(json.dumps(dict(payload, checkpoint=head.name, checkpoint_sha256=sha256(head))))
     add(manifest, 'a', '丙', np.eye(1,768,k=3)[0])
     apply(manifest, mode='auto_full')
-    assert learning.learning_status(peer)['tgef_adaptation']['mode'] == 'off'
+    assert learning.learning_status(peer)['tgef_adaptation']['mode'] == 'auto_full'
     add(peer, 'b', '丁', np.eye(1,768,k=4)[0])
     learning.update_model(peer)
-    assert load(peer).classifier.classes == ('甲','乙')
+    assert set(load(peer).classifier.classes) == {'甲','乙','丙','丁'}
     assert set(load(manifest).classifier.classes) == {'甲','乙','丙','丁'}
+    apply(peer, enabled=False)
+    add(peer, 'c', '戊', np.eye(1,768,k=5)[0])
+    learning.update_model(peer)
+    assert learning.learning_status(peer)['tgef_adaptation']['mode'] == 'off'
+    assert load(peer).classifier.classes == ('甲','乙')
+    assert '戊' in load(manifest).classifier.classes
+
+
+def test_default_auto_full_fits_existing_samples_on_load_once(manifest, monkeypatch):
+    from system.dinov3 import tgef_local
+    calls = []
+    real = tgef_local.fit_delta
+    def counted(*args):
+        calls.append(1)
+        return real(*args)
+    monkeypatch.setattr(tgef_local, 'fit_delta', counted)
+    empty = learning.learning_status(manifest)['tgef_adaptation']
+    assert empty['mode'] == 'auto_full' and not empty['active'] and not empty['stale']
+    add(manifest, 'existing', '丙', np.eye(1,768,k=4)[0])
+    pending = learning.learning_status(manifest)['tgef_adaptation']
+    assert pending['mode'] == 'auto_full' and pending['stale'] and not pending['active']
+    active = load(manifest)
+    assert calls == [1]
+    assert active.classifier.classes == ('甲','乙','丙')
+    info = learning.learning_status(manifest)['tgef_adaptation']
+    assert info['mode'] == 'auto_full' and info['active'] and not info['stale']
+    assert info['positive_count'] == 1
+    learning.update_model(manifest)
+    load(manifest)
+    assert calls == [1]
+
+
+def test_status_poll_schedules_default_auto_once_without_resetting_worker(manifest, monkeypatch):
+    add(manifest, 'existing', '丙', np.eye(1,768,k=4)[0])
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    real = learning.update_model
+    def blocked(path):
+        if str(Path(path).resolve()) != str(manifest.resolve()):
+            return real(path)
+        calls.append(1)
+        started.set()
+        assert release.wait(30)
+        return real(path)
+    monkeypatch.setattr(learning, 'update_model', blocked)
+    key = (learning._key(manifest), str(learning.default_state_root()))
+    try:
+        first = learning.learning_status(manifest)['tgef_adaptation']
+        assert first['mode'] == 'auto_full' and first['stale'] and not first['active']
+        assert started.wait(5)
+        control = learning._WORKERS[key]
+        for _ in range(3):
+            learning.learning_status(manifest)
+        assert not control['event'].is_set()
+        assert not control['idle'].is_set()
+        release.set()
+        assert control['idle'].wait(30)
+        assert calls == [1]
+        info = learning.learning_status(manifest)['tgef_adaptation']
+        assert info['active'] and not info['stale']
+        assert calls == [1]
+    finally:
+        release.set()
+
+
+def test_default_auto_full_explicit_off_persists_across_restart_and_load(manifest, monkeypatch):
+    from system.dinov3 import tgef_local
+    calls = []
+    real = tgef_local.fit_delta
+    def counted(*args):
+        calls.append(1)
+        return real(*args)
+    monkeypatch.setattr(tgef_local, 'fit_delta', counted)
+    add(manifest, 'existing', '丙', np.eye(1,768,k=4)[0])
+    off = apply(manifest, enabled=False)['tgef_adaptation']
+    assert off['mode'] == 'off' and not off['active'] and off['eligible_count'] == 1
+    learning.resume_learning()
+    learning.update_model(manifest)
+    assert load(manifest).classifier.classes == ('甲','乙')
+    info = learning.learning_status(manifest)['tgef_adaptation']
+    assert info['mode'] == 'off' and not info['active']
+    assert calls == []
+
+
+def test_legacy_manual_configuration_is_not_replaced_by_default_auto(manifest):
+    from system.backend import tgef_adaptation
+    add(manifest, 'existing', '甲', np.eye(1,768,k=0)[0])
+    manual = apply(manifest, ['甲'])['tgef_adaptation']
+    assert manual['mode'] == 'manual' and manual['active']
+    payload = read_manifest(manifest)
+    with closing(learning._connect()) as conn:
+        saved, _ = tgef_adaptation._settings(conn, payload)
+    assert 'mode' not in saved
+    add(manifest, 'new', '丁', np.eye(1,768,k=5)[0])
+    learning.update_model(manifest)
+    info = learning.learning_status(manifest)['tgef_adaptation']
+    assert info['mode'] == 'manual' and info['active'] and info['stale']
+    assert load(manifest).classifier.classes == ('甲','乙')
+
+
+def test_is_animal_label_matches_auto_full_filter():
+    from system.backend.tgef_adaptation import is_animal_label
+    assert is_animal_label(' 甲 ')
+    assert is_animal_label('丙')
+    for label in ('人员', '车辆', '空', 'Unknown', '未定', 'animal', '拒识/Unknown', '甲、乙'):
+        assert not is_animal_label(label)
+    assert not is_animal_label(None)
+
+
+def test_batch_cr_photo_failure_is_skipped_without_blocking_valid_sample(manifest, tmp_path):
+    payload = read_manifest(manifest)
+    key = learning._candidate_key(payload)
+    vector = np.eye(1,768,k=4)[0].astype(np.float32)
+    valid = dict(sample_id='valid', species='丙', camera='cam', sequence='valid',
+                 encoder_sha256=payload['encoder_sha256'],
+                 encoder_litert_sha256=payload['encoder_litert_sha256'])
+    missing = tmp_path/'missing.jpg'
+    broken = dict(file_path=str(missing), bbox=[0,0,10,10], species='丁',
+                  camera='cam', sequence='broken', size=1, mtime_ns=1,
+                  encoder_sha256=payload['encoder_sha256'],
+                  encoder_litert_sha256=payload['encoder_litert_sha256'])
+    empty = tmp_path/'empty.jpg'
+    empty.write_bytes(b'')
+    corrupt = dict(broken, file_path=str(empty), sequence='corrupt',
+                   size=0, mtime_ns=empty.stat().st_mtime_ns)
+    with learning._write_lock() as conn:
+        conn.execute("INSERT INTO samples VALUES(?,?,?,?,0,?)",
+                     (key, 'broken', json.dumps(broken, ensure_ascii=False), 'cr:batch', None))
+        conn.execute("INSERT INTO samples VALUES(?,?,?,?,0,?)",
+                     (key, 'corrupt', json.dumps(corrupt, ensure_ascii=False), 'cr:batch', None))
+        conn.execute("INSERT INTO samples VALUES(?,?,?,?,0,?)",
+                     (key, 'valid', json.dumps(valid, ensure_ascii=False), 'cr:batch', vector.tobytes()))
+    result = learning.update_model(manifest)
+    assert result['updated_count'] == 1
+    assert result['skipped_video_count'] == 0
+    assert result['skipped_photo_count'] == 2
+    assert result['video_error'] is None
+    assert result['photo_error'] and any(
+        name in result['photo_error'] for name in ('missing.jpg', 'empty.jpg'))
+    assert '2 个照片检测框' in result['message']
+    assert load(manifest).classifier.classes == ('甲','乙','丙')
+    with closing(learning._connect()) as conn:
+        rows = conn.execute("SELECT observation, applied FROM samples WHERE model=?",
+                            (key,)).fetchall()
+    assert [(row['observation'], row['applied']) for row in rows] == [('valid', 1)]
+
+
+def test_revert_staged_feedback_accepts_resolved_candidate_key(manifest, tmp_path):
+    from tests.test_dinov3_learning import stage, _write_image
+    photo = tmp_path/'moved.jpg'
+    _write_image(photo, 55)
+    stage(manifest, photo, '丙', 'cr:revert')
+    key = learning._key(manifest)
+    moved = tmp_path/'moved.neri.json'
+    manifest.rename(moved)
+    try:
+        learning.revert_staged_feedback(key, 'cr:revert')
+    finally:
+        moved.rename(manifest)
+    with closing(learning._connect()) as conn:
+        assert conn.execute("SELECT 1 FROM samples WHERE model=?", (key,)).fetchone() is None
